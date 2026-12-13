@@ -8,8 +8,8 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: #040712;
-    color: #f8fafc;
+    background-color: #060708;
+    color: #f4f4f5;
     overflow-x: hidden;
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   }
@@ -23,26 +23,40 @@
   font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
-/* Controlled prismatic sheen on the final PRISM AI wordmark */
-.prism-brand-wordmark {
-  background: linear-gradient(
-    95deg,
-    #ffffff 0%,
-    #ffffff 28%,
-    #ffe4e6 42%,
-    #fef9c3 52%,
-    #dcfce7 62%,
-    #dbeafe 72%,
-    #ede9fe 82%,
-    #ffffff 100%
-  );
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  filter: drop-shadow(0 0 28px rgba(186, 214, 255, 0.28));
+.font-mono-dev {
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
-/* Subtle animated rainbow border for the Get Started button */
+/* Crisp pure-white optical wordmark without neon glow */
+.prism-brand-wordmark {
+  color: #f8fafc;
+  letter-spacing: 0.18em;
+  text-shadow: 0 2px 24px rgba(0, 0, 0, 0.72);
+}
+
+/* Subtle terminal cursor blink for Scene 7 Git command reveal */
+@keyframes prismCursorBlink {
+  0%,
+  49% {
+    opacity: 0.92;
+  }
+  50%,
+  100% {
+    opacity: 0.14;
+  }
+}
+
+.prism-terminal-cursor {
+  display: inline-block;
+  width: 0.52em;
+  height: 1.08em;
+  margin-left: 3px;
+  vertical-align: -0.16em;
+  border-radius: 1px;
+  animation: prismCursorBlink 1.05s steps(2, start) infinite;
+}
+
+/* Refined optical spectrum hairline border for the Get Started button */
 @keyframes prismBorderShift {
   0% {
     background-position: 0% 50%;
@@ -58,33 +72,29 @@
 .prism-cta-frame {
   position: relative;
   border-radius: 9999px;
-  padding: 1.5px;
+  padding: 1px;
   background: linear-gradient(
-    115deg,
-    rgba(255, 59, 92, 0.82),
-    rgba(255, 138, 43, 0.82),
-    rgba(255, 212, 59, 0.82),
-    rgba(52, 211, 153, 0.82),
-    rgba(56, 189, 248, 0.85),
-    rgba(129, 140, 248, 0.85),
-    rgba(192, 132, 252, 0.85),
-    rgba(255, 59, 92, 0.82)
+    105deg,
+    rgba(239, 68, 68, 0.78),
+    rgba(249, 115, 22, 0.78),
+    rgba(234, 179, 8, 0.78),
+    rgba(34, 197, 94, 0.78),
+    rgba(59, 130, 246, 0.78),
+    rgba(99, 102, 241, 0.8),
+    rgba(168, 85, 247, 0.8),
+    rgba(239, 68, 68, 0.78)
   );
   background-size: 240% 240%;
-  animation: prismBorderShift 7s ease-in-out infinite;
-  box-shadow:
-    0 10px 32px -8px rgba(99, 102, 241, 0.42),
-    0 0 22px -6px rgba(168, 85, 247, 0.25);
+  animation: prismBorderShift 9s ease-in-out infinite;
+  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.85);
   transition:
     transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
     box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .prism-cta-frame:hover {
-  transform: translateY(-2px) scale(1.015);
-  box-shadow:
-    0 14px 40px -6px rgba(129, 140, 248, 0.55),
-    0 0 32px -4px rgba(192, 132, 252, 0.38);
+  transform: translateY(-1.5px);
+  box-shadow: 0 16px 36px -10px rgba(0, 0, 0, 0.92);
 }
 
 .prism-cta-frame:active {
@@ -94,8 +104,8 @@
 .prism-cta-inner {
   background: linear-gradient(
     180deg,
-    rgba(14, 20, 42, 0.94) 0%,
-    rgba(8, 12, 28, 0.96) 100%
+    rgba(20, 22, 26, 0.96) 0%,
+    rgba(10, 11, 13, 0.98) 100%
   );
   transition: background 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -103,14 +113,100 @@
 .prism-cta-frame:hover .prism-cta-inner {
   background: linear-gradient(
     180deg,
-    rgba(24, 34, 68, 0.94) 0%,
-    rgba(13, 19, 42, 0.96) 100%
+    rgba(30, 33, 38, 0.96) 0%,
+    rgba(16, 18, 21, 0.98) 100%
+  );
+}
+
+/* Subtle floating atmosphere for PRISM AI Auth backdrop */
+@keyframes prismCloudDriftSlow {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(28px, -12px, 0) scale(1.04);
+  }
+}
+
+@keyframes prismCloudDriftReverse {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(-26px, 14px, 0) scale(1.03);
+  }
+}
+
+@keyframes prismParticleFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translate3d(6px, -22px, 0);
+    opacity: 0.75;
+  }
+}
+
+.prism-cloud-drift-slow {
+  animation: prismCloudDriftSlow 26s ease-in-out infinite;
+}
+
+.prism-cloud-drift-reverse {
+  animation: prismCloudDriftReverse 30s ease-in-out infinite;
+}
+
+.prism-particle-float {
+  animation-name: prismParticleFloat;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+}
+
+/* Subtle rainbow hover highlight for OAuth provider & primary auth buttons */
+.prism-provider-btn {
+  position: relative;
+  transition:
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-provider-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  border-color: rgba(165, 180, 252, 0.38);
+  box-shadow:
+    0 6px 20px -6px rgba(99, 102, 241, 0.28),
+    0 0 0 1px rgba(192, 132, 252, 0.14);
+}
+
+.prism-provider-btn:active:not(:disabled) {
+  transform: translateY(0px);
+}
+
+/* Seven-colour spectral top ridge for the frosted glass auth card */
+.prism-spectrum-line {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 51, 85, 0.85) 0%,
+    rgba(255, 132, 36, 0.85) 17%,
+    rgba(255, 217, 59, 0.85) 33%,
+    rgba(40, 224, 126, 0.85) 50%,
+    rgba(46, 168, 255, 0.85) 67%,
+    rgba(99, 102, 241, 0.88) 83%,
+    rgba(188, 91, 255, 0.88) 100%
   );
 }
 
 /* Reduced motion compliance */
 @media (prefers-reduced-motion: reduce) {
-  .prism-cta-frame {
+  .prism-cta-frame,
+  .prism-cloud-drift-slow,
+  .prism-cloud-drift-reverse,
+  .prism-particle-float {
     animation: none;
   }
 }
