@@ -1,0 +1,6 @@
+{
+  "name": "PRISM AI",
+  "description": "One Light. Infinite Possibilities. Meet Prism AI – Where intelligence meets imagination.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
