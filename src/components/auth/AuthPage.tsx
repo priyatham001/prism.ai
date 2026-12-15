@@ -11,12 +11,14 @@ import {
   EyeOff,
   Loader2,
   Mail,
+  UserRound,
 } from 'lucide-react';
 import {
   AuthUser,
   OAuthProviderId,
   ProviderConfigNotice,
   ProviderStatusInfo,
+  continueAsGuest,
   evaluatePasswordStrength,
   fetchAuthProviders,
   fetchCurrentUser,
@@ -84,6 +86,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     Record<OAuthProviderId, ProviderStatusInfo> | null
   >(null);
   const [activeOAuthProvider, setActiveOAuthProvider] = useState<OAuthProviderId | null>(null);
+  const [guestLoading, setGuestLoading] = useState(false);
   const [configNotice, setConfigNotice] = useState<ProviderConfigNotice | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
 
@@ -306,6 +309,26 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
+  const handleGuestContinue = async () => {
+    if (guestLoading || activeOAuthProvider) return;
+    clearFeedback();
+    setGuestLoading(true);
+    try {
+      const res = await continueAsGuest();
+      if (res.ok && res.user) {
+        onAuthenticated(res.user);
+        return;
+      }
+      setErrorMessage(res.error || 'Unable to start a guest session right now.');
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : 'Unable to reach authentication server.',
+      );
+    } finally {
+      setGuestLoading(false);
+    }
+  };
+
   const handleCopyCallback = async (url: string) => {
     try {
       await navigator.clipboard.writeText(url);
@@ -319,6 +342,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   // Email Login submission
   const handleEmailLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loginLoading) return;
     clearFeedback();
 
     const trimmedEmail = loginEmail.trim();
@@ -355,6 +379,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const handleSignupSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (signupLoading) return;
     clearFeedback();
 
     const name = signupName.trim();
@@ -387,6 +412,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       });
 
       if (res.ok) {
+        if (res.requiresVerification === false && res.user) {
+          onAuthenticated(res.user);
+          return;
+        }
         setPendingVerifyEmail(res.email || email);
         setVerifyEmailDelivered(Boolean(res.emailDelivered));
         setPreviewVerifyUrl(res.previewVerifyUrl || null);
@@ -408,6 +437,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   // Resend verification handler
   const handleResendVerification = async (emailOverride?: string) => {
+    if (resendLoading) return;
     const targetEmail = (emailOverride || pendingVerifyEmail || unverifiedEmail || '').trim();
     if (!targetEmail) return;
     setResendLoading(true);
@@ -433,6 +463,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   // Forgot Password submission
   const handleForgotSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (forgotLoading) return;
     clearFeedback();
 
     const trimmed = forgotEmail.trim();
@@ -464,6 +495,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   // Reset Password submission
   const handleResetSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (resetLoading) return;
     clearFeedback();
 
     if (!resetToken.trim()) {
@@ -538,7 +570,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         className="relative z-10 w-full max-w-[432px]"
       >
         {/* Frosted Glass Authentication Card */}
-        <div className="relative overflow-hidden rounded-2xl bg-[#0b1024]/78 backdrop-blur-xl border border-white/[0.11] shadow-[0_28px_84px_-18px_rgba(2,6,23,0.88)]">
+        <div className="relative overflow-hidden rounded-2xl bg-[#0e1013]/86 backdrop-blur-xl border border-white/[0.11] shadow-[0_28px_84px_-18px_rgba(0,0,0,0.92)]">
           {/* Subtle Seven-Colour Prism Spectrum Top Accent */}
           <div className="prism-spectrum-line h-[2px] w-full opacity-90" aria-hidden="true" />
 
@@ -617,15 +649,32 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   </div>
 
                   {/* Continue with Email */}
-                  <button
-                    type="button"
-                    onClick={() => switchView('email-login')}
-                    disabled={activeOAuthProvider !== null}
-                    className="prism-provider-btn w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.13] text-sm font-medium text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
-                  >
-                    <Mail className="w-[17px] h-[17px] text-slate-200 shrink-0" aria-hidden="true" />
-                    <span>Continue with Email</span>
-                  </button>
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => switchView('email-login')}
+                      disabled={activeOAuthProvider !== null || guestLoading}
+                      className="prism-provider-btn w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.13] text-sm font-medium text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
+                    >
+                      <Mail className="w-[17px] h-[17px] text-slate-200 shrink-0" aria-hidden="true" />
+                      <span>Continue with Email</span>
+                    </button>
+
+                    {/* Continue as Guest */}
+                    <button
+                      type="button"
+                      onClick={handleGuestContinue}
+                      disabled={activeOAuthProvider !== null || guestLoading}
+                      className="prism-provider-btn w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-slate-200 hover:text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
+                    >
+                      {guestLoading ? (
+                        <Loader2 className="w-[17px] h-[17px] animate-spin text-indigo-300 shrink-0" />
+                      ) : (
+                        <UserRound className="w-[17px] h-[17px] text-slate-300 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{guestLoading ? 'Entering as Guest...' : 'Continue as Guest'}</span>
+                    </button>
+                  </div>
 
                   <p className="mt-6 text-center text-sm text-slate-400">
                     New to Prism AI?{' '}
@@ -692,7 +741,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                         value={loginEmail}
                         onChange={(e) => setLoginEmail(e.target.value)}
                         placeholder="you@example.com"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                       />
                     </div>
 
@@ -726,7 +775,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                           value={loginPassword}
                           onChange={(e) => setLoginPassword(e.target.value)}
                           placeholder="Enter your password"
-                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                         />
                         <button
                           type="button"
@@ -831,7 +880,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                         value={signupName}
                         onChange={(e) => setSignupName(e.target.value)}
                         placeholder="Alex Rivera"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                       />
                     </div>
 
@@ -850,7 +899,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                         value={signupEmail}
                         onChange={(e) => setSignupEmail(e.target.value)}
                         placeholder="you@example.com"
-                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                        className="w-full min-h-[44px] px-3.5 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                       />
                     </div>
 
@@ -870,7 +919,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                           value={signupPassword}
                           onChange={(e) => setSignupPassword(e.target.value)}
                           placeholder="Create a strong password"
-                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                         />
                         <button
                           type="button"
@@ -907,7 +956,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                           value={signupConfirm}
                           onChange={(e) => setSignupConfirm(e.target.value)}
                           placeholder="Re-enter your password"
-                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#060918]/80 border border-white/[0.12] text-sm text-white placeholder:text-slate-500 focus:outline-none focus:border-indigo-400/75 focus:ring-2 focus:ring-indigo-400/25 transition-colors"
+                          className="w-full min-h-[44px] pl-3.5 pr-11 py-2.5 rounded-xl bg-[#08090b]/90 border border-white/[0.12] text-sm text-white placeholder:text-zinc-500 focus:outline-none focus:border-zinc-300/75 focus:ring-2 focus:ring-zinc-300/20 transition-colors"
                         />
                         <button
                           type="button"
@@ -1332,7 +1381,9 @@ const ProviderSetupBanner: React.FC<{
     </div>
 
     <p className="text-xs text-slate-300 leading-relaxed">
-      Add these secrets in <span className="text-white font-medium">Settings &gt; Secrets</span>:
+      Add these environment variables in{' '}
+      <span className="text-white font-medium">Vercel Project Settings &gt; Environment Variables</span>{' '}
+      or <span className="text-white font-medium">Settings &gt; Secrets</span>:
     </p>
     <div className="flex flex-wrap gap-x-2 gap-y-1 font-mono text-[11px] text-indigo-200">
       {notice.requiredEnvVars.map((envVar) => (

@@ -26,36 +26,31 @@ function normalizePlane(
 }
 
 /**
- * Defines a precision-cut symmetrical 3D equilateral triangular crystal prism
- * with subtle optical bevels along its ridges and perimeter edges.
+ * Precision scientific BK7 equilateral triangular optical glass prism
+ * with crisp, realistic chamfered glass edges (matches real physics prism proportions).
  */
 const PRISM_PLANES: HalfSpacePlane[] = [
-  // Primary 5 optical faces
-  normalizePlane(0, -1, 0, 0.62, false), // Bottom base
-  normalizePlane(-Math.sqrt(3) / 2, 0.5, 0, 0.62, false), // Left refractive face
-  normalizePlane(Math.sqrt(3) / 2, 0.5, 0, 0.62, false), // Right dispersive face
-  normalizePlane(0, 0, 1, 0.52, false), // Front triangular face
-  normalizePlane(0, 0, -1, 0.52, false), // Back triangular face
+  // Primary 5 optical glass faces
+  normalizePlane(0, -1, 0, 0.56, false), // Bottom base
+  normalizePlane(-Math.sqrt(3) / 2, 0.5, 0, 0.56, false), // Left incident face
+  normalizePlane(Math.sqrt(3) / 2, 0.5, 0, 0.56, false), // Right dispersive exit face
+  normalizePlane(0, 0, 1, 0.46, false), // Front triangular face
+  normalizePlane(0, 0, -1, 0.46, false), // Back triangular face
 
-  // Corner optical crown bevels (3 vertical ridges)
-  normalizePlane(0, 1, 0, 1.15, true), // Top apex bevel
-  normalizePlane(-Math.sqrt(3) / 2, -0.5, 0, 1.15, true), // Bottom-left corner bevel
-  normalizePlane(Math.sqrt(3) / 2, -0.5, 0, 1.15, true), // Bottom-right corner bevel
+  // Fine precision optical glass edge chamfers (sharp, clean real glass ridges)
+  normalizePlane(0, 1, 0, 1.075, true), // Top apex chamfer
+  normalizePlane(-Math.sqrt(3) / 2, -0.5, 0, 1.075, true), // Bottom-left chamfer
+  normalizePlane(Math.sqrt(3) / 2, -0.5, 0, 1.075, true), // Bottom-right chamfer
 
-  // Front & back perimeter optical bevels (catch crisp specular edge light)
-  normalizePlane(0, -1, 1.15, 0.745, true),
-  normalizePlane(-Math.sqrt(3) / 2, 0.5, 1.15, 0.745, true),
-  normalizePlane(Math.sqrt(3) / 2, 0.5, 1.15, 0.745, true),
-  normalizePlane(0, -1, -1.15, 0.745, true),
-  normalizePlane(-Math.sqrt(3) / 2, 0.5, -1.15, 0.745, true),
-  normalizePlane(Math.sqrt(3) / 2, 0.5, -1.15, 0.745, true),
+  // Front & back subtle optical perimeter chamfers (catch realistic crisp white reflections)
+  normalizePlane(0, -1, 1.25, 0.695, true),
+  normalizePlane(-Math.sqrt(3) / 2, 0.5, 1.25, 0.695, true),
+  normalizePlane(Math.sqrt(3) / 2, 0.5, 1.25, 0.695, true),
+  normalizePlane(0, -1, -1.25, 0.695, true),
+  normalizePlane(-Math.sqrt(3) / 2, 0.5, -1.25, 0.695, true),
+  normalizePlane(Math.sqrt(3) / 2, 0.5, -1.25, 0.695, true),
 ];
 
-/**
- * Computes exact ray intersection from origin along unit direction (dx, dy, dz)
- * against the convex crystal prism polyhedron, plus exact edge proximity for
- * geometric crystallization lines.
- */
 function projectRayToPrism(dx: number, dy: number, dz: number): {
   x: number;
   y: number;
@@ -85,9 +80,8 @@ function projectRayToPrism(dx: number, dy: number, dz: number): {
     }
   }
 
-  // Normalized distance to nearest crystal ridge/dihedral intersection (0 at edge, 1 deep on face)
   const gap = Math.max(0, secondT - minT);
-  const edgeProximity = Math.min(1, gap / 0.14);
+  const edgeProximity = Math.min(1, gap / 0.11);
 
   return {
     x: dx * minT,
@@ -102,11 +96,11 @@ function projectRayToPrism(dx: number, dy: number, dz: number): {
 }
 
 /**
- * Generates a single unified BufferGeometry for the hero water droplet that
- * continuously transforms into a diamond-faceted crystal prism without ever
- * swapping meshes or breaking topology.
+ * Generates a single unified BufferGeometry for the hero raindrop that
+ * continuously transforms from spherical/teardrop water -> angular planes ->
+ * sharp triangular optical glass prism without ever swapping meshes.
  */
-export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
+export function createWaterToPrismGeometry(detail = 22): THREE.BufferGeometry {
   const base = new THREE.IcosahedronGeometry(1.0, detail);
   const nonIndexed = base.index ? base.toNonIndexed() : base;
   base.dispose();
@@ -122,7 +116,7 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
   const crystalPhase = new Float32Array(count);
   const isBevelAttr = new Float32Array(count);
 
-  const dropletRadius = 0.72;
+  const dropletRadius = 0.68;
 
   for (let i = 0; i < count; i++) {
     const vx = posAttr.getX(i);
@@ -133,7 +127,6 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
     const dy = vy / len;
     const dz = vz / len;
 
-    // 1. Spherical water droplet coordinates (base form before teardrop neck modulation in shader)
     spherePositions[i * 3] = dx * dropletRadius;
     spherePositions[i * 3 + 1] = dy * dropletRadius;
     spherePositions[i * 3 + 2] = dz * dropletRadius;
@@ -142,7 +135,6 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
     smoothNormals[i * 3 + 1] = dy;
     smoothNormals[i * 3 + 2] = dz;
 
-    // 2. Exact radial projection onto the faceted crystal prism
     const hit = projectRayToPrism(dx, dy, dz);
     prismPositions[i * 3] = hit.x;
     prismPositions[i * 3 + 1] = hit.y;
@@ -155,13 +147,12 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
     edgeDistances[i] = hit.edgeProximity;
     isBevelAttr[i] = hit.isBevel;
 
-    // Organic wave phase so facets crystallize continuously across the surface
-    const angleHash = Math.sin(dx * 5.2 + dy * 3.7 + dz * 4.3) * 0.5 + 0.5;
-    const verticalSweep = (dy * 0.5 + 0.5) * 0.55 + (1.0 - hit.edgeProximity) * 0.25 + angleHash * 0.2;
+    // Smooth wave propagation from edges inward so geometric lines and flat faces visibly crystallize
+    const verticalSweep = (1.0 - hit.edgeProximity) * 0.45 + (dy * 0.5 + 0.5) * 0.35 + (dx * 0.5 + 0.5) * 0.2;
     crystalPhase[i] = Math.max(0, Math.min(1, verticalSweep));
   }
 
-  // Refine per-triangle flat normal from actual prism vertex positions for razor-sharp facets
+  // Refine per-triangle flat normal for optical plane precision
   const pA = new THREE.Vector3();
   const pB = new THREE.Vector3();
   const pC = new THREE.Vector3();
@@ -180,10 +171,9 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
       triN.normalize();
       for (let k = 0; k < 3; k++) {
         const idx = (i + k) * 3;
-        // Blend analytical plane normal with exact mesh triangle normal for ultra-clean lighting
-        const ax = facetNormals[idx] * 0.65 + triN.x * 0.35;
-        const ay = facetNormals[idx + 1] * 0.65 + triN.y * 0.35;
-        const az = facetNormals[idx + 2] * 0.65 + triN.z * 0.35;
+        const ax = facetNormals[idx] * 0.68 + triN.x * 0.32;
+        const ay = facetNormals[idx + 1] * 0.68 + triN.y * 0.32;
+        const az = facetNormals[idx + 2] * 0.68 + triN.z * 0.32;
         const nLen = Math.hypot(ax, ay, az) || 1;
         facetNormals[idx] = ax / nLen;
         facetNormals[idx + 1] = ay / nLen;
@@ -201,33 +191,58 @@ export function createWaterToPrismGeometry(detail = 20): THREE.BufferGeometry {
   geometry.setAttribute('aCrystalPhase', new THREE.BufferAttribute(crystalPhase, 1));
   geometry.setAttribute('aIsBevel', new THREE.BufferAttribute(isBevelAttr, 1));
 
-  // Generous bounding sphere so frustum culling never clips during morph or teardrop stretch
-  geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 2.2);
+  geometry.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0, 0), 2.4);
 
   nonIndexed.dispose();
   return geometry;
 }
 
 /**
- * Generates an inner crystalline refraction core that stays hidden inside the
- * water droplet and blooms with internal rainbow caustics and faceted light
- * during crystallization and beam dispersion.
+ * Generates an inner clear optical glass prism core that gives physical depth
+ * and authentic double-wall internal reflection once the glass prism forms.
  */
-export function createInnerCrystalCoreGeometry(): THREE.BufferGeometry {
+export function createInnerGlassCoreGeometry(): THREE.BufferGeometry {
   const shape = new THREE.Shape();
-  const r = 0.78;
+  const r = 0.72;
   shape.moveTo(0, r * 1.02);
   shape.lineTo(-r * 0.88, -r * 0.52);
   shape.lineTo(r * 0.88, -r * 0.52);
   shape.closePath();
 
   const extrude = new THREE.ExtrudeGeometry(shape, {
-    depth: 0.42,
+    depth: 0.38,
     bevelEnabled: true,
-    bevelThickness: 0.08,
-    bevelSize: 0.06,
+    bevelThickness: 0.04,
+    bevelSize: 0.03,
     bevelSegments: 2,
   });
   extrude.center();
   return extrude;
 }
+
+/**
+ * Generates the exact teardrop silhouette shared identically by all falling
+ * raindrops at the start of the sequence so every drop matches the hero drop.
+ */
+export function createIdenticalRaindropGeometry(radius = 0.088): THREE.BufferGeometry {
+  const geo = new THREE.SphereGeometry(radius, 18, 18);
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const ny = y / radius; // -1..1
+
+    // Smooth natural falling teardrop profile matching the hero droplet vertex shader
+    const upperFactor = Math.max(0, ny);
+    const taper = 1.0 - upperFactor * upperFactor * 0.64;
+    const stretchY = ny > 0 ? y * (1.0 + upperFactor * 0.58) : y * 0.94;
+
+    pos.setXYZ(i, x * taper * 0.84, stretchY, z * taper * 0.84);
+  }
+
+  geo.computeVertexNormals();
+  return geo;
+}
+

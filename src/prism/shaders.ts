@@ -1,22 +1,21 @@
 import * as THREE from 'three';
 
 /**
- * 1. Volumetric Storm Cloud & Lightning Backdrop Shader
- * Deep dark navy-blue and purple sky with volumetric drifting clouds, subtle pink
- * rim lighting, internal lightning illumination, and underwater interior mood tint
- * when the camera travels inside the raindrop.
+ * 1. Photorealistic Volumetric Monsoon Storm Sky Backdrop Shader
+ * Sculpted directional-lit storm clouds with silver overcast crests, deep charcoal
+ * rain bellies, soft slanting rain curtains (virga), subtle natural cloud-to-cloud
+ * sheet lightning illumination during the opening storm, and filmic anti-banding grain.
+ * Smoothly darkens into a pure obsidian optical darkroom as the prism forms.
  */
-export function createCloudBackdropMaterial(): THREE.ShaderMaterial {
+export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     depthWrite: false,
     depthTest: false,
     uniforms: {
       uTime: { value: 0 },
-      uLightning: { value: 0 },
-      uLightningPos: { value: new THREE.Vector2(0.45, 0.78) },
-      uPrismGlow: { value: 0 },
-      uPrismUv: { value: new THREE.Vector2(0.44, 0.52) },
       uInsideAmount: { value: 0 },
+      uStudioDarken: { value: 0 },
+      uLightning: { value: 0 },
       uResolution: { value: new THREE.Vector2(1440, 900) },
     },
     vertexShader: /* glsl */ `
@@ -31,40 +30,54 @@ export function createCloudBackdropMaterial(): THREE.ShaderMaterial {
 
       varying vec2 vUv;
       uniform float uTime;
-      uniform float uLightning;
-      uniform vec2 uLightningPos;
-      uniform float uPrismGlow;
-      uniform vec2 uPrismUv;
       uniform float uInsideAmount;
+      uniform float uStudioDarken;
+      uniform float uLightning;
       uniform vec2 uResolution;
 
-      float hash(vec2 p) {
-        p = fract(p * vec2(123.34, 456.21));
-        p += dot(p, p + 45.32);
-        return fract(p.x * p.y);
+      // Smooth gradient noise (eliminates blocky value-noise artifacts)
+      vec2 gradHash(vec2 p) {
+        p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+        return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
       }
 
-      float noise(vec2 p) {
+      float gnoise(vec2 p) {
         vec2 i = floor(p);
         vec2 f = fract(p);
-        vec2 u = f * f * (3.0 - 2.0 * f);
-        float a = hash(i);
-        float b = hash(i + vec2(1.0, 0.0));
-        float c = hash(i + vec2(0.0, 1.0));
-        float d = hash(i + vec2(1.0, 1.0));
-        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+        vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+        float a = dot(gradHash(i + vec2(0.0, 0.0)), f - vec2(0.0, 0.0));
+        float b = dot(gradHash(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0));
+        float c = dot(gradHash(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0));
+        float d = dot(gradHash(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
+
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 0.5 + 0.5;
       }
 
-      float fbm(vec2 p) {
+      float fbm5(vec2 p) {
         float val = 0.0;
         float amp = 0.52;
         mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
         for (int i = 0; i < 5; i++) {
-          val += amp * noise(p);
-          p = rot * p * 2.04 + vec2(1.7, 9.2);
+          val += amp * gnoise(p);
+          p = rot * p * 2.03 + vec2(1.7, 9.2);
           amp *= 0.5;
         }
         return val;
+      }
+
+      float cloudDensity(vec2 p, float drift) {
+        vec2 q = vec2(
+          fbm5(p * 1.15 + vec2(drift * 0.75, 0.12)),
+          fbm5(p * 1.15 + vec2(-drift * 0.45, 2.41))
+        );
+        float base = fbm5(p * 1.75 + 1.15 * q + vec2(drift * 0.55, -drift * 0.10));
+        float detail = fbm5(p * 3.85 - 0.75 * q + vec2(drift * 1.15, 0.35));
+        return base * 0.72 + detail * 0.34;
+      }
+
+      float filmGrain(vec2 uv, float t) {
+        return fract(sin(dot(uv + fract(t * 0.13), vec2(12.9898, 78.233))) * 43758.5453) - 0.5;
       }
 
       void main() {
@@ -72,85 +85,103 @@ export function createCloudBackdropMaterial(): THREE.ShaderMaterial {
         float aspect = uResolution.x / max(uResolution.y, 1.0);
         vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
 
-        // Subtle barrel-lens refraction distortion of the background when camera is inside the water droplet
+        // Realistic curved liquid-lens barrel distortion when camera enters the droplet
         float r2 = dot(p, p);
-        vec2 distortedP = p * (1.0 - r2 * 0.24 * uInsideAmount);
-        vec2 distortedUv = uv + (distortedP - p) * 0.45;
+        vec2 distortedP = p * (1.0 - r2 * 0.28 * uInsideAmount);
+        vec2 distortedUv = uv + (distortedP - p) * 0.48;
 
-        // Deep cinematic dark navy-blue and mystic purple night sky
-        vec3 deepNavy = vec3(0.014, 0.022, 0.064);
-        vec3 midIndigo = vec3(0.038, 0.056, 0.155);
-        vec3 upperViolet = vec3(0.095, 0.046, 0.205);
-        vec3 col = mix(deepNavy, midIndigo, smoothstep(0.0, 0.72, distortedUv.y));
-        col = mix(col, upperViolet, smoothstep(0.42, 1.0, distortedUv.y) * 0.7);
+        // Perspective-foreshortened sky coordinates so overhead storm clouds recede into real depth
+        float skyDepth = mix(0.62, 1.48, smoothstep(0.0, 1.0, distortedUv.y));
+        vec2 cloudCoord = vec2(distortedP.x * skyDepth, distortedP.y * (1.35 - distortedUv.y * 0.35));
+        float drift = uTime * 0.032;
 
-        // Subtle starlight dust
-        float skyDust = pow(hash(floor(uv * vec2(260.0, 160.0))), 24.0) * smoothstep(0.55, 0.98, uv.y) * (1.0 - uInsideAmount);
-        col += vec3(0.55, 0.72, 1.0) * skyDust * 0.35;
+        // Natural deep slate-charcoal monsoon atmosphere gradient (realistic overcast storm sky)
+        vec3 horizonMist = vec3(0.055, 0.062, 0.072);
+        vec3 midSky = vec3(0.115, 0.126, 0.142);
+        vec3 overcastBreak = vec3(0.36, 0.39, 0.43);
 
-        // Multi-layer drifting volumetric storm clouds
-        float drift = uTime * 0.038;
-        vec2 q = vec2(fbm(distortedP * 1.45 + vec2(drift, 0.12)), fbm(distortedP * 1.45 + vec2(-drift * 0.6, 2.4)));
-        float cloudMain = fbm(distortedP * 2.1 + 1.35 * q + vec2(drift * 0.7, -drift * 0.2));
-        float cloudDetail = fbm(distortedP * 4.2 - q * 0.9 + vec2(drift * 1.15, 0.5));
+        vec3 sky = mix(horizonMist, midSky, smoothstep(0.0, 0.78, distortedUv.y));
+        float silverBreak = exp(-length((distortedUv - vec2(0.46, 0.78)) * vec2(1.05, 1.95)) * 1.55);
+        sky = mix(sky, overcastBreak, silverBreak * 0.56);
 
-        float upperCanopy = smoothstep(0.28, 0.94, distortedUv.y);
-        float sideBanks = smoothstep(0.18, 0.92, abs(distortedUv.x - 0.5) * 1.55);
-        float cloudMask = clamp(upperCanopy * 0.92 + sideBanks * 0.34 + (1.0 - smoothstep(0.0, 0.35, distortedUv.y)) * 0.24, 0.0, 1.0);
+        // Directional-lit sculpted volumetric storm cloud deck (sample slight offset toward light for 3D self-shadowing)
+        float dCenter = cloudDensity(cloudCoord, drift);
+        float dLight = cloudDensity(cloudCoord + vec2(-0.08, 0.11), drift);
 
-        float density = smoothstep(0.32, 0.78, cloudMain * 0.75 + cloudDetail * 0.32) * cloudMask;
-        float ridge = smoothstep(0.42, 0.82, cloudDetail) * density;
+        float upperDeck = smoothstep(0.08, 0.92, distortedUv.y);
+        float horizonBank = smoothstep(0.15, 0.92, abs(distortedUv.x - 0.5) * 1.42) * 0.35;
+        float mask = clamp(upperDeck * 0.94 + horizonBank + 0.14, 0.0, 1.0);
 
-        vec3 cloudShadow = vec3(0.026, 0.034, 0.098);
-        vec3 royalBlue = vec3(0.12, 0.38, 0.85);
-        vec3 mysticPurple = vec3(0.46, 0.18, 0.82);
-        vec3 subtlePink = vec3(0.76, 0.22, 0.58);
+        float shape = smoothstep(0.32, 0.78, dCenter) * mask;
+        // Beer-Lambert style directional silver lining: lit where density thins toward upper-left daylight
+        float slopeLit = clamp((dCenter - dLight) * 3.8 + 0.45, 0.0, 1.0);
+        float silverLining = smoothstep(0.36, 0.74, slopeLit) * smoothstep(0.28, 0.92, distortedUv.y);
+        float thinEdgeGlow = exp(-pow((dCenter - 0.46) * 4.5, 2.0)) * silverBreak * 0.55;
 
-        float lrMix = smoothstep(0.15, 0.85, distortedUv.x + (q.x - 0.5) * 0.28);
-        vec3 rimTint = mix(royalBlue, mysticPurple, lrMix);
-        rimTint = mix(rimTint, subtlePink, smoothstep(0.55, 0.95, distortedUv.x) * smoothstep(0.45, 0.95, distortedUv.y) * 0.65);
+        vec3 cloudBelly = vec3(0.028, 0.031, 0.037);
+        vec3 cloudBody = vec3(0.095, 0.104, 0.116);
+        vec3 cloudCrest = vec3(0.56, 0.59, 0.63);
 
-        vec3 cloudColor = mix(cloudShadow, rimTint * 0.56, ridge * 0.88);
-        cloudColor += rimTint * pow(ridge, 2.2) * 0.44;
+        vec3 cloudCol = mix(cloudBelly, cloudBody, smoothstep(0.26, 0.74, dCenter));
+        cloudCol = mix(cloudCol, cloudCrest, silverLining * 0.58 + thinEdgeGlow * 0.45);
 
-        // Lightning internal cloud illumination
-        float distL = length((uv - uLightningPos) * vec2(aspect, 1.0));
-        float lightningFalloff = exp(-distL * 2.55) * uLightning;
-        vec3 lightningTint = mix(vec3(0.68, 0.82, 1.0), vec3(0.88, 0.62, 1.0), 0.38);
-        cloudColor += lightningTint * lightningFalloff * (0.45 + density * 1.45);
-        col += lightningTint * exp(-distL * 4.2) * uLightning * 0.28;
+        // Subtle natural distant sheet-lightning illuminating the inner cloud bank (never harsh/flashy)
+        float boltCenter = exp(-length((distortedUv - vec2(0.38, 0.76)) * vec2(1.4, 2.3)) * 2.1);
+        float boltScatter = boltCenter * (0.35 + smoothstep(0.35, 0.75, dCenter) * 0.85);
+        cloudCol += vec3(0.58, 0.65, 0.76) * boltScatter * uLightning * 0.55;
 
-        col = mix(col, cloudColor, clamp(density * 0.94, 0.0, 0.95));
+        vec3 col = mix(sky, cloudCol, clamp(shape * 0.94, 0.0, 0.96));
 
-        // Inside-droplet deep liquid optical caustic ambience
-        if (uInsideAmount > 0.005) {
-          float caust1 = fbm(p * 3.6 + vec2(uTime * 0.22, -uTime * 0.18));
-          float caust2 = fbm(p * 6.4 - vec2(uTime * 0.28, uTime * 0.14));
-          float causticWeb = pow(smoothstep(0.46, 0.88, 1.0 - abs(caust1 - caust2) * 3.1), 2.2);
-          vec3 submergedBase = mix(vec3(0.018, 0.065, 0.165), vec3(0.065, 0.155, 0.36), exp(-r2 * 1.4));
-          vec3 causticCol = mix(vec3(0.32, 0.74, 1.0), vec3(0.78, 0.92, 1.0), causticWeb) * causticWeb * 0.45;
-          col = mix(col, submergedBase + causticCol, uInsideAmount * 0.86);
+        // Soft slanting monsoon rain curtains (virga) descending from the dark clouds
+        vec2 virgaUv = vec2(distortedP.x * 7.5 + distortedP.y * 0.85 + drift * 0.8, distortedP.y * 0.95 + uTime * 0.34);
+        float virga = fbm5(virgaUv);
+        float virgaMask = smoothstep(0.76, 0.12, distortedUv.y) * smoothstep(0.42, 0.76, virga);
+        col = mix(col, vec3(0.21, 0.23, 0.26), virgaMask * 0.16);
+
+        // Soft volumetric atmospheric light shafts filtering down through the overcast break
+        float shaftAngle = distortedP.x * 3.6 + distortedP.y * 0.75;
+        float shafts = smoothstep(0.38, 0.78, gnoise(vec2(shaftAngle + drift * 0.4, 1.4))) * silverBreak;
+        col += vec3(0.20, 0.22, 0.25) * shafts * 0.14 * (1.0 - uStudioDarken);
+
+        // Inside-droplet clear water refraction & subtle optical caustics (when camera enters the droplet)
+        if (uInsideAmount > 0.004) {
+          float c1 = fbm5(p * 2.8 + vec2(uTime * 0.22, -uTime * 0.16));
+          float c2 = fbm5(p * 5.2 - vec2(uTime * 0.19, uTime * 0.14));
+          float caustic = pow(smoothstep(0.42, 0.92, 1.0 - abs(c1 - c2) * 3.2), 1.6);
+          vec3 liquidInterior = mix(vec3(0.032, 0.038, 0.046), vec3(0.16, 0.185, 0.215), exp(-r2 * 1.15));
+          liquidInterior += vec3(0.34, 0.38, 0.43) * caustic * 0.42;
+          col = mix(col, liquidInterior, uInsideAmount * 0.84);
         }
 
-        // Subtle atmospheric volumetric aura around the crystal prism when active
-        float distP = length((uv - uPrismUv) * vec2(aspect, 1.0));
-        vec3 prismAura = mix(vec3(0.18, 0.44, 0.98), vec3(0.64, 0.32, 0.98), uv.x);
-        col += prismAura * exp(-distP * 3.0) * uPrismGlow * 0.26;
+        // Seamless atmospheric transition -> dark obsidian optical studio for the prism & 7 beams
+        vec3 studioObsidian = mix(
+          vec3(0.015, 0.017, 0.021),
+          vec3(0.044, 0.048, 0.056),
+          smoothstep(0.0, 1.0, uv.y) * 0.65
+        );
+        // Subtle residual moody cloud texture lingering faintly in the upper dark studio
+        studioObsidian += vec3(0.026, 0.029, 0.035) * shape * 0.42;
+        col = mix(col, studioObsidian, uStudioDarken);
 
-        // Soft cinematic vignette
-        float vig = smoothstep(1.42, 0.32, length((uv - 0.5) * vec2(1.18, 1.05)));
+        // Soft cinematic anamorphic lens vignette
+        float vig = smoothstep(1.52, 0.30, length((uv - 0.5) * vec2(1.12, 1.06)));
         col *= mix(0.52, 1.0, vig);
 
-        gl_FragColor = vec4(col, 1.0);
+        // Ultra-fine filmic dither grain (eliminates 8-bit sky banding on dark monitors)
+        col += filmGrain(uv * uResolution, uTime) * 0.011;
+
+        gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
     `,
   });
 }
 
 /**
- * 2. 3D Volumetric Cloud Puff Layer Material
+ * 2. Volumetric Directional-Lit 3D Storm Cloud & Mist Layer Shader
+ * Smooth feathered edges (zero hard plane boundaries) with backlit overcast silver crests
+ * and natural dark undersides for real 3D camera parallax depth.
  */
-export function createCloudPuffMaterial(seed: number, tint: THREE.Color): THREE.ShaderMaterial {
+export function createMonsoonCloudPuffMaterial(seed: number, brightness: number): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -158,9 +189,9 @@ export function createCloudPuffMaterial(seed: number, tint: THREE.Color): THREE.
     uniforms: {
       uTime: { value: 0 },
       uSeed: { value: seed },
-      uTint: { value: tint.clone() },
-      uLightning: { value: 0 },
+      uBrightness: { value: brightness },
       uOpacity: { value: 0.72 },
+      uLightning: { value: 0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -174,31 +205,33 @@ export function createCloudPuffMaterial(seed: number, tint: THREE.Color): THREE.
       varying vec2 vUv;
       uniform float uTime;
       uniform float uSeed;
-      uniform vec3 uTint;
-      uniform float uLightning;
+      uniform float uBrightness;
       uniform float uOpacity;
+      uniform float uLightning;
 
-      float hash(vec2 p) {
-        return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+      vec2 gradHash(vec2 p) {
+        p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
+        return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
       }
 
-      float noise(vec2 p) {
+      float gnoise(vec2 p) {
         vec2 i = floor(p);
         vec2 f = fract(p);
         vec2 u = f * f * (3.0 - 2.0 * f);
-        return mix(
-          mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x),
-          mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x),
-          u.y
-        );
+        float a = dot(gradHash(i), f);
+        float b = dot(gradHash(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0));
+        float c = dot(gradHash(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0));
+        float d = dot(gradHash(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y) * 0.5 + 0.5;
       }
 
-      float fbm(vec2 p) {
+      float fbm4(vec2 p) {
         float v = 0.0;
-        float a = 0.5;
+        float a = 0.52;
+        mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
         for (int i = 0; i < 4; i++) {
-          v += a * noise(p);
-          p = p * 2.05 + vec2(3.1, 1.9);
+          v += a * gnoise(p);
+          p = rot * p * 2.04 + vec2(3.1, 1.9);
           a *= 0.5;
         }
         return v;
@@ -206,19 +239,30 @@ export function createCloudPuffMaterial(seed: number, tint: THREE.Color): THREE.
 
       void main() {
         vec2 centered = vUv - 0.5;
-        float radial = smoothstep(0.5, 0.08, length(centered * vec2(1.0, 1.45)));
-        float n1 = fbm(vUv * 3.4 + vec2(uTime * 0.05 + uSeed, uSeed * 0.7));
-        float n2 = fbm(vUv * 6.5 - vec2(uTime * 0.08, -uSeed));
+        // Soft elliptical envelope guaranteeing zero visible quad edges
+        float dist = length(centered * vec2(1.05, 1.55));
+        float radial = smoothstep(0.49, 0.06, dist);
+        if (radial <= 0.001) discard;
 
-        float shape = smoothstep(0.26, 0.72, radial * (0.65 + n1 * 0.65));
-        float edgeGlow = smoothstep(0.35, 0.85, n2) * smoothstep(0.15, 0.9, vUv.y);
+        vec2 flow = vec2(uTime * 0.042 + uSeed, uSeed * 0.71);
+        float n1 = fbm4(vUv * 2.8 + flow);
+        float n2 = fbm4(vUv * 5.6 - flow * 0.65);
+        float nLight = fbm4((vUv + vec2(-0.045, 0.065)) * 2.8 + flow);
 
-        vec3 baseCol = vec3(0.032, 0.042, 0.115);
-        vec3 col = mix(baseCol, uTint, edgeGlow * 0.65 + 0.15);
-        col += vec3(0.75, 0.84, 1.0) * uLightning * (0.25 + edgeGlow * 0.95);
+        float shape = smoothstep(0.22, 0.76, radial * (0.58 + n1 * 0.52 + n2 * 0.24));
+        float litSlope = clamp((n1 - nLight) * 3.4 + 0.45, 0.0, 1.0);
+        float topRim = litSlope * smoothstep(0.22, 0.92, vUv.y);
 
-        float alpha = shape * uOpacity;
-        if (alpha < 0.005) discard;
+        vec3 darkBelly = vec3(0.032, 0.036, 0.043);
+        vec3 midCloud = vec3(0.11, 0.12, 0.135) * (0.75 + uBrightness * 0.5);
+        vec3 silverCrest = vec3(0.54, 0.58, 0.63) * uBrightness;
+
+        vec3 col = mix(darkBelly, midCloud, smoothstep(0.25, 0.72, n1));
+        col = mix(col, silverCrest, topRim * 0.68);
+        col += vec3(0.45, 0.52, 0.62) * (0.35 + topRim * 0.65) * uLightning * 0.42;
+
+        float alpha = shape * radial * uOpacity;
+        if (alpha < 0.004) discard;
         gl_FragColor = vec4(col, alpha);
       }
     `,
@@ -226,9 +270,147 @@ export function createCloudPuffMaterial(seed: number, tint: THREE.Color): THREE.
 }
 
 /**
- * 3. Hero Water-Droplet-to-Crystal-Prism Optical Morph Shader (DoubleSide)
- * Seamlessly supports BOTH exterior macro viewing AND interior submerged viewing
- * after the camera travels through the curved liquid surface into the droplet!
+ * 3. Identical Liquid-Glass Raindrop Material (InstancedMesh Shader)
+ * Matches the exact optical liquid physics of the hero raindrop: clear dark translucent body,
+ * bright refractive internal caustic pool at the bottom belly, crisp overcast sky Fresnel rim,
+ * and natural depth-of-field fog fade so the identical raindrops look photographic—never plastic.
+ */
+export function createIdenticalRaindropMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uOpacity: { value: 1.0 },
+      uLightning: { value: 0.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec3 vLocalPos;
+      varying float vDepthFade;
+
+      void main() {
+        #ifdef USE_INSTANCING
+          mat4 instModel = modelMatrix * instanceMatrix;
+        #else
+          mat4 instModel = modelMatrix;
+        #endif
+
+        vec4 worldPos = instModel * vec4(position, 1.0);
+        vWorldPos = worldPos.xyz;
+        vWorldNormal = normalize(mat3(instModel) * normal);
+        vLocalPos = position;
+
+        vec4 mvPos = viewMatrix * worldPos;
+        float dist = -mvPos.z;
+        // Soft natural camera near/far optical depth-of-field envelope
+        float nearFade = smoothstep(0.95, 2.5, dist);
+        float farFade = 1.0 - smoothstep(10.5, 19.5, dist);
+        vDepthFade = nearFade * farFade;
+
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+
+      uniform float uOpacity;
+      uniform float uLightning;
+
+      varying vec3 vWorldPos;
+      varying vec3 vWorldNormal;
+      varying vec3 vLocalPos;
+      varying float vDepthFade;
+
+      void main() {
+        if (uOpacity <= 0.004 || vDepthFade <= 0.004) discard;
+
+        vec3 N = normalize(vWorldNormal);
+        vec3 V = normalize(cameraPosition - vWorldPos);
+        float NdotV = clamp(dot(N, V), 0.0, 1.0);
+
+        // True water Fresnel (IOR 1.333): clear center, bright silver liquid edge
+        float fresnel = 0.03 + 0.97 * pow(1.0 - NdotV, 3.2);
+
+        // Two crisp overcast daylight specular pinpoints (upper-left key + subtle rim)
+        vec3 L1 = normalize(vec3(-0.52, 0.80, 0.65));
+        vec3 L2 = normalize(vec3(0.68, 0.35, 0.64));
+        float spec1 = pow(max(dot(N, normalize(L1 + V)), 0.0), 140.0);
+        float spec2 = pow(max(dot(N, normalize(L2 + V)), 0.0), 90.0);
+
+        // Macro photography bottom internal caustic refraction inside the water drop
+        float lowerBell = smoothstep(0.02, -0.082, vLocalPos.y);
+        float caustic = pow(max(0.0, 1.0 - abs(NdotV - 0.54) * 3.1), 2.4) * lowerBell;
+
+        vec3 bodyDark = vec3(0.04, 0.046, 0.055);
+        vec3 skyRefl = vec3(0.66, 0.71, 0.77) * (1.0 + uLightning * 0.45);
+        vec3 col = mix(bodyDark, skyRefl, fresnel * 0.92);
+        col += vec3(0.84, 0.89, 0.95) * caustic * 0.85;
+        col += vec3(0.98, 0.99, 1.0) * (spec1 * 1.45 + spec2 * 0.65);
+
+        // Translucent liquid glass alpha: see-through middle, crisp bright rim & caustic
+        float alpha = clamp(0.14 + fresnel * 0.68 + caustic * 0.42 + spec1 * 0.85, 0.0, 0.94);
+        alpha *= uOpacity * vDepthFade;
+        if (alpha < 0.006) discard;
+
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * 4. Soft Feathered Motion-Blurred Rain Streak Material (Background Atmospheric Rain)
+ * Eliminates harsh rectangular lines — fades gracefully at both tips with wind slant shimmer.
+ */
+export function createRainStreakMaterial(): THREE.ShaderMaterial {
+  return new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    uniforms: {
+      uOpacity: { value: 0.22 },
+      uLightning: { value: 0.0 },
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        #ifdef USE_INSTANCING
+          vec4 mvPos = modelViewMatrix * instanceMatrix * vec4(position, 1.0);
+        #else
+          vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        #endif
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      precision highp float;
+      varying vec2 vUv;
+      uniform float uOpacity;
+      uniform float uLightning;
+
+      void main() {
+        // Tapered rain motion blur: brightest near lower head, gently trailing upward
+        float xFade = exp(-pow((vUv.x - 0.5) * 4.2, 2.0));
+        float yHead = smoothstep(0.0, 0.16, vUv.y);
+        float yTail = smoothstep(1.0, 0.12, vUv.y);
+        float alpha = xFade * yHead * yTail * uOpacity * (1.0 + uLightning * 0.65);
+        if (alpha < 0.003) discard;
+        vec3 col = vec3(0.76, 0.81, 0.88);
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+  });
+}
+
+/**
+ * 5. Photorealistic Water-Droplet-to-Optical-Glass-Prism Morph Shader (DoubleSide)
+ * Physically transitions:
+ *  - Pure transparent liquid water (IOR 1.333, organic surface-tension wobble, bottom caustic lens)
+ *  -> Crystalline facet ridges crystallizing smoothly across the surface
+ *  -> Precision BK7 triangular optical glass prism (IOR 1.56, sharp studio bevel speculars,
+ *     white entry flare, internal refracted ray, and crisp 7-color dispersion at right exit face)
  */
 export function createDropletPrismMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
@@ -237,29 +419,15 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
     side: THREE.DoubleSide,
     uniforms: {
       uTime: { value: 0 },
-      /** 0.0 = liquid water droplet, 1.0 = faceted triangular crystal prism */
       uMorph: { value: 0 },
-      /** 0.0 = spherical, 1.0 = elongated falling teardrop shape */
       uTeardrop: { value: 1.0 },
-      /** Hydrodynamic liquid oscillation strength */
-      uWobble: { value: 0.45 },
-      /** Subtle white reflection glint in Scene 1 establishing shot */
-      uWhiteGlint: { value: 0 },
-      /** 0..1 when camera is inside the water droplet / emerging crystal */
-      uInsideFactor: { value: 0 },
-      /** 0..1 internal white-blue crystallization energy during Scene 4 */
-      uCrystalEnergy: { value: 0 },
-      /** 0..1 glowing geometric facet lattice lines during Scene 4 */
+      uWobble: { value: 0.42 },
       uFacetLines: { value: 0 },
-      /** 0..1 internal rainbow dispersion reflections */
-      uDispersion: { value: 0 },
-      /** 0..1 internal light shaft charge when white beam strikes */
+      uStudioDarken: { value: 0 },
+      uInsideFactor: { value: 0 },
       uBeamCharge: { value: 0 },
-      /** 0..1 momentary impact flash peak */
-      uImpactFlash: { value: 0 },
-      /** Lightning reflection boost */
+      uDispersion: { value: 0 },
       uLightning: { value: 0 },
-      /** Overall opacity */
       uAlpha: { value: 1.0 },
     },
     vertexShader: /* glsl */ `
@@ -273,7 +441,6 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
       uniform float uMorph;
       uniform float uTeardrop;
       uniform float uWobble;
-      uniform float uCrystalEnergy;
 
       varying vec3 vWorldPos;
       varying vec3 vSmoothNormal;
@@ -284,31 +451,26 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
       varying float vIsBevel;
 
       void main() {
-        // Organic staggered crystallization wave so triangular facets visibly form across the liquid wall
-        float localM = clamp((uMorph * 1.32) - (aCrystalPhase * 0.32), 0.0, 1.0);
-        localM = localM * localM * (3.0 - 2.0 * localM);
+        // Organic crystallization wave sweeping across edges & faces
+        float localM = clamp((uMorph * 1.28) - (aCrystalPhase * 0.28), 0.0, 1.0);
+        localM = localM * localM * localM * (localM * (localM * 6.0 - 15.0) + 10.0);
         vLocalMorph = localM;
 
-        // 1. Natural liquid droplet with surface tension teardrop profile
+        // 1. Natural falling teardrop profile matching the identical raindrop field
         vec3 dropPos = position;
-        float yNorm = clamp((dropPos.y / 0.72) * 0.5 + 0.5, 0.0, 1.0);
+        float yNorm = clamp((dropPos.y / 0.68) * 0.5 + 0.5, 0.0, 1.0);
+        float upperTaper = pow(yNorm, 2.25) * uTeardrop;
+        dropPos.x *= 1.0 - upperTaper * 0.58 + (1.0 - yNorm) * 0.07 * uTeardrop;
+        dropPos.z *= 1.0 - upperTaper * 0.58 + (1.0 - yNorm) * 0.07 * uTeardrop;
+        dropPos.y += upperTaper * 0.44;
 
-        float upperTaper = pow(yNorm, 2.35) * uTeardrop;
-        dropPos.x *= 1.0 - upperTaper * 0.62 + (1.0 - yNorm) * 0.08 * uTeardrop;
-        dropPos.z *= 1.0 - upperTaper * 0.62 + (1.0 - yNorm) * 0.08 * uTeardrop;
-        dropPos.y += upperTaper * 0.48;
-
-        // Liquid surface-tension waves (slow & lush in macro view, freezing to crystal stillness)
+        // Hydrodynamic surface-tension capillary oscillations (smoothly damp to zero as glass forms)
         float liquidMask = (1.0 - localM) * uWobble;
-        float ripple = sin(uTime * 4.4 + dropPos.y * 4.8 + dropPos.z * 2.5) * 0.028
-                     + cos(uTime * 3.2 + dropPos.x * 5.2 - dropPos.y * 2.1) * 0.016;
+        float ripple = sin(uTime * 3.8 + dropPos.y * 5.0 + dropPos.z * 2.4) * 0.019
+                     + cos(uTime * 2.9 + dropPos.x * 4.5 - dropPos.y * 2.1) * 0.013;
         dropPos += normalize(position) * ripple * liquidMask;
 
-        // Crystalline harmonic shimmer along the active transformation front
-        float frontier = sin(localM * 3.14159265) * uCrystalEnergy;
-        dropPos += aFacetNormal * sin(uTime * 16.0 + aCrystalPhase * 22.0) * 0.009 * frontier;
-
-        // 2. Continuous vertex morph from water droplet -> faceted crystal prism
+        // 2. Continuous vertex morph from liquid raindrop -> sharp optical glass prism
         vec3 morphedPos = mix(dropPos, aPrismPosition, localM);
 
         vec4 worldPosition = modelMatrix * vec4(morphedPos, 1.0);
@@ -329,13 +491,11 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 
       uniform float uTime;
       uniform float uMorph;
-      uniform float uWhiteGlint;
-      uniform float uInsideFactor;
-      uniform float uCrystalEnergy;
       uniform float uFacetLines;
-      uniform float uDispersion;
+      uniform float uStudioDarken;
+      uniform float uInsideFactor;
       uniform float uBeamCharge;
-      uniform float uImpactFlash;
+      uniform float uDispersion;
       uniform float uLightning;
       uniform float uAlpha;
 
@@ -349,13 +509,13 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 
       vec3 spectralColor(float t) {
         t = clamp(t, 0.0, 1.0);
-        vec3 c0 = vec3(1.00, 0.18, 0.30); // Red
-        vec3 c1 = vec3(1.00, 0.50, 0.12); // Orange
-        vec3 c2 = vec3(1.00, 0.86, 0.20); // Yellow
-        vec3 c3 = vec3(0.16, 0.90, 0.48); // Green
-        vec3 c4 = vec3(0.18, 0.66, 1.00); // Blue
-        vec3 c5 = vec3(0.39, 0.40, 0.98); // Indigo
-        vec3 c6 = vec3(0.75, 0.34, 1.00); // Violet
+        vec3 c0 = vec3(0.96, 0.17, 0.17); // Red
+        vec3 c1 = vec3(0.98, 0.45, 0.09); // Orange
+        vec3 c2 = vec3(0.98, 0.78, 0.10); // Yellow
+        vec3 c3 = vec3(0.14, 0.82, 0.38); // Green
+        vec3 c4 = vec3(0.18, 0.56, 0.98); // Blue
+        vec3 c5 = vec3(0.39, 0.37, 0.96); // Indigo
+        vec3 c6 = vec3(0.66, 0.31, 0.97); // Violet
 
         float s = t * 6.0;
         if (s < 1.0) return mix(c0, c1, s);
@@ -366,136 +526,119 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
         return mix(c5, c6, s - 5.0);
       }
 
-      vec3 sampleStormEnv(vec3 dir, float lightning) {
+      // Natural overcast storm sky + dark optical lab softbox reflection environment
+      vec3 sampleNaturalEnv(vec3 dir, float studioDarken) {
         float y = clamp(dir.y * 0.5 + 0.5, 0.0, 1.0);
-        float x = clamp(dir.x * 0.5 + 0.5, 0.0, 1.0);
 
-        vec3 bottomCol = vec3(0.02, 0.045, 0.12);
-        vec3 midCol = mix(vec3(0.11, 0.34, 0.78), vec3(0.46, 0.18, 0.80), x);
-        vec3 topCol = mix(vec3(0.26, 0.58, 0.98), vec3(0.76, 0.28, 0.68), smoothstep(0.35, 0.9, x));
+        vec3 groundDark = vec3(0.032, 0.036, 0.042);
+        vec3 horizonGrey = vec3(0.22, 0.24, 0.27);
+        vec3 overcastZenith = vec3(0.76, 0.80, 0.85) * (1.0 + uLightning * 0.35);
 
-        vec3 env = mix(bottomCol, midCol, smoothstep(0.12, 0.55, y));
-        env = mix(env, topCol, smoothstep(0.55, 0.95, y));
+        vec3 overcastEnv = mix(groundDark, horizonGrey, smoothstep(0.18, 0.54, y));
+        overcastEnv = mix(overcastEnv, overcastZenith, smoothstep(0.54, 0.96, y));
 
-        float softbox1 = pow(max(0.0, dot(dir, normalize(vec3(-0.55, 0.72, 0.42)))), 26.0);
-        float softbox2 = pow(max(0.0, dot(dir, normalize(vec3(0.68, 0.45, 0.58)))), 40.0);
-        float rimStrip = pow(max(0.0, dot(dir, normalize(vec3(-0.85, -0.15, 0.50)))), 18.0);
+        vec3 labEnv = mix(vec3(0.015, 0.017, 0.022), vec3(0.12, 0.13, 0.145), smoothstep(0.22, 0.95, y));
+        vec3 env = mix(overcastEnv, labEnv, studioDarken);
 
-        env += vec3(0.92, 0.96, 1.0) * (softbox1 * 1.4 + softbox2 * 1.15);
-        env += vec3(0.60, 0.80, 1.0) * rimStrip * 0.58;
-        env += vec3(0.76, 0.85, 1.0) * lightning * (0.45 + y * 0.65);
+        // Crisp overhead & side photographic softbox strips for razor-sharp glass reflections
+        float keySoftbox = pow(max(0.0, dot(dir, normalize(vec3(-0.52, 0.78, 0.40)))), 34.0);
+        float rimSoftbox = pow(max(0.0, dot(dir, normalize(vec3(0.68, 0.40, 0.60)))), 48.0);
+        float edgeStrip = pow(max(0.0, dot(dir, normalize(vec3(-0.84, -0.08, 0.54)))), 26.0);
+
+        env += vec3(0.96, 0.98, 1.0) * (keySoftbox * 1.48 + rimSoftbox * 1.2);
+        env += vec3(0.80, 0.84, 0.88) * edgeStrip * 0.62;
         return env;
       }
 
       void main() {
         vec3 V = normalize(cameraPosition - vWorldPos);
 
-        // Screen-space flat facet normal guarded against degenerate slivers
         vec3 geoCross = cross(dFdx(vWorldPos), dFdy(vWorldPos));
         vec3 geoFlatN = length(geoCross) > 1e-6 ? normalize(geoCross) : vFacetNormal;
 
-        float facetBlend = smoothstep(0.16, 0.88, vLocalMorph);
-        vec3 crystalN = normalize(mix(vFacetNormal, geoFlatN, 0.58));
-        vec3 N = normalize(mix(vSmoothNormal, crystalN, facetBlend));
+        float facetBlend = smoothstep(0.14, 0.88, vLocalMorph);
+        vec3 glassN = normalize(mix(vFacetNormal, geoFlatN, 0.64));
+        vec3 N = normalize(mix(vSmoothNormal, glassN, facetBlend));
 
-        // Flip normal cleanly when viewing inner walls from inside the droplet!
         bool isInsideWall = !gl_FrontFacing;
         if (dot(N, V) < 0.0) N = -N;
 
         float NdotV = clamp(dot(N, V), 0.0, 1.0);
-        float F0 = mix(0.045, 0.16, vLocalMorph);
-        float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, mix(3.2, 2.3, vLocalMorph));
+        float F0 = mix(0.032, 0.115, vLocalMorph);
+        float fresnel = F0 + (1.0 - F0) * pow(1.0 - NdotV, mix(3.6, 2.5, vLocalMorph));
 
         vec3 R = reflect(-V, N);
-        vec3 envRefl = sampleStormEnv(R, uLightning);
+        vec3 envRefl = sampleNaturalEnv(R, uStudioDarken);
 
-        // Cauchy chromatic RGB dispersion
-        float etaBase = mix(1.0 / 1.333, 1.0 / 1.64, vLocalMorph);
-        float dispSpread = mix(0.012, 0.062 + uDispersion * 0.052, vLocalMorph);
+        // Physical refraction: water IOR 1.333 -> optical flint/BK7 glass IOR 1.56
+        float etaBase = mix(1.0 / 1.333, 1.0 / 1.56, vLocalMorph);
+        float dispSpread = mix(0.004, 0.018 + uDispersion * 0.038, vLocalMorph);
         vec3 refrR = refract(-V, N, etaBase - dispSpread);
         vec3 refrG = refract(-V, N, etaBase);
         vec3 refrB = refract(-V, N, etaBase + dispSpread);
 
         vec3 envRefr = vec3(
-          sampleStormEnv(refrR, uLightning).r,
-          sampleStormEnv(refrG, uLightning).g,
-          sampleStormEnv(refrB, uLightning).b
+          sampleNaturalEnv(refrR, uStudioDarken).r,
+          sampleNaturalEnv(refrG, uStudioDarken).g,
+          sampleNaturalEnv(refrB, uStudioDarken).b
         );
 
-        // Liquid internal texture: undulating macro caustics on curved water surface
-        float liquidWave = sin(vLocalPos.x * 11.0 + uTime * 2.4) * cos(vLocalPos.y * 10.0 - uTime * 2.0) * 0.5 + 0.5;
-        float liquidCaustic = pow(liquidWave, 3.2) * (1.0 - vLocalMorph);
-
-        vec3 waterInterior = mix(vec3(0.025, 0.085, 0.21), envRefr * 0.88, 0.58);
-        waterInterior += vec3(0.45, 0.80, 1.0) * liquidCaustic * (0.28 + uInsideFactor * 0.55);
-
-        // Subtle curved lower water caustic highlight when viewed from outside
-        float outerCaustic = pow(max(0.0, 1.0 - abs(NdotV - 0.52) * 3.5), 3.0)
-                           * smoothstep(0.25, -0.55, vLocalPos.y)
+        // Macro water internal caustic pool near droplet belly
+        float lowerCaustic = pow(max(0.0, 1.0 - abs(NdotV - 0.56) * 3.3), 2.6)
+                           * smoothstep(0.22, -0.58, vLocalPos.y)
                            * (1.0 - vLocalMorph);
-        waterInterior += vec3(0.58, 0.84, 1.0) * outerCaustic * 0.62;
+        vec3 waterBody = mix(vec3(0.022, 0.026, 0.032), envRefr * 0.84, 0.66);
+        waterBody += vec3(0.76, 0.81, 0.86) * lowerCaustic * (0.72 + uInsideFactor * 0.25);
 
-        vec3 crystalInterior = mix(vec3(0.022, 0.042, 0.105), envRefr * 0.94, 0.66);
-        vec3 bodyColor = mix(waterInterior, crystalInterior, vLocalMorph);
+        // Crystal-clear optical glass interior
+        vec3 glassBody = mix(vec3(0.014, 0.017, 0.022), envRefr * 0.78, 0.56);
+        vec3 bodyColor = mix(waterBody, glassBody, vLocalMorph);
 
-        // Crisp multi-light specular highlights
-        vec3 L1 = normalize(vec3(-0.55, 0.78, 0.72));
-        vec3 L2 = normalize(vec3(0.75, 0.35, 0.65));
+        // Razor-sharp studio specular glints
+        vec3 L1 = normalize(vec3(-0.55, 0.80, 0.68));
+        vec3 L2 = normalize(vec3(0.72, 0.36, 0.66));
         vec3 H1 = normalize(L1 + V);
         vec3 H2 = normalize(L2 + V);
-        float specPow = mix(96.0, 190.0, vLocalMorph);
+        float specPow = mix(130.0, 260.0, vLocalMorph);
         float spec1 = pow(max(dot(N, H1), 0.0), specPow);
-        float spec2 = pow(max(dot(N, H2), 0.0), specPow * 0.8);
+        float spec2 = pow(max(dot(N, H2), 0.0), specPow * 0.85);
 
-        // Subtle crisp white glint in Scene 1 establishing shot so the hero raindrop stands out
-        float glintSpec = pow(max(dot(N, H1), 0.0), 16.0) * uWhiteGlint;
+        // Crystalline edge formation + polished optical bevel glints
+        float edgeCrease = 1.0 - smoothstep(0.0, 0.16, vEdgeDist);
+        float edgeSharp = 1.0 - smoothstep(0.0, 0.082, vEdgeDist);
+        float shimmerWave = 0.85 + 0.15 * sin(uTime * 1.4 + vLocalPos.y * 3.5 + vLocalPos.x * 2.2);
+        vec3 creaseHighlight = vec3(0.90, 0.93, 0.96) * edgeCrease * uFacetLines * 0.58;
 
-        // 1. Glowing white-blue interior crystallization energy (Scene 4)
-        float coreGlow = pow(isInsideWall ? (1.0 - NdotV * 0.6) : NdotV, 1.65) * uCrystalEnergy;
-        vec3 energyColor = mix(vec3(0.38, 0.78, 1.0), vec3(0.94, 0.98, 1.0), clamp(coreGlow, 0.0, 1.0));
+        float bevelReflect = vIsBevel * (0.46 + fresnel * 1.42) * vLocalMorph * shimmerWave;
+        vec3 glassRimCol = vec3(0.95, 0.97, 1.0) * (edgeSharp * 0.82 + bevelReflect * 0.68) * vLocalMorph;
 
-        // 2. Geometric lattice lines forming across the water surface -> crisp optical crystal ridges
-        float edgeThin = 1.0 - smoothstep(0.0, 0.25, vEdgeDist);
-        float edgeSharp = 1.0 - smoothstep(0.0, 0.11, vEdgeDist);
-        // Secondary triangular micro-facet web visible during transformation inside the droplet
-        float triGrid = abs(sin(vLocalPos.x * 16.0 + vLocalPos.y * 9.2) * sin(vLocalPos.y * 15.0 - vLocalPos.z * 11.0));
-        float microFacetLines = smoothstep(0.93, 0.995, 1.0 - triGrid) * uFacetLines * 0.65;
+        // Crisp white beam entry impact flare on the left incident glass face
+        float entryDist = length(vLocalPos.xy - vec2(-0.46, 0.02));
+        float entryFlare = exp(-entryDist * entryDist * 14.0) * uBeamCharge;
 
-        float shimmerPulse = 0.68 + 0.32 * sin(uTime * 6.5 + vLocalPos.y * 7.0 + vLocalPos.x * 5.0);
-        vec3 crystalLineCol = mix(vec3(0.48, 0.88, 1.0), vec3(1.0), edgeSharp)
-                            * (edgeThin + microFacetLines) * uFacetLines * shimmerPulse * 1.48;
+        // Physical spectral dispersion blooming along the right exit glass face
+        float rightExitMask = smoothstep(0.06, 0.60, vLocalPos.x) * (1.0 - smoothstep(0.32, 0.78, abs(vLocalPos.y)));
+        float spectrumCoord = clamp(0.5 - vLocalPos.y * 0.92, 0.0, 1.0);
+        vec3 exitSpectrum = spectralColor(spectrumCoord);
 
-        float bevelGlint = vIsBevel * (0.38 + fresnel * 1.15) * vLocalMorph;
-        vec3 glassEdgeCol = vec3(0.84, 0.94, 1.0) * (edgeSharp * 0.65 + bevelGlint * 0.58) * vLocalMorph;
+        // Internal white-to-spectrum light ray visible inside the clear glass volume
+        float beamPathY = vLocalPos.y - (vLocalPos.x * 0.05 - 0.02);
+        float internalRay = exp(-beamPathY * beamPathY * 24.0) * uBeamCharge;
+        vec3 internalRayCol = mix(vec3(1.0), exitSpectrum, smoothstep(-0.16, 0.48, vLocalPos.x));
 
-        // 3. Increasingly colorful internal rainbow reflections on facets
-        float spectrumCoord = fract(
-          0.5 - vLocalPos.y * 0.42 + vLocalPos.x * 0.26 + dot(R, vec3(0.4, 0.6, 0.3)) * 0.35 + (1.0 - NdotV) * 0.25
-        );
-        vec3 rainbowTint = spectralColor(spectrumCoord);
-        float rightFaceMask = smoothstep(-0.15, 0.72, vLocalPos.x);
-        float internalRainbow = (edgeThin * 0.65 + fresnel * 0.78 + rightFaceMask * 0.75 + (isInsideWall ? 0.45 : 0.0)) * uDispersion;
+        vec3 finalCol = mix(bodyColor, envRefl, clamp(fresnel * 0.94, 0.0, 0.96));
+        finalCol += vec3(0.99, 0.995, 1.0) * (spec1 * 1.6 + spec2 * 1.0);
+        finalCol += creaseHighlight;
+        finalCol += glassRimCol;
+        finalCol += vec3(1.0, 0.99, 0.98) * entryFlare * 0.95;
+        finalCol += exitSpectrum * (rightExitMask * (edgeSharp * 0.88 + fresnel * 0.62)) * uDispersion * 0.88;
+        finalCol += internalRayCol * internalRay * 0.78;
 
-        // 4. Internal refracted white-to-spectral light shaft inside the crystal when beam hits (Scene 5)
-        float beamPathY = vLocalPos.y - (vLocalPos.x * 0.06 - 0.04);
-        float internalRay = exp(-beamPathY * beamPathY * 18.0) * uBeamCharge;
-        vec3 internalRayCol = mix(vec3(1.0), rainbowTint, smoothstep(-0.35, 0.55, vLocalPos.x));
-
-        vec3 finalCol = mix(bodyColor, envRefl, clamp(fresnel * 0.92, 0.0, 0.96));
-        finalCol += vec3(0.96, 0.98, 1.0) * (spec1 * 1.4 + spec2 * 0.95 + glintSpec * 1.5);
-        finalCol += energyColor * coreGlow * 0.85;
-        finalCol += crystalLineCol;
-        finalCol += glassEdgeCol;
-        finalCol += rainbowTint * internalRainbow * 0.58;
-        finalCol += internalRayCol * internalRay * 0.75;
-        finalCol += vec3(0.95, 0.98, 1.0) * uImpactFlash * (0.45 + fresnel * 0.95);
-
-        // Calibrated glass/water opacity — lighter when viewing through from inside so particles & facets shine crisply
         float baseAlpha = isInsideWall
-          ? mix(0.28, 0.24, vLocalMorph)
-          : mix(0.42, 0.34, vLocalMorph);
+          ? mix(0.22, 0.20, vLocalMorph)
+          : mix(0.34, 0.24, vLocalMorph);
         float opticalAlpha = clamp(
-          baseAlpha + fresnel * 0.66 + edgeSharp * 0.44 * vLocalMorph + edgeThin * uFacetLines * 0.45 + coreGlow * 0.32 + internalRay * 0.34 + uImpactFlash * 0.35,
+          baseAlpha + fresnel * 0.74 + edgeSharp * 0.58 * vLocalMorph + edgeCrease * uFacetLines * 0.28 + internalRay * 0.42 + entryFlare * 0.45,
           0.0,
           0.98
         ) * uAlpha;
@@ -507,25 +650,20 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * 4. Optical Surface-Tension Entry Portal Shader
- * Mounted just in front of the camera so that as the camera travels THROUGH the curved
- * water droplet surface (Scene 3), the viewer experiences an unmistakable, physical
- * macro water-wall penetration with optical magnification rings, chromatic refraction
- * edge bending, and curved liquid specular reflections — zero cut!
+ * 6. Silky Refractive Liquid Meniscus Portal Shader (Scene 3 droplet surface transition)
+ * Soft, fluid curved-water lens refraction with subtle optical chromatic edge dispersion
+ * (zero harsh circular sonar ring).
  */
 export function createMeniscusPortalMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     depthTest: false,
-    blending: THREE.AdditiveBlending,
+    blending: THREE.NormalBlending,
     uniforms: {
       uTime: { value: 0 },
-      /** 0..1 penetration wave progress as camera pierces the liquid meniscus */
       uWaveProgress: { value: 0 },
-      /** 0..1 overall intensity of optical surface-tension distortion */
       uIntensity: { value: 0 },
-      /** 0..1 subtle ambient liquid peripheral lens refraction while inside the droplet */
       uSubmergedRim: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -550,31 +688,29 @@ export function createMeniscusPortalMaterial(): THREE.ShaderMaterial {
         float r = length(p);
         float angle = atan(p.y, p.x);
 
-        // Expanding optical surface-tension meniscus ring sweeping past the camera lens
-        float ringRadius = mix(0.05, 1.48, uWaveProgress);
-        float waveRipple = sin(angle * 7.0 + uTime * 5.0) * 0.025 + cos(angle * 11.0 - uTime * 4.0) * 0.015;
-        float distFromRing = abs((r + waveRipple) - ringRadius);
+        // Organic liquid meniscus wave sweeping gently outward from screen center
+        float waveR = mix(0.05, 1.65, uWaveProgress);
+        float organic = sin(angle * 4.0 + uTime * 2.8) * 0.025 + cos(angle * 7.0 - uTime * 2.1) * 0.012;
+        float dR = (r + organic) - waveR;
 
-        // Chromatic RGB dispersion split across the water entry boundary
-        float ringR = exp(-pow((distFromRing - 0.032) * 14.0, 2.0));
-        float ringG = exp(-pow(distFromRing * 15.0, 2.0));
-        float ringB = exp(-pow((distFromRing + 0.032) * 14.0, 2.0));
+        // Soft broad optical refraction envelope with subtle R/G/B chromatic separation
+        float bandR = exp(-pow((dR - 0.03) * 4.8, 2.0));
+        float bandG = exp(-pow(dR * 4.8, 2.0));
+        float bandB = exp(-pow((dR + 0.03) * 4.8, 2.0));
+        vec3 chromaticWave = vec3(bandR * 0.88, bandG * 0.92, bandB * 0.98);
 
-        vec3 ringCol = vec3(ringR * 0.72, ringG * 0.92, ringB * 1.15);
+        float lensBloom = exp(-r * r * 1.9) * sin(uWaveProgress * 3.14159265) * 0.20;
+        float peripheralLens = smoothstep(0.52, 1.42, r);
 
-        // Broad curved magnification specular sheen flashing softly across the lens during entry
-        float lensFlash = exp(-r * r * 2.2) * sin(uWaveProgress * 3.14159265) * 0.42;
-        vec3 flashCol = vec3(0.68, 0.88, 1.0) * lensFlash;
+        vec3 col = chromaticWave * 0.42 * uIntensity
+                 + vec3(0.78, 0.83, 0.89) * lensBloom * uIntensity
+                 + vec3(0.45, 0.50, 0.56) * peripheralLens * uSubmergedRim * 0.24;
 
-        // Subtle curved liquid peripheral refraction rim while suspended inside the droplet
-        float edgeMask = smoothstep(0.58, 1.32, r);
-        float causticStreak = (sin(angle * 8.0 + uTime * 1.8) * 0.5 + 0.5) * 0.55 + 0.45;
-        vec3 submergedCol = mix(vec3(0.18, 0.52, 0.96), vec3(0.58, 0.36, 0.96), sin(angle + uTime * 0.6) * 0.5 + 0.5)
-                          * edgeMask * causticStreak * uSubmergedRim * 0.42;
-
-        vec3 col = (ringCol * 0.85 + flashCol) * uIntensity + submergedCol;
-        float alpha = clamp((ringG * 0.75 + lensFlash) * uIntensity + edgeMask * uSubmergedRim * 0.38, 0.0, 0.92);
-
+        float alpha = clamp(
+          (bandG * 0.30 + lensBloom) * uIntensity + peripheralLens * uSubmergedRim * 0.20,
+          0.0,
+          0.55
+        );
         if (alpha < 0.003) discard;
         gl_FragColor = vec4(col, alpha);
       }
@@ -583,9 +719,11 @@ export function createMeniscusPortalMaterial(): THREE.ShaderMaterial {
 }
 
 /**
- * 5. Volumetric Optical Light Beam Shader (White Beam + 7 Spectral Rainbow Beams)
+ * 7. Volumetric Optical Light Beam Shader (White Incident Beam + 7 Spectral Beams)
+ * Crisp collimated laser-like optical core with gentle flowing atmospheric caustic shimmer,
+ * natural volumetric scattering halo, and smooth head/tail arrival.
  */
-export function createLightBeamMaterial(
+export function createOpticalBeamMaterial(
   color: THREE.Color,
   isWhiteBeam = false,
 ): THREE.ShaderMaterial {
@@ -596,10 +734,10 @@ export function createLightBeamMaterial(
     side: THREE.DoubleSide,
     uniforms: {
       uColor: { value: color.clone() },
-      uTime: { value: 0 },
       uProgress: { value: 0 },
       uIntensity: { value: 1.0 },
       uIsWhite: { value: isWhiteBeam ? 1.0 : 0.0 },
+      uTime: { value: 0 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vUv;
@@ -612,10 +750,10 @@ export function createLightBeamMaterial(
       precision highp float;
       varying vec2 vUv;
       uniform vec3 uColor;
-      uniform float uTime;
       uniform float uProgress;
       uniform float uIntensity;
       uniform float uIsWhite;
+      uniform float uTime;
 
       void main() {
         if (uProgress <= 0.001 || uIntensity <= 0.001) discard;
@@ -623,24 +761,29 @@ export function createLightBeamMaterial(
         float headEdge = 1.0 - smoothstep(max(0.0, uProgress - 0.08), uProgress + 0.015, vUv.x);
         if (headEdge <= 0.001) discard;
 
-        float spread = mix(0.62, 1.15, vUv.x);
+        // Subtle bright wavefront pulse right at the leading tip as the beam travels outward
+        float tipPulse = exp(-pow((vUv.x - uProgress) * 18.0, 2.0)) * (1.0 - smoothstep(0.88, 1.0, uProgress));
+
+        // Realistic optical beam divergence: crisp narrow prism exit fanning smoothly outward
+        float spread = mix(0.38, mix(1.16, 0.72, uIsWhite), vUv.x);
         float d = abs(vUv.y - 0.5) * 2.0 / spread;
 
-        float core = exp(-d * d * mix(16.0, 26.0, uIsWhite));
-        float halo = exp(-d * d * mix(3.4, 5.2, uIsWhite));
+        // Flowing micro-shimmer along the beam (evokes light traveling through fine studio air)
+        float flow = 0.90 + 0.10 * sin(vUv.x * 16.0 - uTime * 2.4 + (vUv.y - 0.5) * 5.0);
 
-        float startFade = smoothstep(0.0, 0.035, vUv.x);
-        float farFade = mix(1.0 - smoothstep(0.74, 1.0, vUv.x), 1.0, uIsWhite * 0.65);
+        float core = exp(-d * d * mix(22.0, 34.0, uIsWhite));
+        float midGlow = exp(-d * d * mix(6.5, 10.0, uIsWhite));
+        float softScatter = exp(-d * d * mix(2.2, 4.0, uIsWhite));
 
-        float shimmer = 0.92 + 0.08 * sin(vUv.x * 16.0 - uTime * 3.8);
+        float startFade = smoothstep(0.0, 0.02, vUv.x);
+        float farFade = mix(1.0 - smoothstep(0.72, 1.0, vUv.x), 1.0, uIsWhite * 0.85);
 
-        vec3 coreColor = mix(uColor, vec3(1.0), mix(0.52, 0.95, uIsWhite));
-        vec3 col = coreColor * core * 1.18 + uColor * halo * 0.68;
+        vec3 coreColor = mix(uColor, vec3(1.0), mix(0.38, 0.98, uIsWhite));
+        vec3 col = coreColor * core * (1.22 + tipPulse * 0.55)
+                 + uColor * midGlow * 0.58 * flow
+                 + uColor * softScatter * 0.26 * flow;
 
-        float tipPulse = exp(-pow((vUv.x - uProgress) * 18.0, 2.0)) * (1.0 - smoothstep(0.92, 1.0, uProgress));
-        col += vec3(1.0) * tipPulse * core * 0.75;
-
-        float alpha = (core * 0.95 + halo * 0.52) * headEdge * startFade * farFade * shimmer * uIntensity;
+        float alpha = (core * 0.94 + midGlow * 0.44 + softScatter * 0.22) * headEdge * startFade * farFade * uIntensity;
         if (alpha < 0.002) discard;
 
         gl_FragColor = vec4(col * alpha, alpha);
@@ -650,43 +793,56 @@ export function createLightBeamMaterial(
 }
 
 /**
- * 6. Optical Impact Flash & White Glint Flare Shader
+ * 8. Subtle Atmospheric Dust Motes Suspended Inside the Optical Beams (Scenes 5-8)
+ * Pure physical realism—tiny sunlit motes catching the 7 dispersed beam colors as they drift.
  */
-export function createOpticalFlareMaterial(): THREE.ShaderMaterial {
+export function createLightDustMaterial(): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
     blending: THREE.AdditiveBlending,
     uniforms: {
-      uIntensity: { value: 0 },
-      uColor: { value: new THREE.Color(0xffffff) },
+      uTime: { value: 0 },
+      uOpacity: { value: 0 },
+      uPixelRatio: { value: 1 },
     },
     vertexShader: /* glsl */ `
-      varying vec2 vUv;
+      attribute float aSize;
+      attribute float aPhase;
+      attribute vec3 aColor;
+
+      uniform float uTime;
+      uniform float uPixelRatio;
+
+      varying vec3 vColor;
+      varying float vTwinkle;
+
       void main() {
-        vUv = uv;
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        vec3 pos = position;
+        pos.x += sin(uTime * 0.35 + aPhase) * 0.14;
+        pos.y += cos(uTime * 0.28 + aPhase * 1.37) * 0.10;
+
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        gl_Position = projectionMatrix * mvPos;
+        gl_PointSize = clamp((aSize * 26.0 * uPixelRatio) / max(-mvPos.z, 1.0), 1.2, 6.0);
+
+        vColor = aColor;
+        vTwinkle = 0.55 + 0.45 * sin(uTime * 1.8 + aPhase * 2.3);
       }
     `,
     fragmentShader: /* glsl */ `
       precision highp float;
-      varying vec2 vUv;
-      uniform float uIntensity;
-      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying vec3 vColor;
+      varying float vTwinkle;
 
       void main() {
-        if (uIntensity <= 0.002) discard;
-        vec2 p = (vUv - 0.5) * 2.0;
-        float r = length(p);
-
-        float glow = exp(-r * r * 6.5);
-        float halo = exp(-r * r * 1.8) * 0.42;
-        float streak = exp(-abs(p.y) * 14.0) * exp(-abs(p.x) * 1.9) * 0.55;
-        float star = exp(-abs(p.x) * 18.0) * exp(-abs(p.y) * 3.5) * 0.35;
-
-        float total = (glow + halo + streak + star) * uIntensity;
-        vec3 col = mix(vec3(0.75, 0.88, 1.0), uColor, clamp(glow + 0.35, 0.0, 1.0));
-        gl_FragColor = vec4(col * total, total);
+        if (uOpacity <= 0.004) discard;
+        float d = length(gl_PointCoord - 0.5) * 2.0;
+        float soft = exp(-d * d * 4.2) * smoothstep(1.0, 0.4, d);
+        float alpha = soft * vTwinkle * uOpacity;
+        if (alpha < 0.004) discard;
+        gl_FragColor = vec4(mix(vColor, vec3(1.0), 0.35), alpha);
       }
     `,
   });

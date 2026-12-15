@@ -1,4 +1,30 @@
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --prism-bg: #fafafa;
+  --prism-surface: #ffffff;
+  --prism-surface-muted: #f4f4f5;
+  --prism-border: #e4e4e7;
+  --prism-text: #09090b;
+  --prism-text-muted: #52525b;
+  --prism-accent-red: #ef4444;
+  --prism-accent-orange: #f97316;
+  --prism-accent-yellow: #eab308;
+  --prism-accent-green: #22c55e;
+  --prism-accent-blue: #3b82f6;
+  --prism-accent-indigo: #6366f1;
+  --prism-accent-violet: #a855f7;
+}
+
+.dark {
+  --prism-bg: #060708;
+  --prism-surface: #0f1114;
+  --prism-surface-muted: #171a1f;
+  --prism-border: rgba(255, 255, 255, 0.09);
+  --prism-text: #f4f4f5;
+  --prism-text-muted: #a1a1aa;
+}
 
 @layer base {
   html,
@@ -8,8 +34,8 @@
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: #060708;
-    color: #f4f4f5;
+    background-color: var(--prism-bg);
+    color: var(--prism-text);
     overflow-x: hidden;
     font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   }
@@ -75,14 +101,14 @@
   padding: 1px;
   background: linear-gradient(
     105deg,
-    rgba(239, 68, 68, 0.78),
-    rgba(249, 115, 22, 0.78),
-    rgba(234, 179, 8, 0.78),
-    rgba(34, 197, 94, 0.78),
-    rgba(59, 130, 246, 0.78),
-    rgba(99, 102, 241, 0.8),
-    rgba(168, 85, 247, 0.8),
-    rgba(239, 68, 68, 0.78)
+    rgba(239, 68, 68, 0.8),
+    rgba(249, 115, 22, 0.8),
+    rgba(234, 179, 8, 0.8),
+    rgba(34, 197, 94, 0.8),
+    rgba(59, 130, 246, 0.8),
+    rgba(99, 102, 241, 0.82),
+    rgba(168, 85, 247, 0.82),
+    rgba(239, 68, 68, 0.8)
   );
   background-size: 240% 240%;
   animation: prismBorderShift 9s ease-in-out infinite;
@@ -118,14 +144,14 @@
   );
 }
 
-/* Subtle floating atmosphere for PRISM AI Auth backdrop */
+/* Subtle natural monsoon cloud drift for PRISM AI Auth backdrop */
 @keyframes prismCloudDriftSlow {
   0%,
   100% {
     transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translate3d(28px, -12px, 0) scale(1.04);
+    transform: translate3d(26px, -10px, 0) scale(1.035);
   }
 }
 
@@ -135,37 +161,19 @@
     transform: translate3d(0, 0, 0) scale(1);
   }
   50% {
-    transform: translate3d(-26px, 14px, 0) scale(1.03);
-  }
-}
-
-@keyframes prismParticleFloat {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0);
-    opacity: 0.25;
-  }
-  50% {
-    transform: translate3d(6px, -22px, 0);
-    opacity: 0.75;
+    transform: translate3d(-24px, 12px, 0) scale(1.03);
   }
 }
 
 .prism-cloud-drift-slow {
-  animation: prismCloudDriftSlow 26s ease-in-out infinite;
+  animation: prismCloudDriftSlow 28s ease-in-out infinite;
 }
 
 .prism-cloud-drift-reverse {
-  animation: prismCloudDriftReverse 30s ease-in-out infinite;
+  animation: prismCloudDriftReverse 32s ease-in-out infinite;
 }
 
-.prism-particle-float {
-  animation-name: prismParticleFloat;
-  animation-timing-function: ease-in-out;
-  animation-iteration-count: infinite;
-}
-
-/* Subtle rainbow hover highlight for OAuth provider & primary auth buttons */
+/* Subtle charcoal button interaction for OAuth providers */
 .prism-provider-btn {
   position: relative;
   transition:
@@ -177,36 +185,95 @@
 
 .prism-provider-btn:hover:not(:disabled) {
   transform: translateY(-1px);
-  border-color: rgba(165, 180, 252, 0.38);
-  box-shadow:
-    0 6px 20px -6px rgba(99, 102, 241, 0.28),
-    0 0 0 1px rgba(192, 132, 252, 0.14);
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: 0 8px 22px -10px rgba(0, 0, 0, 0.72);
 }
 
 .prism-provider-btn:active:not(:disabled) {
   transform: translateY(0px);
 }
 
-/* Seven-colour spectral top ridge for the frosted glass auth card */
+/* Seven-colour optical spectrum hairline accent */
 .prism-spectrum-line {
   background: linear-gradient(
     90deg,
-    rgba(255, 51, 85, 0.85) 0%,
-    rgba(255, 132, 36, 0.85) 17%,
-    rgba(255, 217, 59, 0.85) 33%,
-    rgba(40, 224, 126, 0.85) 50%,
-    rgba(46, 168, 255, 0.85) 67%,
-    rgba(99, 102, 241, 0.88) 83%,
-    rgba(188, 91, 255, 0.88) 100%
+    #ef4444 0%,
+    #f97316 17%,
+    #eab308 33%,
+    #22c55e 50%,
+    #3b82f6 67%,
+    #6366f1 83%,
+    #a855f7 100%
   );
 }
 
-/* Reduced motion compliance */
+/* Smooth AI streaming caret */
+@keyframes prismStreamCaret {
+  0%, 45% { opacity: 0.95; }
+  55%, 100% { opacity: 0.15; }
+}
+
+.prism-stream-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 2px;
+  vertical-align: -0.15em;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: prismStreamCaret 0.85s ease-in-out infinite;
+}
+
+/* Subtle Claude-style thinking shimmer text */
+@keyframes prismProcessShimmer {
+  0% { background-position: 200% 50%; }
+  100% { background-position: -200% 50%; }
+}
+
+.prism-process-shimmer {
+  background: linear-gradient(
+    90deg,
+    currentColor 0%,
+    currentColor 35%,
+    rgba(161, 161, 170, 0.35) 50%,
+    currentColor 65%,
+    currentColor 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  animation: prismProcessShimmer 2.4s linear infinite;
+}
+
+/* Voice mode breathing spectrum orb */
+@keyframes prismVoiceSpin {
+  0% { transform: rotate(0deg); }
+  100% { transform: rotate(360deg); }
+}
+
+.prism-voice-ring {
+  background: conic-gradient(
+    from 0deg,
+    #ef4444,
+    #f97316,
+    #eab308,
+    #22c55e,
+    #3b82f6,
+    #6366f1,
+    #a855f7,
+    #ef4444
+  );
+  animation: prismVoiceSpin 7s linear infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
   .prism-cloud-drift-slow,
   .prism-cloud-drift-reverse,
-  .prism-particle-float {
+  .prism-terminal-cursor,
+  .prism-stream-caret,
+  .prism-process-shimmer,
+  .prism-voice-ring {
     animation: none;
   }
 }

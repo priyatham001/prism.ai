@@ -1,11 +1,12 @@
 export type OAuthProviderId = 'google' | 'github' | 'apple' | 'microsoft';
-export type AuthProviderId = OAuthProviderId | 'email';
+export type AuthProviderId = OAuthProviderId | 'email' | 'guest';
 
 export interface AuthUser {
   id: string;
   name: string;
   email: string;
   emailVerified: boolean;
+  isGuest?: boolean;
   avatarUrl: string | null;
   providers: AuthProviderId[];
   createdAt: string;
@@ -23,6 +24,10 @@ export interface ProviderStatusInfo {
 export interface ProvidersResponse {
   providers: Record<OAuthProviderId, ProviderStatusInfo>;
   emailDeliveryConfigured: boolean;
+  storage?: {
+    mode: 'kv-redis' | 'local-file' | 'ephemeral-serverless';
+    persistent: boolean;
+  };
 }
 
 export interface ProviderConfigNotice {
@@ -43,6 +48,14 @@ export interface PasswordStrengthResult {
     hasNumberOrSymbol: boolean;
     hasMixedCase: boolean;
   };
+}
+
+const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '')
+  .trim()
+  .replace(/\/+$/, '');
+
+function apiUrl(path: string): string {
+  return `${API_BASE}${path}`;
 }
 
 export function isTrustedOAuthOrigin(origin: string): boolean {
@@ -83,59 +96,230 @@ export function evaluatePasswordStrength(password: string): PasswordStrengthResu
   return { score: clamped, label: labels[clamped], checks };
 }
 
-async function parseJsonSafe<T>(resp: Response): Promise<T> {
-  const text = await resp.text();
-  try {
-    return JSON.parse(text) as T;
-  } catch {
-    throw new Error('Unexpected response from authentication server.');
+interface ParsedApiResult<T> {
+  ok: boolean;
+  status: number;
+  data: T | null;
+  error: string | null;
+}
+
+function extractJsonError(data: unknown): string | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const rec = data as Record<string, unknown>;
+  if (typeof rec['error'] === 'string' && rec['error'].trim()) {
+    return rec['error'].trim();
   }
+  if (typeof rec['message'] === 'string' && rec['message'].trim()) {
+    return rec['message'].trim();
+  }
+  return null;
+}
+
+function looksLikeHtml(contentType: string, body: string): boolean {
+  if (contentType.includes('text/html')) return true;
+  const trimmed = body.trimStart().toLowerCase();
+  return trimmed.startsWith('<!doctype html') || trimmed.startsWith('<html');
+}
+
+function buildFallbackHttpError(status: number, contentType: string, rawText: string): string {
+  const trimmed = rawText.trim();
+  const html = looksLikeHtml(contentType, trimmed);
+
+  if (status === 404) {
+    return 'Authentication API endpoint was not found (HTTP 404). Verify that the backend API routes are deployed.';
+  }
+  if (status === 403) {
+    return 'Request rejected by server security policy (HTTP 403). Verify the application origin configuration.';
+  }
+  if (status === 405) {
+    return 'Authentication endpoint rejected this request method (HTTP 405).';
+  }
+  if (status === 429) {
+    return 'Too many attempts. Please wait a few minutes and try again.';
+  }
+  if (status >= 500) {
+    return `Authentication server encountered an error (HTTP ${status}). Please try again shortly.`;
+  }
+  if (!trimmed) {
+    return `Authentication server returned an empty response (HTTP ${status}).`;
+  }
+  if (html) {
+    return `Authentication endpoint returned an HTML error page (HTTP ${status}) instead of JSON.`;
+  }
+  // Safe, short plain-text backend message (strip control chars / limit length)
+  const cleanSnippet = trimmed.replace(/\s+/g, ' ').slice(0, 160);
+  return `Authentication request failed (HTTP ${status}): ${cleanSnippet}`;
+}
+
+/**
+ * Safely executes an authentication fetch request:
+ * - Inspects HTTP status and Content-Type before treating any response as valid JSON.
+ * - Handles empty, plain-text, HTML, and malformed responses without throwing opaque errors.
+ * - Never treats a non-2xx or non-JSON response as a successful authentication.
+ */
+async function requestAuthApi<T extends Record<string, unknown>>(
+  path: string,
+  init: RequestInit = {},
+): Promise<ParsedApiResult<T>> {
+  let resp: Response;
+  try {
+    const headers = new Headers(init.headers);
+    if (!headers.has('Accept')) {
+      headers.set('Accept', 'application/json');
+    }
+    resp = await fetch(apiUrl(path), {
+      ...init,
+      credentials: 'include',
+      headers,
+    });
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: 'Unable to reach the authentication server. Check your internet connection and try again.',
+    };
+  }
+
+  const contentType = (resp.headers.get('content-type') || '').toLowerCase();
+  let rawText = '';
+  try {
+    rawText = await resp.text();
+  } catch {
+    return {
+      ok: false,
+      status: resp.status,
+      data: null,
+      error: `Failed to read response from authentication server (HTTP ${resp.status}).`,
+    };
+  }
+
+  const trimmed = rawText.trim();
+  const isJsonContentType =
+    contentType.includes('application/json') || contentType.includes('+json');
+  const looksLikeJson =
+    trimmed.length > 0 && (trimmed.startsWith('{') || trimmed.startsWith('['));
+
+  let parsed: T | null = null;
+  if (trimmed.length > 0 && (isJsonContentType || looksLikeJson)) {
+    try {
+      const jsonVal: unknown = JSON.parse(trimmed);
+      if (typeof jsonVal === 'object' && jsonVal !== null && !Array.isArray(jsonVal)) {
+        parsed = jsonVal as T;
+      }
+    } catch {
+      parsed = null;
+    }
+  }
+
+  if (!resp.ok) {
+    const backendError = extractJsonError(parsed);
+    return {
+      ok: false,
+      status: resp.status,
+      data: parsed,
+      error: backendError || buildFallbackHttpError(resp.status, contentType, rawText),
+    };
+  }
+
+  // HTTP 2xx must still contain a valid JSON object — never accept an SPA HTML fallback or empty body!
+  if (!parsed) {
+    const html = looksLikeHtml(contentType, trimmed);
+    return {
+      ok: false,
+      status: resp.status,
+      data: null,
+      error: html
+        ? 'Authentication endpoint returned an HTML page instead of JSON. Check that /api/* routes are routed to the backend.'
+        : trimmed.length === 0
+          ? 'Authentication server returned an empty response.'
+          : 'Authentication server returned a non-JSON response.',
+    };
+  }
+
+  return {
+    ok: true,
+    status: resp.status,
+    data: parsed,
+    error: null,
+  };
+}
+
+function isValidAuthUser(value: unknown): value is AuthUser {
+  if (typeof value !== 'object' || value === null) return false;
+  const u = value as Record<string, unknown>;
+  return (
+    typeof u['id'] === 'string' &&
+    u['id'].length > 0 &&
+    typeof u['email'] === 'string' &&
+    u['email'].length > 0 &&
+    typeof u['name'] === 'string'
+  );
 }
 
 export async function fetchCurrentUser(): Promise<{ authenticated: boolean; user: AuthUser | null }> {
-  const resp = await fetch('/api/auth/me', { credentials: 'include' });
-  if (!resp.ok) return { authenticated: false, user: null };
-  return parseJsonSafe(resp);
+  const result = await requestAuthApi<{ authenticated?: boolean; user?: unknown }>('/api/auth/me');
+  if (!result.ok || !result.data) {
+    return { authenticated: false, user: null };
+  }
+  if (result.data.authenticated === true && isValidAuthUser(result.data.user)) {
+    return { authenticated: true, user: result.data.user };
+  }
+  return { authenticated: false, user: null };
 }
 
 export async function fetchProtectedSession(): Promise<{
   authenticated: boolean;
   user: AuthUser | null;
 }> {
-  const resp = await fetch('/api/app/session', { credentials: 'include' });
-  if (!resp.ok) return { authenticated: false, user: null };
-  return parseJsonSafe(resp);
+  const result = await requestAuthApi<{ authenticated?: boolean; user?: unknown }>(
+    '/api/app/session',
+  );
+  if (!result.ok || !result.data) {
+    return { authenticated: false, user: null };
+  }
+  if (result.data.authenticated === true && isValidAuthUser(result.data.user)) {
+    return { authenticated: true, user: result.data.user };
+  }
+  return { authenticated: false, user: null };
 }
 
 export async function fetchAuthProviders(): Promise<ProvidersResponse> {
-  const resp = await fetch('/api/auth/providers', { credentials: 'include' });
-  if (!resp.ok) {
-    throw new Error('Unable to load authentication providers.');
+  const result = await requestAuthApi<{
+    providers?: Record<OAuthProviderId, ProviderStatusInfo>;
+    emailDeliveryConfigured?: boolean;
+    storage?: ProvidersResponse['storage'];
+  }>('/api/auth/providers');
+
+  if (!result.ok || !result.data?.providers) {
+    throw new Error(result.error || 'Unable to load authentication providers.');
   }
-  return parseJsonSafe(resp);
+  return {
+    providers: result.data.providers,
+    emailDeliveryConfigured: Boolean(result.data.emailDeliveryConfigured),
+    storage: result.data.storage,
+  };
 }
 
 export async function requestOAuthUrl(provider: OAuthProviderId): Promise<
   | { ok: true; url: string }
   | { ok: false; error: string; configNotice?: ProviderConfigNotice }
 > {
-  const resp = await fetch(`/api/auth/oauth/${provider}/url`, {
-    credentials: 'include',
-  });
-  const data = await parseJsonSafe<{
+  const result = await requestAuthApi<{
     url?: string;
     code?: string;
     error?: string;
     requiredEnvVars?: string[];
     callbackUrl?: string;
     docsUrl?: string;
-  }>(resp);
+  }>(`/api/auth/oauth/${provider}/url`);
 
-  if (resp.ok && data.url) {
-    return { ok: true, url: data.url };
+  if (result.ok && result.data?.url) {
+    return { ok: true, url: result.data.url };
   }
 
-  if (data.code === 'PROVIDER_NOT_CONFIGURED' && data.requiredEnvVars && data.callbackUrl) {
+  const data = result.data;
+  if (data?.code === 'PROVIDER_NOT_CONFIGURED' && data.requiredEnvVars && data.callbackUrl) {
     const labelMap: Record<OAuthProviderId, string> = {
       google: 'Google',
       github: 'GitHub',
@@ -148,7 +332,9 @@ export async function requestOAuthUrl(provider: OAuthProviderId): Promise<
       configNotice: {
         provider,
         label: labelMap[provider],
-        message: data.error || `${labelMap[provider]} OAuth requires credentials in Settings > Secrets.`,
+        message:
+          data.error ||
+          `${labelMap[provider]} OAuth requires client credentials in your deployment environment variables.`,
         requiredEnvVars: data.requiredEnvVars,
         callbackUrl: data.callbackUrl,
         docsUrl: data.docsUrl || '',
@@ -156,7 +342,7 @@ export async function requestOAuthUrl(provider: OAuthProviderId): Promise<
     };
   }
 
-  return { ok: false, error: data.error || 'Unable to start OAuth sign-in.' };
+  return { ok: false, error: result.error || 'Unable to start OAuth sign-in.' };
 }
 
 export async function loginWithEmail(payload: {
@@ -169,23 +355,28 @@ export async function loginWithEmail(payload: {
   code?: string;
   email?: string;
 }> {
-  const resp = await fetch('/api/auth/login', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await parseJsonSafe<{
+  const result = await requestAuthApi<{
     ok?: boolean;
-    user?: AuthUser;
+    user?: unknown;
     error?: string;
     code?: string;
     email?: string;
-  }>(resp);
-  if (!resp.ok) {
-    return { ok: false, error: data.error || 'Sign-in failed.', code: data.code, email: data.email };
+  }>('/api/auth/login', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
+    return {
+      ok: false,
+      error: result.error || 'Sign-in failed.',
+      code: result.data?.code,
+      email: result.data?.email,
+    };
   }
-  return { ok: true, user: data.user };
+
+  return { ok: true, user: result.data.user };
 }
 
 export async function signupWithEmail(payload: {
@@ -195,6 +386,8 @@ export async function signupWithEmail(payload: {
   confirmPassword: string;
 }): Promise<{
   ok: boolean;
+  requiresVerification?: boolean;
+  user?: AuthUser;
   email?: string;
   emailDelivered?: boolean;
   emailProviderConfigured?: boolean;
@@ -202,30 +395,38 @@ export async function signupWithEmail(payload: {
   error?: string;
   code?: string;
 }> {
-  const resp = await fetch('/api/auth/signup', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await parseJsonSafe<{
+  const result = await requestAuthApi<{
     ok?: boolean;
+    requiresVerification?: boolean;
+    user?: unknown;
     email?: string;
     emailDelivered?: boolean;
     emailProviderConfigured?: boolean;
     previewVerifyUrl?: string;
     error?: string;
     code?: string;
-  }>(resp);
-  if (!resp.ok) {
-    return { ok: false, error: data.error || 'Account creation failed.', code: data.code };
+  }>('/api/auth/signup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+
+  if (!result.ok || !result.data || result.data.ok !== true) {
+    return {
+      ok: false,
+      error: result.error || 'Account creation failed.',
+      code: result.data?.code,
+    };
   }
+
   return {
     ok: true,
-    email: data.email,
-    emailDelivered: data.emailDelivered,
-    emailProviderConfigured: data.emailProviderConfigured,
-    previewVerifyUrl: data.previewVerifyUrl,
+    requiresVerification: result.data.requiresVerification !== false,
+    user: isValidAuthUser(result.data.user) ? result.data.user : undefined,
+    email: result.data.email,
+    emailDelivered: result.data.emailDelivered,
+    emailProviderConfigured: result.data.emailProviderConfigured,
+    previewVerifyUrl: result.data.previewVerifyUrl,
   };
 }
 
@@ -234,15 +435,19 @@ export async function verifyEmailToken(token: string): Promise<{
   user?: AuthUser;
   error?: string;
 }> {
-  const resp = await fetch('/api/auth/verify-email', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ token }),
-  });
-  const data = await parseJsonSafe<{ ok?: boolean; user?: AuthUser; error?: string }>(resp);
-  if (!resp.ok) return { ok: false, error: data.error || 'Verification failed.' };
-  return { ok: true, user: data.user };
+  const result = await requestAuthApi<{ ok?: boolean; user?: unknown; error?: string }>(
+    '/api/auth/verify-email',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    },
+  );
+
+  if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
+    return { ok: false, error: result.error || 'Verification failed.' };
+  }
+  return { ok: true, user: result.data.user };
 }
 
 export async function resendVerificationEmail(email: string): Promise<{
@@ -253,27 +458,28 @@ export async function resendVerificationEmail(email: string): Promise<{
   previewVerifyUrl?: string;
   error?: string;
 }> {
-  const resp = await fetch('/api/auth/resend-verification', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
-  });
-  const data = await parseJsonSafe<{
+  const result = await requestAuthApi<{
     ok?: boolean;
     message?: string;
     emailDelivered?: boolean;
     emailProviderConfigured?: boolean;
     previewVerifyUrl?: string;
     error?: string;
-  }>(resp);
-  if (!resp.ok) return { ok: false, error: data.error || 'Could not resend verification.' };
+  }>('/api/auth/resend-verification', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+
+  if (!result.ok || !result.data || result.data.ok !== true) {
+    return { ok: false, error: result.error || 'Could not resend verification.' };
+  }
   return {
     ok: true,
-    message: data.message,
-    emailDelivered: data.emailDelivered,
-    emailProviderConfigured: data.emailProviderConfigured,
-    previewVerifyUrl: data.previewVerifyUrl,
+    message: result.data.message,
+    emailDelivered: result.data.emailDelivered,
+    emailProviderConfigured: result.data.emailProviderConfigured,
+    previewVerifyUrl: result.data.previewVerifyUrl,
   };
 }
 
@@ -285,27 +491,28 @@ export async function requestPasswordReset(email: string): Promise<{
   previewResetUrl?: string;
   error?: string;
 }> {
-  const resp = await fetch('/api/auth/forgot-password', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email }),
-  });
-  const data = await parseJsonSafe<{
+  const result = await requestAuthApi<{
     ok?: boolean;
     message?: string;
     emailDelivered?: boolean;
     emailProviderConfigured?: boolean;
     previewResetUrl?: string;
     error?: string;
-  }>(resp);
-  if (!resp.ok) return { ok: false, error: data.error || 'Unable to send recovery link.' };
+  }>('/api/auth/forgot-password', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+
+  if (!result.ok || !result.data || result.data.ok !== true) {
+    return { ok: false, error: result.error || 'Unable to send recovery link.' };
+  }
   return {
     ok: true,
-    message: data.message,
-    emailDelivered: data.emailDelivered,
-    emailProviderConfigured: data.emailProviderConfigured,
-    previewResetUrl: data.previewResetUrl,
+    message: result.data.message,
+    emailDelivered: result.data.emailDelivered,
+    emailProviderConfigured: result.data.emailProviderConfigured,
+    previewResetUrl: result.data.previewResetUrl,
   };
 }
 
@@ -314,20 +521,50 @@ export async function submitPasswordReset(payload: {
   password: string;
   confirmPassword: string;
 }): Promise<{ ok: boolean; message?: string; error?: string }> {
-  const resp = await fetch('/api/auth/reset-password', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  const data = await parseJsonSafe<{ ok?: boolean; message?: string; error?: string }>(resp);
-  if (!resp.ok) return { ok: false, error: data.error || 'Unable to reset password.' };
-  return { ok: true, message: data.message };
+  const result = await requestAuthApi<{ ok?: boolean; message?: string; error?: string }>(
+    '/api/auth/reset-password',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+
+  if (!result.ok || !result.data || result.data.ok !== true) {
+    return { ok: false, error: result.error || 'Unable to reset password.' };
+  }
+  return { ok: true, message: result.data.message };
 }
 
-export async function logoutSession(): Promise<void> {
-  await fetch('/api/auth/logout', {
+export async function continueAsGuest(): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  error?: string;
+}> {
+  const result = await requestAuthApi<{ ok?: boolean; user?: unknown; error?: string }>(
+    '/api/auth/guest',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+    },
+  );
+
+  if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
+    return {
+      ok: false,
+      error: result.error || 'Unable to start a guest session right now.',
+    };
+  }
+
+  return { ok: true, user: result.data.user };
+}
+
+export async function logoutSession(): Promise<{ ok: boolean; error?: string }> {
+  const result = await requestAuthApi<{ ok?: boolean; error?: string }>('/api/auth/logout', {
     method: 'POST',
-    credentials: 'include',
   });
+  if (!result.ok) {
+    return { ok: false, error: result.error || 'Unable to sign out cleanly.' };
+  }
+  return { ok: true };
 }

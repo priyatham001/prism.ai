@@ -2,147 +2,195 @@ export interface SpectralLetterSpec {
   readonly index: number;
   readonly char: string;
   readonly colorName: string;
+  /** Physical optical spectrum beam color */
   readonly hex: string;
-  readonly glowHex: string;
+  /** High-legibility WCAG AA monospace color on black/charcoal background */
+  readonly textHex: string;
   readonly rgb: readonly [number, number, number];
   /** Angle in degrees for desktop rainbow fan (top = red, bottom = violet) */
   readonly desktopAngleDeg: number;
-  /** Angle in degrees for mobile vertical/diagonal fan (kept within portrait bounds) */
+  /** Angle in degrees for mobile fan */
   readonly mobileAngleDeg: number;
   /** Offset along the crystal right exit face (-1 = lower, +1 = upper) */
   readonly exitOffset: number;
-  /** Start time (seconds) when this letter emerges from its spectral beam */
+  /** Start time (seconds) when this letter emerges from its spectral beam (Scene 6) */
   readonly emergeStart: number;
-  /** End time (seconds) when this letter settles into its PRISMAI brand slot */
+  /** End time (seconds) when this letter settles into PRISM AI */
   readonly settleEnd: number;
+  /** Exact Scene 7 Git developer command mapped 1:1 to this spectral beam */
+  readonly gitCommand: string;
+  /** Start time (seconds) when the beam detaches toward this Git command line */
+  readonly cmdBeamStart: number;
+  /** Start time (seconds) when sequential typing begins for this command */
+  readonly cmdTypeStart: number;
+  /** End time (seconds) when sequential typing finishes for this command */
+  readonly cmdTypeEnd: number;
 }
 
 /**
- * Exact 18-second continuous one-take cinematic sequence timeline (zero cuts):
- * Scene 1 (0.0 - 3.0s): Wide establishing shot — navy/purple clouds, rain, special drop catches white reflection.
- * Scene 2 (3.0 - 6.2s): Cinematic camera tracking + dramatic macro dolly-in until droplet fills the entire screen.
- * Scene 3 (6.2 - 7.8s): Camera penetrates the curved liquid surface with optical distortion & magnification (now inside droplet).
- * Scene 4 (7.8 - 12.0s): Inside-droplet water-to-prism transformation (glowing white-blue particles, rotation, geometric lines,
- *                         facets, colorful reflections) + continuous camera pull-out & orbital circle around the crystal.
- * Scene 5 (12.0 - 14.4s): Brilliant pure white beam enters crystal, refracts internally, splits into 7 distinct rainbow beams.
- * Scene 6 (14.2 - 18.0s): 7 beams extend and generate P-R-I-S-M-A-I assembling into PRISM AI + tagline + Get Started CTA.
+ * Tight, crisp 15.8-second cinematic sequence:
+ * - Short, snappy starting scenes (0.0 - 6.4s):
+ *   Scene 1 (0.0 - 1.3s): Storm clouds + identical falling water droplets.
+ *   Scene 2 (1.3 - 2.5s): Camera tracks one raindrop from the identical field.
+ *   Scene 3 (2.5 - 3.7s): Smooth macro zoom through the transparent water surface.
+ *   Scene 4 (3.7 - 5.6s): Continuous single-mesh water-to-glass prism morph.
+ *   Scene 5 (5.6 - 6.5s): Pure white beam enters left face & splits into 7 colours.
+ * - Slow, graceful PRISM AI letter reveal (6.45 - 11.7s):
+ *   Scene 6: Each of the 7 spectral letters glides slowly & smoothly along its beam
+ *            (0.38s stagger, 2.05s travel) before unifying into PRISM AI.
+ * - Clean Git command reveal & CTA (11.8 - 15.8s):
+ *   Scene 7 & 8: 7 Git commands type out cleanly -> GET STARTED -> button.
  */
 export const TIMELINE = {
   SCENE1_START: 0.0,
-  SCENE1_END: 3.0,
-  SCENE2_START: 3.0,
-  FILL_SCREEN_TIME: 5.75,
-  SCENE2_END: 6.2,
-  SCENE3_START: 6.2,
-  ENTRY_PEAK: 6.55,
-  SCENE3_END: 7.8,
-  SCENE4_START: 7.8,
-  ORBIT_START: 9.4,
-  SCENE4_END: 12.0,
-  SCENE5_START: 12.0,
-  WHITE_BEAM_HIT: 12.85,
-  RAINBOW_START: 13.25,
-  SCENE5_END: 14.4,
-  SCENE6_START: 14.2,
-  UNIFY_START: 16.0,
-  COMPLETE: 18.0,
+  SCENE1_END: 1.3,
+  SCENE2_START: 1.3,
+  SCENE2_END: 2.5,
+  SCENE3_START: 2.5,
+  ENTRY_PEAK: 3.25,
+  SCENE3_END: 3.75,
+  SCENE4_START: 3.75,
+  SCENE4_END: 5.6,
+  SCENE5_START: 5.6,
+  WHITE_BEAM_HIT: 6.05,
+  RAINBOW_START: 6.18,
+  SCENE5_END: 6.8,
+  SCENE6_START: 6.45,
+  UNIFY_START: 10.65,
+  BRAND_READY: 11.65,
+  SCENE7_START: 11.8,
+  COMPLETE: 15.8,
 } as const;
 
 /**
- * Exactly seven spectral letters in strict PRISMAI order:
- * RED – P, ORANGE – R, YELLOW – I, GREEN – S, BLUE – M, INDIGO – A, VIOLET – I
+ * Exactly seven spectral letters and seven Git commands in strict PRISMAI order:
+ * P – Red     -> $ git init
+ * R – Orange  -> $ git add .
+ * I – Yellow  -> $ git commit -m "Initial commit"
+ * S – Green   -> $ git branch
+ * M – Blue    -> $ git checkout main
+ * A – Indigo  -> $ git pull origin main
+ * I – Violet  -> $ git push origin main
  */
 export const SPECTRAL_LETTERS: readonly SpectralLetterSpec[] = [
   {
     index: 0,
     char: 'P',
     colorName: 'Red',
-    hex: '#FF3355',
-    glowHex: 'rgba(255, 51, 85, 0.76)',
-    rgb: [1.0, 0.16, 0.28],
-    desktopAngleDeg: 18.5,
+    hex: '#EF4444',
+    textHex: '#F87171',
+    rgb: [0.96, 0.17, 0.17],
+    desktopAngleDeg: 14.5,
     mobileAngleDeg: -14.0,
-    exitOffset: 0.34,
-    emergeStart: 13.85,
-    settleEnd: 15.25,
+    exitOffset: 0.3,
+    emergeStart: 6.45,
+    settleEnd: 8.5,
+    gitCommand: '$ git init',
+    cmdBeamStart: 11.85,
+    cmdTypeStart: 12.0,
+    cmdTypeEnd: 12.35,
   },
   {
     index: 1,
     char: 'R',
     colorName: 'Orange',
-    hex: '#FF8424',
-    glowHex: 'rgba(255, 132, 36, 0.76)',
-    rgb: [1.0, 0.49, 0.1],
-    desktopAngleDeg: 12.4,
-    mobileAngleDeg: -22.5,
-    exitOffset: 0.22,
-    emergeStart: 14.05,
-    settleEnd: 15.45,
+    hex: '#F97316',
+    textHex: '#FB923C',
+    rgb: [0.98, 0.45, 0.09],
+    desktopAngleDeg: 9.7,
+    mobileAngleDeg: -22.0,
+    exitOffset: 0.2,
+    emergeStart: 6.83,
+    settleEnd: 8.88,
+    gitCommand: '$ git add .',
+    cmdBeamStart: 12.36,
+    cmdTypeStart: 12.48,
+    cmdTypeEnd: 12.82,
   },
   {
     index: 2,
     char: 'I',
     colorName: 'Yellow',
-    hex: '#FFD93B',
-    glowHex: 'rgba(255, 217, 59, 0.76)',
-    rgb: [1.0, 0.85, 0.18],
-    desktopAngleDeg: 6.3,
-    mobileAngleDeg: -31.0,
-    exitOffset: 0.11,
-    emergeStart: 14.25,
-    settleEnd: 15.65,
+    hex: '#EAB308',
+    textHex: '#FACC15',
+    rgb: [0.98, 0.78, 0.1],
+    desktopAngleDeg: 4.9,
+    mobileAngleDeg: -30.0,
+    exitOffset: 0.1,
+    emergeStart: 7.21,
+    settleEnd: 9.26,
+    gitCommand: '$ git commit -m "Initial commit"',
+    cmdBeamStart: 12.84,
+    cmdTypeStart: 12.96,
+    cmdTypeEnd: 13.52,
   },
   {
     index: 3,
     char: 'S',
     colorName: 'Green',
-    hex: '#28E07E',
-    glowHex: 'rgba(40, 224, 126, 0.76)',
-    rgb: [0.14, 0.9, 0.48],
-    desktopAngleDeg: 0.2,
-    mobileAngleDeg: -39.5,
+    hex: '#22C55E',
+    textHex: '#4ADE80',
+    rgb: [0.14, 0.82, 0.38],
+    desktopAngleDeg: 0.1,
+    mobileAngleDeg: -38.0,
     exitOffset: 0.0,
-    emergeStart: 14.45,
-    settleEnd: 15.85,
+    emergeStart: 7.59,
+    settleEnd: 9.64,
+    gitCommand: '$ git branch',
+    cmdBeamStart: 13.54,
+    cmdTypeStart: 13.66,
+    cmdTypeEnd: 13.98,
   },
   {
     index: 4,
     char: 'M',
     colorName: 'Blue',
-    hex: '#2EA8FF',
-    glowHex: 'rgba(46, 168, 255, 0.76)',
-    rgb: [0.16, 0.65, 1.0],
-    desktopAngleDeg: -5.9,
-    mobileAngleDeg: -48.0,
-    exitOffset: -0.11,
-    emergeStart: 14.65,
-    settleEnd: 16.05,
+    hex: '#3B82F6',
+    textHex: '#60A5FA',
+    rgb: [0.18, 0.56, 0.98],
+    desktopAngleDeg: -4.7,
+    mobileAngleDeg: -46.0,
+    exitOffset: -0.1,
+    emergeStart: 7.97,
+    settleEnd: 10.02,
+    gitCommand: '$ git checkout main',
+    cmdBeamStart: 14.0,
+    cmdTypeStart: 14.12,
+    cmdTypeEnd: 14.48,
   },
   {
     index: 5,
     char: 'A',
     colorName: 'Indigo',
     hex: '#6366F1',
-    glowHex: 'rgba(99, 102, 241, 0.78)',
-    rgb: [0.38, 0.39, 0.98],
-    desktopAngleDeg: -12.0,
-    mobileAngleDeg: -56.5,
-    exitOffset: -0.22,
-    emergeStart: 14.85,
-    settleEnd: 16.25,
+    textHex: '#818CF8',
+    rgb: [0.39, 0.37, 0.96],
+    desktopAngleDeg: -9.5,
+    mobileAngleDeg: -54.0,
+    exitOffset: -0.2,
+    emergeStart: 8.35,
+    settleEnd: 10.4,
+    gitCommand: '$ git pull origin main',
+    cmdBeamStart: 14.5,
+    cmdTypeStart: 14.62,
+    cmdTypeEnd: 14.98,
   },
   {
     index: 6,
     char: 'I',
     colorName: 'Violet',
-    hex: '#BC5BFF',
-    glowHex: 'rgba(188, 91, 255, 0.78)',
-    rgb: [0.74, 0.33, 1.0],
-    desktopAngleDeg: -18.1,
-    mobileAngleDeg: -65.0,
-    exitOffset: -0.34,
-    emergeStart: 15.05,
-    settleEnd: 16.45,
+    hex: '#A855F7',
+    textHex: '#C084FC',
+    rgb: [0.66, 0.31, 0.97],
+    desktopAngleDeg: -14.3,
+    mobileAngleDeg: -62.0,
+    exitOffset: -0.3,
+    emergeStart: 8.73,
+    settleEnd: 10.78,
+    gitCommand: '$ git push origin main',
+    cmdBeamStart: 15.0,
+    cmdTypeStart: 15.12,
+    cmdTypeEnd: 15.5,
   },
 ] as const;
 
@@ -191,9 +239,4 @@ export function easeInOutCubic(t: number): number {
 export function easeInOutQuart(t: number): number {
   const c = clamp01(t);
   return c < 0.5 ? 8 * c * c * c * c : 1 - Math.pow(-2 * c + 2, 4) / 2;
-}
-
-export function easeInCubic(t: number): number {
-  const c = clamp01(t);
-  return c * c * c;
 }

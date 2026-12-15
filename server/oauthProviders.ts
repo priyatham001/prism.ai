@@ -1,4 +1,4 @@
-import { OAuthProviderId, getRedirectUri } from './authStore.ts';
+import { OAuthProviderId, RequestLike, getRedirectUri } from './authStore.ts';
 
 export interface ProviderStatusInfo {
   id: OAuthProviderId;
@@ -62,6 +62,18 @@ const PROVIDERS: Record<OAuthProviderId, ProviderMetadata> = {
   },
 };
 
+async function readUpstreamJson<T>(resp: Response, context: string): Promise<T> {
+  const text = await resp.text();
+  if (!text.trim()) {
+    throw new Error(`${context} returned an empty response (HTTP ${resp.status}).`);
+  }
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new Error(`${context} returned an unexpected non-JSON response (HTTP ${resp.status}).`);
+  }
+}
+
 export function isOAuthProviderId(value: string): value is OAuthProviderId {
   return value === 'google' || value === 'github' || value === 'apple' || value === 'microsoft';
 }
@@ -86,7 +98,9 @@ export function isProviderConfigured(provider: OAuthProviderId): boolean {
   return Boolean(clientId && clientSecret);
 }
 
-export function getAllProviderStatuses(): Record<OAuthProviderId, ProviderStatusInfo> {
+export function getAllProviderStatuses(
+  req?: RequestLike,
+): Record<OAuthProviderId, ProviderStatusInfo> {
   const result = {} as Record<OAuthProviderId, ProviderStatusInfo>;
   for (const id of Object.keys(PROVIDERS) as OAuthProviderId[]) {
     const meta = PROVIDERS[id];
@@ -95,7 +109,7 @@ export function getAllProviderStatuses(): Record<OAuthProviderId, ProviderStatus
       label: meta.label,
       configured: isProviderConfigured(id),
       requiredEnvVars: [meta.clientIdEnv, meta.clientSecretEnv],
-      callbackUrl: getRedirectUri(id),
+      callbackUrl: getRedirectUri(id, req),
       docsUrl: meta.docsUrl,
     };
   }
@@ -106,10 +120,11 @@ export function buildProviderAuthorizeUrl(params: {
   provider: OAuthProviderId;
   state: string;
   codeChallenge: string | null;
+  req?: RequestLike;
 }): string {
-  const { provider, state, codeChallenge } = params;
+  const { provider, state, codeChallenge, req } = params;
   const { clientId } = getProviderCredentials(provider);
-  const redirectUri = getRedirectUri(provider);
+  const redirectUri = getRedirectUri(provider, req);
 
   if (provider === 'google') {
     const query = new URLSearchParams({
@@ -186,10 +201,11 @@ export async function exchangeCodeForProfile(params: {
   code: string;
   codeVerifier: string | null;
   appleUserJson?: string;
+  req?: RequestLike;
 }): Promise<NormalizedOAuthProfile> {
-  const { provider, code, codeVerifier, appleUserJson } = params;
+  const { provider, code, codeVerifier, appleUserJson, req } = params;
   const { clientId, clientSecret } = getProviderCredentials(provider);
-  const redirectUri = getRedirectUri(provider);
+  const redirectUri = getRedirectUri(provider, req);
 
   if (!clientId || !clientSecret) {
     throw new Error(`${PROVIDERS[provider].label} OAuth credentials are not configured.`);
@@ -211,11 +227,11 @@ export async function exchangeCodeForProfile(params: {
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body,
     });
-    const tokenData = (await tokenResp.json()) as {
+    const tokenData = await readUpstreamJson<{
       access_token?: string;
       error?: string;
       error_description?: string;
-    };
+    }>(tokenResp, 'Google token endpoint');
     if (!tokenResp.ok || !tokenData.access_token) {
       throw new Error(tokenData.error_description || tokenData.error || 'Google token exchange failed');
     }
@@ -223,13 +239,13 @@ export async function exchangeCodeForProfile(params: {
     const userResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
       headers: { Authorization: `Bearer ${tokenData.access_token}` },
     });
-    const userData = (await userResp.json()) as {
+    const userData = await readUpstreamJson<{
       sub?: string;
       email?: string;
       email_verified?: boolean;
       name?: string;
       picture?: string;
-    };
+    }>(userResp, 'Google profile endpoint');
     if (!userResp.ok || !userData.sub || !userData.email) {
       throw new Error('Could not retrieve Google user profile');
     }
@@ -259,11 +275,11 @@ export async function exchangeCodeForProfile(params: {
         redirect_uri: redirectUri,
       }),
     });
-    const tokenData = (await tokenResp.json()) as {
+    const tokenData = await readUpstreamJson<{
       access_token?: string;
       error?: string;
       error_description?: string;
-    };
+    }>(tokenResp, 'GitHub token endpoint');
     if (!tokenResp.ok || !tokenData.access_token) {
       throw new Error(tokenData.error_description || tokenData.error || 'GitHub token exchange failed');
     }
@@ -275,13 +291,13 @@ export async function exchangeCodeForProfile(params: {
     };
 
     const userResp = await fetch('https://api.github.com/user', { headers: ghHeaders });
-    const userData = (await userResp.json()) as {
+    const userData = await readUpstreamJson<{
       id?: number;
       login?: string;
       name?: string;
       email?: string | null;
       avatar_url?: string;
-    };
+    }>(userResp, 'GitHub profile endpoint');
     if (!userResp.ok || !userData.id) {
       throw new Error('Could not retrieve GitHub user profile');
     }
@@ -290,12 +306,11 @@ export async function exchangeCodeForProfile(params: {
     let emailVerified = false;
     const emailsResp = await fetch('https://api.github.com/user/emails', { headers: ghHeaders });
     if (emailsResp.ok) {
-      const emails = (await emailsResp.json()) as Array<{
-        email: string;
-        primary: boolean;
-        verified: boolean;
-      }>;
-      const primaryVerified = emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified);
+      const emails = await readUpstreamJson<
+        Array<{ email: string; primary: boolean; verified: boolean }>
+      >(emailsResp, 'GitHub emails endpoint');
+      const primaryVerified =
+        emails.find((e) => e.primary && e.verified) || emails.find((e) => e.verified);
       if (primaryVerified) {
         email = primaryVerified.email;
         emailVerified = primaryVerified.verified;
@@ -331,11 +346,11 @@ export async function exchangeCodeForProfile(params: {
         redirect_uri: redirectUri,
       }),
     });
-    const tokenData = (await tokenResp.json()) as {
+    const tokenData = await readUpstreamJson<{
       id_token?: string;
       error?: string;
       error_description?: string;
-    };
+    }>(tokenResp, 'Apple token endpoint');
     if (!tokenResp.ok || !tokenData.id_token) {
       throw new Error(tokenData.error_description || tokenData.error || 'Apple token exchange failed');
     }
@@ -402,11 +417,11 @@ export async function exchangeCodeForProfile(params: {
       body,
     },
   );
-  const tokenData = (await tokenResp.json()) as {
+  const tokenData = await readUpstreamJson<{
     access_token?: string;
     error?: string;
     error_description?: string;
-  };
+  }>(tokenResp, 'Microsoft token endpoint');
   if (!tokenResp.ok || !tokenData.access_token) {
     throw new Error(tokenData.error_description || tokenData.error || 'Microsoft token exchange failed');
   }
@@ -414,12 +429,12 @@ export async function exchangeCodeForProfile(params: {
   const graphResp = await fetch('https://graph.microsoft.com/v1.0/me', {
     headers: { Authorization: `Bearer ${tokenData.access_token}` },
   });
-  const graphData = (await graphResp.json()) as {
+  const graphData = await readUpstreamJson<{
     id?: string;
     displayName?: string;
     mail?: string | null;
     userPrincipalName?: string;
-  };
+  }>(graphResp, 'Microsoft Graph profile endpoint');
   const email = graphData.mail || graphData.userPrincipalName || '';
   if (!graphResp.ok || !graphData.id || !email) {
     throw new Error('Could not retrieve Microsoft user profile');

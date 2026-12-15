@@ -12,14 +12,7 @@ import {
 import { PrismSceneEngine, isWebGLAvailable } from '../prism/PrismSceneEngine';
 
 export interface PrismIntroPageProps {
-  /**
-   * Called when the user clicks "Get Started →".
-   * Host applications wire this to their existing starting route.
-   */
   onGetStarted?: () => void;
-  /**
-   * Optional href if integrating with standard anchor/router navigation.
-   */
   destinationHref?: string;
 }
 
@@ -38,6 +31,13 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
   const ctaWrapRef = useRef<HTMLDivElement | null>(null);
   const scrimRef = useRef<HTMLDivElement | null>(null);
 
+  // Scene 7: Git Command Reveal DOM refs (sequential typing + SVG separating beams)
+  const terminalWrapRef = useRef<HTMLDivElement | null>(null);
+  const cmdRowRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const cmdTextRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const cmdCursorRefs = useRef<(HTMLSpanElement | null)[]>([]);
+  const beamPathRefs = useRef<(SVGPathElement | null)[]>([]);
+
   const [reducedMotion] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -52,20 +52,22 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
   const syncOverlayToFrame = useCallback(
     (frame: SceneHUDFrame) => {
       const t = frame.time;
+      const instant = reducedMotion || webglFailed;
 
       const nowComplete = t >= TIMELINE.COMPLETE;
       setIsComplete((prev) => (prev !== nowComplete ? nowComplete : prev));
 
-      // Measured dark contrast scrim fades in cleanly behind the brand lockup during Scene 6
+      // Measured dark charcoal contrast scrim behind brand lockup
       if (scrimRef.current) {
-        const scrimOpacity = smoothstep(14.8, 16.8, t);
+        const scrimOpacity = instant ? 1 : smoothstep(7.2, 9.6, t);
         scrimRef.current.style.opacity = String(scrimOpacity);
       }
 
-      // Cross-fade progress from 7 individual spectral letters -> unified PRISM AI brand wordmark
-      const unifyProgress = smoothstep(16.25, 16.95, t);
+      // Smooth, unhurried cross-fade from 7 emerging spectral letters -> crisp PRISM AI HTML wordmark
+      const unifyProgress = instant
+        ? 1
+        : smoothstep(TIMELINE.UNIFY_START, TIMELINE.BRAND_READY, t);
 
-      // Update each of the 7 flying spectral letters along its exact projected 3D rainbow beam
       for (let i = 0; i < SPECTRAL_LETTERS.length; i++) {
         const el = flyingLetterRefs.current[i];
         const slot = targetSlotRefs.current[i];
@@ -74,7 +76,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         const spec = SPECTRAL_LETTERS[i];
         const track = frame.beamTracks[i];
 
-        if (reducedMotion || t < spec.emergeStart || unifyProgress >= 0.995) {
+        if (instant || t < spec.emergeStart || unifyProgress >= 0.995) {
           el.style.opacity = '0';
           continue;
         }
@@ -90,55 +92,136 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         let curY: number;
         let curScale: number;
 
-        if (p < 0.48) {
-          // Phase A: Letter emerges from crystal face and glides along its exact spectral beam
-          const rideT = easeOutCubic(p / 0.48);
+        // Graceful two-stage optical arrival: ride gently along beam -> silky curved glide to wordmark slot
+        if (p < 0.44) {
+          const rideT = easeOutCubic(p / 0.44);
           curX = track.startX + (track.midX - track.startX) * rideT;
           curY = track.startY + (track.midY - track.startY) * rideT;
-          curScale = 0.52 + rideT * 0.62;
+          curScale = 0.58 + rideT * 0.48;
         } else {
-          // Phase B: Letter arcs smoothly into its final PRISM AI position
-          const glideT = easeInOutQuart((p - 0.48) / 0.52);
+          const glideT = easeInOutQuart((p - 0.44) / 0.56);
           const ctrlX = (track.midX + track.farX) * 0.5;
           const ctrlY = (track.midY + targetY) * 0.5 - (frame.isMobile ? 12 : 24);
           const inv = 1 - glideT;
           curX = inv * inv * track.midX + 2 * inv * glideT * ctrlX + glideT * glideT * targetX;
           curY = inv * inv * track.midY + 2 * inv * glideT * ctrlY + glideT * glideT * targetY;
-          curScale = 1.14 - glideT * 0.14;
+          curScale = 1.06 - glideT * 0.06;
         }
 
-        const fadeIn = smoothstep(0.0, 0.14, p);
-        const fadeOutToBrand = 1.0 - unifyProgress;
-        const opacity = fadeIn * fadeOutToBrand;
-
-        const settledRatio = smoothstep(0.65, 1.0, p);
+        const fadeIn = smoothstep(0.0, 0.24, p);
+        const focusBlur = (1.0 - smoothstep(0.0, 0.42, p)) * 6.5;
+        const glowStrength = (1.0 - smoothstep(0.62, 1.0, p)) * 18 + 6;
+        const opacity = fadeIn * (1.0 - unifyProgress);
         el.style.opacity = String(opacity);
+        el.style.filter = focusBlur > 0.15 ? `blur(${focusBlur.toFixed(1)}px)` : 'none';
+        el.style.textShadow = `0 0 ${glowStrength.toFixed(0)}px ${spec.hex}, 0 2px 18px rgba(0, 0, 0, 0.75)`;
         el.style.transform = `translate3d(${curX}px, ${curY}px, 0) translate(-50%, -50%) scale(${curScale})`;
-        el.style.textShadow =
-          settledRatio > 0.85
-            ? `0 0 18px ${spec.glowHex}, 0 0 36px rgba(255,255,255,0.28)`
-            : `0 0 12px ${spec.hex}, 0 0 28px ${spec.glowHex}, 0 0 44px ${spec.glowHex}`;
       }
 
       if (brandWordmarkRef.current) {
-        brandWordmarkRef.current.style.opacity = String(reducedMotion ? 1 : unifyProgress);
+        brandWordmarkRef.current.style.opacity = String(unifyProgress);
+        const wordScale = 0.965 + unifyProgress * 0.035;
+        brandWordmarkRef.current.style.transform = `scale(${wordScale.toFixed(4)})`;
       }
 
-      // Scene 6: Tagline & Get Started button reveal cleanly (16.5s - 18.0s)
       if (taglineRef.current) {
-        const p = reducedMotion ? 1 : easeOutCubic(clamp01((t - 16.55) / 0.85));
+        const p = instant ? 1 : easeOutCubic(clamp01((t - 11.15) / 0.95));
         taglineRef.current.style.opacity = String(p);
-        taglineRef.current.style.transform = `translate3d(0, ${(1 - p) * 14}px, 0)`;
+        taglineRef.current.style.transform = `translate3d(0, ${(1 - p) * 10}px, 0)`;
       }
 
+      // Scene 7: Seven coloured beams separate from PRISM AI letters -> sequential Git commands
+      const terminalReveal = instant ? 1 : smoothstep(TIMELINE.SCENE7_START - 0.15, TIMELINE.SCENE7_START + 0.4, t);
+      if (terminalWrapRef.current) {
+        terminalWrapRef.current.style.opacity = String(terminalReveal);
+        terminalWrapRef.current.style.transform = `translate3d(0, ${(1 - terminalReveal) * 10}px, 0)`;
+      }
+
+      // Determine which Git command line currently owns the active blinking terminal cursor
+      let activeCursorIndex = -1;
+      if (instant || t >= SPECTRAL_LETTERS[SPECTRAL_LETTERS.length - 1].cmdTypeEnd) {
+        activeCursorIndex = SPECTRAL_LETTERS.length - 1;
+      } else {
+        for (let i = 0; i < SPECTRAL_LETTERS.length; i++) {
+          if (t >= SPECTRAL_LETTERS[i].cmdTypeStart) {
+            activeCursorIndex = i;
+          }
+        }
+      }
+
+      for (let i = 0; i < SPECTRAL_LETTERS.length; i++) {
+        const spec = SPECTRAL_LETTERS[i];
+        const rowEl = cmdRowRefs.current[i];
+        const txtEl = cmdTextRefs.current[i];
+        const cursorEl = cmdCursorRefs.current[i];
+        const pathEl = beamPathRefs.current[i];
+        const letterSlot = targetSlotRefs.current[i];
+
+        // 1. Sequential typing effect for each exact Git command
+        const typeP = instant
+          ? 1
+          : clamp01((t - spec.cmdTypeStart) / (spec.cmdTypeEnd - spec.cmdTypeStart));
+        const charCount = Math.floor(typeP * spec.gitCommand.length + 0.001);
+
+        if (rowEl) {
+          const rowVis = instant ? 1 : smoothstep(spec.cmdBeamStart, spec.cmdTypeStart + 0.08, t);
+          rowEl.style.opacity = String(rowVis);
+        }
+
+        if (txtEl) {
+          const nextText = spec.gitCommand.slice(0, charCount);
+          if (txtEl.textContent !== nextText) {
+            txtEl.textContent = nextText;
+          }
+        }
+
+        if (cursorEl) {
+          cursorEl.style.display = activeCursorIndex === i ? 'inline-block' : 'none';
+        }
+
+        // 2. Separating optical light ribbon traveling from PRISM AI letter slot i -> command line i
+        if (pathEl && rowEl && letterSlot) {
+          if (instant || t < spec.cmdBeamStart) {
+            pathEl.style.opacity = '0';
+          } else {
+            const beamTravel = easeOutCubic(
+              clamp01((t - spec.cmdBeamStart) / (spec.cmdTypeStart - spec.cmdBeamStart + 0.2)),
+            );
+            const beamSettleFade = 1.0 - smoothstep(spec.cmdTypeEnd + 0.1, spec.cmdTypeEnd + 0.8, t) * 0.78;
+            const slotRect = letterSlot.getBoundingClientRect();
+            const rowRect = rowEl.getBoundingClientRect();
+
+            const x1 = slotRect.left + slotRect.width * 0.5;
+            const y1 = slotRect.top + slotRect.height * 0.25;
+            const x2 = rowRect.left - 8;
+            const y2 = rowRect.top + rowRect.height * 0.5;
+            const cx = (x1 + x2) * 0.5;
+            const cy = Math.min(y1, y2) - (frame.isMobile ? 16 : 26);
+
+            const curX =
+              (1 - beamTravel) * (1 - beamTravel) * x1 +
+              2 * (1 - beamTravel) * beamTravel * cx +
+              beamTravel * beamTravel * x2;
+            const curY =
+              (1 - beamTravel) * (1 - beamTravel) * y1 +
+              2 * (1 - beamTravel) * beamTravel * cy +
+              beamTravel * beamTravel * y2;
+
+            pathEl.setAttribute('d', `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${curX.toFixed(1)} ${curY.toFixed(1)}`);
+            pathEl.style.opacity = String(0.68 * beamSettleFade);
+          }
+        }
+      }
+
+      // Scene 8: Final CTA button appears cleanly once brand + Git commands finish
       if (ctaWrapRef.current) {
-        const p = reducedMotion ? 1 : easeOutCubic(clamp01((t - 17.05) / 0.85));
+        const p = instant ? 1 : easeOutCubic(clamp01((t - 15.1) / 0.65));
         ctaWrapRef.current.style.opacity = String(p);
-        ctaWrapRef.current.style.transform = `translate3d(0, ${(1 - p) * 16}px, 0)`;
+        ctaWrapRef.current.style.transform = `translate3d(0, ${(1 - p) * 14}px, 0)`;
         ctaWrapRef.current.style.pointerEvents = p > 0.45 ? 'auto' : 'none';
       }
     },
-    [reducedMotion],
+    [reducedMotion, webglFailed],
   );
 
   useEffect(() => {
@@ -180,24 +263,22 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
   const handleGetStartedClick = useCallback(() => {
     if (isEntering) return;
     setIsEntering(true);
-
     window.dispatchEvent(new CustomEvent('prism:get-started'));
-
     window.setTimeout(() => {
       if (onGetStarted) {
         onGetStarted();
       } else if (destinationHref) {
         window.location.assign(destinationHref);
       }
-    }, 340);
+    }, 280);
   }, [destinationHref, isEntering, onGetStarted]);
 
   return (
     <main
-      className="relative w-full h-[100dvh] min-h-[580px] overflow-hidden bg-[#040712] select-none"
+      className="relative w-full h-[100dvh] min-h-[600px] overflow-hidden bg-[#060708] select-none"
       aria-label="PRISM AI Introduction"
     >
-      {/* Dedicated Isolated WebGL Canvas Container */}
+      {/* Isolated WebGL Canvas Container */}
       {!webglFailed ? (
         <div
           ref={canvasMountRef}
@@ -208,19 +289,53 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         <StaticPrismFallback />
       )}
 
-      {/* Measured Dark Gradient Scrim for Guaranteed WCAG AA Contrast on Brand Copy */}
+      {/* Always-accessible quick Get Started action so visitors never have to wait */}
+      {!isComplete && (
+        <div className="fixed top-4 right-4 sm:top-6 sm:right-6 z-40">
+          <button
+            type="button"
+            onClick={handleGetStartedClick}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 min-h-[40px] rounded-full bg-zinc-950/75 border border-white/12 text-xs font-medium text-zinc-200 hover:text-white hover:border-white/25 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300"
+          >
+            <span>Get Started</span>
+            <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
+      {/* Measured Charcoal Contrast Scrim Behind Lower Brand Lockup */}
       <div
         ref={scrimRef}
-        className="pointer-events-none absolute inset-x-0 bottom-0 h-[50%] z-10"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-[48%] z-10"
         style={{
           opacity: reducedMotion || webglFailed ? 1 : 0,
           background:
-            'linear-gradient(180deg, rgba(4, 7, 18, 0) 0%, rgba(4, 7, 18, 0.62) 48%, rgba(4, 7, 18, 0.9) 100%)',
+            'linear-gradient(180deg, rgba(6, 7, 8, 0) 0%, rgba(6, 7, 8, 0.72) 50%, rgba(6, 7, 8, 0.94) 100%)',
         }}
         aria-hidden="true"
       />
 
-      {/* Scene 6: Seven Spectral Letters Emerging From Their Exact Rainbow Beams */}
+      {/* Scene 7: Optical Light Beams Separating From PRISM AI Letters Into Git Commands */}
+      <svg
+        className="pointer-events-none fixed inset-0 w-full h-full z-20"
+        aria-hidden="true"
+      >
+        {SPECTRAL_LETTERS.map((spec, idx) => (
+          <path
+            key={`cmd-beam-${idx}`}
+            ref={(node) => {
+              beamPathRefs.current[idx] = node;
+            }}
+            fill="none"
+            stroke={spec.hex}
+            strokeWidth="1.35"
+            strokeLinecap="round"
+            style={{ opacity: 0 }}
+          />
+        ))}
+      </svg>
+
+      {/* Scene 6: Seven Spectral Letters Emerging From Their Exact Optical Rainbow Beams */}
       {!webglFailed && !reducedMotion && (
         <div
           className="pointer-events-none fixed inset-0 z-20 overflow-hidden"
@@ -232,12 +347,11 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
               ref={(node) => {
                 flyingLetterRefs.current[idx] = node;
               }}
-              className="font-display fixed left-0 top-0 font-semibold leading-none tracking-[0.14em] will-change-transform"
+              className="font-display fixed left-0 top-0 font-semibold leading-none tracking-[0.16em] will-change-transform"
               style={{
                 opacity: 0,
-                fontSize: 'clamp(2.65rem, 5.4vw, 4.75rem)',
-                color: '#ffffff',
-                WebkitTextStroke: `1px ${spec.hex}`,
+                fontSize: 'clamp(2.35rem, 4.8vw, 4.35rem)',
+                color: spec.textHex,
               }}
             >
               {spec.char}
@@ -246,19 +360,69 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         </div>
       )}
 
-      {/* Scene 6: Semantic PRISM AI Brand Reveal & Primary Call To Action */}
+      {/* Scene 7: Developer Git Command Reveal (Right-aligned on Desktop, Centered Mid-band on Mobile) */}
+      <aside
+        ref={terminalWrapRef}
+        className="pointer-events-none fixed z-30 left-1/2 -translate-x-1/2 top-[35%] w-[min(92vw,370px)] md:left-auto md:translate-x-0 md:right-[6%] lg:right-[8%] md:top-[18%] md:w-[410px]"
+        style={{
+          opacity: reducedMotion || webglFailed ? 1 : 0,
+        }}
+        aria-label="PRISM AI Developer Git Sequence"
+      >
+        <div className="rounded-xl bg-[#0c0d10]/86 border border-white/[0.09] px-4 py-3.5 sm:px-5 sm:py-4 shadow-[0_24px_60px_-20px_rgba(0,0,0,0.9)]">
+          <div className="prism-spectrum-line h-[1.5px] w-full mb-3 opacity-80 rounded-full" aria-hidden="true" />
+          <div className="font-mono-dev space-y-1.5 text-[11.5px] sm:text-[13px] leading-relaxed tracking-tight">
+            {SPECTRAL_LETTERS.map((spec, idx) => (
+              <div
+                key={`git-cmd-${idx}`}
+                ref={(node) => {
+                  cmdRowRefs.current[idx] = node;
+                }}
+                className="flex items-center whitespace-nowrap overflow-hidden"
+                style={{
+                  opacity: reducedMotion || webglFailed ? 1 : 0,
+                  color: spec.textHex,
+                }}
+              >
+                <span
+                  ref={(node) => {
+                    cmdTextRefs.current[idx] = node;
+                  }}
+                >
+                  {reducedMotion || webglFailed ? spec.gitCommand : ''}
+                </span>
+                <span
+                  ref={(node) => {
+                    cmdCursorRefs.current[idx] = node;
+                  }}
+                  className="prism-terminal-cursor"
+                  style={{
+                    display:
+                      (reducedMotion || webglFailed) && idx === SPECTRAL_LETTERS.length - 1
+                        ? 'inline-block'
+                        : 'none',
+                    backgroundColor: spec.textHex,
+                  }}
+                  aria-hidden="true"
+                />
+              </div>
+            ))}
+          </div>
+        </div>
+      </aside>
+
+      {/* Scene 6 & 8: Semantic PRISM AI Brand Reveal & Primary CTA */}
       <section
-        className="relative z-30 flex flex-col items-center justify-end w-full h-full px-6 pb-10 sm:pb-12 md:pb-14 pointer-events-none"
+        className="relative z-30 flex flex-col items-center justify-end w-full h-full px-6 pb-8 sm:pb-11 md:pb-12 pointer-events-none"
         aria-label="PRISM AI Brand Identity"
       >
         <div className="flex flex-col items-center text-center max-w-2xl w-full">
-          {/* Semantic H1 Wordmark — exact spatial anchor slots for P R I S M A I */}
           <h1
             ref={brandWordmarkRef}
-            className="font-display font-semibold tracking-[0.16em] leading-none prism-brand-wordmark"
+            className="font-display font-semibold tracking-[0.18em] leading-none prism-brand-wordmark"
             style={{
               opacity: reducedMotion || webglFailed ? 1 : 0,
-              fontSize: 'clamp(2.65rem, 5.4vw, 4.75rem)',
+              fontSize: 'clamp(2.35rem, 4.8vw, 4.35rem)',
             }}
           >
             <span className="inline-flex items-baseline justify-center">
@@ -293,10 +457,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
             </span>
           </h1>
 
-          {/* Tagline */}
           <p
             ref={taglineRef}
-            className="font-display mt-4 sm:mt-4.5 text-sm sm:text-base md:text-lg font-medium tracking-[0.22em] text-slate-100/95 [text-wrap:balance]"
+            className="font-display mt-3.5 sm:mt-4 text-xs sm:text-sm md:text-base font-medium tracking-[0.24em] text-zinc-200/90 [text-wrap:balance]"
             style={{
               opacity: reducedMotion || webglFailed ? 1 : 0,
             }}
@@ -304,10 +467,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
             ONE LIGHT. INFINITE POSSIBILITIES.
           </p>
 
-          {/* Primary Action: Get Started Button with Subtle Rainbow Border */}
           <div
             ref={ctaWrapRef}
-            className="mt-7 sm:mt-8 w-full sm:w-auto flex justify-center"
+            className="mt-6 sm:mt-7 w-full sm:w-auto flex justify-center"
             style={{
               opacity: reducedMotion || webglFailed ? 1 : 0,
               pointerEvents: reducedMotion || webglFailed ? 'auto' : 'none',
@@ -317,12 +479,12 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
               type="button"
               onClick={handleGetStartedClick}
               disabled={isEntering}
-              className="prism-cta-frame group w-full max-w-[260px] sm:w-auto cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#040712]"
+              className="prism-cta-frame group w-full max-w-[260px] sm:w-auto cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-200 focus-visible:ring-offset-2 focus-visible:ring-offset-[#060708]"
             >
-              <span className="prism-cta-inner flex items-center justify-center gap-2.5 rounded-full px-8 py-3.5 min-h-[48px] text-[0.95rem] font-medium tracking-[0.02em] text-white whitespace-nowrap shrink-0">
-                <span>Get Started</span>
+              <span className="prism-cta-inner flex items-center justify-center gap-2.5 rounded-full px-8 py-3.5 min-h-[48px] text-[0.95rem] font-medium tracking-[0.04em] text-white whitespace-nowrap shrink-0">
+                <span>GET STARTED</span>
                 <ArrowRight
-                  className="w-4 h-4 text-slate-200 transition-transform duration-200 ease-out group-hover:translate-x-1"
+                  className="w-4 h-4 text-zinc-200 transition-transform duration-200 ease-out group-hover:translate-x-1"
                   aria-hidden="true"
                 />
               </span>
@@ -331,14 +493,14 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         </div>
       </section>
 
-      {/* Discreet Playback Utility: Skip Intro (during sequence) / Replay (after completion) */}
+      {/* Discreet Playback Utility: Skip intro / Replay */}
       {!webglFailed && !reducedMotion && (
         <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40">
           {!isComplete ? (
             <button
               type="button"
               onClick={handleSkip}
-              className="px-3 py-2 min-h-[40px] text-xs font-medium tracking-wide text-slate-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-md"
+              className="px-3 py-2 min-h-[40px] text-xs font-medium tracking-wide text-zinc-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300 rounded-md"
             >
               Skip intro
             </button>
@@ -346,7 +508,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
             <button
               type="button"
               onClick={handleReplay}
-              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium tracking-wide text-slate-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded-md"
+              className="inline-flex items-center gap-1.5 px-3 py-2 min-h-[40px] text-xs font-medium tracking-wide text-zinc-400 hover:text-white transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-300 rounded-md"
               aria-label="Replay introduction animation"
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
@@ -362,7 +524,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         style={{
           opacity: isEntering ? 1 : 0,
           background:
-            'radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.22) 0%, rgba(12, 18, 42, 0.96) 72%)',
+            'radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.14) 0%, rgba(6, 7, 8, 0.98) 72%)',
         }}
         aria-hidden="true"
       />
@@ -371,15 +533,14 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
 };
 
 /**
- * High-craft SVG/CSS visual fallback when WebGL is unavailable on a device.
+ * Clean monochrome + optical glass SVG fallback when WebGL is unavailable.
  */
 const StaticPrismFallback: React.FC = () => {
   return (
     <div
       className="absolute inset-0 w-full h-full overflow-hidden"
       style={{
-        background:
-          'radial-gradient(circle at 30% 22%, rgba(37, 99, 235, 0.28), transparent 48%), radial-gradient(circle at 75% 24%, rgba(168, 85, 247, 0.3), transparent 46%), linear-gradient(180deg, #060b1d 0%, #040712 100%)',
+        background: 'linear-gradient(180deg, #101215 0%, #07080a 55%, #050607 100%)',
       }}
       aria-hidden="true"
     >
@@ -390,66 +551,56 @@ const StaticPrismFallback: React.FC = () => {
       >
         <defs>
           <linearGradient id="fbWhiteBeam" x1="0%" y1="50%" x2="100%" y2="50%">
-            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.1" />
+            <stop offset="0%" stopColor="#ffffff" stopOpacity="0.12" />
             <stop offset="100%" stopColor="#ffffff" stopOpacity="0.95" />
           </linearGradient>
           <linearGradient id="fbPrismFill" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#dbeafe" stopOpacity="0.32" />
-            <stop offset="55%" stopColor="#0f172a" stopOpacity="0.22" />
-            <stop offset="100%" stopColor="#c4b5fd" stopOpacity="0.36" />
+            <stop offset="0%" stopColor="#e4e4e7" stopOpacity="0.22" />
+            <stop offset="55%" stopColor="#09090b" stopOpacity="0.28" />
+            <stop offset="100%" stopColor="#d4d4d8" stopOpacity="0.22" />
           </linearGradient>
-          <filter id="fbSoftGlow" x="-20%" y="-20%" width="140%" height="140%">
-            <feGaussianBlur stdDeviation="5" result="blur" />
-            <feMerge>
-              <feMergeNode in="blur" />
-              <feMergeNode in="SourceGraphic" />
-            </feMerge>
-          </filter>
         </defs>
 
         <line
           x1="0"
           y1="445"
-          x2="515"
+          x2="425"
           y2="345"
           stroke="url(#fbWhiteBeam)"
-          strokeWidth="12"
-          filter="url(#fbSoftGlow)"
+          strokeWidth="8"
         />
 
         {SPECTRAL_LETTERS.map((spec, idx) => {
-          const startY = 308 + idx * 13;
-          const endY = 140 + idx * 72;
+          const startY = 312 + idx * 11;
+          const endY = 175 + idx * 52;
           return (
             <line
               key={spec.colorName}
-              x1="642"
+              x1="548"
               y1={startY}
-              x2="1440"
+              x2="1120"
               y2={endY}
               stroke={spec.hex}
-              strokeOpacity="0.72"
-              strokeWidth="18"
-              filter="url(#fbSoftGlow)"
+              strokeOpacity="0.65"
+              strokeWidth="12"
             />
           );
         })}
 
         <polygon
-          points="580,190 456,435 704,435"
+          points="490,205 374,432 606,432"
           fill="url(#fbPrismFill)"
-          stroke="rgba(226, 232, 240, 0.85)"
-          strokeWidth="2.5"
+          stroke="rgba(244, 244, 245, 0.85)"
+          strokeWidth="2"
         />
         <line
-          x1="515"
+          x1="425"
           y1="345"
-          x2="642"
+          x2="548"
           y2="342"
           stroke="#ffffff"
-          strokeOpacity="0.75"
-          strokeWidth="6"
-          filter="url(#fbSoftGlow)"
+          strokeOpacity="0.72"
+          strokeWidth="4.5"
         />
       </svg>
     </div>
