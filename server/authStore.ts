@@ -524,6 +524,7 @@ export async function createEmailUser(params: {
 export async function upsertOAuthUser(profile: {
   provider: OAuthProviderId;
   providerUserId: string;
+  preferredId?: string;
   email: string;
   emailVerified: boolean;
   name: string;
@@ -574,7 +575,10 @@ export async function upsertOAuthUser(profile: {
 
   // 3. Brand-new user via OAuth
   const user: StoredUser = {
-    id: `usr_${crypto.randomBytes(12).toString('hex')}`,
+    id:
+      profile.preferredId && !store.usersById.has(profile.preferredId)
+        ? profile.preferredId
+        : `usr_${crypto.randomBytes(12).toString('hex')}`,
     name: profile.name.trim() || normalizedEmail.split('@')[0],
     email: normalizedEmail,
     passwordHash: null,

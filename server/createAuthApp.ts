@@ -74,7 +74,28 @@ import {
   updateUserPreferences,
   updateUserProject,
 } from './workspaceStore.ts';
-import { isFirebaseAuthConfigured, verifyFirebaseIdToken } from './firebaseTokenVerify.ts';
+import { adminAuth, isFirebaseAdminConfigured } from '../src/lib/firebase-admin.ts';
+import { verifyFirebaseBearerToken } from '../src/middleware/auth.ts';
+import { isCloudSqlConfigured } from '../src/db/index.ts';
+import {
+  sqlAppendConversationExchange,
+  sqlClearUserConversations,
+  sqlCreateProject,
+  sqlCreateSavedItem,
+  sqlDeleteConversation,
+  sqlDeleteProject,
+  sqlDeleteSavedItem,
+  sqlGetConversation,
+  sqlGetDashboardSummary,
+  sqlGetProject,
+  sqlGetUserPreferences,
+  sqlListConversations,
+  sqlListProjects,
+  sqlListSavedItems,
+  sqlUpdateProject,
+  sqlUpdateUserPreferences,
+  syncSqlUser,
+} from '../src/db/workspaceRepository.ts';
 
 function isHttpsRequest(req: Request): boolean {
   const protoHeader = req.headers['x-forwarded-proto'];
@@ -167,15 +188,59 @@ export function createAuthApp(): Express {
 
   /**
    * Server-side authentication guard for protected PRISM AI application routes.
+   * Accepts both signed session cookies/tokens and cryptographic Firebase Auth Bearer ID tokens,
+   * and atomically syncs the authenticated user into Cloud SQL PostgreSQL when enabled.
    */
   async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
     await syncStoreFromRemote();
     const sid = extractSessionToken(req);
-    const user = getSessionPublicUser(sid);
+    let user = getSessionPublicUser(sid);
+
+    if (!user) {
+      const authHeader = req.headers.authorization;
+      if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        const bearerToken = authHeader.slice(7).trim();
+        const decoded = await verifyFirebaseBearerToken(bearerToken);
+        if (decoded && decoded.uid && decoded.email && decoded.email_verified) {
+          const synced = await upsertOAuthUser({
+            provider: 'google',
+            providerUserId: decoded.uid,
+            preferredId: decoded.uid,
+            email: decoded.email,
+            emailVerified: true,
+            name:
+              (typeof decoded.name === 'string' && decoded.name.trim()) ||
+              decoded.email.split('@')[0] ||
+              'Prism User',
+            avatarUrl:
+              typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
+                ? decoded.picture
+                : null,
+          });
+          user = toPublicUser(synced);
+        }
+      }
+    }
+
     if (!user) {
       res.status(401).json({ error: 'Authentication required.' });
       return;
     }
+
+    if (isCloudSqlConfigured()) {
+      try {
+        await syncSqlUser({
+          uid: user.id,
+          email: user.email,
+          name: user.name,
+        });
+      } catch (err) {
+        console.error('Failed to sync authenticated user to Cloud SQL:', err);
+        res.status(500).json({ error: 'Unable to initialize user account storage.' });
+        return;
+      }
+    }
+
     res.locals['user'] = user;
     next();
   }
@@ -203,7 +268,7 @@ export function createAuthApp(): Express {
 
   app.get('/api/auth/providers', (req, res) => {
     const providers = getAllProviderStatuses(req);
-    if (isFirebaseAuthConfigured() && providers.google) {
+    if (isFirebaseAdminConfigured() && providers.google) {
       providers.google = { ...providers.google, configured: true };
     }
     res.json({
@@ -748,15 +813,39 @@ export function createAuthApp(): Express {
     }
 
     try {
-      const verified = await verifyFirebaseIdToken(idToken);
+      const decoded = await adminAuth.verifyIdToken(idToken);
+      if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
+        res.status(401).json({ error: 'Please sign in with a verified Google account.' });
+        return;
+      }
+
+      const displayName =
+        (typeof decoded.name === 'string' && decoded.name.trim().slice(0, 80)) ||
+        decoded.email.split('@')[0] ||
+        'Prism User';
+      const avatarUrl =
+        typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
+          ? decoded.picture
+          : null;
+
       const user = await upsertOAuthUser({
         provider: 'google',
-        providerUserId: verified.uid,
-        email: verified.email,
-        emailVerified: verified.emailVerified,
-        name: verified.name,
-        avatarUrl: verified.avatarUrl,
+        providerUserId: decoded.uid,
+        preferredId: decoded.uid,
+        email: decoded.email,
+        emailVerified: true,
+        name: displayName,
+        avatarUrl,
       });
+
+      if (isCloudSqlConfigured()) {
+        await syncSqlUser({
+          uid: user.id,
+          email: user.email,
+          name: user.name,
+        });
+      }
+
       const sessionToken = await createSession(user.id);
       res.cookie(SESSION_COOKIE_NAME, sessionToken, {
         ...getCookieOptions(req, '/'),
@@ -764,9 +853,8 @@ export function createAuthApp(): Express {
       });
       res.status(200).json({ ok: true, user: toPublicUser(user), sessionToken });
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to verify Firebase credentials.';
-      res.status(401).json({ error: message });
+      console.error('Firebase token verification error:', err);
+      res.status(401).json({ error: 'Unable to verify Firebase credentials.' });
     }
   });
 
@@ -779,18 +867,29 @@ export function createAuthApp(): Express {
   });
 
   // ---------------------------------------------------------------------------
-  // 4. Protected PRISM AI Workspace, Gemini AI & Persistence Endpoints
+  // 4. Protected PRISM AI Workspace, Gemini AI & Cloud SQL Persistence Endpoints
   // ---------------------------------------------------------------------------
 
   app.get('/api/workspace/summary', requireAuth, async (_req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    const summary = getDashboardSummary(user.id, getAiEngineStatus());
-    res.json({ ok: true, summary });
+    try {
+      if (isCloudSqlConfigured()) {
+        const summary = await sqlGetDashboardSummary(user.id, getAiEngineStatus());
+        res.json({ ok: true, summary });
+        return;
+      }
+      await syncWorkspaceFromRemote();
+      const summary = getDashboardSummary(user.id, getAiEngineStatus());
+      res.json({ ok: true, summary });
+    } catch (err) {
+      console.error('Summary fetch error:', err);
+      res.status(500).json({ error: 'Unable to load workspace summary.' });
+    }
   });
 
   app.post('/api/ai/chat', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
 
     if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1000)) {
@@ -819,45 +918,46 @@ export function createAuthApp(): Express {
         ? req.body.projectId.trim()
         : null;
 
-    const cloudSync = req.body?.cloudSync === true;
-
-    // Validate optional conversation ownership (skip local store lookup when Firestore manages persistence)
     let existingConv = null;
-    if (!cloudSync && conversationId) {
-      existingConv = getUserConversation(user.id, conversationId);
-      if (!existingConv) {
-        res.status(404).json({ error: 'Conversation not found.' });
-        return;
+    try {
+      if (conversationId) {
+        existingConv = useSql
+          ? await sqlGetConversation(user.id, conversationId)
+          : getUserConversation(user.id, conversationId);
+        if (!existingConv) {
+          res.status(404).json({ error: 'Conversation not found.' });
+          return;
+        }
       }
+    } catch (err) {
+      console.error('Conversation lookup error:', err);
+      res.status(500).json({ error: 'Unable to load conversation.' });
+      return;
     }
 
-    // Validate optional project ownership or sanitized cloud project context
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
-    if (cloudSync && req.body?.projectContext && typeof req.body.projectContext === 'object') {
-      const pc = req.body.projectContext as Record<string, unknown>;
-      const name = typeof pc['name'] === 'string' ? pc['name'].trim().slice(0, 80) : '';
-      if (name) {
+    try {
+      if (resolvedProjectId) {
+        const proj = useSql
+          ? await sqlGetProject(user.id, resolvedProjectId)
+          : getUserProject(user.id, resolvedProjectId);
+        if (!proj) {
+          res.status(404).json({ error: 'Selected project not found.' });
+          return;
+        }
         projectContext = {
-          name,
-          description: typeof pc['description'] === 'string' ? pc['description'].slice(0, 400) : '',
-          notes: typeof pc['notes'] === 'string' ? pc['notes'].slice(0, 8000) : '',
+          name: proj.name,
+          description: proj.description,
+          notes: proj.notes,
         };
       }
-    } else if (!cloudSync && resolvedProjectId) {
-      const proj = getUserProject(user.id, resolvedProjectId);
-      if (!proj) {
-        res.status(404).json({ error: 'Selected project not found.' });
-        return;
-      }
-      projectContext = {
-        name: proj.name,
-        description: proj.description,
-        notes: proj.notes,
-      };
+    } catch (err) {
+      console.error('Project lookup error:', err);
+      res.status(500).json({ error: 'Unable to load selected project.' });
+      return;
     }
 
-    // Validate optional text/code attachments (max 4 files, 100KB content each)
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const attachments: AiAttachmentInput[] = [];
     for (const raw of rawAttachments.slice(0, 4)) {
@@ -874,24 +974,9 @@ export function createAuthApp(): Express {
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history: Array<{ role: 'user' | 'assistant'; content: string }> = cloudSync
-      ? (Array.isArray(req.body?.history) ? req.body.history : [])
-          .slice(-16)
-          .filter(
-            (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
-              typeof m === 'object' &&
-              m !== null &&
-              ((m as Record<string, unknown>)['role'] === 'user' ||
-                (m as Record<string, unknown>)['role'] === 'assistant') &&
-              typeof (m as Record<string, unknown>)['content'] === 'string',
-          )
-          .map((m: { role: 'user' | 'assistant'; content: string }) => ({
-            role: m.role,
-            content: m.content.slice(0, 16000),
-          }))
-      : existingConv
-        ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-        : [];
+    const history = existingConv
+      ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
+      : [];
 
     try {
       const reply = await generatePrismReply({
@@ -903,31 +988,29 @@ export function createAuthApp(): Express {
         projectContext,
       });
 
-      if (cloudSync) {
-        const nowIso = new Date().toISOString();
-        res.json({
-          ok: true,
-          reply: {
-            text: reply.text,
+      const saved = useSql
+        ? await sqlAppendConversationExchange({
+            uid: user.id,
+            conversationId: existingConv?.id ?? null,
+            projectId: resolvedProjectId,
+            mode,
+            userPrompt: prompt,
+            attachmentNames: attachments.map((a) => a.name),
+            assistantReply: reply.text,
             model: reply.model,
             durationMs: reply.durationMs,
-            createdAt: nowIso,
-          },
-        });
-        return;
-      }
-
-      const saved = await appendConversationExchange({
-        userId: user.id,
-        conversationId: existingConv?.id ?? null,
-        projectId: resolvedProjectId,
-        mode,
-        userPrompt: prompt,
-        attachmentNames: attachments.map((a) => a.name),
-        assistantReply: reply.text,
-        model: reply.model,
-        durationMs: reply.durationMs,
-      });
+          })
+        : await appendConversationExchange({
+            userId: user.id,
+            conversationId: existingConv?.id ?? null,
+            projectId: resolvedProjectId,
+            mode,
+            userPrompt: prompt,
+            attachmentNames: attachments.map((a) => a.name),
+            assistantReply: reply.text,
+            model: reply.model,
+            durationMs: reply.durationMs,
+          });
 
       res.json({
         ok: true,
@@ -946,7 +1029,8 @@ export function createAuthApp(): Express {
   });
 
   app.post('/api/ai/chat/stream', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
 
     if (!checkRateLimit(`ai_chat:${user.id}`, 45, 5 * 60 * 1000)) {
@@ -976,40 +1060,44 @@ export function createAuthApp(): Express {
         ? req.body.projectId.trim()
         : null;
 
-    const cloudSync = req.body?.cloudSync === true;
-
     let existingConv = null;
-    if (!cloudSync && conversationId) {
-      existingConv = getUserConversation(user.id, conversationId);
-      if (!existingConv) {
-        res.status(404).json({ error: 'Conversation not found.' });
-        return;
+    try {
+      if (conversationId) {
+        existingConv = useSql
+          ? await sqlGetConversation(user.id, conversationId)
+          : getUserConversation(user.id, conversationId);
+        if (!existingConv) {
+          res.status(404).json({ error: 'Conversation not found.' });
+          return;
+        }
       }
+    } catch (err) {
+      console.error('Stream conversation lookup error:', err);
+      res.status(500).json({ error: 'Unable to load conversation.' });
+      return;
     }
 
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
-    if (cloudSync && req.body?.projectContext && typeof req.body.projectContext === 'object') {
-      const pc = req.body.projectContext as Record<string, unknown>;
-      const name = typeof pc['name'] === 'string' ? pc['name'].trim().slice(0, 80) : '';
-      if (name) {
+    try {
+      if (resolvedProjectId) {
+        const proj = useSql
+          ? await sqlGetProject(user.id, resolvedProjectId)
+          : getUserProject(user.id, resolvedProjectId);
+        if (!proj) {
+          res.status(404).json({ error: 'Selected project not found.' });
+          return;
+        }
         projectContext = {
-          name,
-          description: typeof pc['description'] === 'string' ? pc['description'].slice(0, 400) : '',
-          notes: typeof pc['notes'] === 'string' ? pc['notes'].slice(0, 8000) : '',
+          name: proj.name,
+          description: proj.description,
+          notes: proj.notes,
         };
       }
-    } else if (!cloudSync && resolvedProjectId) {
-      const proj = getUserProject(user.id, resolvedProjectId);
-      if (!proj) {
-        res.status(404).json({ error: 'Selected project not found.' });
-        return;
-      }
-      projectContext = {
-        name: proj.name,
-        description: proj.description,
-        notes: proj.notes,
-      };
+    } catch (err) {
+      console.error('Stream project lookup error:', err);
+      res.status(500).json({ error: 'Unable to load selected project.' });
+      return;
     }
 
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
@@ -1028,26 +1116,10 @@ export function createAuthApp(): Express {
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history: Array<{ role: 'user' | 'assistant'; content: string }> = cloudSync
-      ? (Array.isArray(req.body?.history) ? req.body.history : [])
-          .slice(-16)
-          .filter(
-            (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
-              typeof m === 'object' &&
-              m !== null &&
-              ((m as Record<string, unknown>)['role'] === 'user' ||
-                (m as Record<string, unknown>)['role'] === 'assistant') &&
-              typeof (m as Record<string, unknown>)['content'] === 'string',
-          )
-          .map((m: { role: 'user' | 'assistant'; content: string }) => ({
-            role: m.role,
-            content: m.content.slice(0, 16000),
-          }))
-      : existingConv
-        ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-        : [];
+    const history = existingConv
+      ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
+      : [];
 
-    // Open unbuffered Server-Sent Events stream immediately for lowest time-to-first-token
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
     res.setHeader('Connection', 'keep-alive');
@@ -1082,30 +1154,34 @@ export function createAuthApp(): Express {
         onEvent: (ev) => sendSse(ev as unknown as Record<string, unknown>),
       });
 
-      if (result.text && cloudSync) {
-        sendSse({
-          type: 'done',
-          aborted: result.aborted,
-          durationMs: result.durationMs,
-          replyText: result.text,
-          model: result.model,
-          processSteps: result.processSteps,
-          thoughts: result.thoughts || undefined,
-        });
-      } else if (result.text) {
-        const saved = await appendConversationExchange({
-          userId: user.id,
-          conversationId: existingConv?.id ?? null,
-          projectId: resolvedProjectId,
-          mode,
-          userPrompt: prompt,
-          attachmentNames: attachments.map((a) => a.name),
-          assistantReply: result.text,
-          model: result.model,
-          processSteps: result.processSteps,
-          thoughts: result.thoughts || undefined,
-          durationMs: result.durationMs,
-        });
+      if (result.text) {
+        const saved = useSql
+          ? await sqlAppendConversationExchange({
+              uid: user.id,
+              conversationId: existingConv?.id ?? null,
+              projectId: resolvedProjectId,
+              mode,
+              userPrompt: prompt,
+              attachmentNames: attachments.map((a) => a.name),
+              assistantReply: result.text,
+              model: result.model,
+              processSteps: result.processSteps,
+              thoughts: result.thoughts || undefined,
+              durationMs: result.durationMs,
+            })
+          : await appendConversationExchange({
+              userId: user.id,
+              conversationId: existingConv?.id ?? null,
+              projectId: resolvedProjectId,
+              mode,
+              userPrompt: prompt,
+              attachmentNames: attachments.map((a) => a.name),
+              assistantReply: result.text,
+              model: result.model,
+              processSteps: result.processSteps,
+              thoughts: result.thoughts || undefined,
+              durationMs: result.durationMs,
+            });
 
         sendSse({
           type: 'done',
@@ -1142,13 +1218,21 @@ export function createAuthApp(): Express {
 
   // Projects CRUD
   app.get('/api/projects', requireAuth, async (_req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    res.json({ ok: true, projects: listUserProjects(user.id) });
+    try {
+      if (isCloudSqlConfigured()) {
+        res.json({ ok: true, projects: await sqlListProjects(user.id) });
+        return;
+      }
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, projects: listUserProjects(user.id) });
+    } catch (err) {
+      console.error('List projects error:', err);
+      res.status(500).json({ error: 'Unable to load projects.' });
+    }
   });
 
   app.post('/api/projects', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const description = typeof req.body?.description === 'string' ? req.body.description : '';
@@ -1160,6 +1244,12 @@ export function createAuthApp(): Express {
     }
 
     try {
+      if (isCloudSqlConfigured()) {
+        const project = await sqlCreateProject(user.id, { name, description, notes });
+        res.status(201).json({ ok: true, project });
+        return;
+      }
+      await syncWorkspaceFromRemote();
       const project = await createUserProject(user.id, { name, description, notes });
       res.status(201).json({ ok: true, project });
     } catch (err) {
@@ -1173,7 +1263,6 @@ export function createAuthApp(): Express {
   });
 
   app.patch('/api/projects/:id', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const projectId = String(req.params['id'] || '');
     const name = typeof req.body?.name === 'string' ? req.body.name : undefined;
@@ -1185,126 +1274,221 @@ export function createAuthApp(): Express {
       return;
     }
 
-    const updated = await updateUserProject(user.id, projectId, { name, description, notes });
-    if (!updated) {
-      res.status(404).json({ error: 'Project not found.' });
-      return;
+    try {
+      const updated = isCloudSqlConfigured()
+        ? await sqlUpdateProject(user.id, projectId, { name, description, notes })
+        : (await syncWorkspaceFromRemote(),
+          await updateUserProject(user.id, projectId, { name, description, notes }));
+      if (!updated) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      res.json({ ok: true, project: updated });
+    } catch (err) {
+      console.error('Update project error:', err);
+      res.status(500).json({ error: 'Unable to update project.' });
     }
-    res.json({ ok: true, project: updated });
   });
 
   app.delete('/api/projects/:id', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const projectId = String(req.params['id'] || '');
-    const deleted = await deleteUserProject(user.id, projectId);
-    if (!deleted) {
-      res.status(404).json({ error: 'Project not found.' });
-      return;
+    try {
+      const deleted = isCloudSqlConfigured()
+        ? await sqlDeleteProject(user.id, projectId)
+        : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
+      if (!deleted) {
+        res.status(404).json({ error: 'Project not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete project error:', err);
+      res.status(500).json({ error: 'Unable to delete project.' });
     }
-    res.json({ ok: true });
   });
 
   // Conversations & History CRUD
   app.get('/api/conversations', requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const q = typeof req.query['q'] === 'string' ? req.query['q'] : undefined;
-    res.json({ ok: true, conversations: listUserConversations(user.id, q) });
+    try {
+      if (isCloudSqlConfigured()) {
+        res.json({ ok: true, conversations: await sqlListConversations(user.id, q) });
+        return;
+      }
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, conversations: listUserConversations(user.id, q) });
+    } catch (err) {
+      console.error('List conversations error:', err);
+      res.status(500).json({ error: 'Unable to load conversations.' });
+    }
   });
 
   app.get('/api/conversations/:id', requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    const conv = getUserConversation(user.id, String(req.params['id'] || ''));
-    if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+    const convId = String(req.params['id'] || '');
+    try {
+      const conv = isCloudSqlConfigured()
+        ? await sqlGetConversation(user.id, convId)
+        : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      res.json({ ok: true, conversation: conv });
+    } catch (err) {
+      console.error('Get conversation error:', err);
+      res.status(500).json({ error: 'Unable to load conversation.' });
     }
-    res.json({ ok: true, conversation: conv });
   });
 
   app.delete('/api/conversations/:id', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    const deleted = await deleteUserConversation(user.id, String(req.params['id'] || ''));
-    if (!deleted) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+    const convId = String(req.params['id'] || '');
+    try {
+      const deleted = isCloudSqlConfigured()
+        ? await sqlDeleteConversation(user.id, convId)
+        : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
+      if (!deleted) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete conversation error:', err);
+      res.status(500).json({ error: 'Unable to delete conversation.' });
     }
-    res.json({ ok: true });
   });
 
   app.delete('/api/history', requireSameOrigin, requireAuth, async (_req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    const deletedCount = await clearUserConversations(user.id);
-    res.json({ ok: true, deletedCount });
+    try {
+      const deletedCount = isCloudSqlConfigured()
+        ? await sqlClearUserConversations(user.id)
+        : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
+      res.json({ ok: true, deletedCount });
+    } catch (err) {
+      console.error('Clear history error:', err);
+      res.status(500).json({ error: 'Unable to clear conversation history.' });
+    }
   });
 
   // Saved Items CRUD
   app.get('/api/saved', requireAuth, async (_req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    res.json({ ok: true, items: listUserSavedItems(user.id) });
+    try {
+      if (isCloudSqlConfigured()) {
+        res.json({ ok: true, items: await sqlListSavedItems(user.id) });
+        return;
+      }
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, items: listUserSavedItems(user.id) });
+    } catch (err) {
+      console.error('List saved items error:', err);
+      res.status(500).json({ error: 'Unable to load saved items.' });
+    }
   });
 
   app.post('/api/saved', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
     const conversationId =
-      typeof req.body?.conversationId === 'string' ? req.body.conversationId.trim() : null;
+      typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
+        ? req.body.conversationId.trim()
+        : null;
     const projectId =
-      typeof req.body?.projectId === 'string' ? req.body.projectId.trim() : null;
+      typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+        ? req.body.projectId.trim()
+        : null;
 
     if (!content) {
       res.status(400).json({ error: 'Content is required to save an item.' });
       return;
     }
-    if (projectId && !getUserProject(user.id, projectId)) {
-      res.status(404).json({ error: 'Referenced project not found.' });
-      return;
-    }
-    if (conversationId && !getUserConversation(user.id, conversationId)) {
-      res.status(404).json({ error: 'Referenced conversation not found.' });
-      return;
-    }
 
-    const item = await createUserSavedItem(user.id, {
-      title: title || content.slice(0, 60),
-      content,
-      conversationId,
-      projectId,
-    });
-    res.status(201).json({ ok: true, item });
+    try {
+      if (projectId) {
+        const proj = useSql
+          ? await sqlGetProject(user.id, projectId)
+          : getUserProject(user.id, projectId);
+        if (!proj) {
+          res.status(404).json({ error: 'Referenced project not found.' });
+          return;
+        }
+      }
+      if (conversationId) {
+        const conv = useSql
+          ? await sqlGetConversation(user.id, conversationId)
+          : getUserConversation(user.id, conversationId);
+        if (!conv) {
+          res.status(404).json({ error: 'Referenced conversation not found.' });
+          return;
+        }
+      }
+
+      const item = useSql
+        ? await sqlCreateSavedItem(user.id, {
+            title: title || content.slice(0, 60),
+            content,
+            conversationId,
+            projectId,
+          })
+        : await createUserSavedItem(user.id, {
+            title: title || content.slice(0, 60),
+            content,
+            conversationId,
+            projectId,
+          });
+      res.status(201).json({ ok: true, item });
+    } catch (err) {
+      console.error('Create saved item error:', err);
+      res.status(500).json({ error: 'Unable to save item.' });
+    }
   });
 
   app.delete('/api/saved/:id', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    const deleted = await deleteUserSavedItem(user.id, String(req.params['id'] || ''));
-    if (!deleted) {
-      res.status(404).json({ error: 'Saved item not found.' });
-      return;
+    const itemId = String(req.params['id'] || '');
+    try {
+      const deleted = isCloudSqlConfigured()
+        ? await sqlDeleteSavedItem(user.id, itemId)
+        : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
+      if (!deleted) {
+        res.status(404).json({ error: 'Saved item not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete saved item error:', err);
+      res.status(500).json({ error: 'Unable to delete saved item.' });
     }
-    res.json({ ok: true });
   });
 
   // Settings & Preferences
   app.get('/api/settings', requireAuth, async (_req, res) => {
-    await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
-    res.json({
-      ok: true,
-      preferences: getUserPreferences(user.id),
-      aiStatus: getAiEngineStatus(),
-    });
+    try {
+      const preferences = isCloudSqlConfigured()
+        ? await sqlGetUserPreferences(user.id)
+        : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
+      res.json({
+        ok: true,
+        preferences,
+        aiStatus: getAiEngineStatus(),
+      });
+    } catch (err) {
+      console.error('Fetch settings error:', err);
+      res.status(500).json({ error: 'Unable to load settings.' });
+    }
   });
 
   app.patch('/api/settings', requireSameOrigin, requireAuth, async (req, res) => {
-    await syncWorkspaceFromRemote();
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
 
     const theme = req.body?.theme === 'light' || req.body?.theme === 'dark' ? req.body.theme : undefined;
@@ -1315,36 +1499,58 @@ export function createAuthApp(): Express {
           ? req.body.defaultProjectId.trim() || null
           : undefined;
 
-    if (defaultProjectId && !getUserProject(user.id, defaultProjectId)) {
-      res.status(404).json({ error: 'Selected default project not found.' });
-      return;
-    }
-
-    const preferences = await updateUserPreferences(user.id, {
-      ...(theme ? { theme } : {}),
-      ...(defaultProjectId !== undefined ? { defaultProjectId } : {}),
-    });
-
-    let updatedUser: PublicUser = user;
-    if (typeof req.body?.name === 'string') {
-      const nextName = req.body.name.trim();
-      if (nextName.length < 2 || nextName.length > 80) {
-        res.status(400).json({ error: 'Display name must be between 2 and 80 characters.' });
-        return;
+    try {
+      if (defaultProjectId) {
+        const proj = useSql
+          ? await sqlGetProject(user.id, defaultProjectId)
+          : getUserProject(user.id, defaultProjectId);
+        if (!proj) {
+          res.status(404).json({ error: 'Selected default project not found.' });
+          return;
+        }
       }
-      const stored = await updateUserProfileName(user.id, nextName);
-      if (stored) {
-        updatedUser = toPublicUser(stored);
-        // Refresh signed session cookie so serverless instances reflect updated name immediately
-        const freshToken = await createSession(stored.id);
-        res.cookie(SESSION_COOKIE_NAME, freshToken, {
-          ...getCookieOptions(req, '/'),
-          maxAge: 7 * 24 * 60 * 60 * 1000,
-        });
-      }
-    }
 
-    res.json({ ok: true, preferences, user: updatedUser });
+      let nextName: string | undefined;
+      if (typeof req.body?.name === 'string') {
+        const trimmed = req.body.name.trim();
+        if (trimmed.length < 2 || trimmed.length > 80) {
+          res.status(400).json({ error: 'Display name must be between 2 and 80 characters.' });
+          return;
+        }
+        nextName = trimmed;
+      }
+
+      const preferences = useSql
+        ? await sqlUpdateUserPreferences(user.id, {
+            ...(theme ? { theme } : {}),
+            ...(defaultProjectId !== undefined ? { defaultProjectId } : {}),
+            ...(nextName ? { name: nextName } : {}),
+          })
+        : await updateUserPreferences(user.id, {
+            ...(theme ? { theme } : {}),
+            ...(defaultProjectId !== undefined ? { defaultProjectId } : {}),
+          });
+
+      let updatedUser: PublicUser = user;
+      if (nextName) {
+        const stored = await updateUserProfileName(user.id, nextName);
+        if (stored) {
+          updatedUser = toPublicUser(stored);
+          const freshToken = await createSession(stored.id);
+          res.cookie(SESSION_COOKIE_NAME, freshToken, {
+            ...getCookieOptions(req, '/'),
+            maxAge: 7 * 24 * 60 * 60 * 1000,
+          });
+        } else {
+          updatedUser = { ...user, name: nextName };
+        }
+      }
+
+      res.json({ ok: true, preferences, user: updatedUser });
+    } catch (err) {
+      console.error('Update settings error:', err);
+      res.status(500).json({ error: 'Unable to update settings.' });
+    }
   });
 
   // Guarantee JSON responses for unknown /api/* routes (never HTML or text/plain)
