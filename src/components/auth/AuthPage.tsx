@@ -3,6 +3,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   AlertCircle,
   ArrowLeft,
+  ArrowRight,
   Check,
   CheckCircle2,
   Copy,
@@ -11,7 +12,6 @@ import {
   EyeOff,
   Loader2,
   Mail,
-  UserRound,
 } from 'lucide-react';
 import {
   AuthUser,
@@ -87,7 +87,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     Record<OAuthProviderId, ProviderStatusInfo> | null
   >(null);
   const [activeOAuthProvider, setActiveOAuthProvider] = useState<OAuthProviderId | null>(null);
-  const [guestLoading, setGuestLoading] = useState(false);
+  const [skippingSignIn, setSkippingSignIn] = useState(false);
   const [configNotice, setConfigNotice] = useState<ProviderConfigNotice | null>(null);
   const [copiedCallback, setCopiedCallback] = useState(false);
 
@@ -328,23 +328,23 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     }
   };
 
-  const handleGuestContinue = async () => {
-    if (guestLoading || activeOAuthProvider) return;
+  const handleSkipSignIn = async () => {
+    if (skippingSignIn || activeOAuthProvider) return;
     clearFeedback();
-    setGuestLoading(true);
+    setSkippingSignIn(true);
     try {
       const res = await continueAsGuest();
       if (res.ok && res.user) {
         onAuthenticated(res.user);
         return;
       }
-      setErrorMessage(res.error || 'Unable to start a guest session right now.');
+      setErrorMessage(res.error || 'Unable to skip sign in right now.');
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to reach authentication server.',
       );
     } finally {
-      setGuestLoading(false);
+      setSkippingSignIn(false);
     }
   };
 
@@ -672,26 +672,27 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     <button
                       type="button"
                       onClick={() => switchView('email-login')}
-                      disabled={activeOAuthProvider !== null || guestLoading}
+                      disabled={activeOAuthProvider !== null || skippingSignIn}
                       className="prism-provider-btn w-full min-h-[46px] px-4 py-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.1] border border-white/[0.13] text-sm font-medium text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
                     >
                       <Mail className="w-[17px] h-[17px] text-slate-200 shrink-0" aria-hidden="true" />
                       <span>Continue with Email</span>
                     </button>
 
-                    {/* Continue as Guest */}
+                    {/* Skip sign in */}
                     <button
                       type="button"
-                      onClick={handleGuestContinue}
-                      disabled={activeOAuthProvider !== null || guestLoading}
-                      className="prism-provider-btn w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-slate-200 hover:text-white flex items-center justify-center gap-2.5 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
+                      onClick={handleSkipSignIn}
+                      disabled={activeOAuthProvider !== null || skippingSignIn}
+                      className="prism-provider-btn w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-slate-200 hover:text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
                     >
-                      {guestLoading ? (
-                        <Loader2 className="w-[17px] h-[17px] animate-spin text-indigo-300 shrink-0" />
-                      ) : (
-                        <UserRound className="w-[17px] h-[17px] text-slate-300 shrink-0" aria-hidden="true" />
+                      {skippingSignIn ? (
+                        <Loader2 className="w-[16px] h-[16px] animate-spin text-indigo-300 shrink-0" />
+                      ) : null}
+                      <span>{skippingSignIn ? 'Opening workspace...' : 'Skip sign in'}</span>
+                      {!skippingSignIn && (
+                        <ArrowRight className="w-[15px] h-[15px] text-slate-300 shrink-0" aria-hidden="true" />
                       )}
-                      <span>{guestLoading ? 'Entering as Guest...' : 'Continue as Guest'}</span>
                     </button>
                   </div>
 
