@@ -1,0 +1,258 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private profile and preferences for an authenticated PRISM AI user.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID matching the document ID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "User display name."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254,
+          "description": "Verified account email address (PII, owner-only)."
+        },
+        "theme": {
+          "type": "string",
+          "enum": ["dark", "light"],
+          "description": "Preferred UI color theme."
+        },
+        "defaultProjectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional default project ID (empty string when none)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "name", "email", "theme", "defaultProjectId", "createdAt", "updatedAt"]
+    },
+    "PrismProject": {
+      "title": "PrismProject",
+      "description": "User-owned project container with shared context notes for AI conversations.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Project title."
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 400,
+          "description": "Short project description."
+        },
+        "notes": {
+          "type": "string",
+          "maxLength": 8000,
+          "description": "Reference notes supplied as AI context."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the project was last updated."
+        }
+      },
+      "required": ["userId", "name", "description", "notes", "createdAt", "updatedAt"]
+    },
+    "AiConversation": {
+      "title": "AiConversation",
+      "description": "User-owned AI chat thread metadata stored in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Conversation title."
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional associated project ID (empty string when none)."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["general", "code", "writing", "analyze"],
+          "description": "Active workspace mode for the conversation."
+        },
+        "messageCount": {
+          "type": "number",
+          "description": "Total number of messages in this conversation."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the conversation started."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of the latest exchange."
+        }
+      },
+      "required": ["userId", "title", "projectId", "mode", "messageCount", "createdAt", "updatedAt"]
+    },
+    "AiMessage": {
+      "title": "AiMessage",
+      "description": "Single message turn inside a user's AI conversation subcollection.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "conversationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Parent conversation document ID."
+        },
+        "role": {
+          "type": "string",
+          "enum": ["user", "assistant"],
+          "description": "Message author role."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Message Markdown content."
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Model identifier for assistant replies."
+        },
+        "durationMs": {
+          "type": "number",
+          "description": "Response generation latency in milliseconds."
+        },
+        "thoughts": {
+          "type": "string",
+          "maxLength": 8000,
+          "description": "Optional reasoning notes for deep mode replies."
+        },
+        "attachmentNames": {
+          "type": "array",
+          "description": "Bounded list of up to 4 attached file names."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was recorded."
+        }
+      },
+      "required": ["userId", "conversationId", "role", "content", "createdAt"]
+    },
+    "SavedItem": {
+      "title": "SavedItem",
+      "description": "User-bookmarked AI response saved for later reference.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase UID."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "description": "Bookmark title."
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32000,
+          "description": "Saved Markdown content."
+        },
+        "conversationId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional source conversation ID (empty string when none)."
+        },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional source project ID (empty string when none)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the item was bookmarked."
+        }
+      },
+      "required": ["userId", "title", "content", "conversationId", "projectId", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private owner-only user profile and workspace preferences."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/PrismProject" },
+      "description": "User-owned workspace projects and context notes."
+    },
+    "/users/{userId}/conversations/{conversationId}": {
+      "schema": { "$ref": "#/entities/AiConversation" },
+      "description": "User-owned AI conversation threads."
+    },
+    "/users/{userId}/conversations/{conversationId}/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/AiMessage" },
+      "description": "Ordered message turns belonging to a user's conversation."
+    },
+    "/users/{userId}/savedItems/{itemId}": {
+      "schema": { "$ref": "#/entities/SavedItem" },
+      "description": "User-owned bookmarked AI outputs."
+    }
+  }
+}

@@ -1079,6 +1079,33 @@ export function getExpectedOrigin(req?: RequestLike): string {
   return new URL(getAppUrl(req)).origin;
 }
 
+function getPairedAiStudioOrigin(origin: string): string | null {
+  try {
+    const parsed = new URL(origin);
+    if (parsed.hostname.startsWith('ais-dev-')) {
+      return `${parsed.protocol}//${parsed.hostname.replace(/^ais-dev-/, 'ais-pre-')}${parsed.port ? `:${parsed.port}` : ''}`;
+    }
+    if (parsed.hostname.startsWith('ais-pre-')) {
+      return `${parsed.protocol}//${parsed.hostname.replace(/^ais-pre-/, 'ais-dev-')}${parsed.port ? `:${parsed.port}` : ''}`;
+    }
+  } catch {
+    // Ignore malformed origin
+  }
+  return null;
+}
+
+function getConfiguredSharedAppUrl(): string | null {
+  const raw = (process.env['SHARED_APP_URL'] || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
 export function isAllowedRequestOrigin(
   originHeader: string | undefined,
   req?: RequestLike,
@@ -1096,19 +1123,36 @@ export function isAllowedRequestOrigin(
   const configuredAppUrl = getConfiguredAppUrl();
   if (configuredAppUrl) {
     allowed.add(configuredAppUrl);
+    const paired = getPairedAiStudioOrigin(configuredAppUrl);
+    if (paired) allowed.add(paired);
   }
+
+  const sharedAppUrl = getConfiguredSharedAppUrl();
+  if (sharedAppUrl) {
+    allowed.add(sharedAppUrl);
+  }
+
   for (const extra of getExtraAllowedOrigins()) {
     allowed.add(extra);
+  }
+
+  // Standard reverse-proxy same-origin CSRF check:
+  // Browsers send the true requesting Origin; proxies set X-Forwarded-Host / Host to the target server host.
+  const requestHosts = [
+    normalizeHostHeader(req?.headers?.['x-forwarded-host']),
+    normalizeHostHeader(req?.headers?.['host']),
+  ];
+  for (const host of requestHosts) {
+    if (!host || !/^[a-z0-9.-]+(?::\d+)?$/.test(host)) continue;
+    allowed.add(`https://${host}`);
+    if (host.startsWith('localhost') || host.startsWith('127.0.0.1')) {
+      allowed.add(`http://${host}`);
+    }
   }
 
   if (isVercel) {
     for (const vo of getVercelKnownOrigins()) {
       allowed.add(vo);
-    }
-    // Vercel edge sets x-forwarded-host to the exact requested deployment/custom domain
-    const forwardedHost = normalizeHostHeader(req?.headers?.['x-forwarded-host'] || req?.headers?.['host']);
-    if (forwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(forwardedHost)) {
-      allowed.add(`https://${forwardedHost}`);
     }
   } else if (!configuredAppUrl) {
     allowed.add('http://localhost:3000');

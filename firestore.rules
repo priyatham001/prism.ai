@@ -1,0 +1,303 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 1 / Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidOptionalId(id) {
+      return id is string && (id == '' || isValidId(id));
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function userProfileExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function conversationOwnedByUser(userId, conversationId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+        && get(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+    }
+
+    function conversationOwnedByUserAfter(userId, conversationId) {
+      return existsAfter(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId))
+        && getAfter(/databases/$(database)/documents/users/$(userId)/conversations/$(conversationId)).data.userId == request.auth.uid;
+    }
+
+    // -------------------------------------------------------------------------
+    // Pillar 2: Validation Blueprints (verbatim bounds from firebase-blueprint.json)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'name', 'email', 'theme', 'defaultProjectId', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'name', 'email', 'theme', 'defaultProjectId', 'createdAt', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.uid == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.email is string
+        && data.email.size() >= 3
+        && data.email.size() <= 254
+        && data.email == request.auth.token.email
+        && data.theme is string
+        && data.theme in ['dark', 'light']
+        && isValidOptionalId(data.defaultProjectId)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProject(data, userId) {
+      return data.keys().hasAll(['userId', 'name', 'description', 'notes', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'name', 'description', 'notes', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 80
+        && data.description is string
+        && data.description.size() <= 400
+        && data.notes is string
+        && data.notes.size() <= 8000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConversation(data, userId) {
+      return data.keys().hasAll(['userId', 'title', 'projectId', 'mode', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'title', 'projectId', 'mode', 'messageCount', 'createdAt', 'updatedAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && isValidOptionalId(data.projectId)
+        && data.mode is string
+        && data.mode in ['general', 'code', 'writing', 'analyze']
+        && data.messageCount is int
+        && data.messageCount >= 0
+        && data.messageCount <= 500
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttachmentName(v) {
+      return v is string && v.size() >= 1 && v.size() <= 120;
+    }
+
+    function isValidAttachmentNames(listVal) {
+      return listVal is list
+        && listVal.size() <= 4
+        && (listVal.size() < 1 || isValidAttachmentName(listVal[0]))
+        && (listVal.size() < 2 || isValidAttachmentName(listVal[1]))
+        && (listVal.size() < 3 || isValidAttachmentName(listVal[2]))
+        && (listVal.size() < 4 || isValidAttachmentName(listVal[3]));
+    }
+
+    function isValidMessage(data, userId, conversationId) {
+      return data.keys().hasAll(['userId', 'conversationId', 'role', 'content', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'conversationId', 'role', 'content', 'model', 'durationMs', 'thoughts', 'attachmentNames', 'createdAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.conversationId is string
+        && isValidId(data.conversationId)
+        && data.conversationId == conversationId
+        && data.role is string
+        && data.role in ['user', 'assistant']
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 32000
+        && (!('model' in data) || (data.model is string && data.model.size() <= 80))
+        && (!('durationMs' in data) || (data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000))
+        && (!('thoughts' in data) || (data.thoughts is string && data.thoughts.size() <= 8000))
+        && (!('attachmentNames' in data) || isValidAttachmentNames(data.attachmentNames))
+        && data.createdAt is timestamp;
+    }
+
+    function isValidSavedItem(data, userId) {
+      return data.keys().hasAll(['userId', 'title', 'content', 'conversationId', 'projectId', 'createdAt'])
+        && data.keys().hasOnly(['userId', 'title', 'content', 'conversationId', 'projectId', 'createdAt'])
+        && data.userId is string
+        && isValidId(data.userId)
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && data.title is string
+        && data.title.size() >= 1
+        && data.title.size() <= 120
+        && data.content is string
+        && data.content.size() >= 1
+        && data.content.size() <= 32000
+        && isValidOptionalId(data.conversationId)
+        && isValidOptionalId(data.projectId)
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection 1: /users/{userId} (PII strictly owner-only, no list)
+    // -------------------------------------------------------------------------
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().email == existing().email
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'theme', 'defaultProjectId', 'updatedAt']);
+
+      allow delete: if false;
+
+      // -----------------------------------------------------------------------
+      // Collection 2: /users/{userId}/projects/{projectId}
+      // -----------------------------------------------------------------------
+      match /projects/{projectId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(projectId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isValidProject(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userProfileExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isValidProject(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'notes', 'updatedAt'])
+          && userProfileExists(userId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && userProfileExists(userId);
+      }
+
+      // -----------------------------------------------------------------------
+      // Collection 3: /users/{userId}/conversations/{conversationId}
+      // -----------------------------------------------------------------------
+      match /conversations/{conversationId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(conversationId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && userProfileExists(userId);
+
+        allow update: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && isValidConversation(incoming(), userId)
+          && incoming().userId == existing().userId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'projectId', 'mode', 'messageCount', 'updatedAt'])
+          && userProfileExists(userId);
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(conversationId)
+          && userProfileExists(userId);
+
+        // ---------------------------------------------------------------------
+        // Collection 4: /users/{userId}/conversations/{conversationId}/messages/{messageId}
+        // ---------------------------------------------------------------------
+        match /messages/{messageId} {
+          allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(conversationId) && isValidId(messageId);
+          allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+          allow create: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && isValidMessage(incoming(), userId, conversationId)
+            && incoming().createdAt == request.time
+            && conversationOwnedByUserAfter(userId, conversationId);
+
+          allow update: if false;
+
+          allow delete: if isVerifiedOwner(userId)
+            && isValidId(userId)
+            && isValidId(conversationId)
+            && isValidId(messageId)
+            && conversationOwnedByUser(userId, conversationId);
+        }
+      }
+
+      // -----------------------------------------------------------------------
+      // Collection 5: /users/{userId}/savedItems/{itemId}
+      // -----------------------------------------------------------------------
+      match /savedItems/{itemId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(itemId);
+        allow list: if isVerifiedOwner(userId) && resource.data.userId == request.auth.uid;
+
+        allow create: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && isValidSavedItem(incoming(), userId)
+          && incoming().createdAt == request.time
+          && userProfileExists(userId);
+
+        allow update: if false;
+
+        allow delete: if isVerifiedOwner(userId)
+          && isValidId(userId)
+          && isValidId(itemId)
+          && userProfileExists(userId);
+      }
+    }
+  }
+}

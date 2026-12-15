@@ -8,10 +8,14 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Loader2 } from 'lucide-react';
 import {
   AuthUser,
+  exchangeFirebaseIdToken,
   fetchCurrentUser,
   fetchProtectedSession,
   logoutSession,
 } from './auth/authClient';
+import { waitForFirebaseAuthReady } from './firebase/firebase';
+import { ensureFirestoreUserProfile } from './firebase/firestoreWorkspace';
+import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { PrismIntroPage } from './components/PrismIntroPage';
 import { AuthPage } from './components/auth/AuthPage';
@@ -73,24 +77,54 @@ function AppContent() {
 
   useEffect(() => {
     let mounted = true;
-    fetchCurrentUser()
-      .then((res) => {
-        if (!mounted) return;
-        if (res.authenticated && res.user) {
-          setUser(res.user);
-          if (
-            route === 'app' ||
-            (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
-          ) {
-            navigate('app');
-          }
-        } else if (route === 'app') {
-          navigate('auth');
+    (async () => {
+      const [firebaseUser, serverSession] = await Promise.all([
+        waitForFirebaseAuthReady(),
+        fetchCurrentUser(),
+      ]);
+      if (!mounted) return;
+
+      if (serverSession.authenticated && serverSession.user) {
+        if (firebaseUser && firebaseUser.emailVerified) {
+          void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
         }
-      })
-      .finally(() => {
-        if (mounted) setCheckingSession(false);
-      });
+        setUser(serverSession.user);
+        if (
+          route === 'app' ||
+          (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
+        ) {
+          navigate('app');
+        }
+        return;
+      }
+
+      if (firebaseUser && firebaseUser.emailVerified) {
+        try {
+          const idToken = await firebaseUser.getIdToken();
+          const exchanged = await exchangeFirebaseIdToken(idToken);
+          if (!mounted) return;
+          if (exchanged.ok && exchanged.user) {
+            void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
+            setUser(exchanged.user);
+            if (
+              route === 'app' ||
+              (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
+            ) {
+              navigate('app');
+            }
+            return;
+          }
+        } catch {
+          // Fall through to unauthenticated handling
+        }
+      }
+
+      if (route === 'app') {
+        navigate('auth');
+      }
+    })().finally(() => {
+      if (mounted) setCheckingSession(false);
+    });
 
     return () => {
       mounted = false;
@@ -235,8 +269,10 @@ function AppContent() {
 
 export default function App() {
   return (
-    <ThemeProvider>
-      <AppContent />
-    </ThemeProvider>
+    <ErrorBoundary>
+      <ThemeProvider>
+        <AppContent />
+      </ThemeProvider>
+    </ErrorBoundary>
   );
 }

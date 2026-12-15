@@ -27,6 +27,7 @@ import {
   requestOAuthUrl,
   requestPasswordReset,
   resendVerificationEmail,
+  signInWithFirebaseGoogle,
   signupWithEmail,
   submitPasswordReset,
   validateEmailFormat,
@@ -252,11 +253,29 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     };
   }, [onAuthenticated, stopPopupPolling]);
 
-  // Real OAuth provider click handler (popup opens provider authorize URL directly)
+  // Real OAuth provider click handler (Google uses provisioned Firebase Auth popup directly)
   const handleOAuthClick = async (provider: OAuthProviderId) => {
     if (activeOAuthProvider) return;
     clearFeedback();
     setActiveOAuthProvider(provider);
+
+    if (provider === 'google') {
+      try {
+        const res = await signInWithFirebaseGoogle();
+        setActiveOAuthProvider(null);
+        if (res.ok && res.user) {
+          onAuthenticated(res.user);
+        } else if (!res.cancelled) {
+          setErrorMessage(res.error || 'Unable to sign in with Google right now.');
+        }
+      } catch (err) {
+        setActiveOAuthProvider(null);
+        setErrorMessage(
+          err instanceof Error ? err.message : 'Unable to sign in with Google right now.',
+        );
+      }
+      return;
+    }
 
     try {
       const result = await requestOAuthUrl(provider);

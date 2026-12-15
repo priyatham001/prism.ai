@@ -1,3 +1,23 @@
+import { getInMemorySessionToken } from '../auth/sessionToken';
+import { auth, isFirebaseUserSignedIn } from '../firebase/firebase';
+import {
+  fsClearAllConversations,
+  fsCreateProject,
+  fsCreateSavedItem,
+  fsDeleteConversation,
+  fsDeleteProject,
+  fsDeleteSavedItem,
+  fsFetchConversation,
+  fsFetchConversations,
+  fsFetchDashboardSummary,
+  fsFetchProjects,
+  fsFetchSavedItems,
+  fsFetchSettings,
+  fsGetProjectById,
+  fsSaveConversationExchange,
+  fsUpdateProject,
+  fsUpdateSettings,
+} from '../firebase/firestoreWorkspace';
 import type {
   AiAttachment,
   AiConversation,
@@ -42,6 +62,10 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
   try {
     const headers = new Headers(init.headers);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
+    const fallbackToken = getInMemorySessionToken();
+    if (fallbackToken && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${fallbackToken}`);
+    }
     resp = await fetch(apiUrl(path), {
       ...init,
       credentials: 'include',
@@ -90,7 +114,31 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
   return parsed as T;
 }
 
+const DEFAULT_AI_STATUS: AiEngineStatus = {
+  configured: true,
+  provider: 'Google Gemini',
+  model: 'gemini-3.5-flash-lite',
+  problemStatementLoaded: false,
+  message: 'PRISM AI is ready.',
+};
+
+async function fetchServerAiStatus(): Promise<AiEngineStatus> {
+  try {
+    const data = await requestWorkspaceApi<{
+      ok: boolean;
+      aiStatus?: AiEngineStatus;
+    }>('/api/settings');
+    return data.aiStatus || DEFAULT_AI_STATUS;
+  } catch {
+    return DEFAULT_AI_STATUS;
+  }
+}
+
 export async function fetchDashboardSummary(): Promise<DashboardSummary> {
+  if (isFirebaseUserSignedIn()) {
+    const aiStatus = await fetchServerAiStatus();
+    return fsFetchDashboardSummary(aiStatus);
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; summary: DashboardSummary }>(
     '/api/workspace/summary',
   );
@@ -109,6 +157,66 @@ export async function sendAiChatMessage(payload: {
   userMessage: AiMessage;
   assistantMessage: AiMessage;
 }> {
+  if (isFirebaseUserSignedIn()) {
+    let history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    let resolvedProjectId = payload.projectId ?? null;
+    if (payload.conversationId) {
+      try {
+        const existingConv = await fsFetchConversation(payload.conversationId);
+        history = existingConv.messages
+          .slice(-16)
+          .map((m) => ({ role: m.role, content: m.content }));
+        if (!resolvedProjectId && existingConv.projectId) {
+          resolvedProjectId = existingConv.projectId;
+        }
+      } catch {
+        history = [];
+      }
+    }
+
+    let projectContext: { name: string; description: string; notes: string } | null = null;
+    if (resolvedProjectId) {
+      try {
+        const proj = await fsGetProjectById(resolvedProjectId);
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes,
+          };
+        }
+      } catch {
+        projectContext = null;
+      }
+    }
+
+    const data = await requestWorkspaceApi<{
+      ok: boolean;
+      reply?: { text: string; model: string; durationMs: number };
+    }>('/api/ai/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ...payload,
+        cloudSync: true,
+        history,
+        projectContext,
+      }),
+    });
+
+    const replyText = data.reply?.text || '';
+    return fsSaveConversationExchange({
+      conversationId: payload.conversationId ?? null,
+      projectId: resolvedProjectId,
+      mode: payload.mode,
+      userPrompt: payload.prompt,
+      attachmentNames: (payload.attachments || []).map((a) => a.name),
+      assistantReply: replyText,
+      model: data.reply?.model,
+      durationMs: data.reply?.durationMs,
+    });
+  }
+
   const data = await requestWorkspaceApi<{
     ok: boolean;
     conversation: AiConversation;
@@ -153,17 +261,66 @@ export async function streamAiChatMessage(
   },
   callbacks: StreamAiChatCallbacks = {},
 ): Promise<StreamAiChatResult> {
+  const useCloudSync = isFirebaseUserSignedIn();
+  let cloudHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+  let resolvedProjectId = payload.projectId ?? null;
+  let cloudProjectContext: { name: string; description: string; notes: string } | null = null;
+
+  if (useCloudSync) {
+    if (payload.conversationId) {
+      try {
+        const existingConv = await fsFetchConversation(payload.conversationId);
+        cloudHistory = existingConv.messages
+          .slice(-16)
+          .map((m) => ({ role: m.role, content: m.content }));
+        if (!resolvedProjectId && existingConv.projectId) {
+          resolvedProjectId = existingConv.projectId;
+        }
+      } catch {
+        cloudHistory = [];
+      }
+    }
+    if (resolvedProjectId) {
+      try {
+        const proj = await fsGetProjectById(resolvedProjectId);
+        if (proj) {
+          cloudProjectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes,
+          };
+        }
+      } catch {
+        cloudProjectContext = null;
+      }
+    }
+  }
+
   let resp: Response;
   try {
+    const streamHeaders: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    const fallbackToken = getInMemorySessionToken();
+    if (fallbackToken) {
+      streamHeaders['Authorization'] = `Bearer ${fallbackToken}`;
+    }
     resp = await fetch(apiUrl('/api/ai/chat/stream'), {
       method: 'POST',
       credentials: 'include',
       signal: callbacks.signal,
-      headers: {
-        'Content-Type': 'application/json',
-        Accept: 'text/event-stream, application/json',
-      },
-      body: JSON.stringify(payload),
+      headers: streamHeaders,
+      body: JSON.stringify(
+        useCloudSync
+          ? {
+              ...payload,
+              cloudSync: true,
+              history: cloudHistory,
+              projectContext: cloudProjectContext,
+            }
+          : payload,
+      ),
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
@@ -198,6 +355,14 @@ export async function streamAiChatMessage(
   const decoder = new TextDecoder();
   let buffer = '';
   let finalResult: StreamAiChatResult = { aborted: false, durationMs: 0 };
+  let cloudDonePayload: {
+    replyText: string;
+    model?: string;
+    processSteps?: AiProcessStep[];
+    thoughts?: string;
+    durationMs: number;
+    aborted: boolean;
+  } | null = null;
 
   const processEventBlock = (block: string) => {
     const lines = block.split('\n');
@@ -224,13 +389,26 @@ export async function streamAiChatMessage(
     } else if (type === 'delta' && typeof parsed['text'] === 'string') {
       callbacks.onDelta?.(parsed['text']);
     } else if (type === 'done') {
-      finalResult = {
-        conversation: parsed['conversation'] as AiConversation | undefined,
-        userMessage: parsed['userMessage'] as AiMessage | undefined,
-        assistantMessage: parsed['assistantMessage'] as AiMessage | undefined,
-        aborted: Boolean(parsed['aborted']),
-        durationMs: typeof parsed['durationMs'] === 'number' ? parsed['durationMs'] : 0,
-      };
+      if (useCloudSync && typeof parsed['replyText'] === 'string' && parsed['replyText']) {
+        cloudDonePayload = {
+          replyText: parsed['replyText'],
+          model: typeof parsed['model'] === 'string' ? parsed['model'] : undefined,
+          processSteps: Array.isArray(parsed['processSteps'])
+            ? (parsed['processSteps'] as AiProcessStep[])
+            : undefined,
+          thoughts: typeof parsed['thoughts'] === 'string' ? parsed['thoughts'] : undefined,
+          durationMs: typeof parsed['durationMs'] === 'number' ? parsed['durationMs'] : 0,
+          aborted: Boolean(parsed['aborted']),
+        };
+      } else {
+        finalResult = {
+          conversation: parsed['conversation'] as AiConversation | undefined,
+          userMessage: parsed['userMessage'] as AiMessage | undefined,
+          assistantMessage: parsed['assistantMessage'] as AiMessage | undefined,
+          aborted: Boolean(parsed['aborted']),
+          durationMs: typeof parsed['durationMs'] === 'number' ? parsed['durationMs'] : 0,
+        };
+      }
     } else if (type === 'error') {
       const errMsg =
         typeof parsed['error'] === 'string' && parsed['error'].trim()
@@ -268,11 +446,44 @@ export async function streamAiChatMessage(
     reader.releaseLock();
   }
 
+  if (useCloudSync && cloudDonePayload) {
+    const doneData = cloudDonePayload as {
+      replyText: string;
+      model?: string;
+      processSteps?: AiProcessStep[];
+      thoughts?: string;
+      durationMs: number;
+      aborted: boolean;
+    };
+    const saved = await fsSaveConversationExchange({
+      conversationId: payload.conversationId ?? null,
+      projectId: resolvedProjectId,
+      mode: payload.mode,
+      userPrompt: payload.prompt,
+      attachmentNames: (payload.attachments || []).map((a) => a.name),
+      assistantReply: doneData.replyText,
+      model: doneData.model,
+      processSteps: doneData.processSteps,
+      thoughts: doneData.thoughts,
+      durationMs: doneData.durationMs,
+    });
+    return {
+      conversation: saved.conversation,
+      userMessage: saved.userMessage,
+      assistantMessage: saved.assistantMessage,
+      aborted: doneData.aborted,
+      durationMs: doneData.durationMs,
+    };
+  }
+
   return finalResult;
 }
 
 // Projects
 export async function fetchProjects(): Promise<PrismProject[]> {
+  if (isFirebaseUserSignedIn()) {
+    return fsFetchProjects();
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; projects: PrismProject[] }>('/api/projects');
   return data.projects;
 }
@@ -282,6 +493,9 @@ export async function createProject(input: {
   description?: string;
   notes?: string;
 }): Promise<PrismProject> {
+  if (isFirebaseUserSignedIn()) {
+    return fsCreateProject(input);
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; project: PrismProject }>('/api/projects', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -294,6 +508,9 @@ export async function updateProject(
   projectId: string,
   patch: { name?: string; description?: string; notes?: string },
 ): Promise<PrismProject> {
+  if (isFirebaseUserSignedIn()) {
+    return fsUpdateProject(projectId, patch);
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; project: PrismProject }>(
     `/api/projects/${encodeURIComponent(projectId)}`,
     {
@@ -306,6 +523,10 @@ export async function updateProject(
 }
 
 export async function deleteProject(projectId: string): Promise<void> {
+  if (isFirebaseUserSignedIn()) {
+    await fsDeleteProject(projectId);
+    return;
+  }
   await requestWorkspaceApi<{ ok: boolean }>(`/api/projects/${encodeURIComponent(projectId)}`, {
     method: 'DELETE',
   });
@@ -313,6 +534,9 @@ export async function deleteProject(projectId: string): Promise<void> {
 
 // Conversations & History
 export async function fetchConversations(query?: string): Promise<AiConversation[]> {
+  if (isFirebaseUserSignedIn()) {
+    return fsFetchConversations(query);
+  }
   const qs = query && query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
   const data = await requestWorkspaceApi<{ ok: boolean; conversations: AiConversation[] }>(
     `/api/conversations${qs}`,
@@ -321,6 +545,9 @@ export async function fetchConversations(query?: string): Promise<AiConversation
 }
 
 export async function fetchConversation(conversationId: string): Promise<AiConversation> {
+  if (isFirebaseUserSignedIn()) {
+    return fsFetchConversation(conversationId);
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; conversation: AiConversation }>(
     `/api/conversations/${encodeURIComponent(conversationId)}`,
   );
@@ -328,6 +555,10 @@ export async function fetchConversation(conversationId: string): Promise<AiConve
 }
 
 export async function deleteConversation(conversationId: string): Promise<void> {
+  if (isFirebaseUserSignedIn()) {
+    await fsDeleteConversation(conversationId);
+    return;
+  }
   await requestWorkspaceApi<{ ok: boolean }>(
     `/api/conversations/${encodeURIComponent(conversationId)}`,
     { method: 'DELETE' },
@@ -335,6 +566,9 @@ export async function deleteConversation(conversationId: string): Promise<void> 
 }
 
 export async function clearAllHistory(): Promise<number> {
+  if (isFirebaseUserSignedIn()) {
+    return fsClearAllConversations();
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; deletedCount: number }>('/api/history', {
     method: 'DELETE',
   });
@@ -343,6 +577,9 @@ export async function clearAllHistory(): Promise<number> {
 
 // Saved Items
 export async function fetchSavedItems(): Promise<SavedItem[]> {
+  if (isFirebaseUserSignedIn()) {
+    return fsFetchSavedItems();
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; items: SavedItem[] }>('/api/saved');
   return data.items;
 }
@@ -353,6 +590,9 @@ export async function saveItem(input: {
   conversationId?: string | null;
   projectId?: string | null;
 }): Promise<SavedItem> {
+  if (isFirebaseUserSignedIn()) {
+    return fsCreateSavedItem(input);
+  }
   const data = await requestWorkspaceApi<{ ok: boolean; item: SavedItem }>('/api/saved', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -362,6 +602,10 @@ export async function saveItem(input: {
 }
 
 export async function deleteSavedItem(itemId: string): Promise<void> {
+  if (isFirebaseUserSignedIn()) {
+    await fsDeleteSavedItem(itemId);
+    return;
+  }
   await requestWorkspaceApi<{ ok: boolean }>(`/api/saved/${encodeURIComponent(itemId)}`, {
     method: 'DELETE',
   });
@@ -372,6 +616,13 @@ export async function fetchSettings(): Promise<{
   preferences: UserPreferences;
   aiStatus: AiEngineStatus;
 }> {
+  if (isFirebaseUserSignedIn()) {
+    const [preferences, aiStatus] = await Promise.all([
+      fsFetchSettings(),
+      fetchServerAiStatus(),
+    ]);
+    return { preferences, aiStatus };
+  }
   const data = await requestWorkspaceApi<{
     ok: boolean;
     preferences: UserPreferences;
@@ -385,6 +636,32 @@ export async function updateSettings(patch: {
   defaultProjectId?: string | null;
   name?: string;
 }): Promise<{ preferences: UserPreferences; user: AuthUser }> {
+  if (isFirebaseUserSignedIn()) {
+    const preferences = await fsUpdateSettings(patch);
+    const fbUser = auth.currentUser;
+    let user: AuthUser = {
+      id: fbUser?.uid || 'firebase-user',
+      name: patch.name?.trim() || fbUser?.displayName || 'Prism User',
+      email: fbUser?.email || '',
+      emailVerified: Boolean(fbUser?.emailVerified),
+      avatarUrl: fbUser?.photoURL || null,
+      providers: ['google'],
+      createdAt: new Date().toISOString(),
+    };
+    if (typeof patch.name === 'string' && patch.name.trim()) {
+      try {
+        const res = await requestWorkspaceApi<{ ok: boolean; user: AuthUser }>('/api/settings', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: patch.name.trim() }),
+        });
+        if (res.user) user = res.user;
+      } catch {
+        // Non-fatal session display name sync
+      }
+    }
+    return { preferences, user };
+  }
   const data = await requestWorkspaceApi<{
     ok: boolean;
     preferences: UserPreferences;

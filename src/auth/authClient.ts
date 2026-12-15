@@ -1,3 +1,12 @@
+import { signInWithPopup, signOut } from 'firebase/auth';
+import { auth, googleProvider } from '../firebase/firebase';
+import { ensureFirestoreUserProfile } from '../firebase/firestoreWorkspace';
+import {
+  clearInMemorySessionToken,
+  getInMemorySessionToken,
+  setInMemorySessionToken,
+} from './sessionToken';
+
 export type OAuthProviderId = 'google' | 'github' | 'apple' | 'microsoft';
 export type AuthProviderId = OAuthProviderId | 'email' | 'guest';
 
@@ -166,6 +175,10 @@ async function requestAuthApi<T extends Record<string, unknown>>(
     const headers = new Headers(init.headers);
     if (!headers.has('Accept')) {
       headers.set('Accept', 'application/json');
+    }
+    const fallbackToken = getInMemorySessionToken();
+    if (fallbackToken && !headers.has('Authorization')) {
+      headers.set('Authorization', `Bearer ${fallbackToken}`);
     }
     resp = await fetch(apiUrl(path), {
       ...init,
@@ -358,6 +371,7 @@ export async function loginWithEmail(payload: {
   const result = await requestAuthApi<{
     ok?: boolean;
     user?: unknown;
+    sessionToken?: string;
     error?: string;
     code?: string;
     email?: string;
@@ -376,6 +390,9 @@ export async function loginWithEmail(payload: {
     };
   }
 
+  if (typeof result.data.sessionToken === 'string') {
+    setInMemorySessionToken(result.data.sessionToken);
+  }
   return { ok: true, user: result.data.user };
 }
 
@@ -399,6 +416,7 @@ export async function signupWithEmail(payload: {
     ok?: boolean;
     requiresVerification?: boolean;
     user?: unknown;
+    sessionToken?: string;
     email?: string;
     emailDelivered?: boolean;
     emailProviderConfigured?: boolean;
@@ -419,6 +437,10 @@ export async function signupWithEmail(payload: {
     };
   }
 
+  if (typeof result.data.sessionToken === 'string') {
+    setInMemorySessionToken(result.data.sessionToken);
+  }
+
   return {
     ok: true,
     requiresVerification: result.data.requiresVerification !== false,
@@ -435,17 +457,22 @@ export async function verifyEmailToken(token: string): Promise<{
   user?: AuthUser;
   error?: string;
 }> {
-  const result = await requestAuthApi<{ ok?: boolean; user?: unknown; error?: string }>(
-    '/api/auth/verify-email',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
-    },
-  );
+  const result = await requestAuthApi<{
+    ok?: boolean;
+    user?: unknown;
+    sessionToken?: string;
+    error?: string;
+  }>('/api/auth/verify-email', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ token }),
+  });
 
   if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
     return { ok: false, error: result.error || 'Verification failed.' };
+  }
+  if (typeof result.data.sessionToken === 'string') {
+    setInMemorySessionToken(result.data.sessionToken);
   }
   return { ok: true, user: result.data.user };
 }
@@ -541,13 +568,16 @@ export async function continueAsGuest(): Promise<{
   user?: AuthUser;
   error?: string;
 }> {
-  const result = await requestAuthApi<{ ok?: boolean; user?: unknown; error?: string }>(
-    '/api/auth/guest',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-    },
-  );
+  const result = await requestAuthApi<{
+    ok?: boolean;
+    user?: unknown;
+    sessionToken?: string;
+    error?: string;
+  }>('/api/auth/guest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
+  });
 
   if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
     return {
@@ -556,13 +586,105 @@ export async function continueAsGuest(): Promise<{
     };
   }
 
+  if (typeof result.data.sessionToken === 'string') {
+    setInMemorySessionToken(result.data.sessionToken);
+  }
   return { ok: true, user: result.data.user };
+}
+
+export async function exchangeFirebaseIdToken(idToken: string): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  error?: string;
+}> {
+  const result = await requestAuthApi<{
+    ok?: boolean;
+    user?: unknown;
+    sessionToken?: string;
+    error?: string;
+  }>('/api/auth/firebase', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ idToken }),
+  });
+
+  if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
+    return {
+      ok: false,
+      error: result.error || 'Unable to verify your Google sign-in right now.',
+    };
+  }
+
+  if (typeof result.data.sessionToken === 'string') {
+    setInMemorySessionToken(result.data.sessionToken);
+  }
+  return { ok: true, user: result.data.user };
+}
+
+export async function signInWithFirebaseGoogle(): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  cancelled?: boolean;
+  error?: string;
+}> {
+  try {
+    const credential = await signInWithPopup(auth, googleProvider);
+    const idToken = await credential.user.getIdToken();
+    const exchanged = await exchangeFirebaseIdToken(idToken);
+    if (!exchanged.ok || !exchanged.user) {
+      return { ok: false, error: exchanged.error || 'Unable to complete Google sign-in.' };
+    }
+
+    try {
+      await ensureFirestoreUserProfile(credential.user);
+    } catch (profileErr) {
+      console.error('Firestore profile initialization warning:', profileErr);
+    }
+
+    return { ok: true, user: exchanged.user };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return { ok: false, cancelled: true };
+    }
+    if (code === 'auth/popup-blocked') {
+      return {
+        ok: false,
+        error:
+          'Pop-up window was blocked by your browser. Please allow pop-ups for this site and try again.',
+      };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      return {
+        ok: false,
+        error:
+          'This preview domain is not yet authorized in Firebase Auth. Please try again from the primary app URL.',
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to sign in with Google right now.',
+    };
+  }
 }
 
 export async function logoutSession(): Promise<{ ok: boolean; error?: string }> {
   const result = await requestAuthApi<{ ok?: boolean; error?: string }>('/api/auth/logout', {
     method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: '{}',
   });
+  clearInMemorySessionToken();
+  if (auth.currentUser) {
+    try {
+      await signOut(auth);
+    } catch {
+      // Non-fatal Firebase client sign-out error
+    }
+  }
   if (!result.ok) {
     return { ok: false, error: result.error || 'Unable to sign out cleanly.' };
   }

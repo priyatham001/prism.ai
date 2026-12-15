@@ -74,6 +74,7 @@ import {
   updateUserPreferences,
   updateUserProject,
 } from './workspaceStore.ts';
+import { isFirebaseAuthConfigured, verifyFirebaseIdToken } from './firebaseTokenVerify.ts';
 
 function isHttpsRequest(req: Request): boolean {
   const protoHeader = req.headers['x-forwarded-proto'];
@@ -98,6 +99,17 @@ function getCookieOptions(req: Request, cookiePath: string) {
 
 function getClientIp(req: Request): string {
   return (req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function extractSessionToken(req: Request): string | undefined {
+  const cookieToken = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  if (cookieToken && cookieToken.trim()) return cookieToken.trim();
+  const authHeader = req.headers.authorization;
+  if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) return bearer;
+  }
+  return undefined;
 }
 
 /**
@@ -158,7 +170,7 @@ export function createAuthApp(): Express {
    */
   async function requireAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
     await syncStoreFromRemote();
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const sid = extractSessionToken(req);
     const user = getSessionPublicUser(sid);
     if (!user) {
       res.status(401).json({ error: 'Authentication required.' });
@@ -190,8 +202,12 @@ export function createAuthApp(): Express {
   // ---------------------------------------------------------------------------
 
   app.get('/api/auth/providers', (req, res) => {
+    const providers = getAllProviderStatuses(req);
+    if (isFirebaseAuthConfigured() && providers.google) {
+      providers.google = { ...providers.google, configured: true };
+    }
     res.json({
-      providers: getAllProviderStatuses(req),
+      providers,
       emailDeliveryConfigured: isEmailDeliveryConfigured(),
       storage: getStorageStatus(),
     });
@@ -199,7 +215,7 @@ export function createAuthApp(): Express {
 
   app.get('/api/auth/me', async (req, res) => {
     await syncStoreFromRemote();
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const sid = extractSessionToken(req);
     const user = getSessionPublicUser(sid);
     if (!user) {
       res.json({ authenticated: false, user: null });
@@ -402,6 +418,7 @@ export function createAuthApp(): Express {
           ok: true,
           requiresVerification: false,
           user: toPublicUser(user),
+          sessionToken,
           email: user.email,
           emailDelivered: false,
           emailProviderConfigured: false,
@@ -471,7 +488,7 @@ export function createAuthApp(): Express {
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
-    res.json({ ok: true, user: toPublicUser(user) });
+    res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
 
   app.post('/api/auth/resend-verification', requireSameOrigin, async (req, res) => {
@@ -586,7 +603,7 @@ export function createAuthApp(): Express {
       maxAge: 7 * 24 * 60 * 60 * 1000,
     });
 
-    res.json({ ok: true, user: toPublicUser(user) });
+    res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
 
   app.post('/api/auth/forgot-password', requireSameOrigin, async (req, res) => {
@@ -709,16 +726,53 @@ export function createAuthApp(): Express {
         ...getCookieOptions(req, '/'),
         maxAge: 7 * 24 * 60 * 60 * 1000,
       });
-      res.status(201).json({ ok: true, user: toPublicUser(guestUser) });
+      res.status(201).json({ ok: true, user: toPublicUser(guestUser), sessionToken });
     } catch (err) {
       console.error('Guest sign-in error:', err);
       res.status(500).json({ error: 'Unable to create guest session right now. Please try again.' });
     }
   });
 
+  app.post('/api/auth/firebase', requireSameOrigin, async (req, res) => {
+    await syncStoreFromRemote();
+    const ip = getClientIp(req);
+    if (!checkRateLimit(`firebase_auth:${ip}`, 30, 15 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes.' });
+      return;
+    }
+
+    const idToken = typeof req.body?.idToken === 'string' ? req.body.idToken.trim() : '';
+    if (!idToken || idToken.length > 8192) {
+      res.status(400).json({ error: 'A valid Firebase ID token is required.' });
+      return;
+    }
+
+    try {
+      const verified = await verifyFirebaseIdToken(idToken);
+      const user = await upsertOAuthUser({
+        provider: 'google',
+        providerUserId: verified.uid,
+        email: verified.email,
+        emailVerified: verified.emailVerified,
+        name: verified.name,
+        avatarUrl: verified.avatarUrl,
+      });
+      const sessionToken = await createSession(user.id);
+      res.cookie(SESSION_COOKIE_NAME, sessionToken, {
+        ...getCookieOptions(req, '/'),
+        maxAge: 7 * 24 * 60 * 60 * 1000,
+      });
+      res.status(200).json({ ok: true, user: toPublicUser(user), sessionToken });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to verify Firebase credentials.';
+      res.status(401).json({ error: message });
+    }
+  });
+
   app.post('/api/auth/logout', requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const sid = extractSessionToken(req);
     await destroySession(sid);
     res.clearCookie(SESSION_COOKIE_NAME, getCookieOptions(req, '/'));
     res.json({ ok: true });
@@ -765,9 +819,11 @@ export function createAuthApp(): Express {
         ? req.body.projectId.trim()
         : null;
 
-    // Validate optional conversation ownership
+    const cloudSync = req.body?.cloudSync === true;
+
+    // Validate optional conversation ownership (skip local store lookup when Firestore manages persistence)
     let existingConv = null;
-    if (conversationId) {
+    if (!cloudSync && conversationId) {
       existingConv = getUserConversation(user.id, conversationId);
       if (!existingConv) {
         res.status(404).json({ error: 'Conversation not found.' });
@@ -775,10 +831,20 @@ export function createAuthApp(): Express {
       }
     }
 
-    // Validate optional project ownership
+    // Validate optional project ownership or sanitized cloud project context
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
-    if (resolvedProjectId) {
+    if (cloudSync && req.body?.projectContext && typeof req.body.projectContext === 'object') {
+      const pc = req.body.projectContext as Record<string, unknown>;
+      const name = typeof pc['name'] === 'string' ? pc['name'].trim().slice(0, 80) : '';
+      if (name) {
+        projectContext = {
+          name,
+          description: typeof pc['description'] === 'string' ? pc['description'].slice(0, 400) : '',
+          notes: typeof pc['notes'] === 'string' ? pc['notes'].slice(0, 8000) : '',
+        };
+      }
+    } else if (!cloudSync && resolvedProjectId) {
       const proj = getUserProject(user.id, resolvedProjectId);
       if (!proj) {
         res.status(404).json({ error: 'Selected project not found.' });
@@ -808,9 +874,24 @@ export function createAuthApp(): Express {
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history = existingConv
-      ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-      : [];
+    const history: Array<{ role: 'user' | 'assistant'; content: string }> = cloudSync
+      ? (Array.isArray(req.body?.history) ? req.body.history : [])
+          .slice(-16)
+          .filter(
+            (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
+              typeof m === 'object' &&
+              m !== null &&
+              ((m as Record<string, unknown>)['role'] === 'user' ||
+                (m as Record<string, unknown>)['role'] === 'assistant') &&
+              typeof (m as Record<string, unknown>)['content'] === 'string',
+          )
+          .map((m: { role: 'user' | 'assistant'; content: string }) => ({
+            role: m.role,
+            content: m.content.slice(0, 16000),
+          }))
+      : existingConv
+        ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
+        : [];
 
     try {
       const reply = await generatePrismReply({
@@ -821,6 +902,20 @@ export function createAuthApp(): Express {
         attachments,
         projectContext,
       });
+
+      if (cloudSync) {
+        const nowIso = new Date().toISOString();
+        res.json({
+          ok: true,
+          reply: {
+            text: reply.text,
+            model: reply.model,
+            durationMs: reply.durationMs,
+            createdAt: nowIso,
+          },
+        });
+        return;
+      }
 
       const saved = await appendConversationExchange({
         userId: user.id,
@@ -881,8 +976,10 @@ export function createAuthApp(): Express {
         ? req.body.projectId.trim()
         : null;
 
+    const cloudSync = req.body?.cloudSync === true;
+
     let existingConv = null;
-    if (conversationId) {
+    if (!cloudSync && conversationId) {
       existingConv = getUserConversation(user.id, conversationId);
       if (!existingConv) {
         res.status(404).json({ error: 'Conversation not found.' });
@@ -892,7 +989,17 @@ export function createAuthApp(): Express {
 
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
-    if (resolvedProjectId) {
+    if (cloudSync && req.body?.projectContext && typeof req.body.projectContext === 'object') {
+      const pc = req.body.projectContext as Record<string, unknown>;
+      const name = typeof pc['name'] === 'string' ? pc['name'].trim().slice(0, 80) : '';
+      if (name) {
+        projectContext = {
+          name,
+          description: typeof pc['description'] === 'string' ? pc['description'].slice(0, 400) : '',
+          notes: typeof pc['notes'] === 'string' ? pc['notes'].slice(0, 8000) : '',
+        };
+      }
+    } else if (!cloudSync && resolvedProjectId) {
       const proj = getUserProject(user.id, resolvedProjectId);
       if (!proj) {
         res.status(404).json({ error: 'Selected project not found.' });
@@ -921,9 +1028,24 @@ export function createAuthApp(): Express {
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history = existingConv
-      ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-      : [];
+    const history: Array<{ role: 'user' | 'assistant'; content: string }> = cloudSync
+      ? (Array.isArray(req.body?.history) ? req.body.history : [])
+          .slice(-16)
+          .filter(
+            (m: unknown): m is { role: 'user' | 'assistant'; content: string } =>
+              typeof m === 'object' &&
+              m !== null &&
+              ((m as Record<string, unknown>)['role'] === 'user' ||
+                (m as Record<string, unknown>)['role'] === 'assistant') &&
+              typeof (m as Record<string, unknown>)['content'] === 'string',
+          )
+          .map((m: { role: 'user' | 'assistant'; content: string }) => ({
+            role: m.role,
+            content: m.content.slice(0, 16000),
+          }))
+      : existingConv
+        ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
+        : [];
 
     // Open unbuffered Server-Sent Events stream immediately for lowest time-to-first-token
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -960,7 +1082,17 @@ export function createAuthApp(): Express {
         onEvent: (ev) => sendSse(ev as unknown as Record<string, unknown>),
       });
 
-      if (result.text) {
+      if (result.text && cloudSync) {
+        sendSse({
+          type: 'done',
+          aborted: result.aborted,
+          durationMs: result.durationMs,
+          replyText: result.text,
+          model: result.model,
+          processSteps: result.processSteps,
+          thoughts: result.thoughts || undefined,
+        });
+      } else if (result.text) {
         const saved = await appendConversationExchange({
           userId: user.id,
           conversationId: existingConv?.id ?? null,
