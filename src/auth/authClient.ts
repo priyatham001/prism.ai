@@ -658,10 +658,13 @@ export async function signInWithFirebaseGoogle(): Promise<{
       };
     }
     if (code === 'auth/unauthorized-domain') {
+      const currentHost =
+        typeof window !== 'undefined' && window.location.hostname
+          ? window.location.hostname
+          : 'this domain';
       return {
         ok: false,
-        error:
-          'This preview domain is not yet authorized in Firebase Auth. Please try again from the primary app URL.',
+        error: `Domain "${currentHost}" is not authorized in Firebase Auth (project modular-hangout-3t3g1). Add "${currentHost}" under Firebase Console → Authentication → Settings → Authorized domains.`,
       };
     }
     return {

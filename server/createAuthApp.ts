@@ -162,8 +162,20 @@ export function createAuthApp(): Express {
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
   app.use(cookieParser());
 
-  // Prevent intermediate CDN/proxy caching of dynamic authentication responses
-  app.use(['/api', '/auth/callback'], (_req, res, next) => {
+  // Allow verified origins (via APP_URL / ALLOWED_ORIGINS / forwarded host) for split-origin deployments
+  app.use(['/api', '/auth/callback'], (req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    if (requestOrigin && isAllowedRequestOrigin(requestOrigin, req)) {
+      res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      res.setHeader('Access-Control-Allow-Credentials', 'true');
+      res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
+      res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, Accept');
+      res.setHeader('Vary', 'Origin');
+    }
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
     next();
   });
