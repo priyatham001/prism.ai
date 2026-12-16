@@ -73,13 +73,36 @@ export function handleFirestoreError(
 
 let authReadyPromise: Promise<User | null> | null = null;
 
-export function waitForFirebaseAuthReady(): Promise<User | null> {
+export function waitForFirebaseAuthReady(timeoutMs = 2500): Promise<User | null> {
   if (!authReadyPromise) {
     authReadyPromise = new Promise((resolve) => {
-      const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
-        unsubscribe();
-        resolve(firebaseUser);
-      });
+      let settled = false;
+      let unsubscribe = () => {};
+      const finish = (user: User | null) => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        try {
+          unsubscribe();
+        } catch {
+          // Ignore unsubscribe cleanup failure
+        }
+        resolve(user);
+      };
+
+      const timer = window.setTimeout(() => {
+        finish(auth.currentUser ?? null);
+      }, timeoutMs);
+
+      try {
+        unsubscribe = onAuthStateChanged(
+          auth,
+          (firebaseUser) => finish(firebaseUser),
+          () => finish(null),
+        );
+      } catch {
+        finish(null);
+      }
     });
   }
   return authReadyPromise;

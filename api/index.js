@@ -1,33 +1,17 @@
 var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __esm = (fn, res) => function __init() {
+  return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+};
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// server/createAuthApp.ts
-import "dotenv/config";
-import express from "express";
-import cookieParser from "cookie-parser";
-
 // server/authStore.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-var STATE_TTL_MS = 10 * 60 * 1e3;
-var MAX_PENDING_STATES = 1e3;
-var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
-var MAX_SESSIONS = 5e3;
-var VERIFY_TOKEN_TTL_MS = 60 * 60 * 1e3;
-var RESET_TOKEN_TTL_MS = 30 * 60 * 1e3;
-var MAX_ACTION_TOKENS = 2e3;
-var MAX_REVOKED_SESSIONS = 5e3;
-var KV_STATE_KEY = "prism_ai:auth_db:v1";
-var STATE_COOKIE_NAME = "prism_oauth_state_nonce";
-var SESSION_COOKIE_NAME = "prism_session";
-var isVercel = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-var DATA_DIR = isVercel ? "/tmp/prism-ai-data" : path.resolve(process.cwd(), ".data");
-var DB_FILE = path.join(DATA_DIR, "prism-auth-db.json");
-var globalRef = globalThis;
 function getStore() {
   if (!globalRef.__prismAuthStore) {
     globalRef.__prismAuthStore = {
@@ -613,7 +597,7 @@ function decryptOAuthState(rawState) {
     return null;
   }
 }
-function createOAuthState(provider, usePkce) {
+function createOAuthState(provider, usePkce, redirectUri) {
   const store = getStore();
   const now = Date.now();
   for (const [key, entry] of store.pendingOAuthStates.entries()) {
@@ -640,6 +624,7 @@ function createOAuthState(provider, usePkce) {
     provider,
     nonceHash,
     codeVerifier,
+    ...redirectUri ? { redirectUri } : {},
     exp: expiresAt
   });
   store.pendingOAuthStates.set(jti, {
@@ -652,7 +637,7 @@ function createOAuthState(provider, usePkce) {
 }
 async function consumeOAuthState(expectedProvider, incomingState, cookieNonce) {
   if (!incomingState || !cookieNonce) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   const store = getStore();
   const now = Date.now();
@@ -661,24 +646,28 @@ async function consumeOAuthState(expectedProvider, incomingState, cookieNonce) {
   }
   const decrypted = decryptOAuthState(incomingState);
   if (!decrypted) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   if (store.consumedOAuthJtis.has(decrypted.jti)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   store.pendingOAuthStates.delete(decrypted.jti);
   store.consumedOAuthJtis.set(decrypted.jti, decrypted.exp);
   if (decrypted.provider !== expectedProvider || decrypted.exp <= now) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   const actualNonceHash = sha256Hex(cookieNonce);
   if (!constantTimeEqualHex(decrypted.nonceHash, actualNonceHash)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   if (getKvConfig()) {
     await flushStore();
   }
-  return { valid: true, codeVerifier: decrypted.codeVerifier };
+  return {
+    valid: true,
+    codeVerifier: decrypted.codeVerifier,
+    redirectUri: typeof decrypted.redirectUri === "string" ? decrypted.redirectUri : null
+  };
 }
 function checkRateLimit(key, maxRequests, windowMs) {
   const store = getStore();
@@ -784,13 +773,6 @@ function getConfiguredSharedAppUrl() {
   }
 }
 function isAllowedRequestOrigin(originHeader, req) {
-  if (!originHeader) return false;
-  let normalizedOrigin;
-  try {
-    normalizedOrigin = new URL(originHeader).origin;
-  } catch {
-    return false;
-  }
   const allowed = /* @__PURE__ */ new Set();
   const configuredAppUrl = getConfiguredAppUrl();
   if (configuredAppUrl) {
@@ -823,7 +805,25 @@ function isAllowedRequestOrigin(originHeader, req) {
   } else if (!configuredAppUrl) {
     allowed.add("http://localhost:3000");
   }
-  return allowed.has(normalizedOrigin);
+  if (originHeader) {
+    try {
+      return allowed.has(new URL(originHeader).origin);
+    } catch {
+      return false;
+    }
+  }
+  const refererHeader = req?.headers?.["referer"];
+  const referer = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+  if (referer) {
+    try {
+      return allowed.has(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+  const fetchSiteHeader = req?.headers?.["sec-fetch-site"];
+  const fetchSite = (Array.isArray(fetchSiteHeader) ? fetchSiteHeader[0] : fetchSiteHeader || "").toLowerCase();
+  return fetchSite === "same-origin";
 }
 function getRedirectUri(provider, req) {
   return `${getAppUrl(req)}/auth/callback/${provider}`;
@@ -874,42 +874,28 @@ function renderOAuthCallbackHtml(success, provider, errorMessage) {
   </body>
 </html>`;
 }
+var STATE_TTL_MS, MAX_PENDING_STATES, SESSION_TTL_MS, MAX_SESSIONS, VERIFY_TOKEN_TTL_MS, RESET_TOKEN_TTL_MS, MAX_ACTION_TOKENS, MAX_REVOKED_SESSIONS, KV_STATE_KEY, STATE_COOKIE_NAME, SESSION_COOKIE_NAME, isVercel, DATA_DIR, DB_FILE, globalRef;
+var init_authStore = __esm({
+  "server/authStore.ts"() {
+    STATE_TTL_MS = 10 * 60 * 1e3;
+    MAX_PENDING_STATES = 1e3;
+    SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+    MAX_SESSIONS = 5e3;
+    VERIFY_TOKEN_TTL_MS = 60 * 60 * 1e3;
+    RESET_TOKEN_TTL_MS = 30 * 60 * 1e3;
+    MAX_ACTION_TOKENS = 2e3;
+    MAX_REVOKED_SESSIONS = 5e3;
+    KV_STATE_KEY = "prism_ai:auth_db:v1";
+    STATE_COOKIE_NAME = "prism_oauth_state_nonce";
+    SESSION_COOKIE_NAME = "prism_session";
+    isVercel = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR = isVercel ? "/tmp/prism-ai-data" : path.resolve(process.cwd(), ".data");
+    DB_FILE = path.join(DATA_DIR, "prism-auth-db.json");
+    globalRef = globalThis;
+  }
+});
 
 // server/oauthProviders.ts
-var PROVIDERS = {
-  google: {
-    id: "google",
-    label: "Google",
-    clientIdEnv: "GOOGLE_CLIENT_ID",
-    clientSecretEnv: "GOOGLE_CLIENT_SECRET",
-    usePkce: true,
-    docsUrl: "https://console.cloud.google.com/apis/credentials"
-  },
-  github: {
-    id: "github",
-    label: "GitHub",
-    clientIdEnv: "GITHUB_CLIENT_ID",
-    clientSecretEnv: "GITHUB_CLIENT_SECRET",
-    usePkce: false,
-    docsUrl: "https://github.com/settings/developers"
-  },
-  apple: {
-    id: "apple",
-    label: "Apple",
-    clientIdEnv: "APPLE_CLIENT_ID",
-    clientSecretEnv: "APPLE_CLIENT_SECRET",
-    usePkce: false,
-    docsUrl: "https://developer.apple.com/account/resources/identifiers/list/serviceId"
-  },
-  microsoft: {
-    id: "microsoft",
-    label: "Microsoft",
-    clientIdEnv: "MICROSOFT_CLIENT_ID",
-    clientSecretEnv: "MICROSOFT_CLIENT_SECRET",
-    usePkce: true,
-    docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps"
-  }
-};
 async function readUpstreamJson(resp, context) {
   const text2 = await resp.text();
   if (!text2.trim()) {
@@ -1018,9 +1004,9 @@ function decodeJwtPayload(jwt) {
   return JSON.parse(jsonStr);
 }
 async function exchangeCodeForProfile(params) {
-  const { provider, code, codeVerifier, appleUserJson, req } = params;
+  const { provider, code, codeVerifier, redirectUriOverride, appleUserJson, req } = params;
   const { clientId, clientSecret } = getProviderCredentials(provider);
-  const redirectUri = getRedirectUri(provider, req);
+  const redirectUri = redirectUriOverride || getRedirectUri(provider, req);
   if (!clientId || !clientSecret) {
     throw new Error(`${PROVIDERS[provider].label} OAuth credentials are not configured.`);
   }
@@ -1198,6 +1184,46 @@ async function exchangeCodeForProfile(params) {
     avatarUrl: null
   };
 }
+var PROVIDERS;
+var init_oauthProviders = __esm({
+  "server/oauthProviders.ts"() {
+    init_authStore();
+    PROVIDERS = {
+      google: {
+        id: "google",
+        label: "Google",
+        clientIdEnv: "GOOGLE_CLIENT_ID",
+        clientSecretEnv: "GOOGLE_CLIENT_SECRET",
+        usePkce: true,
+        docsUrl: "https://console.cloud.google.com/apis/credentials"
+      },
+      github: {
+        id: "github",
+        label: "GitHub",
+        clientIdEnv: "GITHUB_CLIENT_ID",
+        clientSecretEnv: "GITHUB_CLIENT_SECRET",
+        usePkce: false,
+        docsUrl: "https://github.com/settings/developers"
+      },
+      apple: {
+        id: "apple",
+        label: "Apple",
+        clientIdEnv: "APPLE_CLIENT_ID",
+        clientSecretEnv: "APPLE_CLIENT_SECRET",
+        usePkce: false,
+        docsUrl: "https://developer.apple.com/account/resources/identifiers/list/serviceId"
+      },
+      microsoft: {
+        id: "microsoft",
+        label: "Microsoft",
+        clientIdEnv: "MICROSOFT_CLIENT_ID",
+        clientSecretEnv: "MICROSOFT_CLIENT_SECRET",
+        usePkce: true,
+        docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps"
+      }
+    };
+  }
+});
 
 // server/emailDelivery.ts
 function isEmailDeliveryConfigured() {
@@ -1247,32 +1273,18 @@ async function sendAuthEmail(params) {
 function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+var init_emailDelivery = __esm({
+  "server/emailDelivery.ts"() {
+  }
+});
 
 // server/aiService.ts
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-var AiServiceError = class extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.name = "AiServiceError";
-    this.status = status;
-    this.code = code;
-  }
-};
-var PRISM_AI_MODEL = "gemini-3.5-flash-lite";
-var MODE_INSTRUCTIONS = {
-  general: "You are PRISM AI, a clear, sharp, and fast assistant. Give direct, well-structured answers using clean Markdown formatting when helpful.",
-  code: "You are PRISM AI in Code mode. Provide accurate, production-ready code with concise explanations, edge-case awareness, and properly labeled Markdown code fences.",
-  writing: "You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate prose, outlines, or edits with strong clarity and flow.",
-  analyze: "You are PRISM AI in Analyze mode. Break down complex questions, documents, or data into clear insights, key trade-offs, and actionable next steps."
-};
-var VOICE_ADDENDUM = "\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.";
-var cachedClient = null;
 function getConfiguredApiKey() {
   const key = (process.env["GEMINI_API_KEY"] || "").trim();
   if (!key || key === "MY_GEMINI_API_KEY") return null;
   return key;
 }
-function getGenAiClient() {
+async function getGenAiClient() {
   const apiKey = getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
@@ -1282,6 +1294,7 @@ function getGenAiClient() {
     );
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
+    const { GoogleGenAI, ThinkingLevel } = await import("@google/genai");
     cachedClient = {
       apiKey,
       ai: new GoogleGenAI({
@@ -1289,10 +1302,11 @@ function getGenAiClient() {
         httpOptions: {
           headers: { "User-Agent": "aistudio-build" }
         }
-      })
+      }),
+      ThinkingLevel
     };
   }
-  return cachedClient.ai;
+  return { ai: cachedClient.ai, ThinkingLevel: cachedClient.ThinkingLevel };
 }
 function getAiEngineStatus() {
   const configured = Boolean(getConfiguredApiKey());
@@ -1380,7 +1394,7 @@ function mapProviderError(err) {
   );
 }
 async function generatePrismReply(params) {
-  const ai = getGenAiClient();
+  const { ai, ThinkingLevel } = await getGenAiClient();
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
   const contents = buildContents(params.history, params.prompt, params.attachments);
@@ -1411,7 +1425,7 @@ async function generatePrismReply(params) {
   }
 }
 async function streamPrismReply(params) {
-  const ai = getGenAiClient();
+  const { ai, ThinkingLevel } = await getGenAiClient();
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
   const steps = [];
@@ -1591,20 +1605,33 @@ async function streamPrismReply(params) {
     throw mapProviderError(err);
   }
 }
+var AiServiceError, PRISM_AI_MODEL, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient;
+var init_aiService = __esm({
+  "server/aiService.ts"() {
+    AiServiceError = class extends Error {
+      constructor(message, status, code) {
+        super(message);
+        this.name = "AiServiceError";
+        this.status = status;
+        this.code = code;
+      }
+    };
+    PRISM_AI_MODEL = "gemini-3.5-flash-lite";
+    MODE_INSTRUCTIONS = {
+      general: "You are PRISM AI, a clear, sharp, and fast assistant. Give direct, well-structured answers using clean Markdown formatting when helpful.",
+      code: "You are PRISM AI in Code mode. Provide accurate, production-ready code with concise explanations, edge-case awareness, and properly labeled Markdown code fences.",
+      writing: "You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate prose, outlines, or edits with strong clarity and flow.",
+      analyze: "You are PRISM AI in Analyze mode. Break down complex questions, documents, or data into clear insights, key trade-offs, and actionable next steps."
+    };
+    VOICE_ADDENDUM = "\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.";
+    cachedClient = null;
+  }
+});
 
 // server/workspaceStore.ts
 import crypto2 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
-var KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
-var isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-var DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
-var DB_FILE2 = path2.join(DATA_DIR2, "prism-workspace-db.json");
-var MAX_PROJECTS_PER_USER = 60;
-var MAX_CONVERSATIONS_PER_USER = 100;
-var MAX_MESSAGES_PER_CONVERSATION = 100;
-var MAX_SAVED_PER_USER = 120;
-var globalRef2 = globalThis;
 function getStore2() {
   if (!globalRef2.__prismWorkspaceStore) {
     globalRef2.__prismWorkspaceStore = {
@@ -2006,35 +2033,160 @@ function getDashboardSummary(userId, aiStatus) {
     aiStatus
   };
 }
-
-// src/lib/firebase-admin.ts
-import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
+var KV_WORKSPACE_KEY, isVercel2, DATA_DIR2, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, globalRef2;
+var init_workspaceStore = __esm({
+  "server/workspaceStore.ts"() {
+    KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
+    isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
+    DB_FILE2 = path2.join(DATA_DIR2, "prism-workspace-db.json");
+    MAX_PROJECTS_PER_USER = 60;
+    MAX_CONVERSATIONS_PER_USER = 100;
+    MAX_MESSAGES_PER_CONVERSATION = 100;
+    MAX_SAVED_PER_USER = 120;
+    globalRef2 = globalThis;
+  }
+});
 
 // firebase-applet-config.json
-var firebase_applet_config_default = {
-  projectId: "modular-hangout-3t3g1",
-  appId: "1:134358556055:web:d7771b366d48d7be1838d2",
-  apiKey: "AIzaSyBsbaG-hk97JQ0Uwd1Ekan2Kw5vJPTduvo",
-  authDomain: "modular-hangout-3t3g1.firebaseapp.com",
-  firestoreDatabaseId: "ai-studio-prismaiintro-7cdf8229-b721-44cc-b2f3-77b4047120b8",
-  storageBucket: "modular-hangout-3t3g1.firebasestorage.app",
-  messagingSenderId: "134358556055",
-  measurementId: "",
-  oAuthClientId: "134358556055-ccsip2qblq7lecn0ih3292u51lpst6cl.apps.googleusercontent.com",
-  recaptchaSiteKey: ""
-};
+var firebase_applet_config_default;
+var init_firebase_applet_config = __esm({
+  "firebase-applet-config.json"() {
+    firebase_applet_config_default = {
+      projectId: "modular-hangout-3t3g1",
+      appId: "1:134358556055:web:d7771b366d48d7be1838d2",
+      apiKey: "AIzaSyBsbaG-hk97JQ0Uwd1Ekan2Kw5vJPTduvo",
+      authDomain: "modular-hangout-3t3g1.firebaseapp.com",
+      firestoreDatabaseId: "ai-studio-prismaiintro-7cdf8229-b721-44cc-b2f3-77b4047120b8",
+      storageBucket: "modular-hangout-3t3g1.firebasestorage.app",
+      messagingSenderId: "134358556055",
+      measurementId: "",
+      oAuthClientId: "134358556055-ccsip2qblq7lecn0ih3292u51lpst6cl.apps.googleusercontent.com",
+      recaptchaSiteKey: ""
+    };
+  }
+});
 
 // src/lib/firebase-admin.ts
-var adminApp = getApps().length ? getApp() : initializeApp({
-  projectId: firebase_applet_config_default.projectId
-});
-var adminAuth = getAuth(adminApp);
+import crypto3 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
   );
 }
+async function getLazyAdminAuth() {
+  if (!adminAuthPromise) {
+    adminAuthPromise = (async () => {
+      try {
+        const [{ getApp: getApp2, getApps, initializeApp }, { getAuth }] = await Promise.all([
+          import("firebase-admin/app"),
+          import("firebase-admin/auth")
+        ]);
+        const adminApp = getApps().length ? getApp2() : initializeApp({
+          projectId: firebase_applet_config_default.projectId
+        });
+        return getAuth(adminApp);
+      } catch (err) {
+        console.warn("firebase-admin unavailable at runtime, using public cert verifier:", err);
+        return null;
+      }
+    })();
+  }
+  return adminAuthPromise;
+}
+function parseCacheMaxAge(cacheControl) {
+  if (!cacheControl) return 3600;
+  const match = /max-age=(\d+)/i.exec(cacheControl);
+  if (!match) return 3600;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3600;
+}
+async function fetchGooglePublicCerts(forceRefresh = false) {
+  if (!forceRefresh && cachedCerts && cachedCerts.expiresAt > Date.now()) {
+    return cachedCerts.certs;
+  }
+  const resp = await fetch(GOOGLE_SECURETOKEN_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Firebase public certificates (HTTP ${resp.status}).`);
+  }
+  const certs = await resp.json();
+  const maxAgeSec = parseCacheMaxAge(resp.headers.get("cache-control"));
+  cachedCerts = {
+    certs,
+    expiresAt: Date.now() + maxAgeSec * 1e3
+  };
+  return certs;
+}
+async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed Firebase ID token.");
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Invalid Firebase ID token header.");
+  }
+  let certs = await fetchGooglePublicCerts(false);
+  let pem = certs[header.kid];
+  if (!pem) {
+    certs = await fetchGooglePublicCerts(true);
+    pem = certs[header.kid];
+  }
+  if (!pem) {
+    throw new Error("Unknown Firebase signing key.");
+  }
+  const verifier = crypto3.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
+  if (!validSig) {
+    throw new Error("Invalid Firebase ID token signature.");
+  }
+  const payload = JSON.parse(
+    Buffer.from(payloadB64, "base64url").toString("utf8")
+  );
+  const projectId = firebase_applet_config_default.projectId;
+  const nowSec = Math.floor(Date.now() / 1e3);
+  if (payload.aud !== projectId) {
+    throw new Error("Firebase ID token audience mismatch.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error("Firebase ID token issuer mismatch.");
+  }
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("Firebase ID token has expired.");
+  }
+  if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) {
+    throw new Error("Firebase ID token issued-at timestamp is invalid.");
+  }
+  if (typeof payload.auth_time === "number" && payload.auth_time > nowSec + 300) {
+    throw new Error("Firebase ID token auth_time is invalid.");
+  }
+  if (typeof payload.sub !== "string" || !payload.sub.trim() || payload.sub.length > 128) {
+    throw new Error("Firebase ID token subject is invalid.");
+  }
+  return {
+    ...payload,
+    uid: payload.sub
+  };
+}
+async function verifyFirebaseIdToken(idToken) {
+  const adminAuth = await getLazyAdminAuth();
+  if (adminAuth) {
+    return adminAuth.verifyIdToken(idToken);
+  }
+  return verifyFirebaseIdTokenWithPublicCerts(idToken);
+}
+var GOOGLE_SECURETOKEN_CERTS_URL, adminAuthPromise, cachedCerts;
+var init_firebase_admin = __esm({
+  "src/lib/firebase-admin.ts"() {
+    init_firebase_applet_config();
+    GOOGLE_SECURETOKEN_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+    adminAuthPromise = null;
+    cachedCerts = null;
+  }
+});
 
 // src/middleware/auth.ts
 async function verifyFirebaseBearerToken(token) {
@@ -2043,15 +2195,16 @@ async function verifyFirebaseBearerToken(token) {
     return null;
   }
   try {
-    return await adminAuth.verifyIdToken(trimmed);
+    return await verifyFirebaseIdToken(trimmed);
   } catch {
     return null;
   }
 }
-
-// src/db/index.ts
-import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
+var init_auth = __esm({
+  "src/middleware/auth.ts"() {
+    init_firebase_admin();
+  }
+});
 
 // src/db/schema.ts
 var schema_exports = {};
@@ -2069,108 +2222,113 @@ __export(schema_exports, {
 });
 import { relations } from "drizzle-orm";
 import { integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
-var users = pgTable("users", {
-  id: serial("id").primaryKey(),
-  uid: text("uid").notNull().unique(),
-  email: text("email").notNull(),
-  name: text("name").notNull(),
-  theme: text("theme").notNull().default("dark"),
-  defaultProjectId: text("default_project_id"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
+var users, projects, conversations, messages, savedItems, usersRelations, projectsRelations, conversationsRelations, messagesRelations, savedItemsRelations;
+var init_schema = __esm({
+  "src/db/schema.ts"() {
+    users = pgTable("users", {
+      id: serial("id").primaryKey(),
+      uid: text("uid").notNull().unique(),
+      email: text("email").notNull(),
+      name: text("name").notNull(),
+      theme: text("theme").notNull().default("dark"),
+      defaultProjectId: text("default_project_id"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    projects = pgTable("projects", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      name: text("name").notNull(),
+      description: text("description").notNull().default(""),
+      notes: text("notes").notNull().default(""),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    conversations = pgTable("conversations", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      mode: text("mode").notNull().default("general"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    messages = pgTable("messages", {
+      id: text("id").primaryKey(),
+      conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      role: text("role").notNull(),
+      content: text("content").notNull(),
+      model: text("model"),
+      thoughts: text("thoughts"),
+      durationMs: integer("duration_ms"),
+      attachmentNamesJson: text("attachment_names_json"),
+      processStepsJson: text("process_steps_json"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    savedItems = pgTable("saved_items", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      conversationId: text("conversation_id").references(() => conversations.id, {
+        onDelete: "set null"
+      }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      content: text("content").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    usersRelations = relations(users, ({ many }) => ({
+      projects: many(projects),
+      conversations: many(conversations),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    projectsRelations = relations(projects, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [projects.userId],
+        references: [users.id]
+      }),
+      conversations: many(conversations),
+      savedItems: many(savedItems)
+    }));
+    conversationsRelations = relations(conversations, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [conversations.userId],
+        references: [users.id]
+      }),
+      project: one(projects, {
+        fields: [conversations.projectId],
+        references: [projects.id]
+      }),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    messagesRelations = relations(messages, ({ one }) => ({
+      conversation: one(conversations, {
+        fields: [messages.conversationId],
+        references: [conversations.id]
+      }),
+      owner: one(users, {
+        fields: [messages.userId],
+        references: [users.id]
+      })
+    }));
+    savedItemsRelations = relations(savedItems, ({ one }) => ({
+      owner: one(users, {
+        fields: [savedItems.userId],
+        references: [users.id]
+      }),
+      conversation: one(conversations, {
+        fields: [savedItems.conversationId],
+        references: [conversations.id]
+      }),
+      project: one(projects, {
+        fields: [savedItems.projectId],
+        references: [projects.id]
+      })
+    }));
+  }
 });
-var projects = pgTable("projects", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  description: text("description").notNull().default(""),
-  notes: text("notes").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
-});
-var conversations = pgTable("conversations", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-  title: text("title").notNull(),
-  mode: text("mode").notNull().default("general"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
-});
-var messages = pgTable("messages", {
-  id: text("id").primaryKey(),
-  conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  role: text("role").notNull(),
-  content: text("content").notNull(),
-  model: text("model"),
-  thoughts: text("thoughts"),
-  durationMs: integer("duration_ms"),
-  attachmentNamesJson: text("attachment_names_json"),
-  processStepsJson: text("process_steps_json"),
-  createdAt: timestamp("created_at").defaultNow().notNull()
-});
-var savedItems = pgTable("saved_items", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  conversationId: text("conversation_id").references(() => conversations.id, {
-    onDelete: "set null"
-  }),
-  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-  title: text("title").notNull(),
-  content: text("content").notNull(),
-  createdAt: timestamp("created_at").defaultNow().notNull()
-});
-var usersRelations = relations(users, ({ many }) => ({
-  projects: many(projects),
-  conversations: many(conversations),
-  messages: many(messages),
-  savedItems: many(savedItems)
-}));
-var projectsRelations = relations(projects, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [projects.userId],
-    references: [users.id]
-  }),
-  conversations: many(conversations),
-  savedItems: many(savedItems)
-}));
-var conversationsRelations = relations(conversations, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [conversations.userId],
-    references: [users.id]
-  }),
-  project: one(projects, {
-    fields: [conversations.projectId],
-    references: [projects.id]
-  }),
-  messages: many(messages),
-  savedItems: many(savedItems)
-}));
-var messagesRelations = relations(messages, ({ one }) => ({
-  conversation: one(conversations, {
-    fields: [messages.conversationId],
-    references: [conversations.id]
-  }),
-  owner: one(users, {
-    fields: [messages.userId],
-    references: [users.id]
-  })
-}));
-var savedItemsRelations = relations(savedItems, ({ one }) => ({
-  owner: one(users, {
-    fields: [savedItems.userId],
-    references: [users.id]
-  }),
-  conversation: one(conversations, {
-    fields: [savedItems.conversationId],
-    references: [conversations.id]
-  }),
-  project: one(projects, {
-    fields: [savedItems.projectId],
-    references: [projects.id]
-  })
-}));
 
 // src/db/index.ts
 function isCloudSqlConfigured() {
@@ -2178,9 +2336,14 @@ function isCloudSqlConfigured() {
     process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_PASSWORD"] && process.env["SQL_DB_NAME"]
   );
 }
-var createPool = () => {
+async function createPool() {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
+    const pgModule = await import("pg");
+    const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+    if (!PoolCtor) {
+      throw new Error("PostgreSQL Pool constructor is unavailable.");
+    }
+    global._postgresPool = new PoolCtor({
       host: process.env["SQL_HOST"],
       user: process.env["SQL_USER"],
       password: process.env["SQL_PASSWORD"],
@@ -2193,16 +2356,48 @@ var createPool = () => {
     });
   }
   return global._postgresPool;
-};
-var pool = createPool();
-var db = drizzle(pool, { schema: schema_exports });
+}
+async function getDb() {
+  if (!global._postgresDb) {
+    const [{ drizzle }, pool] = await Promise.all([
+      import("drizzle-orm/node-postgres"),
+      createPool()
+    ]);
+    global._postgresDb = drizzle(pool, { schema: schema_exports });
+  }
+  return global._postgresDb;
+}
+var init_db = __esm({
+  "src/db/index.ts"() {
+    init_schema();
+  }
+});
 
 // src/db/workspaceRepository.ts
-import crypto3 from "node:crypto";
+var workspaceRepository_exports = {};
+__export(workspaceRepository_exports, {
+  sqlAppendConversationExchange: () => sqlAppendConversationExchange,
+  sqlClearUserConversations: () => sqlClearUserConversations,
+  sqlCreateProject: () => sqlCreateProject,
+  sqlCreateSavedItem: () => sqlCreateSavedItem,
+  sqlDeleteConversation: () => sqlDeleteConversation,
+  sqlDeleteProject: () => sqlDeleteProject,
+  sqlDeleteSavedItem: () => sqlDeleteSavedItem,
+  sqlGetConversation: () => sqlGetConversation,
+  sqlGetDashboardSummary: () => sqlGetDashboardSummary,
+  sqlGetProject: () => sqlGetProject,
+  sqlGetUserPreferences: () => sqlGetUserPreferences,
+  sqlListConversations: () => sqlListConversations,
+  sqlListProjects: () => sqlListProjects,
+  sqlListSavedItems: () => sqlListSavedItems,
+  sqlUpdateProject: () => sqlUpdateProject,
+  sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
+  syncSqlUser: () => syncSqlUser
+});
+import crypto4 from "node:crypto";
 import { and, asc, desc, eq, inArray } from "drizzle-orm";
-var MAX_PROJECTS_PER_USER2 = 60;
 function makeId(prefix) {
-  return `${prefix}_${crypto3.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto4.randomBytes(8).toString("hex")}`;
 }
 function toIso(date) {
   if (date instanceof Date) return date.toISOString();
@@ -2246,6 +2441,7 @@ async function syncSqlUser(input) {
     const safeName = (input.name || input.email.split("@")[0] || "Prism User").trim().slice(0, 80);
     const safeEmail = (input.email || `${input.uid}@local.invalid`).trim().slice(0, 254);
     const now = /* @__PURE__ */ new Date();
+    const db = await getDb();
     const result = await db.insert(users).values({
       uid: input.uid,
       email: safeEmail,
@@ -2266,6 +2462,7 @@ async function syncSqlUser(input) {
 }
 async function resolveSqlUser(uid) {
   try {
+    const db = await getDb();
     const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
     return rows[0] ?? null;
   } catch (error) {
@@ -2275,6 +2472,7 @@ async function resolveSqlUser(uid) {
 }
 async function sqlListProjects(uid) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: projects.id,
       name: projects.name,
@@ -2299,6 +2497,7 @@ async function sqlListProjects(uid) {
 }
 async function sqlGetProject(uid, projectId) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: projects.id,
       name: projects.name,
@@ -2335,6 +2534,7 @@ async function sqlCreateProject(uid, input) {
   try {
     const id = makeId("prj");
     const now = /* @__PURE__ */ new Date();
+    const db = await getDb();
     const [inserted] = await db.insert(projects).values({
       id,
       userId: userRow.id,
@@ -2362,6 +2562,7 @@ async function sqlUpdateProject(uid, projectId, patch) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return null;
   try {
+    const db = await getDb();
     const existing = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).limit(1);
     if (!existing[0]) return null;
     const [updated] = await db.update(projects).set({
@@ -2389,6 +2590,7 @@ async function sqlDeleteProject(uid, projectId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
+    const db = await getDb();
     const deleted = await db.delete(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).returning({ id: projects.id });
     if (deleted.length === 0) return false;
     if (userRow.defaultProjectId === projectId) {
@@ -2402,6 +2604,7 @@ async function sqlDeleteProject(uid, projectId) {
 }
 async function sqlListConversations(uid, searchQuery) {
   try {
+    const db = await getDb();
     const convRows = await db.select({
       id: conversations.id,
       title: conversations.title,
@@ -2443,6 +2646,7 @@ async function sqlListConversations(uid, searchQuery) {
 }
 async function sqlGetConversation(uid, conversationId) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: conversations.id,
       title: conversations.title,
@@ -2475,6 +2679,7 @@ async function sqlAppendConversationExchange(input) {
     throw new Error("User record not initialized.");
   }
   try {
+    const db = await getDb();
     const now = /* @__PURE__ */ new Date();
     const replyTime = new Date(now.getTime() + 1);
     let convId = input.conversationId || "";
@@ -2503,8 +2708,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto3.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto3.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto4.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto4.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -2546,6 +2751,7 @@ async function sqlDeleteConversation(uid, conversationId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
+    const db = await getDb();
     const deleted = await db.delete(conversations).where(and(eq(conversations.id, conversationId), eq(conversations.userId, userRow.id))).returning({ id: conversations.id });
     return deleted.length > 0;
   } catch (error) {
@@ -2557,6 +2763,7 @@ async function sqlClearUserConversations(uid) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return 0;
   try {
+    const db = await getDb();
     const deleted = await db.delete(conversations).where(eq(conversations.userId, userRow.id)).returning({ id: conversations.id });
     return deleted.length;
   } catch (error) {
@@ -2566,6 +2773,7 @@ async function sqlClearUserConversations(uid) {
 }
 async function sqlListSavedItems(uid) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: savedItems.id,
       title: savedItems.title,
@@ -2595,6 +2803,7 @@ async function sqlCreateSavedItem(uid, input) {
   }
   try {
     const id = makeId("sav");
+    const db = await getDb();
     const [inserted] = await db.insert(savedItems).values({
       id,
       userId: userRow.id,
@@ -2622,6 +2831,7 @@ async function sqlDeleteSavedItem(uid, itemId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
+    const db = await getDb();
     const deleted = await db.delete(savedItems).where(and(eq(savedItems.id, itemId), eq(savedItems.userId, userRow.id))).returning({ id: savedItems.id });
     return deleted.length > 0;
   } catch (error) {
@@ -2652,6 +2862,7 @@ async function sqlUpdateUserPreferences(uid, patch) {
     const nextTheme = patch.theme === "light" || patch.theme === "dark" ? patch.theme : userRow.theme === "light" ? "light" : "dark";
     const nextDefaultProjectId = patch.defaultProjectId !== void 0 ? patch.defaultProjectId : userRow.defaultProjectId;
     const nextName = typeof patch.name === "string" && patch.name.trim().length >= 2 ? patch.name.trim().slice(0, 80) : userRow.name;
+    const db = await getDb();
     await db.update(users).set({
       theme: nextTheme,
       defaultProjectId: nextDefaultProjectId,
@@ -2711,8 +2922,28 @@ async function sqlGetDashboardSummary(uid, aiStatus) {
     aiStatus
   };
 }
+var MAX_PROJECTS_PER_USER2;
+var init_workspaceRepository = __esm({
+  "src/db/workspaceRepository.ts"() {
+    init_db();
+    init_schema();
+    MAX_PROJECTS_PER_USER2 = 60;
+  }
+});
 
 // server/createAuthApp.ts
+var createAuthApp_exports = {};
+__export(createAuthApp_exports, {
+  createAuthApp: () => createAuthApp
+});
+import express from "express";
+import cookieParser from "cookie-parser";
+function getSqlRepo() {
+  if (!sqlRepoPromise) {
+    sqlRepoPromise = Promise.resolve().then(() => (init_workspaceRepository(), workspaceRepository_exports));
+  }
+  return sqlRepoPromise;
+}
 function isHttpsRequest(req) {
   const protoHeader = req.headers["x-forwarded-proto"];
   const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader;
@@ -2746,21 +2977,21 @@ function extractSessionToken(req) {
   return void 0;
 }
 function createAuthApp() {
-  const app2 = express();
-  app2.set("trust proxy", 1);
-  app2.disable("x-powered-by");
+  const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "512kb" });
-  app2.use((req, res, next) => {
+  app.use((req, res, next) => {
     if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
       workspaceJsonParser(req, res, next);
     } else {
       smallJsonParser(req, res, next);
     }
   });
-  app2.use(express.urlencoded({ extended: false, limit: "16kb" }));
-  app2.use(cookieParser());
-  app2.use(["/api", "/auth/callback"], (req, res, next) => {
+  app.use(express.urlencoded({ extended: false, limit: "16kb" }));
+  app.use(cookieParser());
+  app.use(["/api", "/auth/callback"], (req, res, next) => {
     const requestOrigin = req.headers.origin;
     if (requestOrigin && isAllowedRequestOrigin(requestOrigin, req)) {
       res.setHeader("Access-Control-Allow-Origin", requestOrigin);
@@ -2815,7 +3046,8 @@ function createAuthApp() {
     }
     if (isCloudSqlConfigured()) {
       try {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name
@@ -2829,7 +3061,7 @@ function createAuthApp() {
     res.locals["user"] = user;
     next();
   }
-  app2.get(["/api", "/api/health"], (req, res) => {
+  app.get(["/api", "/api/health"], (req, res) => {
     const storage = getStorageStatus();
     res.json({
       ok: true,
@@ -2841,7 +3073,7 @@ function createAuthApp() {
       emailDeliveryConfigured: isEmailDeliveryConfigured()
     });
   });
-  app2.get("/api/auth/providers", (req, res) => {
+  app.get("/api/auth/providers", (req, res) => {
     const providers = getAllProviderStatuses(req);
     if (isFirebaseAdminConfigured() && providers.google) {
       providers.google = { ...providers.google, configured: true };
@@ -2852,7 +3084,7 @@ function createAuthApp() {
       storage: getStorageStatus()
     });
   });
-  app2.get("/api/auth/me", async (req, res) => {
+  app.get("/api/auth/me", async (req, res) => {
     await syncStoreFromRemote();
     const sid = extractSessionToken(req);
     const user = getSessionPublicUser(sid);
@@ -2862,14 +3094,14 @@ function createAuthApp() {
     }
     res.json({ authenticated: true, user });
   });
-  app2.get("/api/app/session", requireAuth, (_req, res) => {
+  app.get("/api/app/session", requireAuth, (_req, res) => {
     const user = res.locals["user"];
     res.json({
       authenticated: true,
       user
     });
   });
-  app2.get("/api/auth/oauth/:provider/url", (req, res) => {
+  app.get("/api/auth/oauth/:provider/url", (req, res) => {
     const rawProvider = String(req.params["provider"] || "").toLowerCase();
     if (!isOAuthProviderId(rawProvider)) {
       res.status(400).json({ error: "Unsupported authentication provider." });
@@ -2889,7 +3121,12 @@ function createAuthApp() {
       return;
     }
     const meta = getProviderMeta(rawProvider);
-    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, meta.usePkce);
+    const redirectUri = getRedirectUri(rawProvider, req);
+    const { state, nonce, codeChallenge } = createOAuthState(
+      rawProvider,
+      meta.usePkce,
+      redirectUri
+    );
     res.cookie(STATE_COOKIE_NAME, nonce, {
       ...getCookieOptions(req, "/auth/callback"),
       maxAge: 10 * 60 * 1e3
@@ -2938,6 +3175,7 @@ function createAuthApp() {
         provider: rawProvider,
         code,
         codeVerifier: stateCheck.codeVerifier,
+        redirectUriOverride: stateCheck.redirectUri,
         appleUserJson,
         req
       });
@@ -2949,14 +3187,14 @@ function createAuthApp() {
       });
       res.status(200).type("html").send(renderOAuthCallbackHtml(true, rawProvider));
     } catch (err) {
-      console.error(`OAuth callback error (${rawProvider}):`, err);
-      const msg = err instanceof Error ? err.message : "Unable to complete authentication with provider.";
-      res.status(500).type("html").send(renderOAuthCallbackHtml(false, rawProvider, msg));
+      const safeErrMsg = err instanceof Error ? err.message : "Unable to complete authentication with provider.";
+      console.error(`OAuth callback error (${rawProvider}):`, safeErrMsg);
+      res.status(500).type("html").send(renderOAuthCallbackHtml(false, rawProvider, safeErrMsg));
     }
   }
-  app2.get(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
-  app2.post(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
-  app2.post("/api/auth/signup", requireSameOrigin, async (req, res) => {
+  app.get(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
+  app.post(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
+  app.post("/api/auth/signup", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`signup:${ip}`, 15, 15 * 60 * 1e3)) {
@@ -3050,7 +3288,7 @@ This link expires in 1 hour.`,
       res.status(500).json({ error: "Unable to create account right now. Please try again." });
     }
   });
-  app2.post("/api/auth/verify-email", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/verify-email", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
     if (!token) {
@@ -3074,7 +3312,7 @@ This link expires in 1 hour.`,
     });
     res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
-  app2.post("/api/auth/resend-verification", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/resend-verification", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`resend:${ip}`, 6, 15 * 60 * 1e3)) {
@@ -3127,7 +3365,7 @@ This link expires in 1 hour.`,
       ...!isProduction && !mailResult.providerConfigured ? { previewVerifyUrl: verifyUrl } : {}
     });
   });
-  app2.post("/api/auth/login", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/login", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     const email = typeof req.body?.email === "string" ? normalizeEmail(req.body.email) : "";
@@ -3173,7 +3411,7 @@ This link expires in 1 hour.`,
     });
     res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
-  app2.post("/api/auth/forgot-password", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/forgot-password", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`forgot:${ip}`, 8, 15 * 60 * 1e3)) {
@@ -3228,7 +3466,7 @@ This link expires in 30 minutes.`,
       ...previewResetUrl ? { previewResetUrl } : {}
     });
   });
-  app2.post("/api/auth/reset-password", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/reset-password", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -3263,7 +3501,7 @@ This link expires in 30 minutes.`,
       message: "Your password has been updated. You can now sign in with your new password."
     });
   });
-  app2.post("/api/auth/guest", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/guest", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const ip = getClientIp(req);
     if (!checkRateLimit(`guest:${ip}`, 30, 15 * 60 * 1e3)) {
@@ -3283,7 +3521,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to create guest session right now. Please try again." });
     }
   });
-  app2.post("/api/auth/firebase", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/firebase", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const ip = getClientIp(req);
     if (!checkRateLimit(`firebase_auth:${ip}`, 30, 15 * 60 * 1e3)) {
@@ -3295,12 +3533,20 @@ This link expires in 30 minutes.`,
       res.status(400).json({ error: "A valid Firebase ID token is required." });
       return;
     }
+    let decoded;
     try {
-      const decoded = await adminAuth.verifyIdToken(idToken);
-      if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
-        res.status(401).json({ error: "Please sign in with a verified Google account." });
-        return;
-      }
+      decoded = await verifyFirebaseIdToken(idToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("Firebase token verification error:", msg);
+      res.status(401).json({ error: "Unable to verify Firebase credentials." });
+      return;
+    }
+    if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
+      res.status(401).json({ error: "Please sign in with a verified Google account." });
+      return;
+    }
+    try {
       const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || decoded.email.split("@")[0] || "Prism User";
       const avatarUrl = typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null;
       const user = await upsertOAuthUser({
@@ -3313,7 +3559,8 @@ This link expires in 30 minutes.`,
         avatarUrl
       });
       if (isCloudSqlConfigured()) {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name
@@ -3326,22 +3573,24 @@ This link expires in 30 minutes.`,
       });
       res.status(200).json({ ok: true, user: toPublicUser(user), sessionToken });
     } catch (err) {
-      console.error("Firebase token verification error:", err);
-      res.status(401).json({ error: "Unable to verify Firebase credentials." });
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("Firebase session initialization error:", msg);
+      res.status(500).json({ error: "Unable to establish authenticated session. Please try again." });
     }
   });
-  app2.post("/api/auth/logout", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/logout", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const sid = extractSessionToken(req);
     await destroySession(sid);
     res.clearCookie(SESSION_COOKIE_NAME, getCookieOptions(req, "/"));
     res.json({ ok: true });
   });
-  app2.get("/api/workspace/summary", requireAuth, async (_req, res) => {
+  app.get("/api/workspace/summary", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        const summary2 = await sqlGetDashboardSummary(user.id, getAiEngineStatus());
+        const sqlRepo = await getSqlRepo();
+        const summary2 = await sqlRepo.sqlGetDashboardSummary(user.id, getAiEngineStatus());
         res.json({ ok: true, summary: summary2 });
         return;
       }
@@ -3353,7 +3602,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load workspace summary." });
     }
   });
-  app2.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -3377,7 +3626,7 @@ This link expires in 30 minutes.`,
     let existingConv = null;
     try {
       if (conversationId) {
-        existingConv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
         if (!existingConv) {
           res.status(404).json({ error: "Conversation not found." });
           return;
@@ -3392,7 +3641,7 @@ This link expires in 30 minutes.`,
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
     try {
       if (resolvedProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
         if (!proj) {
           res.status(404).json({ error: "Selected project not found." });
           return;
@@ -3433,7 +3682,7 @@ This link expires in 30 minutes.`,
         attachments,
         projectContext
       });
-      const saved = useSql ? await sqlAppendConversationExchange({
+      const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
         uid: user.id,
         conversationId: existingConv?.id ?? null,
         projectId: resolvedProjectId,
@@ -3469,7 +3718,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "PRISM AI could not process your request right now." });
     }
   });
-  app2.post("/api/ai/chat/stream", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/ai/chat/stream", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -3494,7 +3743,7 @@ This link expires in 30 minutes.`,
     let existingConv = null;
     try {
       if (conversationId) {
-        existingConv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
         if (!existingConv) {
           res.status(404).json({ error: "Conversation not found." });
           return;
@@ -3509,7 +3758,7 @@ This link expires in 30 minutes.`,
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
     try {
       if (resolvedProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
         if (!proj) {
           res.status(404).json({ error: "Selected project not found." });
           return;
@@ -3573,7 +3822,7 @@ This link expires in 30 minutes.`,
         onEvent: (ev) => sendSse(ev)
       });
       if (result.text) {
-        const saved = useSql ? await sqlAppendConversationExchange({
+        const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
           uid: user.id,
           conversationId: existingConv?.id ?? null,
           projectId: resolvedProjectId,
@@ -3630,11 +3879,11 @@ This link expires in 30 minutes.`,
       }
     }
   });
-  app2.get("/api/projects", requireAuth, async (_req, res) => {
+  app.get("/api/projects", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, projects: await sqlListProjects(user.id) });
+        res.json({ ok: true, projects: await (await getSqlRepo()).sqlListProjects(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -3644,7 +3893,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load projects." });
     }
   });
-  app2.post("/api/projects", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/projects", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
     const description = typeof req.body?.description === "string" ? req.body.description : "";
@@ -3655,7 +3904,7 @@ This link expires in 30 minutes.`,
     }
     try {
       if (isCloudSqlConfigured()) {
-        const project2 = await sqlCreateProject(user.id, { name, description, notes });
+        const project2 = await (await getSqlRepo()).sqlCreateProject(user.id, { name, description, notes });
         res.status(201).json({ ok: true, project: project2 });
         return;
       }
@@ -3671,7 +3920,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to create project." });
     }
   });
-  app2.patch("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.patch("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const projectId = String(req.params["id"] || "");
     const name = typeof req.body?.name === "string" ? req.body.name : void 0;
@@ -3682,7 +3931,7 @@ This link expires in 30 minutes.`,
       return;
     }
     try {
-      const updated = isCloudSqlConfigured() ? await sqlUpdateProject(user.id, projectId, { name, description, notes }) : (await syncWorkspaceFromRemote(), await updateUserProject(user.id, projectId, { name, description, notes }));
+      const updated = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlUpdateProject(user.id, projectId, { name, description, notes }) : (await syncWorkspaceFromRemote(), await updateUserProject(user.id, projectId, { name, description, notes }));
       if (!updated) {
         res.status(404).json({ error: "Project not found." });
         return;
@@ -3693,11 +3942,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to update project." });
     }
   });
-  app2.delete("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const projectId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteProject(user.id, projectId) : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteProject(user.id, projectId) : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
       if (!deleted) {
         res.status(404).json({ error: "Project not found." });
         return;
@@ -3708,12 +3957,12 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete project." });
     }
   });
-  app2.get("/api/conversations", requireAuth, async (req, res) => {
+  app.get("/api/conversations", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const q = typeof req.query["q"] === "string" ? req.query["q"] : void 0;
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, conversations: await sqlListConversations(user.id, q) });
+        res.json({ ok: true, conversations: await (await getSqlRepo()).sqlListConversations(user.id, q) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -3723,11 +3972,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load conversations." });
     }
   });
-  app2.get("/api/conversations/:id", requireAuth, async (req, res) => {
+  app.get("/api/conversations/:id", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const convId = String(req.params["id"] || "");
     try {
-      const conv = isCloudSqlConfigured() ? await sqlGetConversation(user.id, convId) : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
+      const conv = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlGetConversation(user.id, convId) : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
       if (!conv) {
         res.status(404).json({ error: "Conversation not found." });
         return;
@@ -3738,11 +3987,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load conversation." });
     }
   });
-  app2.delete("/api/conversations/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/conversations/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const convId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteConversation(user.id, convId) : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteConversation(user.id, convId) : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
       if (!deleted) {
         res.status(404).json({ error: "Conversation not found." });
         return;
@@ -3753,21 +4002,21 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete conversation." });
     }
   });
-  app2.delete("/api/history", requireSameOrigin, requireAuth, async (_req, res) => {
+  app.delete("/api/history", requireSameOrigin, requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
-      const deletedCount = isCloudSqlConfigured() ? await sqlClearUserConversations(user.id) : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
+      const deletedCount = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlClearUserConversations(user.id) : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
       res.json({ ok: true, deletedCount });
     } catch (err) {
       console.error("Clear history error:", err);
       res.status(500).json({ error: "Unable to clear conversation history." });
     }
   });
-  app2.get("/api/saved", requireAuth, async (_req, res) => {
+  app.get("/api/saved", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, items: await sqlListSavedItems(user.id) });
+        res.json({ ok: true, items: await (await getSqlRepo()).sqlListSavedItems(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -3777,7 +4026,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load saved items." });
     }
   });
-  app2.post("/api/saved", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/saved", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -3791,20 +4040,20 @@ This link expires in 30 minutes.`,
     }
     try {
       if (projectId) {
-        const proj = useSql ? await sqlGetProject(user.id, projectId) : getUserProject(user.id, projectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, projectId) : getUserProject(user.id, projectId);
         if (!proj) {
           res.status(404).json({ error: "Referenced project not found." });
           return;
         }
       }
       if (conversationId) {
-        const conv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        const conv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
         if (!conv) {
           res.status(404).json({ error: "Referenced conversation not found." });
           return;
         }
       }
-      const item = useSql ? await sqlCreateSavedItem(user.id, {
+      const item = useSql ? await (await getSqlRepo()).sqlCreateSavedItem(user.id, {
         title: title || content.slice(0, 60),
         content,
         conversationId,
@@ -3821,11 +4070,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to save item." });
     }
   });
-  app2.delete("/api/saved/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/saved/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const itemId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteSavedItem(user.id, itemId) : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteSavedItem(user.id, itemId) : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
       if (!deleted) {
         res.status(404).json({ error: "Saved item not found." });
         return;
@@ -3836,10 +4085,10 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete saved item." });
     }
   });
-  app2.get("/api/settings", requireAuth, async (_req, res) => {
+  app.get("/api/settings", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
-      const preferences = isCloudSqlConfigured() ? await sqlGetUserPreferences(user.id) : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
+      const preferences = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlGetUserPreferences(user.id) : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
       res.json({
         ok: true,
         preferences,
@@ -3850,7 +4099,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load settings." });
     }
   });
-  app2.patch("/api/settings", requireSameOrigin, requireAuth, async (req, res) => {
+  app.patch("/api/settings", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -3858,7 +4107,7 @@ This link expires in 30 minutes.`,
     const defaultProjectId = req.body?.defaultProjectId === null ? null : typeof req.body?.defaultProjectId === "string" ? req.body.defaultProjectId.trim() || null : void 0;
     try {
       if (defaultProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, defaultProjectId) : getUserProject(user.id, defaultProjectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, defaultProjectId) : getUserProject(user.id, defaultProjectId);
         if (!proj) {
           res.status(404).json({ error: "Selected default project not found." });
           return;
@@ -3873,7 +4122,7 @@ This link expires in 30 minutes.`,
         }
         nextName = trimmed;
       }
-      const preferences = useSql ? await sqlUpdateUserPreferences(user.id, {
+      const preferences = useSql ? await (await getSqlRepo()).sqlUpdateUserPreferences(user.id, {
         ...theme ? { theme } : {},
         ...defaultProjectId !== void 0 ? { defaultProjectId } : {},
         ...nextName ? { name: nextName } : {}
@@ -3901,10 +4150,10 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to update settings." });
     }
   });
-  app2.use("/api", (_req, res) => {
+  app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });
-  app2.use((err, req, res, _next) => {
+  app.use((err, req, res, _next) => {
     if (typeof err === "object" && err !== null && "type" in err) {
       const errType = err.type;
       if (errType === "entity.parse.failed") {
@@ -3923,12 +4172,52 @@ This link expires in 30 minutes.`,
     }
     res.status(500).type("text/plain").send("Internal Server Error");
   });
-  return app2;
+  return app;
 }
+var sqlRepoPromise;
+var init_createAuthApp = __esm({
+  "server/createAuthApp.ts"() {
+    init_authStore();
+    init_oauthProviders();
+    init_emailDelivery();
+    init_aiService();
+    init_workspaceStore();
+    init_firebase_admin();
+    init_auth();
+    init_db();
+    sqlRepoPromise = null;
+  }
+});
 
 // server/vercelEntry.ts
-var app = createAuthApp();
-var vercelEntry_default = app;
+var cachedAppPromise = null;
+async function getApp() {
+  if (!cachedAppPromise) {
+    cachedAppPromise = Promise.resolve().then(() => (init_createAuthApp(), createAuthApp_exports)).then((mod) => mod.createAuthApp()).catch((err) => {
+      cachedAppPromise = null;
+      throw err;
+    });
+  }
+  return cachedAppPromise;
+}
+async function handler(req, res) {
+  try {
+    const app = await getApp();
+    app(req, res);
+  } catch (err) {
+    console.error("Vercel serverless initialization error:", err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: "Authentication server failed to initialize."
+        })
+      );
+    }
+  }
+}
 export {
-  vercelEntry_default as default
+  handler as default
 };

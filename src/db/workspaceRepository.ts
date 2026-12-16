@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import { and, asc, desc, eq, inArray } from 'drizzle-orm';
-import { db } from './index.ts';
+import { getDb } from './index.ts';
 import { conversations, messages, projects, savedItems, users } from './schema.ts';
 import type { AiEngineStatus, AiProcessStep, AiWorkspaceMode } from '../../server/aiService.ts';
 import type {
@@ -76,6 +76,7 @@ export async function syncSqlUser(input: {
     const safeEmail = (input.email || `${input.uid}@local.invalid`).trim().slice(0, 254);
     const now = new Date();
 
+    const db = await getDb();
     const result = await db
       .insert(users)
       .values({
@@ -102,6 +103,7 @@ export async function syncSqlUser(input: {
 
 async function resolveSqlUser(uid: string): Promise<typeof users.$inferSelect | null> {
   try {
+    const db = await getDb();
     const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
     return rows[0] ?? null;
   } catch (error) {
@@ -116,6 +118,7 @@ async function resolveSqlUser(uid: string): Promise<typeof users.$inferSelect | 
 
 export async function sqlListProjects(uid: string): Promise<PrismProject[]> {
   try {
+    const db = await getDb();
     const rows = await db
       .select({
         id: projects.id,
@@ -147,6 +150,7 @@ export async function sqlListProjects(uid: string): Promise<PrismProject[]> {
 
 export async function sqlGetProject(uid: string, projectId: string): Promise<PrismProject | null> {
   try {
+    const db = await getDb();
     const rows = await db
       .select({
         id: projects.id,
@@ -195,6 +199,7 @@ export async function sqlCreateProject(
   try {
     const id = makeId('prj');
     const now = new Date();
+    const db = await getDb();
     const [inserted] = await db
       .insert(projects)
       .values({
@@ -232,6 +237,7 @@ export async function sqlUpdateProject(
   if (!userRow) return null;
 
   try {
+    const db = await getDb();
     const existing = await db
       .select()
       .from(projects)
@@ -275,6 +281,7 @@ export async function sqlDeleteProject(uid: string, projectId: string): Promise<
   if (!userRow) return false;
 
   try {
+    const db = await getDb();
     const deleted = await db
       .delete(projects)
       .where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id)))
@@ -305,6 +312,7 @@ export async function sqlListConversations(
   searchQuery?: string,
 ): Promise<AiConversation[]> {
   try {
+    const db = await getDb();
     const convRows = await db
       .select({
         id: conversations.id,
@@ -367,6 +375,7 @@ export async function sqlGetConversation(
   conversationId: string,
 ): Promise<AiConversation | null> {
   try {
+    const db = await getDb();
     const rows = await db
       .select({
         id: conversations.id,
@@ -429,6 +438,7 @@ export async function sqlAppendConversationExchange(input: {
   }
 
   try {
+    const db = await getDb();
     const now = new Date();
     const replyTime = new Date(now.getTime() + 1);
     let convId = input.conversationId || '';
@@ -530,6 +540,7 @@ export async function sqlDeleteConversation(
   if (!userRow) return false;
 
   try {
+    const db = await getDb();
     const deleted = await db
       .delete(conversations)
       .where(and(eq(conversations.id, conversationId), eq(conversations.userId, userRow.id)))
@@ -546,6 +557,7 @@ export async function sqlClearUserConversations(uid: string): Promise<number> {
   if (!userRow) return 0;
 
   try {
+    const db = await getDb();
     const deleted = await db
       .delete(conversations)
       .where(eq(conversations.userId, userRow.id))
@@ -563,6 +575,7 @@ export async function sqlClearUserConversations(uid: string): Promise<number> {
 
 export async function sqlListSavedItems(uid: string): Promise<SavedItem[]> {
   try {
+    const db = await getDb();
     const rows = await db
       .select({
         id: savedItems.id,
@@ -608,6 +621,7 @@ export async function sqlCreateSavedItem(
 
   try {
     const id = makeId('sav');
+    const db = await getDb();
     const [inserted] = await db
       .insert(savedItems)
       .values({
@@ -641,6 +655,7 @@ export async function sqlDeleteSavedItem(uid: string, itemId: string): Promise<b
   if (!userRow) return false;
 
   try {
+    const db = await getDb();
     const deleted = await db
       .delete(savedItems)
       .where(and(eq(savedItems.id, itemId), eq(savedItems.userId, userRow.id)))
@@ -694,6 +709,7 @@ export async function sqlUpdateUserPreferences(
         ? patch.name.trim().slice(0, 80)
         : userRow.name;
 
+    const db = await getDb();
     await db
       .update(users)
       .set({

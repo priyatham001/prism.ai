@@ -37,16 +37,19 @@ export class WorkspaceApiError extends Error {
 }
 
 async function resolveAuthHeader(): Promise<string | null> {
+  const sessionToken = getInMemorySessionToken();
+  if (sessionToken) {
+    return `Bearer ${sessionToken}`;
+  }
   if (auth.currentUser) {
     try {
       const idToken = await auth.currentUser.getIdToken();
       if (idToken) return `Bearer ${idToken}`;
     } catch {
-      // Fall back to in-memory session token or HTTP-only cookie
+      // Fall back to HTTP-only cookie
     }
   }
-  const fallbackToken = getInMemorySessionToken();
-  return fallbackToken ? `Bearer ${fallbackToken}` : null;
+  return null;
 }
 
 async function requestWorkspaceApi<T extends Record<string, unknown>>(

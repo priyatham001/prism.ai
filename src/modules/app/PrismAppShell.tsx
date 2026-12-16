@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AudioLines,
   Bookmark,
   Brain,
@@ -14,6 +15,7 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
   Search,
   Settings,
   SquarePen,
@@ -57,6 +59,7 @@ interface PrismAppShellProps {
   onUserUpdated: (user: AuthUser) => void;
   onSignOut: () => void;
   onSwitchToAccountAuth: () => void;
+  onRecoverGuestSession?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 function groupConversationsByRecency(conversations: AiConversation[]): Array<{
@@ -104,6 +107,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   onUserUpdated,
   onSignOut,
   onSwitchToAccountAuth,
+  onRecoverGuestSession,
 }) => {
   const { theme, setTheme, toggleTheme } = useTheme();
   // Land straight into the ChatGPT-style AI chat workspace
@@ -119,6 +123,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [conversations, setConversations] = useState<AiConversation[]>([]);
   const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [workspaceError, setWorkspaceError] = useState<string | null>(null);
+  const [recoveringWorkspace, setRecoveringWorkspace] = useState(false);
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
@@ -132,8 +138,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   } | null>(null);
 
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const guestRecoveryAttemptedRef = useRef(false);
 
   const loadWorkspaceData = useCallback(async () => {
+    setWorkspaceError(null);
     try {
       const [sum, proj, convs, saved, settings] = await Promise.all([
         fetchDashboardSummary(),
@@ -142,6 +150,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         fetchSavedItems(),
         fetchSettings(),
       ]);
+      guestRecoveryAttemptedRef.current = false;
       setSummary(sum);
       setProjects(proj);
       setConversations(convs);
@@ -151,12 +160,39 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       }
     } catch (err) {
       if (err instanceof WorkspaceApiError && err.status === 401) {
-        onSignOut();
+        if (user.isGuest && onRecoverGuestSession && !guestRecoveryAttemptedRef.current) {
+          guestRecoveryAttemptedRef.current = true;
+          setRecoveringWorkspace(true);
+          try {
+            const recovered = await onRecoverGuestSession();
+            if (recovered.ok) {
+              await loadWorkspaceData();
+              return;
+            }
+            setWorkspaceError(
+              recovered.error || 'Guest session could not be restored. Please retry.',
+            );
+          } finally {
+            setRecoveringWorkspace(false);
+          }
+          return;
+        }
+        setWorkspaceError(
+          user.isGuest
+            ? 'Guest session expired or cookies were blocked. Click Retry to start a fresh guest session.'
+            : 'Your session has expired. Please retry, continue as a guest, or sign in again.',
+        );
+        return;
       }
+      setWorkspaceError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to load workspace data right now. Please try again.',
+      );
     } finally {
       setLoading(false);
     }
-  }, [onSignOut, setTheme]);
+  }, [onRecoverGuestSession, setTheme, user.isGuest]);
 
   useEffect(() => {
     void loadWorkspaceData();
@@ -718,6 +754,50 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
         {/* Active View */}
         <main className="flex-1 min-w-0">
+          {workspaceError && (
+            <div className="mx-3 sm:mx-5 mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200">
+              <div className="flex items-center gap-2 min-w-0">
+                <AlertCircle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                <span>{workspaceError}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={recoveringWorkspace}
+                  onClick={async () => {
+                    guestRecoveryAttemptedRef.current = false;
+                    if (user.isGuest && onRecoverGuestSession) {
+                      setRecoveringWorkspace(true);
+                      try {
+                        const res = await onRecoverGuestSession();
+                        if (res.ok) {
+                          await loadWorkspaceData();
+                        } else if (res.error) {
+                          setWorkspaceError(res.error);
+                        }
+                      } finally {
+                        setRecoveringWorkspace(false);
+                      }
+                    } else {
+                      await loadWorkspaceData();
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 font-medium hover:opacity-90 transition-opacity cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${recoveringWorkspace ? 'animate-spin' : ''}`} />
+                  <span>{recoveringWorkspace ? 'Retrying...' : 'Retry'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onSwitchToAccountAuth}
+                  className="px-3 py-1.5 rounded-lg border border-amber-500/35 hover:bg-amber-500/15 font-medium transition-colors cursor-pointer"
+                >
+                  Sign in
+                </button>
+              </div>
+            </div>
+          )}
+
           {activeTab === 'workspace' && (
             <AiWorkspaceView
               user={user}

@@ -5,9 +5,10 @@
 
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
-import { Loader2 } from 'lucide-react';
+import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import {
   AuthUser,
+  continueAsGuest,
   exchangeFirebaseIdToken,
   fetchCurrentUser,
   fetchProtectedSession,
@@ -25,6 +26,15 @@ const PrismAppShell = lazy(() =>
 );
 
 type AppRoute = 'intro' | 'auth' | 'app';
+type AuthStatus = 'checking' | 'authenticated' | 'guest' | 'signed_out';
+
+function deriveAuthStatus(user: AuthUser | null): Exclude<AuthStatus, 'checking'> {
+  if (!user) return 'signed_out';
+  if (user.isGuest === true || (Array.isArray(user.providers) && user.providers.includes('guest'))) {
+    return 'guest';
+  }
+  return 'authenticated';
+}
 
 function readUrlTokens(): { verifyToken: string | null; resetToken: string | null } {
   if (typeof window === 'undefined') return { verifyToken: null, resetToken: null };
@@ -47,7 +57,9 @@ function readInitialRoute(): AppRoute {
 function AppContent() {
   const [route, setRoute] = useState<AppRoute>(readInitialRoute);
   const [user, setUser] = useState<AuthUser | null>(null);
-  const [checkingSession, setCheckingSession] = useState<boolean>(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatus>('checking');
+  const [guestRecoveryError, setGuestRecoveryError] = useState<string | null>(null);
+  const [recoveringGuest, setRecoveringGuest] = useState<boolean>(false);
   const [signingOut, setSigningOut] = useState<boolean>(false);
   const [urlTokens, setUrlTokens] = useState(readUrlTokens);
 
@@ -75,20 +87,54 @@ function AppContent() {
     setUrlTokens({ verifyToken: null, resetToken: null });
   }, []);
 
+  const applyResolvedUser = useCallback((nextUser: AuthUser | null) => {
+    setUser(nextUser);
+    setAuthStatus(deriveAuthStatus(nextUser));
+    if (nextUser) {
+      setGuestRecoveryError(null);
+    }
+  }, []);
+
+  const establishGuestSession = useCallback(async (): Promise<{
+    ok: boolean;
+    user?: AuthUser;
+    error?: string;
+  }> => {
+    setRecoveringGuest(true);
+    setGuestRecoveryError(null);
+    try {
+      const res = await continueAsGuest();
+      if (res.ok && res.user) {
+        applyResolvedUser(res.user);
+        return { ok: true, user: res.user };
+      }
+      const errMsg = res.error || 'Unable to start a guest session right now.';
+      setGuestRecoveryError(errMsg);
+      return { ok: false, error: errMsg };
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : 'Unable to reach authentication server.';
+      setGuestRecoveryError(errMsg);
+      return { ok: false, error: errMsg };
+    } finally {
+      setRecoveringGuest(false);
+    }
+  }, [applyResolvedUser]);
+
   useEffect(() => {
     let mounted = true;
     (async () => {
       const [firebaseUser, serverSession] = await Promise.all([
-        waitForFirebaseAuthReady(),
+        waitForFirebaseAuthReady().catch(() => null),
         fetchCurrentUser(),
       ]);
       if (!mounted) return;
 
       if (serverSession.authenticated && serverSession.user) {
-        if (firebaseUser && firebaseUser.emailVerified) {
+        if (firebaseUser && firebaseUser.emailVerified && !serverSession.user.isGuest) {
           void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
         }
-        setUser(serverSession.user);
+        applyResolvedUser(serverSession.user);
         if (
           route === 'app' ||
           (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
@@ -105,7 +151,7 @@ function AppContent() {
           if (!mounted) return;
           if (exchanged.ok && exchanged.user) {
             void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
-            setUser(exchanged.user);
+            applyResolvedUser(exchanged.user);
             if (
               route === 'app' ||
               (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
@@ -115,15 +161,24 @@ function AppContent() {
             return;
           }
         } catch {
-          // Fall through to unauthenticated handling
+          // Firebase exchange failed; do not block guest mode below
         }
       }
 
+      // Never bounce an #/app visitor or refreshed guest tab straight to #/auth:
+      // automatically establish a backend guest session when entering #/app.
       if (route === 'app') {
-        navigate('auth');
+        const guestResult = await establishGuestSession();
+        if (!mounted) return;
+        if (!guestResult.ok) {
+          setAuthStatus('signed_out');
+        }
+        return;
       }
-    })().finally(() => {
-      if (mounted) setCheckingSession(false);
+
+      setAuthStatus('signed_out');
+    })().catch(() => {
+      if (mounted) setAuthStatus('signed_out');
     });
 
     return () => {
@@ -139,12 +194,17 @@ function AppContent() {
       if (next === 'app') {
         const verified = await fetchProtectedSession();
         if (verified.authenticated && verified.user) {
-          setUser(verified.user);
+          applyResolvedUser(verified.user);
           setRoute('app');
-        } else {
-          setUser(null);
-          navigate('auth');
+          return;
         }
+        const guestResult = await establishGuestSession();
+        if (guestResult.ok) {
+          setRoute('app');
+          return;
+        }
+        applyResolvedUser(null);
+        setRoute('app');
         return;
       }
       setRoute(next);
@@ -156,23 +216,23 @@ function AppContent() {
       window.removeEventListener('hashchange', onPopOrHash);
       window.removeEventListener('popstate', onPopOrHash);
     };
-  }, [navigate]);
+  }, [applyResolvedUser, establishGuestSession]);
 
   const handleGetStarted = useCallback(() => {
-    if (user) {
+    if (user && (authStatus === 'authenticated' || authStatus === 'guest')) {
       navigate('app');
     } else {
       navigate('auth');
     }
-  }, [navigate, user]);
+  }, [authStatus, navigate, user]);
 
   const handleAuthenticated = useCallback(
     (authenticatedUser: AuthUser) => {
-      setUser(authenticatedUser);
+      applyResolvedUser(authenticatedUser);
       consumeUrlTokens();
       navigate('app');
     },
-    [consumeUrlTokens, navigate],
+    [applyResolvedUser, consumeUrlTokens, navigate],
   );
 
   const handleSignOut = useCallback(async () => {
@@ -181,30 +241,38 @@ function AppContent() {
     try {
       await logoutSession();
     } finally {
-      setUser(null);
+      applyResolvedUser(null);
       setSigningOut(false);
       navigate('auth');
     }
-  }, [navigate, signingOut]);
+  }, [applyResolvedUser, navigate, signingOut]);
 
   const handleSwitchToAccountAuth = useCallback(async () => {
     try {
       await logoutSession();
     } finally {
-      setUser(null);
+      applyResolvedUser(null);
       navigate('auth');
     }
-  }, [navigate]);
+  }, [applyResolvedUser, navigate]);
 
-  if (checkingSession && route === 'app') {
+  if (authStatus === 'checking' && route === 'app') {
     return (
-      <div className="min-h-[100dvh] w-full bg-[#09090b] text-zinc-200 flex items-center justify-center">
+      <div className="min-h-[100dvh] w-full bg-[#09090b] text-zinc-200 flex flex-col items-center justify-center gap-3">
         <Loader2 className="w-6 h-6 animate-spin text-zinc-300" aria-label="Verifying session" />
+        <p className="text-xs text-zinc-400">Preparing your Prism AI workspace...</p>
       </div>
     );
   }
 
-  const effectiveKey = route === 'intro' ? 'intro' : route === 'auth' || !user ? 'auth' : 'app';
+  const effectiveKey =
+    route === 'intro'
+      ? 'intro'
+      : route === 'auth'
+        ? 'auth'
+        : user && (authStatus === 'authenticated' || authStatus === 'guest')
+          ? 'app'
+          : 'guest-recovery';
 
   return (
     <AnimatePresence mode="wait">
@@ -238,6 +306,57 @@ function AppContent() {
         </motion.div>
       )}
 
+      {effectiveKey === 'guest-recovery' && (
+        <motion.div
+          key="guest-recovery"
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0 }}
+          transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
+          className="min-h-[100dvh] w-full bg-[#09090b] text-zinc-100 flex items-center justify-center px-4"
+        >
+          <div className="w-full max-w-md rounded-2xl bg-[#111318] border border-white/10 p-6 shadow-2xl space-y-4">
+            <div className="flex items-start gap-3">
+              <AlertCircle className="w-5 h-5 text-amber-400 shrink-0 mt-0.5" />
+              <div>
+                <h1 className="text-base font-semibold text-white">
+                  Unable to start guest workspace
+                </h1>
+                <p className="mt-1 text-sm text-zinc-300 leading-relaxed">
+                  {guestRecoveryError ||
+                    'Your session could not be verified automatically. Retry opening guest mode or sign in with an account.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={() => void establishGuestSession()}
+                disabled={recoveringGuest}
+                className="flex-1 min-h-[42px] px-4 py-2 rounded-xl bg-white text-zinc-950 text-sm font-medium hover:bg-zinc-200 transition-colors flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+              >
+                {recoveringGuest ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-4 h-4" />
+                )}
+                <span>{recoveringGuest ? 'Connecting...' : 'Retry Guest Mode'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => navigate('auth')}
+                disabled={recoveringGuest}
+                className="min-h-[42px] px-4 py-2 rounded-xl border border-white/15 text-sm font-medium text-zinc-200 hover:bg-white/[0.06] transition-colors cursor-pointer disabled:opacity-60"
+              >
+                Sign in
+              </button>
+            </div>
+          </div>
+        </motion.div>
+      )}
+
       {effectiveKey === 'app' && user && (
         <motion.div
           key="app"
@@ -256,9 +375,10 @@ function AppContent() {
             <PrismAppShell
               user={user}
               signingOut={signingOut}
-              onUserUpdated={setUser}
+              onUserUpdated={applyResolvedUser}
               onSignOut={handleSignOut}
               onSwitchToAccountAuth={handleSwitchToAccountAuth}
+              onRecoverGuestSession={establishGuestSession}
             />
           </Suspense>
         </motion.div>

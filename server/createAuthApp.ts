@@ -1,4 +1,3 @@
-import 'dotenv/config';
 import express, { Express, NextFunction, Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import {
@@ -17,6 +16,7 @@ import {
   findUserByEmail,
   findUserById,
   getAppUrl,
+  getRedirectUri,
   getSessionPublicUser,
   getStorageStatus,
   isAllowedRequestOrigin,
@@ -74,28 +74,18 @@ import {
   updateUserPreferences,
   updateUserProject,
 } from './workspaceStore.ts';
-import { adminAuth, isFirebaseAdminConfigured } from '../src/lib/firebase-admin.ts';
+import { isFirebaseAdminConfigured, verifyFirebaseIdToken } from '../src/lib/firebase-admin.ts';
 import { verifyFirebaseBearerToken } from '../src/middleware/auth.ts';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
-import {
-  sqlAppendConversationExchange,
-  sqlClearUserConversations,
-  sqlCreateProject,
-  sqlCreateSavedItem,
-  sqlDeleteConversation,
-  sqlDeleteProject,
-  sqlDeleteSavedItem,
-  sqlGetConversation,
-  sqlGetDashboardSummary,
-  sqlGetProject,
-  sqlGetUserPreferences,
-  sqlListConversations,
-  sqlListProjects,
-  sqlListSavedItems,
-  sqlUpdateProject,
-  sqlUpdateUserPreferences,
-  syncSqlUser,
-} from '../src/db/workspaceRepository.ts';
+import type * as WorkspaceRepoModule from '../src/db/workspaceRepository.ts';
+
+let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
+function getSqlRepo(): Promise<typeof WorkspaceRepoModule> {
+  if (!sqlRepoPromise) {
+    sqlRepoPromise = import('../src/db/workspaceRepository.ts');
+  }
+  return sqlRepoPromise;
+}
 
 function isHttpsRequest(req: Request): boolean {
   const protoHeader = req.headers['x-forwarded-proto'];
@@ -241,7 +231,8 @@ export function createAuthApp(): Express {
 
     if (isCloudSqlConfigured()) {
       try {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name,
@@ -337,7 +328,12 @@ export function createAuthApp(): Express {
     }
 
     const meta = getProviderMeta(rawProvider);
-    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, meta.usePkce);
+    const redirectUri = getRedirectUri(rawProvider, req);
+    const { state, nonce, codeChallenge } = createOAuthState(
+      rawProvider,
+      meta.usePkce,
+      redirectUri,
+    );
 
     res.cookie(STATE_COOKIE_NAME, nonce, {
       ...getCookieOptions(req, '/auth/callback'),
@@ -406,6 +402,7 @@ export function createAuthApp(): Express {
         provider: rawProvider,
         code,
         codeVerifier: stateCheck.codeVerifier,
+        redirectUriOverride: stateCheck.redirectUri,
         appleUserJson,
         req,
       });
@@ -420,11 +417,11 @@ export function createAuthApp(): Express {
 
       res.status(200).type('html').send(renderOAuthCallbackHtml(true, rawProvider));
     } catch (err) {
-      console.error(`OAuth callback error (${rawProvider}):`, err);
-      const msg =
+      const safeErrMsg =
         err instanceof Error ? err.message : 'Unable to complete authentication with provider.';
+      console.error(`OAuth callback error (${rawProvider}):`, safeErrMsg);
       // Never return 502/503/504: AI Studio's Nginx proxy intercepts those status codes
-      res.status(500).type('html').send(renderOAuthCallbackHtml(false, rawProvider, msg));
+      res.status(500).type('html').send(renderOAuthCallbackHtml(false, rawProvider, safeErrMsg));
     }
   }
 
@@ -824,13 +821,22 @@ export function createAuthApp(): Express {
       return;
     }
 
+    let decoded;
     try {
-      const decoded = await adminAuth.verifyIdToken(idToken);
-      if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
-        res.status(401).json({ error: 'Please sign in with a verified Google account.' });
-        return;
-      }
+      decoded = await verifyFirebaseIdToken(idToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Firebase token verification error:', msg);
+      res.status(401).json({ error: 'Unable to verify Firebase credentials.' });
+      return;
+    }
 
+    if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
+      res.status(401).json({ error: 'Please sign in with a verified Google account.' });
+      return;
+    }
+
+    try {
       const displayName =
         (typeof decoded.name === 'string' && decoded.name.trim().slice(0, 80)) ||
         decoded.email.split('@')[0] ||
@@ -851,7 +857,8 @@ export function createAuthApp(): Express {
       });
 
       if (isCloudSqlConfigured()) {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name,
@@ -865,8 +872,9 @@ export function createAuthApp(): Express {
       });
       res.status(200).json({ ok: true, user: toPublicUser(user), sessionToken });
     } catch (err) {
-      console.error('Firebase token verification error:', err);
-      res.status(401).json({ error: 'Unable to verify Firebase credentials.' });
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error('Firebase session initialization error:', msg);
+      res.status(500).json({ error: 'Unable to establish authenticated session. Please try again.' });
     }
   });
 
@@ -886,7 +894,8 @@ export function createAuthApp(): Express {
     const user = res.locals['user'] as PublicUser;
     try {
       if (isCloudSqlConfigured()) {
-        const summary = await sqlGetDashboardSummary(user.id, getAiEngineStatus());
+        const sqlRepo = await getSqlRepo();
+        const summary = await sqlRepo.sqlGetDashboardSummary(user.id, getAiEngineStatus());
         res.json({ ok: true, summary });
         return;
       }
@@ -934,7 +943,7 @@ export function createAuthApp(): Express {
     try {
       if (conversationId) {
         existingConv = useSql
-          ? await sqlGetConversation(user.id, conversationId)
+          ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
         if (!existingConv) {
           res.status(404).json({ error: 'Conversation not found.' });
@@ -952,7 +961,7 @@ export function createAuthApp(): Express {
     try {
       if (resolvedProjectId) {
         const proj = useSql
-          ? await sqlGetProject(user.id, resolvedProjectId)
+          ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId)
           : getUserProject(user.id, resolvedProjectId);
         if (!proj) {
           res.status(404).json({ error: 'Selected project not found.' });
@@ -1001,7 +1010,7 @@ export function createAuthApp(): Express {
       });
 
       const saved = useSql
-        ? await sqlAppendConversationExchange({
+        ? await (await getSqlRepo()).sqlAppendConversationExchange({
             uid: user.id,
             conversationId: existingConv?.id ?? null,
             projectId: resolvedProjectId,
@@ -1076,7 +1085,7 @@ export function createAuthApp(): Express {
     try {
       if (conversationId) {
         existingConv = useSql
-          ? await sqlGetConversation(user.id, conversationId)
+          ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
         if (!existingConv) {
           res.status(404).json({ error: 'Conversation not found.' });
@@ -1094,7 +1103,7 @@ export function createAuthApp(): Express {
     try {
       if (resolvedProjectId) {
         const proj = useSql
-          ? await sqlGetProject(user.id, resolvedProjectId)
+          ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId)
           : getUserProject(user.id, resolvedProjectId);
         if (!proj) {
           res.status(404).json({ error: 'Selected project not found.' });
@@ -1168,7 +1177,7 @@ export function createAuthApp(): Express {
 
       if (result.text) {
         const saved = useSql
-          ? await sqlAppendConversationExchange({
+          ? await (await getSqlRepo()).sqlAppendConversationExchange({
               uid: user.id,
               conversationId: existingConv?.id ?? null,
               projectId: resolvedProjectId,
@@ -1233,7 +1242,7 @@ export function createAuthApp(): Express {
     const user = res.locals['user'] as PublicUser;
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, projects: await sqlListProjects(user.id) });
+        res.json({ ok: true, projects: await (await getSqlRepo()).sqlListProjects(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -1257,7 +1266,7 @@ export function createAuthApp(): Express {
 
     try {
       if (isCloudSqlConfigured()) {
-        const project = await sqlCreateProject(user.id, { name, description, notes });
+        const project = await (await getSqlRepo()).sqlCreateProject(user.id, { name, description, notes });
         res.status(201).json({ ok: true, project });
         return;
       }
@@ -1288,7 +1297,7 @@ export function createAuthApp(): Express {
 
     try {
       const updated = isCloudSqlConfigured()
-        ? await sqlUpdateProject(user.id, projectId, { name, description, notes })
+        ? await (await getSqlRepo()).sqlUpdateProject(user.id, projectId, { name, description, notes })
         : (await syncWorkspaceFromRemote(),
           await updateUserProject(user.id, projectId, { name, description, notes }));
       if (!updated) {
@@ -1307,7 +1316,7 @@ export function createAuthApp(): Express {
     const projectId = String(req.params['id'] || '');
     try {
       const deleted = isCloudSqlConfigured()
-        ? await sqlDeleteProject(user.id, projectId)
+        ? await (await getSqlRepo()).sqlDeleteProject(user.id, projectId)
         : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
       if (!deleted) {
         res.status(404).json({ error: 'Project not found.' });
@@ -1326,7 +1335,7 @@ export function createAuthApp(): Express {
     const q = typeof req.query['q'] === 'string' ? req.query['q'] : undefined;
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, conversations: await sqlListConversations(user.id, q) });
+        res.json({ ok: true, conversations: await (await getSqlRepo()).sqlListConversations(user.id, q) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -1342,7 +1351,7 @@ export function createAuthApp(): Express {
     const convId = String(req.params['id'] || '');
     try {
       const conv = isCloudSqlConfigured()
-        ? await sqlGetConversation(user.id, convId)
+        ? await (await getSqlRepo()).sqlGetConversation(user.id, convId)
         : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
       if (!conv) {
         res.status(404).json({ error: 'Conversation not found.' });
@@ -1360,7 +1369,7 @@ export function createAuthApp(): Express {
     const convId = String(req.params['id'] || '');
     try {
       const deleted = isCloudSqlConfigured()
-        ? await sqlDeleteConversation(user.id, convId)
+        ? await (await getSqlRepo()).sqlDeleteConversation(user.id, convId)
         : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
       if (!deleted) {
         res.status(404).json({ error: 'Conversation not found.' });
@@ -1377,7 +1386,7 @@ export function createAuthApp(): Express {
     const user = res.locals['user'] as PublicUser;
     try {
       const deletedCount = isCloudSqlConfigured()
-        ? await sqlClearUserConversations(user.id)
+        ? await (await getSqlRepo()).sqlClearUserConversations(user.id)
         : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
       res.json({ ok: true, deletedCount });
     } catch (err) {
@@ -1391,7 +1400,7 @@ export function createAuthApp(): Express {
     const user = res.locals['user'] as PublicUser;
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, items: await sqlListSavedItems(user.id) });
+        res.json({ ok: true, items: await (await getSqlRepo()).sqlListSavedItems(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -1425,7 +1434,7 @@ export function createAuthApp(): Express {
     try {
       if (projectId) {
         const proj = useSql
-          ? await sqlGetProject(user.id, projectId)
+          ? await (await getSqlRepo()).sqlGetProject(user.id, projectId)
           : getUserProject(user.id, projectId);
         if (!proj) {
           res.status(404).json({ error: 'Referenced project not found.' });
@@ -1434,7 +1443,7 @@ export function createAuthApp(): Express {
       }
       if (conversationId) {
         const conv = useSql
-          ? await sqlGetConversation(user.id, conversationId)
+          ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
         if (!conv) {
           res.status(404).json({ error: 'Referenced conversation not found.' });
@@ -1443,7 +1452,7 @@ export function createAuthApp(): Express {
       }
 
       const item = useSql
-        ? await sqlCreateSavedItem(user.id, {
+        ? await (await getSqlRepo()).sqlCreateSavedItem(user.id, {
             title: title || content.slice(0, 60),
             content,
             conversationId,
@@ -1467,7 +1476,7 @@ export function createAuthApp(): Express {
     const itemId = String(req.params['id'] || '');
     try {
       const deleted = isCloudSqlConfigured()
-        ? await sqlDeleteSavedItem(user.id, itemId)
+        ? await (await getSqlRepo()).sqlDeleteSavedItem(user.id, itemId)
         : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
       if (!deleted) {
         res.status(404).json({ error: 'Saved item not found.' });
@@ -1485,7 +1494,7 @@ export function createAuthApp(): Express {
     const user = res.locals['user'] as PublicUser;
     try {
       const preferences = isCloudSqlConfigured()
-        ? await sqlGetUserPreferences(user.id)
+        ? await (await getSqlRepo()).sqlGetUserPreferences(user.id)
         : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
       res.json({
         ok: true,
@@ -1514,7 +1523,7 @@ export function createAuthApp(): Express {
     try {
       if (defaultProjectId) {
         const proj = useSql
-          ? await sqlGetProject(user.id, defaultProjectId)
+          ? await (await getSqlRepo()).sqlGetProject(user.id, defaultProjectId)
           : getUserProject(user.id, defaultProjectId);
         if (!proj) {
           res.status(404).json({ error: 'Selected default project not found.' });
@@ -1533,7 +1542,7 @@ export function createAuthApp(): Express {
       }
 
       const preferences = useSql
-        ? await sqlUpdateUserPreferences(user.id, {
+        ? await (await getSqlRepo()).sqlUpdateUserPreferences(user.id, {
             ...(theme ? { theme } : {}),
             ...(defaultProjectId !== undefined ? { defaultProjectId } : {}),
             ...(nextName ? { name: nextName } : {}),

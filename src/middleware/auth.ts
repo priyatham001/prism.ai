@@ -1,18 +1,19 @@
 import type { NextFunction, Request, Response } from 'express';
-import type { DecodedIdToken } from 'firebase-admin/auth';
-import { adminAuth } from '../lib/firebase-admin.ts';
+import { verifyFirebaseIdToken, type VerifiedFirebaseToken } from '../lib/firebase-admin.ts';
 
 export interface AuthRequest extends Request {
-  user?: DecodedIdToken;
+  user?: VerifiedFirebaseToken;
 }
 
-export async function verifyFirebaseBearerToken(token: string): Promise<DecodedIdToken | null> {
+export async function verifyFirebaseBearerToken(
+  token: string,
+): Promise<VerifiedFirebaseToken | null> {
   const trimmed = token.trim();
   if (!trimmed || trimmed.split('.').length !== 3) {
     return null;
   }
   try {
-    return await adminAuth.verifyIdToken(trimmed);
+    return (await verifyFirebaseIdToken(trimmed)) as VerifiedFirebaseToken;
   } catch {
     return null;
   }
@@ -36,7 +37,7 @@ export const requireFirebaseAuth = async (
   }
 
   try {
-    req.user = await adminAuth.verifyIdToken(token);
+    req.user = (await verifyFirebaseIdToken(token)) as VerifiedFirebaseToken;
     next();
     return;
   } catch (error) {

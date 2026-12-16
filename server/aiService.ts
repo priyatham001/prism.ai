@@ -1,4 +1,7 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import type {
+  GoogleGenAI as GoogleGenAIClient,
+  ThinkingLevel as ThinkingLevelEnum,
+} from '@google/genai';
 
 export type AiWorkspaceMode = 'general' | 'code' | 'writing' | 'analyze';
 export type AiSpeedMode = 'fast' | 'deep';
@@ -71,7 +74,11 @@ const VOICE_ADDENDUM =
   '\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.';
 
 // Reuse a single SDK client per API key to avoid per-request instantiation overhead
-let cachedClient: { apiKey: string; ai: GoogleGenAI } | null = null;
+let cachedClient: {
+  apiKey: string;
+  ai: GoogleGenAIClient;
+  ThinkingLevel: typeof ThinkingLevelEnum;
+} | null = null;
 
 function getConfiguredApiKey(): string | null {
   const key = (process.env['GEMINI_API_KEY'] || '').trim();
@@ -79,7 +86,10 @@ function getConfiguredApiKey(): string | null {
   return key;
 }
 
-function getGenAiClient(): GoogleGenAI {
+async function getGenAiClient(): Promise<{
+  ai: GoogleGenAIClient;
+  ThinkingLevel: typeof ThinkingLevelEnum;
+}> {
   const apiKey = getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
@@ -89,6 +99,7 @@ function getGenAiClient(): GoogleGenAI {
     );
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
+    const { GoogleGenAI, ThinkingLevel } = await import('@google/genai');
     cachedClient = {
       apiKey,
       ai: new GoogleGenAI({
@@ -97,9 +108,10 @@ function getGenAiClient(): GoogleGenAI {
           headers: { 'User-Agent': 'aistudio-build' },
         },
       }),
+      ThinkingLevel,
     };
   }
-  return cachedClient.ai;
+  return { ai: cachedClient.ai, ThinkingLevel: cachedClient.ThinkingLevel };
 }
 
 export function getAiEngineStatus(): AiEngineStatus {
@@ -228,7 +240,7 @@ export async function generatePrismReply(params: {
   attachments: AiAttachmentInput[];
   projectContext?: ProjectContextInput | null;
 }): Promise<{ text: string; model: string; durationMs: number }> {
-  const ai = getGenAiClient();
+  const { ai, ThinkingLevel } = await getGenAiClient();
   const startedAt = Date.now();
   const speed = params.speed ?? 'fast';
   const contents = buildContents(params.history, params.prompt, params.attachments);
@@ -286,7 +298,7 @@ export async function streamPrismReply(params: {
   durationMs: number;
   aborted: boolean;
 }> {
-  const ai = getGenAiClient();
+  const { ai, ThinkingLevel } = await getGenAiClient();
   const startedAt = Date.now();
   const speed = params.speed ?? 'fast';
   const steps: AiProcessStep[] = [];

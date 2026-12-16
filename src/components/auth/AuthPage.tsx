@@ -638,7 +638,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   <div className="space-y-2.5">
                     {PROVIDER_LIST.map(({ id, label, Icon }) => {
                       const isBusy = activeOAuthProvider === id;
-                      const isDisabled = activeOAuthProvider !== null;
+                      const isDisabled = activeOAuthProvider !== null || skippingSignIn;
                       const status = providerStatuses?.[id];
 
                       return (
@@ -701,7 +701,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     <button
                       type="button"
                       onClick={() => switchView('signup')}
-                      className="font-medium text-slate-100 hover:text-indigo-300 underline-offset-4 hover:underline transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
+                      disabled={activeOAuthProvider !== null || skippingSignIn}
+                      className="font-medium text-slate-100 hover:text-indigo-300 underline-offset-4 hover:underline transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 rounded"
                     >
                       Create an account
                     </button>
