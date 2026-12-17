@@ -670,6 +670,212 @@
   transform: scale(0.98);
 }
 
+/* ============================================================================
+   PRISM AI Studio Homepage — Stripe-Style Aurora, Glass Composer & Quick Actions
+   ============================================================================ */
+@keyframes prismAuroraWaveA {
+  0%,
+  100% {
+    transform: translate3d(-4%, -3%, 0) scale(1) rotate(0deg);
+  }
+  33% {
+    transform: translate3d(5%, 4%, 0) scale(1.06) rotate(4deg);
+  }
+  66% {
+    transform: translate3d(-2%, 6%, 0) scale(0.97) rotate(-3deg);
+  }
+}
+
+@keyframes prismAuroraWaveB {
+  0%,
+  100% {
+    transform: translate3d(4%, 3%, 0) scale(1) rotate(0deg);
+  }
+  40% {
+    transform: translate3d(-6%, -4%, 0) scale(1.08) rotate(-5deg);
+  }
+  75% {
+    transform: translate3d(3%, -2%, 0) scale(0.96) rotate(3deg);
+  }
+}
+
+@keyframes prismAuroraWaveC {
+  0%,
+  100% {
+    transform: translate3d(0%, 2%, 0) scale(1);
+    opacity: 0.42;
+  }
+  50% {
+    transform: translate3d(5%, -5%, 0) scale(1.1);
+    opacity: 0.62;
+  }
+}
+
+@keyframes prismParticleFloat {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 0.16;
+  }
+  50% {
+    transform: translate3d(8px, -18px, 0);
+    opacity: 0.54;
+  }
+}
+
+@keyframes prismHeroFadeIn {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes prismComposerFadeUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.99);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes prismTitleShimmer {
+  0%,
+  100% {
+    background-position: 0% 50%;
+  }
+  50% {
+    background-position: 100% 50%;
+  }
+}
+
+.prism-aurora-layer-a {
+  animation: prismAuroraWaveA 24s ease-in-out infinite;
+  will-change: transform;
+}
+
+.prism-aurora-layer-b {
+  animation: prismAuroraWaveB 30s ease-in-out infinite;
+  will-change: transform;
+}
+
+.prism-aurora-layer-c {
+  animation: prismAuroraWaveC 20s ease-in-out infinite;
+  will-change: transform, opacity;
+}
+
+.prism-studio-particle {
+  animation: prismParticleFloat var(--p-dur, 11s) ease-in-out infinite;
+  animation-delay: var(--p-delay, 0s);
+  will-change: transform, opacity;
+}
+
+.prism-hero-enter {
+  animation: prismHeroFadeIn 480ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.prism-composer-enter {
+  animation: prismComposerFadeUp 560ms cubic-bezier(0.16, 1, 0.3, 1) 70ms both;
+}
+
+.prism-shortcuts-enter {
+  animation: prismHeroFadeIn 600ms cubic-bezier(0.16, 1, 0.3, 1) 140ms both;
+}
+
+.prism-hero-title-shimmer {
+  background-image: linear-gradient(
+    104deg,
+    #1e1b4b 0%,
+    #2563eb 34%,
+    #6366f1 64%,
+    #0f172a 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: prismTitleShimmer 10s ease-in-out infinite;
+}
+
+.dark .prism-hero-title-shimmer {
+  background-image: linear-gradient(
+    104deg,
+    #f8fafc 0%,
+    #bae6fd 26%,
+    #a5b4fc 52%,
+    #c4b5fd 76%,
+    #f8fafc 100%
+  );
+  background-size: 220% 100%;
+}
+
+.prism-studio-composer {
+  position: relative;
+  transition:
+    border-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-studio-composer::before {
+  content: "";
+  position: absolute;
+  inset: -1px;
+  border-radius: inherit;
+  padding: 1px;
+  pointer-events: none;
+  background: linear-gradient(
+    115deg,
+    rgba(56, 189, 248, 0.55),
+    rgba(99, 102, 241, 0.65),
+    rgba(168, 85, 247, 0.6),
+    rgba(34, 211, 238, 0.45),
+    rgba(56, 189, 248, 0.55)
+  );
+  background-size: 240% 240%;
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-studio-composer:hover::before {
+  opacity: 0.42;
+}
+
+.prism-studio-composer:focus-within::before,
+.prism-studio-composer[data-drag-over="true"]::before {
+  opacity: 0.95;
+  animation: prismBorderShift 7s ease-in-out infinite;
+}
+
+.prism-quick-shortcut {
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-quick-shortcut:hover {
+  transform: translate3d(0, -2px, 0);
+}
+
+.prism-quick-shortcut:active {
+  transform: translate3d(0, 0, 0) scale(0.985);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
   .prism-wordmark-sweep .prism-glyph,
@@ -689,20 +895,32 @@
   .prism-drop-ripple,
   .prism-scan-sweep,
   .prism-message-enter,
-  .prism-confirm-pop {
+  .prism-confirm-pop,
+  .prism-aurora-layer-a,
+  .prism-aurora-layer-b,
+  .prism-aurora-layer-c,
+  .prism-studio-particle,
+  .prism-hero-enter,
+  .prism-composer-enter,
+  .prism-shortcuts-enter,
+  .prism-hero-title-shimmer,
+  .prism-studio-composer::before {
     animation: none;
   }
 
-  .prism-auth-wordmark-sweep {
+  .prism-auth-wordmark-sweep,
+  .prism-hero-title-shimmer {
     background-image: none;
-    color: #f8fafc;
-    -webkit-text-fill-color: #f8fafc;
+    color: var(--prism-text);
+    -webkit-text-fill-color: var(--prism-text);
   }
 
   .prism-provider-btn,
   .prism-cta-frame,
   .prism-workspace-btn,
-  .prism-auth-glass-card {
+  .prism-auth-glass-card,
+  .prism-studio-composer,
+  .prism-quick-shortcut {
     transition-duration: 0.01ms;
   }
 
@@ -711,4 +929,5 @@
     display: none;
   }
 }
+
 

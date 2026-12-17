@@ -500,10 +500,9 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     },
   ];
 
-  // Clean ChatGPT-style initial workspace view when no files are loaded yet
   if (files.length === 0) {
     return (
-      <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-[#fafafa] dark:bg-[#0B0D10]">
+      <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-[#f8fafc] dark:bg-[#05060a]">
         <InitialWorkspaceHero
           onImportGitHub={() => onTriggerImport('github')}
           onUploadFiles={(fileList) => {

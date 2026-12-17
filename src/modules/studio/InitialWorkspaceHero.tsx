@@ -3,8 +3,8 @@ import {
   AlertTriangle,
   Archive,
   ArrowUp,
+  AudioLines,
   CheckCircle2,
-  Code2,
   FileCode2,
   GitBranch,
   Loader2,
@@ -22,8 +22,7 @@ import {
   type UploadProgressState,
   type UploadedFileEntry,
 } from './ImportModals';
-import { CodeUploadDropzone, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
-import { PrismLogoMark } from '../../components/auth/ProviderIcons';
+import { ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import { VoiceRecordingBar } from '../workspace/VoiceRecordingBar';
 import {
   SUPPORTED_SPEECH_LANGUAGES,
@@ -56,6 +55,11 @@ interface SpeechRecognitionLike {
   abort?: () => void;
 }
 
+interface DroppedPreviewChip {
+  name: string;
+  size: number;
+}
+
 interface InitialWorkspaceHeroProps {
   onImportGitHub: () => void;
   onUploadFiles: (files: FileList | File[] | UploadedFileEntry[]) => void;
@@ -69,14 +73,43 @@ interface InitialWorkspaceHeroProps {
   onSubmitPromptOrCode: (text: string, mode: 'ask' | 'review_code') => void;
 }
 
+const STUDIO_PARTICLES: Array<{
+  left: string;
+  top: string;
+  size: string;
+  dur: string;
+  delay: string;
+  hideOnMobile?: boolean;
+}> = [
+  { left: '12%', top: '24%', size: '2px', dur: '11s', delay: '0s' },
+  { left: '24%', top: '68%', size: '2.5px', dur: '14s', delay: '-3s' },
+  { left: '38%', top: '18%', size: '1.5px', dur: '12s', delay: '-6s', hideOnMobile: true },
+  { left: '52%', top: '76%', size: '2px', dur: '13s', delay: '-2s' },
+  { left: '66%', top: '22%', size: '2.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
+  { left: '78%', top: '62%', size: '2px', dur: '10s', delay: '-4s' },
+  { left: '86%', top: '34%', size: '1.5px', dur: '13s', delay: '-7s', hideOnMobile: true },
+  { left: '18%', top: '46%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
+  { left: '71%', top: '82%', size: '2px', dur: '12s', delay: '-1s', hideOnMobile: true },
+  { left: '45%', top: '32%', size: '2px', dur: '14s', delay: '-9s' },
+];
+
 function looksLikeCodeSnippet(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
   const lines = trimmed.split(/\r?\n/);
-  if (lines.length >= 3 && /[{};=()<>]|def\s+\w+|class\s+\w+|import\s+|SELECT\s+|#include/i.test(trimmed)) {
+  if (
+    lines.length >= 3 &&
+    /[{};=()<>]|def\s+\w+|class\s+\w+|import\s+|SELECT\s+|#include/i.test(trimmed)
+  ) {
     return true;
   }
   return false;
+}
+
+function formatCompactBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
@@ -93,6 +126,8 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
 }) => {
   const [prompt, setPrompt] = useState('');
   const [dragOver, setDragOver] = useState(false);
+  const [composerDragOver, setComposerDragOver] = useState(false);
+  const [droppedChips, setDroppedChips] = useState<DroppedPreviewChip[]>([]);
   const [isListening, setIsListening] = useState(false);
   const [voiceFeedback, setVoiceFeedback] = useState<string | null>(null);
   const [interimTranscript, setInterimTranscript] = useState('');
@@ -115,6 +150,32 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
       }
     };
   }, []);
+
+  useEffect(() => {
+    if (!uploadProgress?.active && droppedChips.length > 0) {
+      const timer = window.setTimeout(() => setDroppedChips([]), 900);
+      return () => window.clearTimeout(timer);
+    }
+    return undefined;
+  }, [droppedChips.length, uploadProgress?.active]);
+
+  const dispatchUploadedFiles = (files: FileList | File[] | UploadedFileEntry[]) => {
+    const preview: DroppedPreviewChip[] = [];
+    if ('length' in files) {
+      for (let i = 0; i < Math.min(files.length, 6); i += 1) {
+        const item = files[i] as File | UploadedFileEntry;
+        if (item && 'file' in item) {
+          preview.push({ name: item.relativePath || item.file.name, size: item.file.size });
+        } else if (item && 'name' in item) {
+          preview.push({ name: item.name, size: item.size });
+        }
+      }
+    }
+    if (preview.length > 0) {
+      setDroppedChips(preview);
+    }
+    onUploadFiles(files);
+  };
 
   const stopDictation = (cancel = false) => {
     cancelledDictationRef.current = cancel;
@@ -230,370 +291,504 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
   const langLabel =
     SUPPORTED_SPEECH_LANGUAGES.find((l) => l.code === settings.lang)?.label || settings.lang;
 
+  const isDropActive = dragOver || composerDragOver;
+
+  const quickShortcuts: Array<{
+    id: string;
+    label: string;
+    hint: string;
+    onClick: () => void;
+    Icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+    accentClass: string;
+    glowClass: string;
+  }> = [
+    {
+      id: 'import-repo',
+      label: 'Import Repository',
+      hint: 'Browse GitHub & branches',
+      onClick: onImportGitHub,
+      Icon: GitBranch,
+      accentClass: 'text-sky-600 dark:text-sky-400',
+      glowClass: 'hover:border-sky-400/50 dark:hover:border-sky-400/40 hover:shadow-[0_10px_28px_-14px_rgba(56,189,248,0.45)]',
+    },
+    {
+      id: 'upload-project',
+      label: 'Upload Project',
+      hint: 'Source files or ZIP',
+      onClick: () => fileInputRef.current?.click(),
+      Icon: Upload,
+      accentClass: 'text-indigo-600 dark:text-indigo-400',
+      glowClass: 'hover:border-indigo-400/50 dark:hover:border-indigo-400/40 hover:shadow-[0_10px_28px_-14px_rgba(99,102,241,0.45)]',
+    },
+    {
+      id: 'start-review',
+      label: 'Start Code Review',
+      hint: 'Multi-agent analysis',
+      onClick: () => onStartDemoReview('all'),
+      Icon: Play,
+      accentClass: 'text-cyan-600 dark:text-cyan-400',
+      glowClass: 'hover:border-cyan-400/50 dark:hover:border-cyan-400/40 hover:shadow-[0_10px_28px_-14px_rgba(34,211,238,0.4)]',
+    },
+    {
+      id: 'security-analysis',
+      label: 'Security Analysis',
+      hint: 'Secrets, SQLi & OSV',
+      onClick: () => onStartDemoReview('security'),
+      Icon: ShieldCheck,
+      accentClass: 'text-violet-600 dark:text-violet-400',
+      glowClass: 'hover:border-violet-400/50 dark:hover:border-violet-400/40 hover:shadow-[0_10px_28px_-14px_rgba(167,139,250,0.45)]',
+    },
+  ];
+
   return (
     <div
       onDragOver={(e) => {
         e.preventDefault();
-        setDragOver(true);
+        if (!dragOver) setDragOver(true);
       }}
       onDragLeave={(e) => {
         e.preventDefault();
+        if (e.currentTarget.contains(e.relatedTarget as Node)) return;
         setDragOver(false);
       }}
       onDrop={(e) => {
         e.preventDefault();
         setDragOver(false);
+        setComposerDragOver(false);
         void collectDroppedFilesFromDataTransfer(e.dataTransfer).then((entries) => {
           if (entries.length > 0) {
-            onUploadFiles(entries);
+            dispatchUploadedFiles(entries);
           }
         });
       }}
-      className={`flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-6 py-8 transition-colors ${
-        dragOver ? 'bg-sky-500/[0.05]' : 'bg-[#fafafa] dark:bg-[#0B0D10]'
-      }`}
+      className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-[#f8fafc] dark:bg-[#05060a]"
     >
-      <div className="w-full max-w-3xl space-y-7">
-        {/* Clean Brand Hero */}
-        <div className="text-center space-y-2.5">
-          <div className="inline-flex items-center justify-center w-11 h-11 rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-sm mx-auto">
-            <PrismLogoMark className="w-6 h-6" />
-          </div>
-          <h1 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-950 dark:text-[#F4F6F8]">
-            PRISM AI
-          </h1>
-          <p className="text-sm sm:text-base font-medium text-zinc-700 dark:text-[#F4F6F8]/90">
-            Your intelligent code review and development workspace.
-          </p>
-          <p className="text-xs sm:text-sm text-zinc-500 dark:text-[#9BA4B0] max-w-xl mx-auto">
-            Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.
-          </p>
-        </div>
-
-        {/* Upload Progress & Real-Stage Pipeline */}
-        {uploadProgress?.active && (
-          <div className="space-y-3">
-            <div
-              role="status"
-              aria-live="polite"
-              className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5 text-xs space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
-                <span className="inline-flex items-center gap-2 min-w-0 truncate">
-                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                  <span className="truncate">{uploadProgress.label}</span>
-                </span>
-                <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
-              </div>
-              <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
-                <div
-                  className="h-full bg-sky-500 transition-all duration-150"
-                  style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
-                />
-              </div>
-            </div>
-            <ProjectAnalysisPipeline
-              uploadProgress={uploadProgress}
-              fileCount={0}
-              analyzing={false}
-              report={null}
-              analysisError={null}
-            />
-          </div>
-        )}
-
-        {uploadNotice && (
-          <div
-            role={uploadNotice.tone === 'error' ? 'alert' : 'status'}
-            className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start justify-between gap-2 ${
-              uploadNotice.tone === 'error'
-                ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-200'
-                : uploadNotice.tone === 'warning'
-                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
-                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
-            }`}
-          >
-            <div className="flex items-start gap-2 min-w-0">
-              {uploadNotice.tone === 'success' ? (
-                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
-              ) : (
-                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-              )}
-              <div className="min-w-0 space-y-0.5">
-                <p className="font-semibold">{uploadNotice.title}</p>
-                {uploadNotice.detail && <p className="text-[11px] opacity-90">{uploadNotice.detail}</p>}
-              </div>
-            </div>
-            {onDismissUploadNotice && (
-              <button
-                type="button"
-                onClick={onDismissUploadNotice}
-                aria-label="Dismiss notification"
-                className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            )}
-          </div>
-        )}
-
-        {/* Main Prompt & Code Composer */}
+      {/* Stripe-Style Liquid Aurora Background (Strictly Behind Workspace Content) */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 overflow-hidden select-none z-0"
+      >
+        {/* Subtle base vignette */}
         <div
-          className={`rounded-2xl border transition-colors bg-white dark:bg-[#111419] p-3.5 shadow-sm ${
-            dragOver
-              ? 'border-sky-500 ring-2 ring-sky-500/20'
-              : 'border-zinc-200 dark:border-[#272D36] focus-within:border-zinc-400 dark:focus-within:border-zinc-500'
-          }`}
-        >
-          <VoiceRecordingBar
-            active={isListening}
-            transcript={interimTranscript}
-            langLabel={langLabel}
-            settings={settings}
-            onStop={() => stopDictation(false)}
-            onCancel={() => stopDictation(true)}
-            onOpenSettings={onOpenVoiceSettings}
-          />
-
-          <textarea
-            rows={4}
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                handleSubmit();
-              }
-            }}
-            placeholder="Ask PRISM AI anything, paste your code, or describe what you want to analyze..."
-            aria-label="PRISM AI workspace prompt and code input"
-            className="w-full bg-transparent text-sm text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 dark:placeholder:text-[#9BA4B0]/70 resize-none focus:outline-none leading-relaxed font-body"
-          />
-
-          {isCodeDetected && (
-            <div className="mt-2 px-3 py-2 rounded-xl border border-sky-500/25 bg-sky-500/[0.06] flex flex-wrap items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
-                Code snippet detected. Launch it directly into the Code Workspace for multi-agent review or ask in chat.
-              </span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => handleSubmit('ask')}
-                  className="px-2.5 py-1 rounded-lg border border-zinc-300 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
-                >
-                  Ask Assistant
-                </button>
-                <button
-                  type="button"
-                  onClick={() => handleSubmit('review_code')}
-                  className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium cursor-pointer"
-                >
-                  Load & Run Review
-                </button>
-              </div>
-            </div>
-          )}
-
-          {voiceFeedback && (
-            <p className="mt-2 text-[11px] text-amber-600 dark:text-amber-400">{voiceFeedback}</p>
-          )}
-
-          <div className="mt-3 pt-2.5 border-t border-zinc-200/75 dark:border-[#272D36] flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-1.5">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files?.length) onUploadFiles(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-              <input
-                ref={zipInputRef}
-                type="file"
-                multiple
-                accept=".zip,application/zip,application/x-zip-compressed"
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files?.length) onUploadFiles(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                title="Upload source code files"
-                aria-label="Upload source code files"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                <Upload className="w-3.5 h-3.5" />
-                <span>Upload Files</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => zipInputRef.current?.click()}
-                title="Upload project ZIP archive"
-                aria-label="Upload project ZIP archive"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                <Archive className="w-3.5 h-3.5" />
-                <span>ZIP</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onImportGitHub}
-                title="Import GitHub repository or Pull Request"
-                aria-label="Import GitHub repository"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                <GitBranch className="w-3.5 h-3.5" />
-                <span>GitHub</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenPasteCode}
-                title="Open structured code paste dialog"
-                aria-label="Paste named source file"
-                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                <FileCode2 className="w-3.5 h-3.5" />
-                <span>New File</span>
-              </button>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleDictation}
-                title={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
-                aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
-                className={`p-2 rounded-lg border transition-colors cursor-pointer ${
-                  isListening
-                    ? 'border-rose-500/40 bg-rose-500/15 text-rose-500'
-                    : 'border-zinc-200 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22]'
-                }`}
-              >
-                {isListening ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenVoiceMode}
-                title="Open live hands-free Voice Assistant"
-                aria-label="Open live Voice Assistant"
-                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                Voice Mode
-              </button>
-
-              <button
-                type="button"
-                onClick={onOpenVoiceSettings}
-                title="Voice settings"
-                aria-label="Voice settings"
-                className="p-2 rounded-lg border border-zinc-200 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleSubmit()}
-                disabled={!prompt.trim()}
-                title="Send to PRISM AI"
-                aria-label="Send to PRISM AI"
-                className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] hover:opacity-90 disabled:opacity-35 transition-opacity cursor-pointer"
-              >
-                <ArrowUp className="w-4 h-4" />
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Glassmorphic Code Dropzone */}
-        <CodeUploadDropzone
-          onDropFiles={onUploadFiles}
-          onBrowseFiles={() => fileInputRef.current?.click()}
-          onBrowseZip={() => zipInputRef.current?.click()}
-          uploading={Boolean(uploadProgress?.active)}
+          className="absolute inset-0 opacity-35 dark:opacity-100"
+          style={{
+            background:
+              'radial-gradient(ellipse 85% 70% at 50% 42%, rgba(15, 23, 42, 0.25) 0%, transparent 72%)',
+          }}
         />
 
-        {/* 4 Action Cards */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-          <button
-            type="button"
-            onClick={onImportGitHub}
-            className="text-left p-4 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:border-zinc-400 dark:hover:border-sky-500/40 hover:bg-zinc-50 dark:hover:bg-[#171B22] transition-all cursor-pointer group"
-          >
-            <div className="w-8 h-8 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center mb-3">
-              <GitBranch className="w-4 h-4 text-sky-500" />
-            </div>
-            <h2 className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-              Import Repository
-            </h2>
-            <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] mt-1 leading-relaxed">
-              Connect GitHub to browse public & private repositories, choose a branch, and import the full project.
-            </p>
-          </button>
+        {/* Aurora Wave A — Royal Blue & Indigo */}
+        <div
+          className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[78vw] max-w-[920px] h-[66vh] rounded-full opacity-25 dark:opacity-85 blur-[80px] sm:blur-[115px]"
+          style={{
+            background:
+              'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.36) 0%, rgba(99, 102, 241, 0.24) 42%, transparent 74%)',
+          }}
+        />
 
-          <button
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="text-left p-4 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:border-zinc-400 dark:hover:border-indigo-500/40 hover:bg-zinc-50 dark:hover:bg-[#171B22] transition-all cursor-pointer group"
-          >
-            <div className="w-8 h-8 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center mb-3">
-              <Upload className="w-4 h-4 text-indigo-400" />
-            </div>
-            <h2 className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-              Upload Code
-            </h2>
-            <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] mt-1 leading-relaxed">
-              Drop files or select source files and ZIP archives (C, C++, Java, Python, JS/TS, Go, Rust).
-            </p>
-          </button>
+        {/* Aurora Wave B — Violet & Deep Purple */}
+        <div
+          className="prism-aurora-layer-b absolute -top-[14%] -right-[14%] w-[74vw] max-w-[880px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[85px] sm:blur-[125px]"
+          style={{
+            background:
+              'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.34) 0%, rgba(168, 85, 247, 0.2) 44%, transparent 74%)',
+          }}
+        />
 
-          <button
-            type="button"
-            onClick={() => onStartDemoReview('all')}
-            className="text-left p-4 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:border-zinc-400 dark:hover:border-emerald-500/40 hover:bg-zinc-50 dark:hover:bg-[#171B22] transition-all cursor-pointer group"
-          >
-            <div className="w-8 h-8 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center mb-3">
-              <Play className="w-4 h-4 text-emerald-400" />
-            </div>
-            <h2 className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-              Start Code Review
-            </h2>
-            <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] mt-1 leading-relaxed">
-              Launch an interactive sample project through Coordinator, Performance, and Quality agents.
-            </p>
-          </button>
+        {/* Aurora Wave C — Soft Cyan & Indigo Mist */}
+        <div
+          className="prism-aurora-layer-c absolute -bottom-[26%] left-[18%] w-[72vw] max-w-[820px] h-[56vh] rounded-full opacity-20 dark:opacity-75 blur-[85px] sm:blur-[120px]"
+          style={{
+            background:
+              'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.24) 0%, rgba(79, 70, 229, 0.18) 46%, transparent 76%)',
+          }}
+        />
 
-          <button
-            type="button"
-            onClick={() => onStartDemoReview('security')}
-            className="text-left p-4 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:border-zinc-400 dark:hover:border-rose-500/40 hover:bg-zinc-50 dark:hover:bg-[#171B22] transition-all cursor-pointer group"
-          >
-            <div className="w-8 h-8 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center mb-3">
-              <ShieldCheck className="w-4 h-4 text-rose-400" />
-            </div>
-            <h2 className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-              Security Analysis
-            </h2>
-            <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] mt-1 leading-relaxed">
-              Inspect SQL injection, secret exposure, XSS, and live OSV.dev dependency vulnerabilities.
-            </p>
-          </button>
-        </div>
+        {/* Subtle Atmospheric Floating Light Particles */}
+        {STUDIO_PARTICLES.map((p, idx) => (
+          <span
+            key={idx}
+            className={`prism-studio-particle absolute rounded-full bg-indigo-400/50 dark:bg-sky-200/75 shadow-[0_0_8px_rgba(129,140,248,0.65)] ${
+              p.hideOnMobile ? 'hidden sm:block' : ''
+            }`}
+            style={
+              {
+                left: p.left,
+                top: p.top,
+                width: p.size,
+                height: p.size,
+                '--p-dur': p.dur,
+                '--p-delay': p.delay,
+              } as React.CSSProperties
+            }
+          />
+        ))}
+      </div>
 
-        <div className="flex items-center justify-center gap-2 text-[11px] text-zinc-400 dark:text-[#9BA4B0]">
-          <Code2 className="w-3.5 h-3.5" />
-          <span>Tip: Drag and drop code files or a .zip archive anywhere on this workspace to open the IDE.</span>
+      {/* Scrollable Centered Studio Landing Canvas */}
+      <div className="relative z-10 flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
+        <div className="w-full max-w-[780px] space-y-6 sm:space-y-7">
+          {/* PRISM AI Centered Hero */}
+          <header className="relative text-center space-y-2.5 prism-hero-enter">
+            {/* Soft Ambient Blue-Violet Glow Behind Heading */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 w-[300px] sm:w-[440px] h-24 rounded-full blur-3xl opacity-35 dark:opacity-70"
+              style={{
+                background:
+                  'radial-gradient(circle, rgba(99, 102, 241, 0.36) 0%, rgba(56, 189, 248, 0.22) 48%, transparent 76%)',
+              }}
+            />
+
+            <h1 className="relative font-display text-3xl sm:text-4xl lg:text-[2.65rem] font-semibold tracking-tight leading-[1.12] prism-hero-title-shimmer">
+              PRISM AI
+            </h1>
+            <p className="relative text-sm sm:text-base font-medium text-zinc-800 dark:text-[#E6ECF5] max-w-xl mx-auto">
+              Your intelligent code review and development workspace.
+            </p>
+            <p className="relative text-xs sm:text-[13.5px] text-zinc-500 dark:text-[#9BA4B0] max-w-xl mx-auto leading-relaxed">
+              Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.
+            </p>
+          </header>
+
+          {/* Real Upload Progress & Pipeline Status */}
+          {uploadProgress?.active && (
+            <div className="space-y-3">
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-xl border border-sky-500/30 bg-sky-500/[0.08] backdrop-blur-md px-3.5 py-2.5 text-xs space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
+                  <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">{uploadProgress.label}</span>
+                  </span>
+                  <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+                </div>
+                <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-sky-400 via-indigo-400 to-violet-400 transition-all duration-150"
+                    style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
+                  />
+                </div>
+              </div>
+              <ProjectAnalysisPipeline
+                uploadProgress={uploadProgress}
+                fileCount={0}
+                analyzing={false}
+                report={null}
+                analysisError={null}
+              />
+            </div>
+          )}
+
+          {/* Upload / Validation Notice */}
+          {uploadNotice && (
+            <div
+              role={uploadNotice.tone === 'error' ? 'alert' : 'status'}
+              className={`rounded-xl border backdrop-blur-md px-3.5 py-2.5 text-xs flex items-start justify-between gap-2 ${
+                uploadNotice.tone === 'error'
+                  ? 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+                  : uploadNotice.tone === 'warning'
+                    ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                    : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+              }`}
+            >
+              <div className="flex items-start gap-2 min-w-0">
+                {uploadNotice.tone === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.75} />
+                )}
+                <div className="min-w-0 space-y-0.5">
+                  <p className="font-semibold">{uploadNotice.title}</p>
+                  {uploadNotice.detail && <p className="text-[11px] opacity-90">{uploadNotice.detail}</p>}
+                </div>
+              </div>
+              {onDismissUploadNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissUploadNotice}
+                  aria-label="Dismiss notification"
+                  className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* Central Glassmorphic AI Composer with Integrated Drag-and-Drop & Upload Controls */}
+          <div
+            data-testid="studio-main-composer"
+            data-drag-over={isDropActive ? 'true' : 'false'}
+            onDragOver={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (!composerDragOver) setComposerDragOver(true);
+            }}
+            onDragLeave={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              if (e.currentTarget.contains(e.relatedTarget as Node)) return;
+              setComposerDragOver(false);
+            }}
+            onDrop={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              setDragOver(false);
+              setComposerDragOver(false);
+              void collectDroppedFilesFromDataTransfer(e.dataTransfer).then((entries) => {
+                if (entries.length > 0) {
+                  dispatchUploadedFiles(entries);
+                }
+              });
+            }}
+            className={`prism-studio-composer prism-composer-enter rounded-2xl border backdrop-blur-xl p-4 sm:p-5 ${
+              isDropActive
+                ? 'border-indigo-400/70 bg-sky-50/90 dark:bg-[#111728]/90 shadow-[0_0_44px_-12px_rgba(99,102,241,0.55)]'
+                : 'border-zinc-200/90 dark:border-white/[0.1] bg-white/90 dark:bg-[#0d1018]/80 hover:border-zinc-300 dark:hover:border-white/[0.18] focus-within:bg-white dark:focus-within:bg-[#101420]/90 shadow-[0_24px_64px_-24px_rgba(15,23,42,0.16)] dark:shadow-[0_28px_84px_-24px_rgba(0,0,0,0.9),0_0_42px_-20px_rgba(99,102,241,0.22)] focus-within:shadow-[0_24px_72px_-20px_rgba(79,70,229,0.22)] dark:focus-within:shadow-[0_32px_92px_-20px_rgba(0,0,0,0.92),0_0_50px_-16px_rgba(99,102,241,0.34)]'
+            }`}
+          >
+            {/* Clear Inline Drop Indicator Overlay */}
+            {isDropActive && (
+              <div className="mb-3 rounded-xl border border-dashed border-indigo-400/60 bg-indigo-500/[0.09] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-indigo-700 dark:text-indigo-200 transition-all">
+                <span className="inline-flex items-center gap-2 font-medium">
+                  <Upload className="w-4 h-4 text-sky-500 dark:text-sky-300 shrink-0" strokeWidth={1.75} />
+                  <span>Drop source files, folders, or .zip archives to open in PRISM AI Studio</span>
+                </span>
+              </div>
+            )}
+
+            <VoiceRecordingBar
+              active={isListening}
+              transcript={interimTranscript}
+              langLabel={langLabel}
+              settings={settings}
+              onStop={() => stopDictation(false)}
+              onCancel={() => stopDictation(true)}
+              onOpenSettings={onOpenVoiceSettings}
+            />
+
+            <textarea
+              rows={4}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  handleSubmit();
+                }
+              }}
+              placeholder="Ask PRISM AI anything, paste your code, or describe what you want to analyze..."
+              aria-label="PRISM AI workspace prompt and code input"
+              className="w-full bg-transparent text-sm sm:text-[14.5px] text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 dark:placeholder:text-[#9BA4B0]/65 resize-none focus:outline-none leading-relaxed font-body"
+            />
+
+            {/* Compact Dropped/Selected File Chips While Processing */}
+            {droppedChips.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                {droppedChips.map((chip, idx) => (
+                  <span
+                    key={`${chip.name}-${idx}`}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-white/[0.1] bg-zinc-100/80 dark:bg-white/[0.04] text-[11px] text-zinc-700 dark:text-zinc-300 max-w-[220px]"
+                  >
+                    <FileCode2 className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400 shrink-0" strokeWidth={1.75} />
+                    <span className="truncate">{chip.name}</span>
+                    <span className="text-[10px] text-zinc-400 dark:text-[#9BA4B0] tabular-nums shrink-0">
+                      {formatCompactBytes(chip.size)}
+                    </span>
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {isCodeDetected && (
+              <div className="mt-2.5 px-3 py-2 rounded-xl border border-sky-500/25 bg-sky-500/[0.07] flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-sky-700 dark:text-sky-300">
+                  Code snippet detected. Launch it directly into the Code Workspace for multi-agent review or ask in chat.
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleSubmit('ask')}
+                    className="px-2.5 py-1 rounded-lg border border-zinc-300 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Ask Assistant
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleSubmit('review_code')}
+                    className="px-2.5 py-1 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-[11px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    Load &amp; Run Review
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {voiceFeedback && (
+              <p className="mt-2 text-[11px] text-amber-600 dark:text-amber-400">{voiceFeedback}</p>
+            )}
+
+            {/* Integrated Upload & Voice / Submit Action Bar */}
+            <div className="mt-3.5 pt-3 border-t border-zinc-200/80 dark:border-white/[0.08] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) dispatchUploadedFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <input
+                  ref={zipInputRef}
+                  type="file"
+                  multiple
+                  accept=".zip,application/zip,application/x-zip-compressed"
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) dispatchUploadedFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  title="Upload source code files"
+                  aria-label="Upload source code files"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Upload className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" strokeWidth={1.75} />
+                  <span>Upload Files</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => zipInputRef.current?.click()}
+                  title="Upload project ZIP archive"
+                  aria-label="Upload project ZIP archive"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <Archive className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />
+                  <span>ZIP</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onImportGitHub}
+                  title="Import GitHub repository or Pull Request"
+                  aria-label="Import GitHub repository"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <GitBranch className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-400" strokeWidth={1.75} />
+                  <span>GitHub</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenPasteCode}
+                  title="Create or paste a new source file"
+                  aria-label="New File"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FileCode2 className="w-3.5 h-3.5 text-violet-500 dark:text-violet-400" strokeWidth={1.75} />
+                  <span>New File</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1.5 ml-auto">
+                <button
+                  type="button"
+                  onClick={toggleDictation}
+                  title={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
+                  aria-label={isListening ? 'Stop voice dictation' : 'Start voice dictation'}
+                  className={`prism-workspace-btn inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg border cursor-pointer ${
+                    isListening
+                      ? 'border-rose-500/45 bg-rose-500/15 text-rose-500'
+                      : 'border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-white/[0.06]'
+                  }`}
+                >
+                  {isListening ? (
+                    <MicOff className="w-4 h-4" strokeWidth={1.75} />
+                  ) : (
+                    <Mic className="w-4 h-4" strokeWidth={1.75} />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenVoiceMode}
+                  title="Open live hands-free Voice Assistant"
+                  aria-label="Voice Mode"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <AudioLines className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />
+                  <span>Voice Mode</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onOpenVoiceSettings}
+                  title="Voice settings"
+                  aria-label="Voice settings"
+                  className="prism-workspace-btn inline-flex items-center justify-center w-[34px] h-[34px] rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5" strokeWidth={1.75} />
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => handleSubmit()}
+                  disabled={!prompt.trim()}
+                  title="Send to PRISM AI"
+                  aria-label="Send to PRISM AI"
+                  className="inline-flex items-center justify-center w-9 h-9 rounded-xl bg-zinc-950 dark:bg-gradient-to-br dark:from-indigo-400 dark:via-sky-300 dark:to-violet-300 text-white dark:text-[#05060a] shadow-sm hover:opacity-95 active:scale-95 disabled:opacity-30 disabled:active:scale-100 transition-all duration-150 cursor-pointer shrink-0"
+                >
+                  <ArrowUp className="w-4 h-4" strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Compact Quick-Action Shortcuts */}
+          <div
+            aria-label="Quick actions"
+            className="prism-shortcuts-enter grid grid-cols-2 lg:grid-cols-4 gap-2.5"
+          >
+            {quickShortcuts.map(({ id, label, hint, onClick, Icon, accentClass, glowClass }) => (
+              <button
+                key={id}
+                type="button"
+                onClick={onClick}
+                className={`prism-quick-shortcut text-left px-3.5 py-2.5 rounded-xl border border-zinc-200/85 dark:border-white/[0.08] bg-white/80 dark:bg-[#0d1018]/75 backdrop-blur-md hover:bg-white dark:hover:bg-[#131726]/90 ${glowClass} cursor-pointer group`}
+              >
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-7 h-7 rounded-lg border border-zinc-200/80 dark:border-white/[0.08] bg-zinc-50 dark:bg-white/[0.04] flex items-center justify-center shrink-0">
+                    <Icon className={`w-3.5 h-3.5 ${accentClass}`} strokeWidth={1.75} />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8] truncate">
+                      {label}
+                    </p>
+                    <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
+                      {hint}
+                    </p>
+                  </div>
+                </div>
+              </button>
+            ))}
+          </div>
+
+          {/* Subtle Drag & Drop Hint */}
+          <p className="text-center text-[11px] text-zinc-500 dark:text-[#9BA4B0]/80">
+            Drag and drop source files, project folders, or a .zip archive directly onto the composer to open PRISM AI Studio.
+          </p>
         </div>
       </div>
     </div>

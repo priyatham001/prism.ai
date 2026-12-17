@@ -1724,10 +1724,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   };
 
   const navButtonClass = (active: boolean) =>
-    `w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
+    `w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
       active
-        ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] border border-zinc-300/70 dark:border-[#272D36]'
-        : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/55 dark:hover:bg-[#171B22]/70 hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
+        ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] border border-zinc-300/70 dark:border-[#272D36] shadow-xs'
+        : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]/75 hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:translate-x-0.5 border border-transparent'
     }`;
 
   const sidebarContent = (
