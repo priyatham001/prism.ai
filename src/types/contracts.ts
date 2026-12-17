@@ -338,16 +338,205 @@ export interface RepairBatchProgress {
   currentFindingTitle: string | null;
 }
 
+export interface GitHubSkippedItem {
+  path: string;
+  reason: string;
+  category?: 'excluded_dir' | 'sensitive' | 'binary' | 'oversized' | 'limit' | 'error';
+}
+
 export interface GitHubImportMetadata {
   owner: string;
   repo: string;
+  repositoryId?: number;
   branch: string;
+  defaultBranch?: string;
+  importedCommitSha?: string;
+  lastSyncedCommitSha?: string;
+  importedAt?: string;
+  visibility?: 'public' | 'private' | 'internal';
+  privateRepo?: boolean;
   pullNumber?: number;
   sourceUrl: string;
   totalFilesFound: number;
   importedFilesCount: number;
   changedFilesCount: number;
+  foldersCreated?: number;
   truncated: boolean;
+  treeTruncated?: boolean;
+  skippedFiles?: GitHubSkippedItem[];
+  fileErrors?: Array<{ path: string; reason: string }>;
+  importWarnings?: string[];
+}
+
+export type GitHubErrorCode =
+  | 'GITHUB_NOT_CONFIGURED'
+  | 'GITHUB_NOT_CONNECTED'
+  | 'GITHUB_TOKEN_EXPIRED'
+  | 'GITHUB_RATE_LIMIT'
+  | 'GITHUB_ORG_APPROVAL_REQUIRED'
+  | 'GITHUB_REPO_ACCESS_REQUIRED'
+  | 'GITHUB_INSTALL_SUSPENDED'
+  | 'GITHUB_ACCESS_DENIED'
+  | 'GITHUB_EMPTY_REPO'
+  | 'GITHUB_NOT_FOUND'
+  | 'GITHUB_BRANCH_NOT_FOUND'
+  | 'GITHUB_NETWORK_ERROR'
+  | 'GITHUB_VALIDATION_ERROR';
+
+export interface GitHubAccountSummary {
+  id: number;
+  login: string;
+  name: string | null;
+  avatarUrl: string;
+  htmlUrl: string;
+  email: string | null;
+}
+
+export interface GitHubConnectionStatus {
+  connected: boolean;
+  tokenValid: boolean;
+  githubOAuthConfigured: boolean;
+  githubAppConfigured: boolean;
+  account: GitHubAccountSummary | null;
+  scopes: string[];
+  connectedAt: string | null;
+  lastVerifiedAt: string | null;
+  callbackUrl: string;
+  installUrl: string | null;
+  grantAccessUrl: string | null;
+  errorCode?: GitHubErrorCode;
+  errorMessage?: string;
+}
+
+export interface GitHubRepoItem {
+  id: number;
+  name: string;
+  fullName: string;
+  ownerLogin: string;
+  ownerAvatarUrl: string;
+  ownerType: 'User' | 'Organization';
+  description: string | null;
+  private: boolean;
+  visibility: 'public' | 'private' | 'internal';
+  language: string | null;
+  defaultBranch: string;
+  updatedAt: string;
+  pushedAt: string | null;
+  stargazersCount: number;
+  sizeKb: number;
+  archived: boolean;
+  fork: boolean;
+  htmlUrl: string;
+  permissions: {
+    admin: boolean;
+    maintain?: boolean;
+    push: boolean;
+    triage?: boolean;
+    pull: boolean;
+  };
+  accessStatus?: 'authorized' | 'approval_pending' | 'access_required';
+}
+
+export interface GitHubRepoListResponse {
+  repos: GitHubRepoItem[];
+  page: number;
+  perPage: number;
+  hasNextPage: boolean;
+  hasPrevPage: boolean;
+  totalReturned: number;
+  rateLimitRemaining: number | null;
+  rateLimitResetAt: string | null;
+  accessWarning?: {
+    code: GitHubErrorCode;
+    message: string;
+    actionUrl?: string | null;
+  } | null;
+}
+
+export interface GitHubBranchItem {
+  name: string;
+  protected: boolean;
+  commitSha: string;
+}
+
+export interface GitHubCommitItem {
+  sha: string;
+  shortSha: string;
+  message: string;
+  authorName: string;
+  authorLogin: string | null;
+  authorAvatarUrl: string | null;
+  date: string;
+  htmlUrl: string;
+}
+
+export interface GitHubRepoDetails {
+  repo: GitHubRepoItem;
+  branches: GitHubBranchItem[];
+  commits: GitHubCommitItem[];
+  latestCommit: GitHubCommitItem | null;
+  privateAccessVerified: boolean;
+  accessIssue?: {
+    code: GitHubErrorCode;
+    message: string;
+    actionUrl?: string | null;
+  } | null;
+}
+
+export type GitHubImportStageId =
+  | 'connecting'
+  | 'fetching_repo'
+  | 'loading_branches'
+  | 'reading_tree'
+  | 'downloading_files'
+  | 'building_workspace'
+  | 'preparing_studio';
+
+export interface GitHubImportProgressEvent {
+  type: 'progress' | 'done' | 'error';
+  stage: GitHubImportStageId;
+  stageIndex: number;
+  totalStages: 7;
+  label: string;
+  detail?: string;
+  filesDiscovered: number;
+  filesDownloaded: number;
+  foldersCreated: number;
+  skippedCount: number;
+  fileErrors: Array<{ path: string; reason: string }>;
+  errorCode?: GitHubErrorCode;
+  actionUrl?: string | null;
+  result?: {
+    files: CodeProjectFile[];
+    metadata: GitHubImportMetadata;
+  };
+}
+
+export interface GitHubChangedFileDiff {
+  path: string;
+  status: 'added' | 'modified' | 'removed' | 'renamed';
+  previousPath?: string;
+  additions: number;
+  deletions: number;
+  patch?: string;
+  remoteContent?: string | null;
+  binaryOrTooLarge?: boolean;
+}
+
+export interface GitHubSyncStatusResponse {
+  owner: string;
+  repo: string;
+  branch: string;
+  availableBranches: GitHubBranchItem[];
+  importedCommitSha: string | null;
+  latestCommitSha: string;
+  latestCommit: GitHubCommitItem | null;
+  recentCommits: GitHubCommitItem[];
+  aheadByRemote: number;
+  upToDate: boolean;
+  compareUrl: string | null;
+  changedFiles: GitHubChangedFileDiff[];
+  truncatedCompare: boolean;
 }
 
 export type ManagedAiProviderId =

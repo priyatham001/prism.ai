@@ -138,6 +138,7 @@ interface RepositoryHubViewProps {
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
   onImportGitHub: (prMode?: boolean) => void;
+  onOpenGitHubSync?: () => void;
   onImportDiff: () => void;
   onOpenWorkspace: () => void;
 }
@@ -147,6 +148,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
   githubMeta,
   files,
   onImportGitHub,
+  onOpenGitHubSync,
   onImportDiff,
   onOpenWorkspace,
 }) => {
@@ -166,7 +168,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
               {title}
             </h1>
             <p className="text-xs text-zinc-500 dark:text-[#9BA4B0] mt-0.5">
-              Import GitHub repositories, inspect Pull Request diffs, and review changed files with human approval.
+              Connect GitHub to browse public & private repositories, choose branches, sync commits, and review code with human approval.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -197,7 +199,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
           <div className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-5 space-y-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="space-y-1">
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <GitBranch className="w-4 h-4 text-sky-500" />
                   <span className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8]">
                     {githubMeta.owner}/{githubMeta.repo}
@@ -205,6 +207,16 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
                   <span className="px-2 py-0.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] text-[11px] font-mono-dev text-zinc-700 dark:text-[#9BA4B0]">
                     {githubMeta.branch}
                   </span>
+                  {githubMeta.visibility && (
+                    <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/10 text-zinc-600 dark:text-zinc-300 text-[10px] capitalize">
+                      {githubMeta.visibility}
+                    </span>
+                  )}
+                  {(githubMeta.lastSyncedCommitSha || githubMeta.importedCommitSha) && (
+                    <span className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/10 text-zinc-600 dark:text-zinc-300 text-[11px] font-mono-dev">
+                      {(githubMeta.lastSyncedCommitSha || githubMeta.importedCommitSha || '').slice(0, 7)}
+                    </span>
+                  )}
                   {githubMeta.pullNumber && (
                     <span className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-400 text-[11px] font-medium">
                       PR #{githubMeta.pullNumber}
@@ -220,6 +232,15 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
               </div>
 
               <div className="flex items-center gap-2">
+                {onOpenGitHubSync && (
+                  <button
+                    type="button"
+                    onClick={onOpenGitHubSync}
+                    className="px-3 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
+                  >
+                    Sync & Switch Branch
+                  </button>
+                )}
                 {githubMeta.sourceUrl && (
                   <a
                     href={githubMeta.sourceUrl}

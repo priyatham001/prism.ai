@@ -17,9 +17,16 @@ import type {
   CodeReviewHistoryEntry,
   CodeReviewReport,
   DashboardSummary,
+  GitHubBranchItem,
+  GitHubCommitItem,
+  GitHubConnectionStatus,
   GitHubImportMetadata,
+  GitHubImportProgressEvent,
   GitHubPrPublishCommentInput,
   GitHubPrPublishResult,
+  GitHubRepoDetails,
+  GitHubRepoListResponse,
+  GitHubSyncStatusResponse,
   GroqModelId,
   GroqSettingsPublic,
   GroqTestResult,
@@ -65,12 +72,20 @@ export class WorkspaceApiError extends Error {
   requestId?: string;
   retryable?: boolean;
   partialText?: string;
+  actionUrl?: string | null;
+  callbackUrl?: string | null;
 
   constructor(
     message: string,
     status: number,
     code?: string,
-    options?: { requestId?: string; retryable?: boolean; partialText?: string },
+    options?: {
+      requestId?: string;
+      retryable?: boolean;
+      partialText?: string;
+      actionUrl?: string | null;
+      callbackUrl?: string | null;
+    },
   ) {
     super(message);
     this.name = 'WorkspaceApiError';
@@ -79,6 +94,8 @@ export class WorkspaceApiError extends Error {
     this.requestId = options?.requestId;
     this.retryable = options?.retryable;
     this.partialText = options?.partialText;
+    this.actionUrl = options?.actionUrl ?? null;
+    this.callbackUrl = options?.callbackUrl ?? null;
   }
 }
 
@@ -201,7 +218,14 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
         ? parsed['requestId']
         : resp.headers.get('X-Request-Id') || undefined;
     const retryable = typeof parsed?.['retryable'] === 'boolean' ? parsed['retryable'] : resp.status >= 500 || resp.status === 429;
-    throw new WorkspaceApiError(msg, resp.status, code, { requestId, retryable });
+    const actionUrl = typeof parsed?.['actionUrl'] === 'string' ? parsed['actionUrl'] : null;
+    const callbackUrl = typeof parsed?.['callbackUrl'] === 'string' ? parsed['callbackUrl'] : null;
+    throw new WorkspaceApiError(msg, resp.status, code, {
+      requestId,
+      retryable,
+      actionUrl,
+      callbackUrl,
+    });
   }
 
   if (!parsed) {
@@ -1587,3 +1611,206 @@ export async function fetchTeamOverview(): Promise<TeamAdminOverview> {
   );
   return data.overview;
 }
+
+// ---------------------------------------------------------------------------
+// Google AI Studio-Style GitHub Repository Connection, Browser, Import & Sync
+// ---------------------------------------------------------------------------
+
+export async function fetchGitHubConnection(): Promise<GitHubConnectionStatus> {
+  const data = await requestWorkspaceApi<{ ok: boolean; connection: GitHubConnectionStatus }>(
+    '/api/github/connection',
+    { timeoutMs: 15_000 },
+  );
+  return data.connection;
+}
+
+export async function getGitHubConnectUrl(): Promise<{ url: string; callbackUrl: string }> {
+  return requestWorkspaceApi<{ url: string; callbackUrl: string }>('/api/github/connect/url', {
+    timeoutMs: 12_000,
+  });
+}
+
+export async function disconnectGitHub(): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>('/api/github/disconnect', {
+    method: 'POST',
+  });
+}
+
+export async function fetchGitHubRepos(params: {
+  page?: number;
+  perPage?: number;
+  q?: string;
+  visibility?: 'all' | 'public' | 'private';
+  ownerFilter?: 'all' | 'personal' | 'organization';
+}): Promise<GitHubRepoListResponse> {
+  const qs = new URLSearchParams();
+  if (params.page) qs.set('page', String(params.page));
+  if (params.perPage) qs.set('perPage', String(params.perPage));
+  if (params.q?.trim()) qs.set('q', params.q.trim());
+  if (params.visibility && params.visibility !== 'all') qs.set('visibility', params.visibility);
+  if (params.ownerFilter && params.ownerFilter !== 'all') qs.set('ownerFilter', params.ownerFilter);
+  const query = qs.toString() ? `?${qs.toString()}` : '';
+  return requestWorkspaceApi<
+    { ok: boolean } & GitHubRepoListResponse & Record<string, unknown>
+  >(`/api/github/repos${query}`, { timeoutMs: 25_000 });
+}
+
+export async function fetchGitHubRepoDetails(
+  owner: string,
+  repo: string,
+  branch?: string,
+): Promise<GitHubRepoDetails> {
+  const qs = branch ? `?branch=${encodeURIComponent(branch)}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; details: GitHubRepoDetails }>(
+    `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}${qs}`,
+    { timeoutMs: 25_000 },
+  );
+  return data.details;
+}
+
+export async function fetchGitHubBranches(
+  owner: string,
+  repo: string,
+  page = 1,
+): Promise<{ branches: GitHubBranchItem[]; hasNextPage: boolean }> {
+  return requestWorkspaceApi<{
+    ok: boolean;
+    branches: GitHubBranchItem[];
+    hasNextPage: boolean;
+  }>(
+    `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?page=${page}`,
+    { timeoutMs: 20_000 },
+  );
+}
+
+export async function fetchGitHubCommits(
+  owner: string,
+  repo: string,
+  branch: string,
+  perPage = 15,
+): Promise<GitHubCommitItem[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; commits: GitHubCommitItem[] }>(
+    `/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?branch=${encodeURIComponent(branch)}&perPage=${perPage}`,
+    { timeoutMs: 20_000 },
+  );
+  return data.commits;
+}
+
+export async function streamGitHubImport(params: {
+  owner: string;
+  repo: string;
+  branch: string;
+  signal?: AbortSignal;
+  onProgress: (event: GitHubImportProgressEvent) => void;
+}): Promise<{ files: CodeProjectFile[]; metadata: GitHubImportMetadata }> {
+  const authHeader = await resolveAuthHeader();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'text/event-stream',
+  };
+  if (authHeader) {
+    headers['Authorization'] = authHeader;
+  }
+
+  const resp = await fetch(apiUrl('/api/github/import/stream'), {
+    method: 'POST',
+    credentials: 'include',
+    headers,
+    body: JSON.stringify({
+      owner: params.owner,
+      repo: params.repo,
+      branch: params.branch,
+    }),
+    signal: params.signal,
+  });
+
+  if (!resp.ok) {
+    const raw = await resp.text().catch(() => '');
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(raw) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    const msg =
+      (typeof parsed?.['error'] === 'string' && parsed['error']) ||
+      `Unable to start repository import (HTTP ${resp.status}).`;
+    const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
+    const actionUrl = typeof parsed?.['actionUrl'] === 'string' ? parsed['actionUrl'] : null;
+    throw new WorkspaceApiError(msg, resp.status, code, { actionUrl });
+  }
+
+  if (!resp.body) {
+    throw new WorkspaceApiError('Streaming response body unavailable.', 502);
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: { files: CodeProjectFile[]; metadata: GitHubImportMetadata } | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let boundary = buffer.indexOf('\n\n');
+    while (boundary !== -1) {
+      const chunk = buffer.slice(0, boundary);
+      buffer = buffer.slice(boundary + 2);
+      boundary = buffer.indexOf('\n\n');
+
+      for (const line of chunk.split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        const jsonStr = line.slice(6).trim();
+        if (!jsonStr) continue;
+        let evt: GitHubImportProgressEvent;
+        try {
+          evt = JSON.parse(jsonStr) as GitHubImportProgressEvent;
+        } catch {
+          continue;
+        }
+        params.onProgress(evt);
+        if (evt.type === 'error') {
+          throw new WorkspaceApiError(
+            evt.detail || evt.label || 'Repository import failed.',
+            400,
+            evt.errorCode,
+            { actionUrl: evt.actionUrl || null },
+          );
+        }
+        if (evt.type === 'done' && evt.result) {
+          finalResult = evt.result;
+        }
+      }
+    }
+  }
+
+  if (!finalResult) {
+    throw new WorkspaceApiError(
+      'GitHub import stream ended before finishing workspace preparation.',
+      502,
+      'GITHUB_NETWORK_ERROR',
+    );
+  }
+  return finalResult;
+}
+
+export async function checkGitHubSyncStatus(params: {
+  owner: string;
+  repo: string;
+  branch: string;
+  importedCommitSha?: string;
+}): Promise<GitHubSyncStatusResponse> {
+  const data = await requestWorkspaceApi<{ ok: boolean; sync: GitHubSyncStatusResponse }>(
+    '/api/github/sync/status',
+    {
+      method: 'POST',
+      timeoutMs: 30_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+    },
+  );
+  return data.sync;
+}
+

@@ -90,6 +90,10 @@ interface CodeEditorPaneProps {
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onUpdateFileContent: (path: string, nextContent: string) => void;
+  dirtyPaths?: string[];
+  onSaveFile?: (path: string) => void;
+  onSaveAllFiles?: () => void;
+  onOpenGitHubSync?: () => void;
   onTriggerImport: (action: ImportMenuAction) => void;
   onUploadFiles?: (files: FileList | File[] | UploadedFileEntry[]) => void;
   uploadProgress?: UploadProgressState | null;
@@ -232,6 +236,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   onSelectTab,
   onCloseTab,
   onUpdateFileContent,
+  dirtyPaths = [],
+  onSaveFile,
+  onSaveAllFiles,
+  onOpenGitHubSync,
   onTriggerImport,
   onUploadFiles,
   uploadProgress = null,
@@ -279,7 +287,9 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [prPublishError, setPrPublishError] = useState<string | null>(null);
   const [compareModalOpen, setCompareModalOpen] = useState(false);
   const [constellationOpen, setConstellationOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
+  const dirtySet = useMemo(() => new Set(dirtyPaths), [dirtyPaths]);
 
   useEffect(() => {
     if (preferredAgentFilter) {
@@ -455,7 +465,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     {
       id: 'github',
       label: 'Import from GitHub',
-      subtitle: 'Public or token-authorized repo URL',
+      subtitle: 'Connect GitHub, browse repos & select branch',
       Icon: FolderGit2,
     },
     {
@@ -588,14 +598,26 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
               <span>{files.length} files</span>
               {githubMeta && (
-                <span className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={onOpenGitHubSync}
+                  title="Manage GitHub branch, compare changes, and sync commits"
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 transition-colors cursor-pointer"
+                >
                   <GitBranch className="w-3 h-3" />
-                  {githubMeta.branch}
+                  <span>{githubMeta.branch}</span>
+                  {(githubMeta.lastSyncedCommitSha || githubMeta.importedCommitSha) && (
+                    <span className="font-mono-dev opacity-85">
+                      · {(githubMeta.lastSyncedCommitSha || githubMeta.importedCommitSha || '').slice(0, 7)}
+                    </span>
+                  )}
                   {githubMeta.pullNumber ? ` · PR #${githubMeta.pullNumber}` : ''}
-                </span>
+                </button>
               )}
-              {files.some((f) => f.changed) && (
-                <span className="text-amber-600 dark:text-amber-400">Unsaved/Modified</span>
+              {(dirtyPaths.length > 0 || files.some((f) => f.changed)) && (
+                <span className="text-amber-600 dark:text-amber-400">
+                  {dirtyPaths.length > 0 ? `${dirtyPaths.length} unsaved` : 'Unsaved/Modified'}
+                </span>
               )}
             </div>
           </div>
@@ -689,6 +711,30 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             </button>
           )}
 
+          {githubMeta && onOpenGitHubSync && (
+            <button
+              type="button"
+              onClick={onOpenGitHubSync}
+              title="Sync with GitHub, switch branches, or compare local edits"
+              className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] transition-colors cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-sky-500" />
+              <span className="hidden md:inline">Git Sync</span>
+            </button>
+          )}
+
+          {onSaveAllFiles && dirtyPaths.length > 0 && (
+            <button
+              type="button"
+              onClick={onSaveAllFiles}
+              title="Save all modified files in workspace"
+              className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-xl border border-emerald-500/40 bg-emerald-500/12 hover:bg-emerald-500/20 text-xs font-medium text-emerald-700 dark:text-emerald-300 transition-colors cursor-pointer"
+            >
+              <Check className="w-3.5 h-3.5" />
+              <span>Save All ({dirtyPaths.length})</span>
+            </button>
+          )}
+
           {onRunDemoReview && (
             <button
               type="button"
@@ -717,7 +763,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             ) : (
               <Play className="w-3.5 h-3.5 fill-current" />
             )}
-            <span>{analyzing ? 'Analyzing...' : 'Run Code Review'}</span>
+            <span>
+              {analyzing
+                ? 'Analyzing...'
+                : githubMeta && !report
+                  ? 'Analyze Imported Project'
+                  : 'Run Code Review'}
+            </span>
           </button>
         </div>
       </div>
@@ -827,8 +879,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               >
                 <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
                 <span className="truncate">{tabFile.name}</span>
-                {tabFile.changed && (
-                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title="Modified" />
+                {(dirtySet.has(tabPath) || tabFile.changed) && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" title="Unsaved changes" />
                 )}
                 {issueCount > 0 && (
                   <span className="text-[10px] font-mono-dev px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 tabular-nums">
@@ -896,31 +948,76 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         </div>
       )}
 
-      {/* Main Code Editor Canvas */}
+      {/* Main Code Editor Canvas (+ Optional Sandboxed Live Preview for HTML/SVG) */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {activeFile ? (
-          <CodeEditorCanvas
-            file={activeFile}
-            findings={report?.findings || []}
-            selectedFindingId={selectedFinding?.id ?? null}
-            highlightLine={highlightLine}
-            editMode={workspaceViewMode === 'original' ? false : editMode}
-            onToggleEditMode={() => {
-              if (workspaceViewMode === 'original' && onChangeWorkspaceViewMode) {
-                onChangeWorkspaceViewMode('repaired');
-                setEditMode(true);
-              } else {
-                setEditMode((prev) => !prev);
-              }
-            }}
-            onChangeContent={(nextContent) => {
-              if (workspaceViewMode !== 'original') {
-                onUpdateFileContent(activeFile.path, nextContent);
-              }
-            }}
-            onSelectFinding={onSelectFinding}
-            onDropFiles={onUploadFiles}
-          />
+          (() => {
+            const lowerActive = activeFile.path.toLowerCase();
+            const isPreviewable =
+              lowerActive.endsWith('.html') ||
+              lowerActive.endsWith('.htm') ||
+              lowerActive.endsWith('.svg');
+            const showPreviewPane = isPreviewable && previewOpen;
+            return (
+              <div className={`flex-1 min-h-0 grid ${showPreviewPane ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'} overflow-hidden`}>
+                <CodeEditorCanvas
+                  file={activeFile}
+                  findings={report?.findings || []}
+                  selectedFindingId={selectedFinding?.id ?? null}
+                  highlightLine={highlightLine}
+                  editMode={workspaceViewMode === 'original' ? false : editMode}
+                  isDirty={dirtySet.has(activeFile.path)}
+                  canPreview={isPreviewable}
+                  previewOpen={previewOpen}
+                  onTogglePreview={() => setPreviewOpen((p) => !p)}
+                  onSaveFile={
+                    onSaveFile && workspaceViewMode !== 'original'
+                      ? () => onSaveFile(activeFile.path)
+                      : undefined
+                  }
+                  onToggleEditMode={() => {
+                    if (workspaceViewMode === 'original' && onChangeWorkspaceViewMode) {
+                      onChangeWorkspaceViewMode('repaired');
+                      setEditMode(true);
+                    } else {
+                      setEditMode((prev) => !prev);
+                    }
+                  }}
+                  onChangeContent={(nextContent) => {
+                    if (workspaceViewMode !== 'original') {
+                      onUpdateFileContent(activeFile.path, nextContent);
+                    }
+                  }}
+                  onSelectFinding={onSelectFinding}
+                  onDropFiles={onUploadFiles}
+                />
+                {showPreviewPane && (
+                  <div className="flex flex-col min-h-0 border-t lg:border-t-0 lg:border-l border-zinc-200 dark:border-[#272D36] bg-white">
+                    <div className="px-3 py-1.5 border-b border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] flex items-center justify-between text-[11px] text-zinc-500">
+                      <span>Sandboxed Preview · {activeFile.name}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPreviewOpen(false)}
+                        className="hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <iframe
+                      title={`Preview ${activeFile.name}`}
+                      sandbox="allow-scripts"
+                      srcDoc={
+                        lowerActive.endsWith('.svg')
+                          ? `<!doctype html><html><body style="margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff">${activeFile.content}</body></html>`
+                          : activeFile.content
+                      }
+                      className="flex-1 w-full bg-white border-0"
+                    />
+                  </div>
+                )}
+              </div>
+            );
+          })()
         ) : (
           <div className="flex-1 flex items-center justify-center p-6 text-xs text-zinc-500 dark:text-[#9BA4B0]">
             Select any file from the File Explorer to inspect or edit it.

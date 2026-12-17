@@ -58,6 +58,7 @@ import type {
   CodeReviewHistoryEntry,
   CodeReviewReport,
   DashboardSummary,
+  GitHubChangedFileDiff,
   GitHubImportMetadata,
   GroqSettingsPublic,
   ManagedAiProviderId,
@@ -88,7 +89,6 @@ import {
   fetchTeamAuditLogs,
   fetchTeamMe,
   fetchTeamTasks,
-  importGitHubRepository,
   parseCodeDiff,
   publishGitHubPrReview,
   requestCodeFix,
@@ -107,6 +107,8 @@ import { TeamDocsView } from '../team/TeamDocsView';
 import { PromptArchiveView } from '../team/PromptArchiveView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
 import { FileExplorerTree } from '../studio/FileExplorerTree';
+import { GitHubImportModal } from '../studio/GitHubImportModal';
+import { GitHubSyncModal } from '../studio/GitHubSyncModal';
 import {
   AnalysisHistoryView,
   HelpModal,
@@ -114,7 +116,6 @@ import {
 } from '../studio/WorkspaceSubViews';
 import {
   ImportDiffModal,
-  ImportGitHubModal,
   MAX_IMPORT_FILES,
   MAX_TOTAL_IMPORT_BYTES,
   OpenProjectModal,
@@ -309,8 +310,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   // Import Modals & File Inputs
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [githubModalPrMode, setGithubModalPrMode] = useState(false);
-  const [githubImporting, setGithubImporting] = useState(false);
-  const [githubError, setGithubError] = useState<string | null>(null);
+  const [githubSyncModalOpen, setGithubSyncModalOpen] = useState(false);
+  const [dirtyPaths, setDirtyPaths] = useState<string[]>([]);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
   const [diffLoading, setDiffLoading] = useState(false);
@@ -469,6 +470,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       const snapshotOriginals = (nextOriginals ?? nextFiles).map((f) => ({ ...f, changed: false }));
       setOriginalCodeFiles(snapshotOriginals);
       setCodeFiles(nextFiles);
+      setDirtyPaths([]);
       setWorkspaceViewMode('repaired');
       setSourceLabel(label);
       setGithubMeta(ghMeta);
@@ -578,7 +580,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setActiveTab('workspace');
     setMobileNavOpen(false);
     if (action === 'github') {
-      setGithubError(null);
       setGithubModalPrMode(false);
       setGithubModalOpen(true);
     } else if (action === 'zip') {
@@ -601,6 +602,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       if (nextFiles.length === codeFiles.length) return;
       setOriginalCodeFiles((prev) => prev.filter((f) => f.path !== targetPath));
       setCodeFiles(nextFiles);
+      setDirtyPaths((prev) => prev.filter((p) => p !== targetPath));
       setFixLedger((prev) => {
         const next: Record<string, CodeFixItemState> = {};
         for (const [k, v] of Object.entries(prev)) {
@@ -817,56 +819,186 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     await handleUploadFileList(copy);
   };
 
-  const handleGitHubImportSubmit = async (payload: {
-    repository: string;
-    branch?: string;
-    pullNumber?: number;
-    token?: string;
-  }) => {
-    setGithubImporting(true);
-    setGithubError(null);
-    setUploadNotice(null);
-    setUploadProgress({
-      active: true,
-      phase: 'importing',
-      label: `Importing ${payload.repository} from GitHub...`,
-      processed: 0,
-      total: 1,
-      percent: 45,
+  const handleSaveFile = useCallback((targetPath: string) => {
+    setDirtyPaths((prev) => prev.filter((p) => p !== targetPath));
+    setCodeFiles((prev) =>
+      prev.map((f) => (f.path === targetPath ? { ...f, changed: false } : f)),
+    );
+    const shortName = targetPath.split('/').pop() || targetPath;
+    setUploadNotice({
+      tone: 'success',
+      title: `Saved ${shortName}`,
+      detail: 'Workspace changes saved in PRISM AI Studio.',
     });
-    try {
-      const res = await importGitHubRepository(payload);
-      setGithubModalOpen(false);
-      const label = res.metadata.pullNumber
-        ? `${res.metadata.owner}/${res.metadata.repo} #${res.metadata.pullNumber}`
-        : `${res.metadata.owner}/${res.metadata.repo}`;
-      setUploadProgress({
-        active: true,
-        phase: 'analyzing',
-        label: `Imported ${res.files.length} files from ${label}. Running multi-agent review...`,
-        processed: res.files.length,
-        total: res.files.length,
-        percent: 90,
-      });
+  }, []);
+
+  const handleSaveAllFiles = useCallback(() => {
+    setDirtyPaths((prev) => {
+      if (prev.length === 0) return prev;
+      const dirtySet = new Set(prev);
+      setCodeFiles((filesPrev) =>
+        filesPrev.map((f) => (dirtySet.has(f.path) ? { ...f, changed: false } : f)),
+      );
       setUploadNotice({
-        tone: res.metadata.truncated ? 'warning' : 'success',
-        title: `Imported ${res.files.length} file(s) from ${label}`,
-        detail: res.metadata.pullNumber
-          ? `Pull Request #${res.metadata.pullNumber} (${res.metadata.changedFilesCount} changed file(s)) loaded.`
-          : res.metadata.truncated
-            ? `Workspace limit (${MAX_IMPORT_FILES} files) reached; highest-signal source files prioritized.`
-            : `Branch ${res.metadata.branch} loaded cleanly.`,
+        tone: 'success',
+        title: `Saved ${prev.length} modified file(s)`,
+        detail: 'All open edits saved in PRISM AI Studio.',
       });
-      await loadCodeSetIntoWorkspace(res.files, label, res.metadata, true);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : 'GitHub import failed.';
-      setGithubError(msg);
-      setUploadNotice({ tone: 'error', title: 'GitHub import failed', detail: msg });
-    } finally {
-      setGithubImporting(false);
-      setUploadProgress(null);
-    }
-  };
+      return [];
+    });
+  }, []);
+
+  const handleGitHubImported = useCallback(
+    async ({
+      files,
+      metadata,
+      runAnalysisAfter = false,
+    }: {
+      files: CodeProjectFile[];
+      metadata: GitHubImportMetadata;
+      runAnalysisAfter?: boolean;
+    }) => {
+      setGithubModalOpen(false);
+      const label = metadata.pullNumber
+        ? `${metadata.owner}/${metadata.repo} #${metadata.pullNumber}`
+        : `${metadata.owner}/${metadata.repo}`;
+      const shaLabel = metadata.importedCommitSha
+        ? ` · ${metadata.importedCommitSha.slice(0, 7)}`
+        : '';
+      const hasWarnings =
+        metadata.truncated ||
+        metadata.treeTruncated ||
+        (metadata.importWarnings && metadata.importWarnings.length > 0) ||
+        (metadata.fileErrors && metadata.fileErrors.length > 0);
+      setUploadNotice({
+        tone: hasWarnings ? 'warning' : 'success',
+        title: `Imported ${files.length} file(s) from ${label}`,
+        detail: metadata.pullNumber
+          ? `Pull Request #${metadata.pullNumber} (${metadata.changedFilesCount} changed file(s)) loaded.`
+          : metadata.importWarnings && metadata.importWarnings.length > 0
+            ? metadata.importWarnings[0]
+            : `Branch ${metadata.branch}${shaLabel}${
+                typeof metadata.foldersCreated === 'number'
+                  ? ` · ${metadata.foldersCreated} folders preserved.`
+                  : ' loaded.'
+              }`,
+      });
+      await loadCodeSetIntoWorkspace(files, label, metadata, Boolean(runAnalysisAfter));
+    },
+    [loadCodeSetIntoWorkspace],
+  );
+
+  const handleApplyGitHubSyncUpdates = useCallback(
+    ({
+      latestCommitSha,
+      changedFiles,
+      decisions,
+    }: {
+      latestCommitSha: string;
+      changedFiles: GitHubChangedFileDiff[];
+      decisions: Record<string, 'keep_local' | 'accept_github'>;
+    }) => {
+      const removedPaths = new Set<string>();
+      const acceptedFiles = new Map<string, string>();
+      let keptLocalCount = 0;
+
+      for (const change of changedFiles) {
+        const decision = decisions[change.path] || 'accept_github';
+        if (decision === 'keep_local') {
+          keptLocalCount += 1;
+          continue;
+        }
+        if (change.status === 'removed') {
+          removedPaths.add(change.path);
+        } else if (typeof change.remoteContent === 'string') {
+          acceptedFiles.set(change.path, change.remoteContent);
+          if (change.status === 'renamed' && change.previousPath) {
+            removedPaths.add(change.previousPath);
+          }
+        }
+      }
+
+      const mergeFiles = (list: CodeProjectFile[], preserveUntouchedChanged: boolean) => {
+        const nextList: CodeProjectFile[] = [];
+        const seen = new Set<string>();
+        for (const f of list) {
+          if (removedPaths.has(f.path)) continue;
+          const updated = acceptedFiles.get(f.path);
+          if (typeof updated === 'string') {
+            nextList.push({
+              ...f,
+              content: updated,
+              size: updated.length,
+              changed: false,
+            });
+          } else {
+            nextList.push(preserveUntouchedChanged ? f : { ...f, changed: false });
+          }
+          seen.add(f.path);
+        }
+        for (const [newPath, content] of acceptedFiles.entries()) {
+          if (seen.has(newPath)) continue;
+          const name = newPath.split('/').pop() || newPath;
+          nextList.push({
+            path: newPath,
+            name,
+            language: 'text',
+            size: content.length,
+            content,
+            changed: false,
+          });
+        }
+        return nextList;
+      };
+
+      setCodeFiles((prev) => mergeFiles(prev, true));
+      setOriginalCodeFiles((prev) => mergeFiles(prev, false));
+      setDirtyPaths((prev) =>
+        prev.filter((p) => !removedPaths.has(p) && !acceptedFiles.has(p)),
+      );
+      setOpenTabs((prev) => {
+        const filtered = prev.filter((p) => !removedPaths.has(p));
+        if (activeFilePath && removedPaths.has(activeFilePath)) {
+          setActiveFilePath(filtered[0] ?? null);
+        }
+        return filtered;
+      });
+      setGithubMeta((prev) =>
+        prev
+          ? {
+              ...prev,
+              lastSyncedCommitSha: latestCommitSha,
+              importedCommitSha: prev.importedCommitSha || latestCommitSha,
+            }
+          : prev,
+      );
+      setGithubSyncModalOpen(false);
+      setUploadNotice({
+        tone: 'success',
+        title: `Synced with GitHub (${latestCommitSha.slice(0, 7)})`,
+        detail: `${acceptedFiles.size} file(s) updated, ${removedPaths.size} removed, ${keptLocalCount} kept locally.`,
+      });
+    },
+    [activeFilePath],
+  );
+
+  const handleGitHubBranchSwitched = useCallback(
+    (files: CodeProjectFile[], metadata: GitHubImportMetadata) => {
+      setGithubSyncModalOpen(false);
+      setUploadNotice({
+        tone: 'success',
+        title: `Switched branch to ${metadata.branch}`,
+        detail: `Loaded ${files.length} file(s) at ${metadata.importedCommitSha?.slice(0, 7) || 'latest commit'}.`,
+      });
+      void loadCodeSetIntoWorkspace(
+        files,
+        `${metadata.owner}/${metadata.repo}`,
+        metadata,
+        false,
+      );
+    },
+    [loadCodeSetIntoWorkspace],
+  );
 
   const handleParseDiffSubmit = async (diffText: string) => {
     setDiffLoading(true);
@@ -1245,6 +1377,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     if (originalCodeFiles.length === 0) return;
     const restored = originalCodeFiles.map((f) => ({ ...f, changed: false }));
     setCodeFiles(restored);
+    setDirtyPaths([]);
     setWorkspaceViewMode('repaired');
     setFixPreview(null);
     setFixLedger((prev) => {
@@ -1304,6 +1437,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     repairBatchAbortRef.current = null;
     setOriginalCodeFiles([]);
     setCodeFiles([]);
+    setDirtyPaths([]);
     setWorkspaceViewMode('repaired');
     setFixLedger({});
     setRepairBatchProgress(null);
@@ -2571,7 +2705,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                           : f,
                       ),
                     );
+                    setDirtyPaths((prev) => (prev.includes(path) ? prev : [...prev, path]));
                   }}
+                  dirtyPaths={dirtyPaths}
+                  onSaveFile={handleSaveFile}
+                  onSaveAllFiles={handleSaveAllFiles}
+                  onOpenGitHubSync={() => setGithubSyncModalOpen(true)}
                   onTriggerImport={handleTriggerImport}
                   onUploadFiles={(fl) => void handleUploadFileList(fl)}
                   uploadProgress={uploadProgress}
@@ -2644,10 +2783,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   githubMeta={githubMeta}
                   files={codeFiles}
                   onImportGitHub={(prMode) => {
-                    setGithubError(null);
                     setGithubModalPrMode(Boolean(prMode));
                     setGithubModalOpen(true);
                   }}
+                  onOpenGitHubSync={() => setGithubSyncModalOpen(true)}
                   onImportDiff={() => handleTriggerImport('diff')}
                   onOpenWorkspace={() => setActiveTab('workspace')}
                 />
@@ -2883,14 +3022,22 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
       <HelpModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />
 
-      {/* Studio Import Modals */}
-      <ImportGitHubModal
+      {/* Studio Import & GitHub Modals */}
+      <GitHubImportModal
         open={githubModalOpen}
-        defaultPullMode={githubModalPrMode}
-        loading={githubImporting}
-        error={githubError}
+        defaultTab={githubModalPrMode ? 'pull_request' : 'browser'}
         onClose={() => setGithubModalOpen(false)}
-        onSubmit={(payload) => void handleGitHubImportSubmit(payload)}
+        onImported={(result) => void handleGitHubImported(result)}
+      />
+
+      <GitHubSyncModal
+        open={githubSyncModalOpen}
+        metadata={githubMeta}
+        localFiles={codeFiles}
+        dirtyPaths={dirtyPaths}
+        onClose={() => setGithubSyncModalOpen(false)}
+        onApplySyncUpdates={handleApplyGitHubSyncUpdates}
+        onBranchSwitched={handleGitHubBranchSwitched}
       />
 
       <PasteCodeModal
@@ -2906,7 +3053,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         onClose={() => setDiffModalOpen(false)}
         onParseDiff={(txt) => void handleParseDiffSubmit(txt)}
         onSwitchToGitHubPr={() => {
-          setGithubError(null);
           setGithubModalPrMode(true);
           setGithubModalOpen(true);
         }}

@@ -6,10 +6,12 @@ import {
   ChevronRight,
   ChevronUp,
   Download,
+  Eye,
   Loader2,
   Pencil,
   RefreshCw,
   RotateCcw,
+  Save,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -178,6 +180,11 @@ interface CodeEditorCanvasProps {
   selectedFindingId: string | null;
   highlightLine: number | null;
   editMode: boolean;
+  isDirty?: boolean;
+  canPreview?: boolean;
+  previewOpen?: boolean;
+  onTogglePreview?: () => void;
+  onSaveFile?: () => void;
   onToggleEditMode: () => void;
   onChangeContent: (nextContent: string) => void;
   onSelectFinding: (finding: CodeFinding) => void;
@@ -190,6 +197,11 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
   selectedFindingId,
   highlightLine,
   editMode,
+  isDirty = false,
+  canPreview = false,
+  previewOpen = false,
+  onTogglePreview,
+  onSaveFile,
   onToggleEditMode,
   onChangeContent,
   onSelectFinding,
@@ -260,7 +272,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
     }
   }, [highlightLine, activeSearchLine, file.path, editMode, foldRanges]);
 
-  // Ctrl+F / Cmd+F inside editor container
+  // Ctrl+F / Cmd+F and Ctrl+S / Cmd+S inside editor container
   useEffect(() => {
     const el = containerRef.current;
     if (!el) return;
@@ -269,13 +281,18 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
         e.preventDefault();
         setFindOpen(true);
         window.setTimeout(() => findInputRef.current?.focus(), 20);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+        if (onSaveFile) {
+          e.preventDefault();
+          onSaveFile();
+        }
       } else if (e.key === 'Escape' && findOpen) {
         setFindOpen(false);
       }
     };
     el.addEventListener('keydown', onKeyDown);
     return () => el.removeEventListener('keydown', onKeyDown);
-  }, [findOpen]);
+  }, [findOpen, onSaveFile]);
 
   const findingsByLine = useMemo(() => {
     const map = new Map<number, CodeFinding[]>();
@@ -457,6 +474,39 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
             >
               <Search className="w-3 h-3" />
               <span className="hidden sm:inline">Find</span>
+            </button>
+          )}
+
+          {canPreview && onTogglePreview && (
+            <button
+              type="button"
+              onClick={onTogglePreview}
+              title="Toggle sandboxed live preview"
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                previewOpen
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-600 dark:text-sky-300'
+                  : 'border-zinc-200 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8]'
+              }`}
+            >
+              <Eye className="w-3 h-3" />
+              <span className="hidden sm:inline">{previewOpen ? 'Hide Preview' : 'Preview'}</span>
+            </button>
+          )}
+
+          {onSaveFile && (isDirty || file.changed || editMode) && (
+            <button
+              type="button"
+              onClick={onSaveFile}
+              title="Save changes in Studio (Ctrl+S)"
+              aria-label="Save file"
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
+                isDirty || file.changed
+                  ? 'border-emerald-500/45 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-500/25'
+                  : 'border-zinc-200 dark:border-[#272D36] text-zinc-500 dark:text-[#9BA4B0]'
+              }`}
+            >
+              <Save className="w-3 h-3" />
+              <span>Save</span>
             </button>
           )}
 

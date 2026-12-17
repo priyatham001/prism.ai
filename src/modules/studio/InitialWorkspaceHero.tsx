@@ -538,7 +538,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
               Import Repository
             </h2>
             <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] mt-1 leading-relaxed">
-              Load any public GitHub repository or Pull Request into the multi-agent workspace.
+              Connect GitHub to browse public & private repositories, choose a branch, and import the full project.
             </p>
           </button>
 

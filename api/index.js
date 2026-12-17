@@ -5578,12 +5578,12 @@ function redactSecretsInText(input) {
   return { text: text2, redactedCount };
 }
 function getTeamFilesystemBaseDir() {
-  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel6 ? path5.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path5.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+  const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel7 ? path5.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path5.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
 }
 function getTeamBlobDir() {
-  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel6 ? "/tmp/prism-ai-data/team-blobs" : path5.resolve(process.cwd(), ".data", "prism-team-blobs");
+  const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel7 ? "/tmp/prism-ai-data/team-blobs" : path5.resolve(process.cwd(), ".data", "prism-team-blobs");
 }
 function ensureTeamDirectoryStructure() {
   const rootDir = getTeamFilesystemBaseDir();
@@ -12125,6 +12125,1639 @@ var init_teamRoutes = __esm({
   }
 });
 
+// server/githubConnectionStore.ts
+import crypto11 from "node:crypto";
+import fs8 from "node:fs";
+import path8 from "node:path";
+function getStore4() {
+  if (!globalRef6.__prismGitHubConnStore) {
+    globalRef6.__prismGitHubConnStore = {
+      connectionsByUserId: /* @__PURE__ */ new Map(),
+      consumedJtis: /* @__PURE__ */ new Map(),
+      fallbackKey: null,
+      dataDir: DEFAULT_DATA_DIR,
+      initialized: false,
+      lastKvSyncAt: 0
+    };
+  }
+  const store = globalRef6.__prismGitHubConnStore;
+  if (!store.initialized) {
+    store.initialized = true;
+    loadFromDisk4(store);
+  }
+  return store;
+}
+function getDbFilePath(store) {
+  return path8.join(store.dataDir, "prism-github-connections.json");
+}
+function getLocalKeyFilePath(store) {
+  return path8.join(store.dataDir, ".prism-github-enc.key");
+}
+function ensureDataDir(dir) {
+  if (!fs8.existsSync(dir)) {
+    fs8.mkdirSync(dir, { recursive: true, mode: 448 });
+  }
+}
+function getTokenEncryptionKey() {
+  const configured = (process.env["AUTH_SECRET"] || "").trim();
+  if (configured.length >= 16) {
+    return crypto11.createHash("sha256").update(`prism-github-token-enc-v1:${configured}`, "utf8").digest();
+  }
+  const store = getStore4();
+  if (store.fallbackKey) {
+    return store.fallbackKey;
+  }
+  if (!isVercel6) {
+    try {
+      ensureDataDir(store.dataDir);
+      const keyFile = getLocalKeyFilePath(store);
+      if (fs8.existsSync(keyFile)) {
+        const hex = fs8.readFileSync(keyFile, "utf8").trim();
+        if (/^[a-f0-9]{64}$/i.test(hex)) {
+          store.fallbackKey = Buffer.from(hex, "hex");
+          return store.fallbackKey;
+        }
+      }
+      const generated = crypto11.randomBytes(32);
+      fs8.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
+      store.fallbackKey = generated;
+      return generated;
+    } catch {
+    }
+  }
+  store.fallbackKey = crypto11.randomBytes(32);
+  return store.fallbackKey;
+}
+function encryptSecretToken(plaintext) {
+  const key = getTokenEncryptionKey();
+  const iv = crypto11.randomBytes(12);
+  const cipher = crypto11.createCipheriv("aes-256-gcm", key, iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `ght1.${iv.toString("base64url")}.${authTag.toString("base64url")}.${ciphertext.toString("base64url")}`;
+}
+function decryptSecretToken(encrypted) {
+  if (!encrypted || !encrypted.startsWith("ght1.")) return null;
+  const parts = encrypted.split(".");
+  if (parts.length !== 4) return null;
+  try {
+    const key = getTokenEncryptionKey();
+    const iv = Buffer.from(parts[1], "base64url");
+    const authTag = Buffer.from(parts[2], "base64url");
+    const ciphertext = Buffer.from(parts[3], "base64url");
+    const decipher = crypto11.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+  } catch {
+    return null;
+  }
+}
+function sha256Hex2(value) {
+  return crypto11.createHash("sha256").update(value, "utf8").digest("hex");
+}
+function constantTimeEqualHex2(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  try {
+    return crypto11.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+  } catch {
+    return false;
+  }
+}
+function getKvConfig5() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function serializeStore4(store) {
+  const now = Date.now();
+  return {
+    connections: Array.from(store.connectionsByUserId.values()),
+    consumedJtis: Array.from(store.consumedJtis.entries()).filter(([, exp]) => exp > now).map(([jti, expiresAt]) => ({ jti, expiresAt }))
+  };
+}
+function hydrateStore4(store, parsed) {
+  const now = Date.now();
+  if (Array.isArray(parsed.connections)) {
+    for (const conn of parsed.connections) {
+      if (!conn?.userId || !conn?.encryptedAccessToken || !conn?.account?.login) continue;
+      store.connectionsByUserId.set(conn.userId, conn);
+    }
+  }
+  if (Array.isArray(parsed.consumedJtis)) {
+    for (const item of parsed.consumedJtis) {
+      if (item?.jti && typeof item.expiresAt === "number" && item.expiresAt > now) {
+        store.consumedJtis.set(item.jti, item.expiresAt);
+      }
+    }
+  }
+}
+function loadFromDisk4(store) {
+  try {
+    const dbFile = getDbFilePath(store);
+    if (!fs8.existsSync(dbFile)) return;
+    const raw = fs8.readFileSync(dbFile, "utf8");
+    if (!raw.trim()) return;
+    const parsed = JSON.parse(raw);
+    hydrateStore4(store, parsed);
+  } catch {
+  }
+}
+function persistToDisk4(store) {
+  try {
+    ensureDataDir(store.dataDir);
+    fs8.writeFileSync(getDbFilePath(store), JSON.stringify(serializeStore4(store), null, 2), {
+      encoding: "utf8",
+      mode: 384
+    });
+  } catch {
+  }
+}
+async function kvSyncFromRemote(store, force = false) {
+  const kv = getKvConfig5();
+  if (!kv) return;
+  const now = Date.now();
+  if (!force && now - store.lastKvSyncAt < 3e3) return;
+  store.lastKvSyncAt = now;
+  try {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_KEY)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` },
+      signal: AbortSignal.timeout(5e3)
+    });
+    if (!resp.ok) return;
+    const body = await resp.json();
+    if (!body?.result) return;
+    const parsed = JSON.parse(body.result);
+    hydrateStore4(store, parsed);
+  } catch {
+  }
+}
+async function flushStore2(store) {
+  persistToDisk4(store);
+  const kv = getKvConfig5();
+  if (!kv) return;
+  try {
+    const payload = JSON.stringify(serializeStore4(store));
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_KEY)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        "Content-Type": "application/json"
+      },
+      body: payload,
+      signal: AbortSignal.timeout(5e3)
+    });
+  } catch {
+  }
+}
+async function saveUserGitHubConnection(params) {
+  const store = getStore4();
+  await kvSyncFromRemote(store);
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const existing = store.connectionsByUserId.get(params.userId);
+  const record = {
+    userId: params.userId,
+    encryptedAccessToken: encryptSecretToken(params.accessToken),
+    encryptedRefreshToken: params.refreshToken ? encryptSecretToken(params.refreshToken) : null,
+    tokenExpiresAt: params.tokenExpiresAt || null,
+    scopes: Array.from(new Set(params.scopes.map((s) => s.trim()).filter(Boolean))),
+    account: params.account,
+    connectedAt: existing?.connectedAt || nowIso,
+    lastVerifiedAt: nowIso
+  };
+  store.connectionsByUserId.set(params.userId, record);
+  await flushStore2(store);
+  return {
+    userId: record.userId,
+    accessToken: params.accessToken,
+    refreshToken: params.refreshToken || null,
+    tokenExpiresAt: record.tokenExpiresAt || null,
+    scopes: record.scopes,
+    account: record.account,
+    connectedAt: record.connectedAt,
+    lastVerifiedAt: record.lastVerifiedAt
+  };
+}
+async function getUserGitHubConnection(userId) {
+  if (!userId) return null;
+  const store = getStore4();
+  await kvSyncFromRemote(store);
+  const record = store.connectionsByUserId.get(userId);
+  if (!record) return null;
+  const accessToken = decryptSecretToken(record.encryptedAccessToken);
+  if (!accessToken) {
+    return null;
+  }
+  const refreshToken = record.encryptedRefreshToken ? decryptSecretToken(record.encryptedRefreshToken) : null;
+  return {
+    userId: record.userId,
+    accessToken,
+    refreshToken,
+    tokenExpiresAt: record.tokenExpiresAt || null,
+    scopes: record.scopes || [],
+    account: record.account,
+    connectedAt: record.connectedAt,
+    lastVerifiedAt: record.lastVerifiedAt
+  };
+}
+async function touchUserGitHubVerification(userId, updates) {
+  const store = getStore4();
+  const record = store.connectionsByUserId.get(userId);
+  if (!record) return;
+  record.lastVerifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+  if (updates?.account) {
+    record.account = updates.account;
+  }
+  if (updates?.scopes && updates.scopes.length > 0) {
+    record.scopes = Array.from(new Set(updates.scopes.map((s) => s.trim()).filter(Boolean)));
+  }
+  store.connectionsByUserId.set(userId, record);
+  await flushStore2(store);
+}
+async function deleteUserGitHubConnection(userId) {
+  if (!userId) return false;
+  const store = getStore4();
+  await kvSyncFromRemote(store);
+  const removed = store.connectionsByUserId.delete(userId);
+  if (removed) {
+    await flushStore2(store);
+  }
+  return removed;
+}
+function createGitHubConnectState(prismUserId, redirectUri) {
+  const store = getStore4();
+  const now = Date.now();
+  for (const [jti2, exp] of store.consumedJtis.entries()) {
+    if (exp <= now) store.consumedJtis.delete(jti2);
+  }
+  while (store.consumedJtis.size > MAX_CONSUMED_JTIS) {
+    const oldest = store.consumedJtis.keys().next().value;
+    if (!oldest) break;
+    store.consumedJtis.delete(oldest);
+  }
+  const jti = crypto11.randomBytes(16).toString("hex");
+  const nonce = crypto11.randomBytes(32).toString("hex");
+  const nonceHash = sha256Hex2(nonce);
+  const payload = {
+    v: 1,
+    purpose: "github-connect",
+    jti,
+    prismUserId,
+    nonceHash,
+    redirectUri,
+    exp: now + STATE_TTL_MS2
+  };
+  const state = encryptSecretToken(JSON.stringify(payload));
+  if (store.consumedJtis.size > MAX_PENDING_STATES2 * 4) {
+  }
+  return { state, nonce };
+}
+async function consumeGitHubConnectState(incomingState, cookieNonce) {
+  if (!incomingState || !cookieNonce) {
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  const store = getStore4();
+  await kvSyncFromRemote(store);
+  const now = Date.now();
+  for (const [k, exp] of store.consumedJtis.entries()) {
+    if (exp <= now) store.consumedJtis.delete(k);
+  }
+  const decryptedJson = decryptSecretToken(incomingState);
+  if (!decryptedJson) {
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(decryptedJson);
+  } catch {
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  if (parsed.v !== 1 || parsed.purpose !== "github-connect" || !parsed.jti || !parsed.prismUserId || !parsed.nonceHash || !parsed.redirectUri || typeof parsed.exp !== "number") {
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  if (store.consumedJtis.has(parsed.jti)) {
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  store.consumedJtis.set(parsed.jti, parsed.exp);
+  if (parsed.exp <= now) {
+    await flushStore2(store);
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  const actualNonceHash = sha256Hex2(cookieNonce);
+  if (!constantTimeEqualHex2(parsed.nonceHash, actualNonceHash)) {
+    await flushStore2(store);
+    return { valid: false, prismUserId: null, redirectUri: null };
+  }
+  await flushStore2(store);
+  return {
+    valid: true,
+    prismUserId: parsed.prismUserId,
+    redirectUri: parsed.redirectUri
+  };
+}
+function getGitHubConnectConfig(req) {
+  const clientId = (process.env["GITHUB_CLIENT_ID"] || "").trim();
+  const clientSecret = (process.env["GITHUB_CLIENT_SECRET"] || "").trim();
+  const appSlug = (process.env["GITHUB_APP_SLUG"] || "").trim();
+  const appId = (process.env["GITHUB_APP_ID"] || "").trim();
+  const oauthConfigured = Boolean(clientId && clientSecret);
+  const appConfigured = Boolean(appSlug);
+  const callbackUrl = `${getAppUrl(req)}/auth/callback/github-connect`;
+  const installUrl = appSlug ? `https://github.com/apps/${encodeURIComponent(appSlug)}/installations/new` : appId ? "https://github.com/settings/installations" : null;
+  const grantAccessUrl = installUrl ? installUrl : clientId ? `https://github.com/settings/connections/applications/${encodeURIComponent(clientId)}` : null;
+  return {
+    clientId,
+    clientSecret,
+    oauthConfigured,
+    appSlug,
+    appConfigured,
+    callbackUrl,
+    installUrl,
+    grantAccessUrl
+  };
+}
+function renderGitHubConnectCallbackHtml(success, loginOrError) {
+  const payload = success ? { type: "GITHUB_CONNECT_SUCCESS", login: loginOrError } : { type: "GITHUB_CONNECT_ERROR", error: loginOrError || "GitHub authorization failed." };
+  const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
+  const statusText = success ? "GitHub account connected to PRISM AI. Returning to your workspace..." : "Could not connect GitHub. You may close this window and try again.";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PRISM AI \u2014 GitHub Connection</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #060708;
+        color: #e4e4e7;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        text-align: center;
+        padding: 24px;
+      }
+      p { font-size: 14px; opacity: 0.85; max-width: 360px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        window.location.href = '/#/app';
+      })();
+    </script>
+    <p>${statusText}</p>
+  </body>
+</html>`;
+}
+var isVercel6, DEFAULT_DATA_DIR, STATE_TTL_MS2, MAX_PENDING_STATES2, MAX_CONSUMED_JTIS, KV_KEY, globalRef6;
+var init_githubConnectionStore = __esm({
+  "server/githubConnectionStore.ts"() {
+    init_authStore();
+    isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DEFAULT_DATA_DIR = isVercel6 ? "/tmp/prism-ai-data" : path8.resolve(process.cwd(), ".data");
+    STATE_TTL_MS2 = 10 * 60 * 1e3;
+    MAX_PENDING_STATES2 = 500;
+    MAX_CONSUMED_JTIS = 2e3;
+    KV_KEY = "prism:github:connections:v1";
+    globalRef6 = globalThis;
+  }
+});
+
+// server/githubService.ts
+import crypto12 from "node:crypto";
+function detectCodeLanguage(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "typescript";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".kt") || lower.endsWith(".kts")) return "kotlin";
+  if (lower.endsWith(".cs")) return "csharp";
+  if (lower.endsWith(".swift")) return "swift";
+  if (lower.endsWith(".scala")) return "scala";
+  if (lower.endsWith(".dart")) return "dart";
+  if (lower.endsWith(".rb")) return "ruby";
+  if (lower.endsWith(".php")) return "php";
+  if (lower.endsWith(".vue") || lower.endsWith(".svelte")) return "html";
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx") || lower.endsWith(".hpp") || lower.endsWith(".hh")) {
+    return "cpp";
+  }
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "c";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return "json";
+  if (lower.endsWith(".html") || lower.endsWith(".htm") || lower.endsWith(".svg")) return "html";
+  if (lower.endsWith(".css") || lower.endsWith(".scss") || lower.endsWith(".less")) return "css";
+  if (lower.endsWith(".xml") || lower.endsWith(".gradle")) return "xml";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".sh") || lower.endsWith(".bash") || lower.endsWith(".zsh")) return "bash";
+  if (lower.endsWith(".md") || lower.endsWith(".mdx")) return "markdown";
+  if (lower.endsWith(".toml")) return "toml";
+  if (lower.endsWith("dockerfile")) return "dockerfile";
+  return "text";
+}
+function validateOwnerOrRepoSlug(raw, label) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed || trimmed === "." || trimmed === ".." || !/^[A-Za-z0-9_.-]{1,100}$/.test(trimmed)) {
+    throw new GitHubServiceError(
+      `Invalid GitHub ${label} name.`,
+      400,
+      "GITHUB_VALIDATION_ERROR"
+    );
+  }
+  return trimmed;
+}
+function validateBranchRef(raw) {
+  const trimmed = (raw || "").trim();
+  if (!trimmed || trimmed.length > 200 || trimmed.startsWith("/") || trimmed.endsWith("/") || trimmed.includes("..") || trimmed.includes("\\") || trimmed.includes("?") || trimmed.includes("#") || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new GitHubServiceError("Invalid GitHub branch name.", 400, "GITHUB_VALIDATION_ERROR");
+  }
+  return trimmed;
+}
+function validateCommitSha(raw) {
+  const trimmed = (raw || "").trim();
+  if (!/^[a-fA-F0-9]{7,64}$/.test(trimmed)) {
+    throw new GitHubServiceError("Invalid commit SHA.", 400, "GITHUB_VALIDATION_ERROR");
+  }
+  return trimmed;
+}
+function assertSafeGitHubApiUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new GitHubServiceError("Blocked malformed GitHub URL.", 400, "GITHUB_VALIDATION_ERROR");
+  }
+  if (parsed.protocol !== "https:" || parsed.hostname !== "api.github.com") {
+    throw new GitHubServiceError(
+      "Blocked non-GitHub API request.",
+      400,
+      "GITHUB_VALIDATION_ERROR"
+    );
+  }
+  return parsed;
+}
+function sanitizeAndClassifyRepoPath(rawPath, sizeBytes) {
+  const normalized = (rawPath || "").replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || normalized.includes("\0") || normalized.includes("\\") || normalized.split("/").some((seg) => !seg || seg === "." || seg === "..")) {
+    return {
+      allowed: false,
+      normalizedPath: rawPath,
+      item: { path: rawPath, reason: "Unsafe relative path rejected", category: "sensitive" }
+    };
+  }
+  const segments = normalized.split("/");
+  const lowerSegments = segments.map((s) => s.toLowerCase());
+  const base = lowerSegments[lowerSegments.length - 1] || "";
+  for (let i = 0; i < lowerSegments.length - 1; i += 1) {
+    if (EXCLUDED_DIRS.has(lowerSegments[i])) {
+      return {
+        allowed: false,
+        normalizedPath: normalized,
+        item: {
+          path: normalized,
+          reason: `Excluded directory (${segments[i]})`,
+          category: "excluded_dir"
+        }
+      };
+    }
+  }
+  if (lowerSegments[0] === ".git") {
+    return {
+      allowed: false,
+      normalizedPath: normalized,
+      item: { path: normalized, reason: "Git internal directory excluded", category: "excluded_dir" }
+    };
+  }
+  const isSafeEnvTemplate = base === ".env.example" || base === ".env.sample" || base === ".env.template" || base === "env.example";
+  if (!isSafeEnvTemplate && (base === ".env" || base.startsWith(".env.") || base === ".npmrc" || base === ".netrc" || base === ".pypirc" || base.endsWith(".pem") || base.endsWith(".key") || base.endsWith(".p12") || base.endsWith(".pfx") || base.endsWith(".jks") || base === "id_rsa" || base.startsWith("id_rsa.") || base === "id_ed25519" || base.startsWith("id_ed25519.") || base.includes("service-account") && base.endsWith(".json"))) {
+    return {
+      allowed: false,
+      normalizedPath: normalized,
+      item: {
+        path: normalized,
+        reason: "Sensitive credential/secret file excluded by security policy",
+        category: "sensitive"
+      }
+    };
+  }
+  if (EXCLUDED_LOCK_OR_MIN_FILES.has(base) || base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".map")) {
+    return {
+      allowed: false,
+      normalizedPath: normalized,
+      item: {
+        path: normalized,
+        reason: "Generated lockfile or minified artifact excluded",
+        category: "excluded_dir"
+      }
+    };
+  }
+  const dotIdx = base.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? base.slice(dotIdx) : "";
+  if (ext && BINARY_EXTENSIONS.has(ext)) {
+    return {
+      allowed: false,
+      normalizedPath: normalized,
+      item: {
+        path: normalized,
+        reason: `Binary file (${ext}) excluded`,
+        category: "binary"
+      }
+    };
+  }
+  if (typeof sizeBytes === "number" && sizeBytes > MAX_SINGLE_FILE_BYTES) {
+    return {
+      allowed: false,
+      normalizedPath: normalized,
+      item: {
+        path: normalized,
+        reason: `Exceeds ${Math.round(MAX_SINGLE_FILE_BYTES / 1024)} KB single-file limit`,
+        category: "oversized"
+      }
+    };
+  }
+  return { allowed: true, normalizedPath: normalized };
+}
+function fileImportPriority(filePath) {
+  const lower = filePath.toLowerCase();
+  const base = lower.split("/").pop() || "";
+  if (base === "package.json" || base === "tsconfig.json" || base === "readme.md" || base === "requirements.txt" || base === "pyproject.toml" || base === "cargo.toml" || base === "go.mod" || base === "dockerfile" || base === "index.html") {
+    return 0;
+  }
+  if (lower.startsWith("src/") || lower.startsWith("app/") || lower.startsWith("server/") || lower.startsWith("lib/") || lower.startsWith("api/") || lower.startsWith("pages/")) {
+    return 1;
+  }
+  if (/\.(ts|tsx|js|jsx|py|go|rs|java|kt|cs|rb|php|sql|html|css|vue|svelte)$/.test(base)) {
+    return 2;
+  }
+  if (/\.(json|yml|yaml|toml|xml|sh|env\.example|md|txt)$/.test(base)) {
+    return 3;
+  }
+  return 4;
+}
+function parseLinkHasNext(linkHeader) {
+  if (!linkHeader) return false;
+  return /<[^>]+>;\s*rel="next"/i.test(linkHeader);
+}
+function parseMetaFromHeaders(headers) {
+  const scopeHeader = headers.get("x-oauth-scopes") || "";
+  const scopes = scopeHeader.split(",").map((s) => s.trim()).filter(Boolean);
+  const remRaw = headers.get("x-ratelimit-remaining");
+  const rem = remRaw !== null && remRaw !== "" ? Number(remRaw) : null;
+  const resetRaw = headers.get("x-ratelimit-reset");
+  const resetEpoch = resetRaw ? Number(resetRaw) : NaN;
+  const rateLimitResetAt = Number.isFinite(resetEpoch) ? new Date(resetEpoch * 1e3).toISOString() : null;
+  return {
+    scopes,
+    rateLimitRemaining: rem !== null && Number.isFinite(rem) ? rem : null,
+    rateLimitResetAt,
+    hasNextPage: parseLinkHasNext(headers.get("link"))
+  };
+}
+function buildActionUrlForError(grantAccessUrl) {
+  return grantAccessUrl || "https://github.com/settings/applications";
+}
+async function githubRequest(token, apiPath, options) {
+  const url = apiPath.startsWith("https://") ? apiPath : `${GITHUB_API_BASE}${apiPath}`;
+  const safeUrl = assertSafeGitHubApiUrl(url);
+  const fetcher = options?.fetchImpl || fetch;
+  const timeoutSignal = AbortSignal.timeout(15e3);
+  const signal = options?.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
+  let resp;
+  try {
+    resp = await fetcher(safeUrl.toString(), {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "PRISM-AI-Studio/2.0"
+      },
+      signal
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new GitHubServiceError(
+        "Request to GitHub timed out or was cancelled.",
+        504,
+        "GITHUB_NETWORK_ERROR"
+      );
+    }
+    throw new GitHubServiceError(
+      "Unable to reach GitHub API. Please check your network connection and retry.",
+      502,
+      "GITHUB_NETWORK_ERROR"
+    );
+  }
+  const meta = parseMetaFromHeaders(resp.headers);
+  if (!resp.ok) {
+    let rawMsg = "";
+    try {
+      const errJson = await resp.json();
+      rawMsg = (errJson?.message || "").trim();
+    } catch {
+      rawMsg = resp.statusText || "";
+    }
+    const lowerMsg = rawMsg.toLowerCase();
+    if (resp.status === 401) {
+      throw new GitHubServiceError(
+        "GitHub authorization expired or was revoked. Reconnect your GitHub account to continue.",
+        401,
+        "GITHUB_TOKEN_EXPIRED"
+      );
+    }
+    if (resp.status === 429 || resp.status === 403 && (meta.rateLimitRemaining === 0 || lowerMsg.includes("rate limit") || lowerMsg.includes("abuse detection"))) {
+      const resetNote = meta.rateLimitResetAt ? ` Resets at ${new Date(meta.rateLimitResetAt).toLocaleTimeString()}.` : "";
+      throw new GitHubServiceError(
+        `GitHub API rate limit exceeded.${resetNote}`,
+        429,
+        "GITHUB_RATE_LIMIT"
+      );
+    }
+    if (resp.status === 403 && (lowerMsg.includes("organization") || lowerMsg.includes("saml") || lowerMsg.includes("oauth app access restrictions") || lowerMsg.includes("third-party"))) {
+      throw new GitHubServiceError(
+        "Organization approval or SAML authorization is required for PRISM AI to access this repository.",
+        403,
+        "GITHUB_ORG_APPROVAL_REQUIRED",
+        buildActionUrlForError(options?.grantAccessUrl || null)
+      );
+    }
+    if (resp.status === 403 && lowerMsg.includes("suspended")) {
+      throw new GitHubServiceError(
+        "GitHub App installation for this account or organization is suspended.",
+        403,
+        "GITHUB_INSTALL_SUSPENDED",
+        buildActionUrlForError(options?.grantAccessUrl || null)
+      );
+    }
+    if (resp.status === 403) {
+      throw new GitHubServiceError(
+        rawMsg || "PRISM AI does not have permission to access this repository. Grant repository access on GitHub and retry.",
+        403,
+        "GITHUB_REPO_ACCESS_REQUIRED",
+        buildActionUrlForError(options?.grantAccessUrl || null)
+      );
+    }
+    if (resp.status === 409 && lowerMsg.includes("empty")) {
+      throw new GitHubServiceError(
+        "This repository is empty and has no commits or files yet.",
+        409,
+        "GITHUB_EMPTY_REPO"
+      );
+    }
+    if (resp.status === 404) {
+      if (options?.context === "branch") {
+        throw new GitHubServiceError(
+          "The selected branch was not found in this repository.",
+          404,
+          "GITHUB_BRANCH_NOT_FOUND"
+        );
+      }
+      throw new GitHubServiceError(
+        "Repository not found or access has not been granted to your GitHub authorization.",
+        404,
+        "GITHUB_NOT_FOUND",
+        buildActionUrlForError(options?.grantAccessUrl || null)
+      );
+    }
+    throw new GitHubServiceError(
+      rawMsg || `GitHub API returned HTTP ${resp.status}.`,
+      resp.status >= 400 && resp.status < 500 ? resp.status : 502,
+      "GITHUB_NETWORK_ERROR"
+    );
+  }
+  const data = await resp.json();
+  return { data, meta };
+}
+function mapRepoItem(raw) {
+  const visibility = raw.visibility === "private" || raw.visibility === "internal" || raw.visibility === "public" ? raw.visibility : raw.private ? "private" : "public";
+  return {
+    id: raw.id,
+    name: raw.name,
+    fullName: raw.full_name,
+    ownerLogin: raw.owner?.login || "",
+    ownerAvatarUrl: raw.owner?.avatar_url || "",
+    ownerType: raw.owner?.type === "Organization" ? "Organization" : "User",
+    description: raw.description || null,
+    private: Boolean(raw.private),
+    visibility,
+    language: raw.language || null,
+    defaultBranch: raw.default_branch || "main",
+    updatedAt: raw.updated_at,
+    pushedAt: raw.pushed_at || null,
+    stargazersCount: raw.stargazers_count || 0,
+    sizeKb: raw.size || 0,
+    archived: Boolean(raw.archived),
+    fork: Boolean(raw.fork),
+    htmlUrl: raw.html_url,
+    permissions: {
+      admin: Boolean(raw.permissions?.admin),
+      maintain: Boolean(raw.permissions?.maintain),
+      push: Boolean(raw.permissions?.push),
+      triage: Boolean(raw.permissions?.triage),
+      pull: raw.permissions?.pull ?? true
+    },
+    accessStatus: "authorized"
+  };
+}
+function mapCommitItem(raw) {
+  return {
+    sha: raw.sha,
+    shortSha: raw.sha.slice(0, 7),
+    message: (raw.commit?.message || "").split("\n")[0] || "(no commit message)",
+    authorName: raw.commit?.author?.name || raw.author?.login || "Unknown author",
+    authorLogin: raw.author?.login || null,
+    authorAvatarUrl: raw.author?.avatar_url || null,
+    date: raw.commit?.author?.date || "",
+    htmlUrl: raw.html_url
+  };
+}
+async function verifyGitHubAccountWithToken(token, fetchImpl) {
+  const { data, meta } = await githubRequest(token, "/user", {
+    fetchImpl,
+    context: "user"
+  });
+  return {
+    account: {
+      id: data.id,
+      login: data.login,
+      name: data.name || null,
+      avatarUrl: data.avatar_url || "",
+      htmlUrl: data.html_url || `https://github.com/${data.login}`,
+      email: data.email || null
+    },
+    scopes: meta.scopes
+  };
+}
+async function getGitHubConnectionStatus(userId, reqForConfig, fetchImpl) {
+  const config = getGitHubConnectConfig(reqForConfig);
+  const conn = await getUserGitHubConnection(userId);
+  if (!conn) {
+    return {
+      connected: false,
+      tokenValid: false,
+      githubOAuthConfigured: config.oauthConfigured,
+      githubAppConfigured: config.appConfigured,
+      account: null,
+      scopes: [],
+      connectedAt: null,
+      lastVerifiedAt: null,
+      callbackUrl: config.callbackUrl,
+      installUrl: config.installUrl,
+      grantAccessUrl: config.grantAccessUrl
+    };
+  }
+  try {
+    const verified = await verifyGitHubAccountWithToken(conn.accessToken, fetchImpl);
+    await touchUserGitHubVerification(userId, verified);
+    return {
+      connected: true,
+      tokenValid: true,
+      githubOAuthConfigured: config.oauthConfigured,
+      githubAppConfigured: config.appConfigured,
+      account: verified.account,
+      scopes: verified.scopes.length > 0 ? verified.scopes : conn.scopes,
+      connectedAt: conn.connectedAt,
+      lastVerifiedAt: (/* @__PURE__ */ new Date()).toISOString(),
+      callbackUrl: config.callbackUrl,
+      installUrl: config.installUrl,
+      grantAccessUrl: config.grantAccessUrl
+    };
+  } catch (err) {
+    if (err instanceof GitHubServiceError && err.code === "GITHUB_TOKEN_EXPIRED") {
+      await deleteUserGitHubConnection(userId);
+      return {
+        connected: false,
+        tokenValid: false,
+        githubOAuthConfigured: config.oauthConfigured,
+        githubAppConfigured: config.appConfigured,
+        account: null,
+        scopes: [],
+        connectedAt: null,
+        lastVerifiedAt: null,
+        callbackUrl: config.callbackUrl,
+        installUrl: config.installUrl,
+        grantAccessUrl: config.grantAccessUrl,
+        errorCode: "GITHUB_TOKEN_EXPIRED",
+        errorMessage: err.message
+      };
+    }
+    return {
+      connected: true,
+      tokenValid: false,
+      githubOAuthConfigured: config.oauthConfigured,
+      githubAppConfigured: config.appConfigured,
+      account: conn.account,
+      scopes: conn.scopes,
+      connectedAt: conn.connectedAt,
+      lastVerifiedAt: conn.lastVerifiedAt,
+      callbackUrl: config.callbackUrl,
+      installUrl: config.installUrl,
+      grantAccessUrl: config.grantAccessUrl,
+      errorCode: err instanceof GitHubServiceError ? err.code : "GITHUB_NETWORK_ERROR",
+      errorMessage: err instanceof Error ? err.message : "Unable to verify GitHub token."
+    };
+  }
+}
+async function requireUserGitHubToken(userId, reqForConfig) {
+  const config = getGitHubConnectConfig(reqForConfig);
+  const conn = await getUserGitHubConnection(userId);
+  if (!conn) {
+    throw new GitHubServiceError(
+      "Connect your GitHub account to import repositories.",
+      401,
+      "GITHUB_NOT_CONNECTED"
+    );
+  }
+  return {
+    token: conn.accessToken,
+    grantAccessUrl: config.grantAccessUrl,
+    login: conn.account.login
+  };
+}
+async function listAccessibleRepositories(userId, filters, reqForConfig, fetchImpl) {
+  const { token, grantAccessUrl, login } = await requireUserGitHubToken(userId, reqForConfig);
+  const page = Math.max(1, Math.min(50, Math.floor(filters.page || 1)));
+  const perPage = Math.max(5, Math.min(50, Math.floor(filters.perPage || 20)));
+  const q = (filters.q || "").trim().toLowerCase();
+  const visibility = filters.visibility || "all";
+  const ownerFilter = filters.ownerFilter || "all";
+  const affiliation = ownerFilter === "personal" ? "owner,collaborator" : ownerFilter === "organization" ? "organization_member" : "owner,collaborator,organization_member";
+  const needsClientSearch = Boolean(q) || ownerFilter !== "all";
+  const apiPerPage = needsClientSearch ? 100 : perPage;
+  const apiPage = needsClientSearch ? 1 : page;
+  const qs = new URLSearchParams({
+    sort: "updated",
+    direction: "desc",
+    visibility,
+    affiliation,
+    per_page: String(apiPerPage),
+    page: String(apiPage)
+  });
+  const { data: rawRepos, meta } = await githubRequest(
+    token,
+    `/user/repos?${qs.toString()}`,
+    { fetchImpl, grantAccessUrl, context: "repo" }
+  );
+  let mapped = rawRepos.map(mapRepoItem);
+  if (needsClientSearch && meta.hasNextPage) {
+    const qs2 = new URLSearchParams(qs);
+    qs2.set("page", "2");
+    try {
+      const page2 = await githubRequest(token, `/user/repos?${qs2.toString()}`, {
+        fetchImpl,
+        grantAccessUrl,
+        context: "repo"
+      });
+      mapped = mapped.concat(page2.data.map(mapRepoItem));
+    } catch {
+    }
+  }
+  if (ownerFilter === "personal") {
+    const lowerLogin = login.toLowerCase();
+    mapped = mapped.filter(
+      (r) => r.ownerType === "User" && (r.ownerLogin.toLowerCase() === lowerLogin || !r.fork)
+    );
+  } else if (ownerFilter === "organization") {
+    mapped = mapped.filter((r) => r.ownerType === "Organization");
+  }
+  if (visibility === "public") {
+    mapped = mapped.filter((r) => !r.private);
+  } else if (visibility === "private") {
+    mapped = mapped.filter((r) => r.private);
+  }
+  if (q) {
+    mapped = mapped.filter(
+      (r) => r.fullName.toLowerCase().includes(q) || r.name.toLowerCase().includes(q) || (r.description || "").toLowerCase().includes(q) || (r.language || "").toLowerCase().includes(q)
+    );
+  }
+  let pagedRepos;
+  let hasNextPage;
+  if (needsClientSearch) {
+    const start = (page - 1) * perPage;
+    pagedRepos = mapped.slice(start, start + perPage);
+    hasNextPage = start + perPage < mapped.length;
+  } else {
+    pagedRepos = mapped;
+    hasNextPage = meta.hasNextPage;
+  }
+  return {
+    repos: pagedRepos,
+    page,
+    perPage,
+    hasNextPage,
+    hasPrevPage: page > 1,
+    totalReturned: needsClientSearch ? mapped.length : pagedRepos.length,
+    rateLimitRemaining: meta.rateLimitRemaining,
+    rateLimitResetAt: meta.rateLimitResetAt,
+    accessWarning: null
+  };
+}
+async function getRepositoryDetails(userId, ownerRaw, repoRaw, selectedBranchRaw, reqForConfig, fetchImpl) {
+  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const owner = validateOwnerOrRepoSlug(ownerRaw, "owner");
+  const repo = validateOwnerOrRepoSlug(repoRaw, "repo");
+  const { data: rawRepo } = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { fetchImpl, grantAccessUrl, context: "repo" }
+  );
+  const repoItem = mapRepoItem(rawRepo);
+  const branchesResp = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+    { fetchImpl, grantAccessUrl, context: "branch" }
+  );
+  const branches = branchesResp.data.map((b) => ({
+    name: b.name,
+    protected: Boolean(b.protected),
+    commitSha: b.commit?.sha || ""
+  }));
+  if (branches.length === 0) {
+    return {
+      repo: repoItem,
+      branches: [],
+      commits: [],
+      latestCommit: null,
+      privateAccessVerified: true,
+      accessIssue: {
+        code: "GITHUB_EMPTY_REPO",
+        message: "This repository is empty and has no branches or commits yet."
+      }
+    };
+  }
+  const requestedBranch = selectedBranchRaw ? validateBranchRef(selectedBranchRaw) : null;
+  const targetBranch = requestedBranch && branches.some((b) => b.name === requestedBranch) ? requestedBranch : branches.some((b) => b.name === repoItem.defaultBranch) ? repoItem.defaultBranch : branches[0].name;
+  let commits = [];
+  let accessIssue = null;
+  try {
+    const commitsResp = await githubRequest(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`,
+      { fetchImpl, grantAccessUrl, context: "repo" }
+    );
+    commits = commitsResp.data.map(mapCommitItem);
+  } catch (err) {
+    if (err instanceof GitHubServiceError && err.code === "GITHUB_EMPTY_REPO") {
+      accessIssue = { code: "GITHUB_EMPTY_REPO", message: err.message };
+    } else if (err instanceof GitHubServiceError) {
+      accessIssue = { code: err.code, message: err.message, actionUrl: err.actionUrl };
+    }
+  }
+  return {
+    repo: repoItem,
+    branches,
+    commits,
+    latestCommit: commits[0] || null,
+    privateAccessVerified: repoItem.permissions.pull !== false,
+    accessIssue
+  };
+}
+async function listRepositoryBranches(userId, ownerRaw, repoRaw, page = 1, reqForConfig, fetchImpl) {
+  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const owner = validateOwnerOrRepoSlug(ownerRaw, "owner");
+  const repo = validateOwnerOrRepoSlug(repoRaw, "repo");
+  const safePage = Math.max(1, Math.min(20, Math.floor(page)));
+  const resp = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100&page=${safePage}`,
+    { fetchImpl, grantAccessUrl, context: "branch" }
+  );
+  return {
+    branches: resp.data.map((b) => ({
+      name: b.name,
+      protected: Boolean(b.protected),
+      commitSha: b.commit?.sha || ""
+    })),
+    hasNextPage: resp.meta.hasNextPage
+  };
+}
+async function listRepositoryCommits(userId, ownerRaw, repoRaw, branchRaw, perPage = 15, reqForConfig, fetchImpl) {
+  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const owner = validateOwnerOrRepoSlug(ownerRaw, "owner");
+  const repo = validateOwnerOrRepoSlug(repoRaw, "repo");
+  const branch = validateBranchRef(branchRaw);
+  const resp = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(30, perPage))}`,
+    { fetchImpl, grantAccessUrl, context: "repo" }
+  );
+  return resp.data.map(mapCommitItem);
+}
+async function fetchCompleteTreeWithTruncationFallback(params) {
+  const { token, owner, repo, commitSha, grantAccessUrl, signal, fetchImpl } = params;
+  const rootUrl = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(commitSha)}?recursive=1`;
+  const rootResp = await githubRequest(token, rootUrl, {
+    signal,
+    fetchImpl,
+    grantAccessUrl,
+    context: "tree"
+  });
+  if (!rootResp.data.truncated) {
+    return { entries: rootResp.data.tree || [], treeTruncated: false };
+  }
+  const collected = [];
+  const queue = [{ prefix: "", sha: commitSha }];
+  let subtreeCalls = 0;
+  let partialTruncation = true;
+  while (queue.length > 0 && subtreeCalls < MAX_TREE_SUBTREE_CALLS) {
+    const next = queue.shift();
+    subtreeCalls += 1;
+    const subResp = await githubRequest(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees/${encodeURIComponent(next.sha)}`,
+      { signal, fetchImpl, grantAccessUrl, context: "tree" }
+    );
+    for (const item of subResp.data.tree || []) {
+      const fullPath = next.prefix ? `${next.prefix}/${item.path}` : item.path;
+      const topSeg = item.path.toLowerCase();
+      if (item.type === "tree") {
+        if (!EXCLUDED_DIRS.has(topSeg) && topSeg !== ".git") {
+          queue.push({ prefix: fullPath, sha: item.sha });
+        }
+      } else if (item.type === "blob") {
+        collected.push({ ...item, path: fullPath });
+      }
+    }
+  }
+  if (queue.length === 0) {
+    partialTruncation = false;
+  }
+  const seenPaths = new Set(collected.map((e) => e.path));
+  for (const item of rootResp.data.tree || []) {
+    if (item.type === "blob" && !seenPaths.has(item.path)) {
+      seenPaths.add(item.path);
+      collected.push(item);
+    }
+  }
+  return { entries: collected, treeTruncated: partialTruncation };
+}
+function countUniqueFolders(paths) {
+  const dirs = /* @__PURE__ */ new Set();
+  for (const p of paths) {
+    const parts = p.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      dirs.add(parts.slice(0, i).join("/"));
+    }
+  }
+  return dirs.size;
+}
+function decodeGitHubBlobContent(blob) {
+  const rawContent = blob.content || "";
+  if (blob.encoding === "base64") {
+    const buf = Buffer.from(rawContent.replace(/\s+/g, ""), "base64");
+    const inspectLen = Math.min(buf.length, 8192);
+    for (let i = 0; i < inspectLen; i += 1) {
+      if (buf[i] === 0) {
+        return { content: "", isBinary: true };
+      }
+    }
+    return { content: buf.toString("utf8"), isBinary: false };
+  }
+  if (rawContent.includes("\0")) {
+    return { content: "", isBinary: true };
+  }
+  return { content: rawContent, isBinary: false };
+}
+async function streamImportGitHubRepository(params) {
+  const { userId, onProgress, signal, fetchImpl, reqForConfig } = params;
+  const owner = validateOwnerOrRepoSlug(params.owner, "owner");
+  const repo = validateOwnerOrRepoSlug(params.repo, "repo");
+  const branch = validateBranchRef(params.branch);
+  const skippedFiles = [];
+  const fileErrors = [];
+  let filesDiscovered = 0;
+  let filesDownloaded = 0;
+  let foldersCreated = 0;
+  const emitProgress = (stage, stageIndex, label, detail) => {
+    onProgress({
+      type: "progress",
+      stage,
+      stageIndex,
+      totalStages: 7,
+      label,
+      detail,
+      filesDiscovered,
+      filesDownloaded,
+      foldersCreated,
+      skippedCount: skippedFiles.length,
+      fileErrors: fileErrors.slice(-10)
+    });
+  };
+  emitProgress("connecting", 1, "Connecting to GitHub", "Verifying your GitHub authorization...");
+  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  await verifyGitHubAccountWithToken(token, fetchImpl);
+  emitProgress(
+    "fetching_repo",
+    2,
+    "Fetching repository information",
+    `Loading metadata for ${owner}/${repo}...`
+  );
+  const { data: rawRepo } = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    { signal, fetchImpl, grantAccessUrl, context: "repo" }
+  );
+  const repoItem = mapRepoItem(rawRepo);
+  emitProgress(
+    "loading_branches",
+    3,
+    "Loading branches",
+    `Resolving branch "${branch}" and latest commit SHA...`
+  );
+  const { data: branchData } = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeURIComponent(branch)}`,
+    { signal, fetchImpl, grantAccessUrl, context: "branch" }
+  );
+  const commitSha = branchData.commit?.sha;
+  if (!commitSha) {
+    throw new GitHubServiceError(
+      `Branch "${branch}" has no commits.`,
+      409,
+      "GITHUB_EMPTY_REPO"
+    );
+  }
+  emitProgress(
+    "reading_tree",
+    4,
+    "Reading repository tree",
+    `Reading Git tree at ${commitSha.slice(0, 7)}...`
+  );
+  const { entries: rawTree, treeTruncated } = await fetchCompleteTreeWithTruncationFallback({
+    token,
+    owner,
+    repo,
+    commitSha,
+    grantAccessUrl,
+    signal,
+    fetchImpl
+  });
+  const allBlobs = rawTree.filter((entry) => entry.type === "blob");
+  if (allBlobs.length === 0) {
+    throw new GitHubServiceError(
+      "This branch contains no importable files.",
+      409,
+      "GITHUB_EMPTY_REPO"
+    );
+  }
+  const candidates = [];
+  for (const entry of allBlobs) {
+    const check = sanitizeAndClassifyRepoPath(entry.path, entry.size);
+    if (!check.allowed) {
+      skippedFiles.push(check.item);
+      continue;
+    }
+    candidates.push({
+      path: check.normalizedPath,
+      sha: entry.sha,
+      size: entry.size || 0
+    });
+  }
+  candidates.sort((a, b) => {
+    const pa = fileImportPriority(a.path);
+    const pb = fileImportPriority(b.path);
+    if (pa !== pb) return pa - pb;
+    return a.path.localeCompare(b.path);
+  });
+  const selectedCandidates = [];
+  let estimatedBytes = 0;
+  let capped = false;
+  for (const cand of candidates) {
+    if (selectedCandidates.length >= MAX_IMPORT_FILES) {
+      capped = true;
+      skippedFiles.push({
+        path: cand.path,
+        reason: `Skipped because workspace import cap (${MAX_IMPORT_FILES} files) was reached`,
+        category: "limit"
+      });
+      continue;
+    }
+    if (estimatedBytes + cand.size > MAX_IMPORT_TOTAL_BYTES && selectedCandidates.length > 0) {
+      capped = true;
+      skippedFiles.push({
+        path: cand.path,
+        reason: `Skipped because ${Math.round(MAX_IMPORT_TOTAL_BYTES / (1024 * 1024))} MB workspace import limit was reached`,
+        category: "limit"
+      });
+      continue;
+    }
+    estimatedBytes += cand.size;
+    selectedCandidates.push(cand);
+  }
+  filesDiscovered = selectedCandidates.length;
+  foldersCreated = countUniqueFolders(selectedCandidates.map((c) => c.path));
+  if (selectedCandidates.length === 0) {
+    throw new GitHubServiceError(
+      "No supported text/source files were found in this repository after applying size and security filters.",
+      422,
+      "GITHUB_VALIDATION_ERROR"
+    );
+  }
+  emitProgress(
+    "downloading_files",
+    5,
+    "Downloading files",
+    `0 of ${filesDiscovered} files downloaded...`
+  );
+  const importedFiles = [];
+  let totalImportedBytes = 0;
+  for (let i = 0; i < selectedCandidates.length; i += BLOB_DOWNLOAD_CONCURRENCY) {
+    if (signal?.aborted) {
+      throw new GitHubServiceError("Import cancelled.", 499, "GITHUB_NETWORK_ERROR");
+    }
+    const batch = selectedCandidates.slice(i, i + BLOB_DOWNLOAD_CONCURRENCY);
+    const batchResults = await Promise.allSettled(
+      batch.map(async (item) => {
+        const { data: blob } = await githubRequest(
+          token,
+          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(item.sha)}`,
+          { signal, fetchImpl, grantAccessUrl, context: "repo" }
+        );
+        const decoded = decodeGitHubBlobContent(blob);
+        return { item, decoded, byteSize: blob.size || Buffer.byteLength(decoded.content, "utf8") };
+      })
+    );
+    for (let j = 0; j < batch.length; j += 1) {
+      const target = batch[j];
+      const settled = batchResults[j];
+      if (settled.status === "rejected") {
+        const err = settled.reason;
+        const msg = err instanceof Error ? err.message : "Failed to download blob from GitHub.";
+        fileErrors.push({ path: target.path, reason: msg });
+        skippedFiles.push({ path: target.path, reason: msg, category: "error" });
+        continue;
+      }
+      const { decoded, byteSize } = settled.value;
+      if (decoded.isBinary) {
+        skippedFiles.push({
+          path: target.path,
+          reason: "Binary content detected (NUL bytes)",
+          category: "binary"
+        });
+        continue;
+      }
+      const contentBytes = Buffer.byteLength(decoded.content, "utf8");
+      if (contentBytes > MAX_SINGLE_FILE_BYTES) {
+        skippedFiles.push({
+          path: target.path,
+          reason: `File size (${Math.round(contentBytes / 1024)} KB) exceeded limit`,
+          category: "oversized"
+        });
+        continue;
+      }
+      if (totalImportedBytes + contentBytes > MAX_IMPORT_TOTAL_BYTES && importedFiles.length > 0) {
+        capped = true;
+        skippedFiles.push({
+          path: target.path,
+          reason: "Workspace total size limit reached",
+          category: "limit"
+        });
+        continue;
+      }
+      totalImportedBytes += contentBytes;
+      const sha256 = crypto12.createHash("sha256").update(decoded.content, "utf8").digest("hex");
+      const fileName = target.path.split("/").pop() || target.path;
+      importedFiles.push({
+        path: target.path,
+        name: fileName,
+        content: decoded.content,
+        language: detectCodeLanguage(target.path),
+        size: Math.max(byteSize, contentBytes),
+        sha256,
+        changed: false
+      });
+      filesDownloaded += 1;
+    }
+    emitProgress(
+      "downloading_files",
+      5,
+      "Downloading files",
+      `${filesDownloaded} of ${filesDiscovered} files downloaded...`
+    );
+  }
+  if (importedFiles.length === 0) {
+    throw new GitHubServiceError(
+      fileErrors[0]?.reason || "Could not download any importable source files from this repository.",
+      422,
+      "GITHUB_NETWORK_ERROR"
+    );
+  }
+  foldersCreated = countUniqueFolders(importedFiles.map((f) => f.path));
+  emitProgress(
+    "building_workspace",
+    6,
+    "Building workspace structure",
+    `Organized ${importedFiles.length} files across ${foldersCreated} folders...`
+  );
+  importedFiles.sort((a, b) => a.path.localeCompare(b.path));
+  const importWarnings = [];
+  if (treeTruncated) {
+    importWarnings.push(
+      "GitHub marked the repository Git tree as very large; subtrees were traversed up to workspace safety limits."
+    );
+  }
+  if (capped) {
+    importWarnings.push(
+      `Imported the highest-priority ${importedFiles.length} files within the ${MAX_IMPORT_FILES}-file / ${Math.round(MAX_IMPORT_TOTAL_BYTES / (1024 * 1024))} MB workspace limit.`
+    );
+  }
+  if (fileErrors.length > 0) {
+    importWarnings.push(`${fileErrors.length} file(s) failed to download.`);
+  }
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const metadata = {
+    owner: repoItem.ownerLogin || owner,
+    repo: repoItem.name || repo,
+    repositoryId: repoItem.id,
+    branch,
+    defaultBranch: repoItem.defaultBranch,
+    importedCommitSha: commitSha,
+    lastSyncedCommitSha: commitSha,
+    importedAt: nowIso,
+    visibility: repoItem.visibility,
+    privateRepo: repoItem.private,
+    sourceUrl: `${repoItem.htmlUrl}/tree/${encodeURIComponent(branch)}`,
+    totalFilesFound: allBlobs.length,
+    importedFilesCount: importedFiles.length,
+    changedFilesCount: 0,
+    foldersCreated,
+    truncated: treeTruncated || capped,
+    treeTruncated,
+    skippedFiles: skippedFiles.slice(0, 150),
+    fileErrors,
+    importWarnings
+  };
+  emitProgress(
+    "preparing_studio",
+    7,
+    "Preparing PRISM AI Studio",
+    `Ready with ${importedFiles.length} files from ${metadata.owner}/${metadata.repo}@${branch}.`
+  );
+  onProgress({
+    type: "done",
+    stage: "preparing_studio",
+    stageIndex: 7,
+    totalStages: 7,
+    label: "Preparing PRISM AI Studio",
+    detail: `Imported ${importedFiles.length} files across ${foldersCreated} folders.`,
+    filesDiscovered,
+    filesDownloaded,
+    foldersCreated,
+    skippedCount: skippedFiles.length,
+    fileErrors,
+    result: {
+      files: importedFiles,
+      metadata
+    }
+  });
+  return { files: importedFiles, metadata };
+}
+async function checkGitHubSyncStatus(params) {
+  const { userId, reqForConfig, fetchImpl } = params;
+  const owner = validateOwnerOrRepoSlug(params.owner, "owner");
+  const repo = validateOwnerOrRepoSlug(params.repo, "repo");
+  const branch = validateBranchRef(params.branch);
+  const importedSha = params.importedCommitSha ? validateCommitSha(params.importedCommitSha) : null;
+  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const [branchesResp, branchResp, commitsResp] = await Promise.all([
+    githubRequest(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+      { fetchImpl, grantAccessUrl, context: "branch" }
+    ),
+    githubRequest(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeURIComponent(branch)}`,
+      { fetchImpl, grantAccessUrl, context: "branch" }
+    ),
+    githubRequest(
+      token,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=15`,
+      { fetchImpl, grantAccessUrl, context: "repo" }
+    )
+  ]);
+  const availableBranches = branchesResp.data.map((b) => ({
+    name: b.name,
+    protected: Boolean(b.protected),
+    commitSha: b.commit?.sha || ""
+  }));
+  const latestCommitSha = branchResp.data.commit?.sha || commitsResp.data[0]?.sha || "";
+  const recentCommits = commitsResp.data.map(mapCommitItem);
+  const latestCommit = recentCommits[0] || null;
+  if (!importedSha || importedSha === latestCommitSha) {
+    return {
+      owner,
+      repo,
+      branch,
+      availableBranches,
+      importedCommitSha: importedSha,
+      latestCommitSha,
+      latestCommit,
+      recentCommits,
+      aheadByRemote: 0,
+      upToDate: Boolean(importedSha && importedSha === latestCommitSha),
+      compareUrl: null,
+      changedFiles: [],
+      truncatedCompare: false
+    };
+  }
+  const compareResp = await githubRequest(
+    token,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/compare/${encodeURIComponent(importedSha)}...${encodeURIComponent(latestCommitSha)}`,
+    { fetchImpl, grantAccessUrl, context: "compare" }
+  );
+  const rawChanged = compareResp.data.files || [];
+  const truncatedCompare = rawChanged.length > MAX_SYNC_DIFF_CONTENT_FILES;
+  const subset = rawChanged.slice(0, MAX_SYNC_DIFF_CONTENT_FILES);
+  const changedFiles = await Promise.all(
+    subset.map(async (f) => {
+      const status = f.status === "added" ? "added" : f.status === "removed" ? "removed" : f.status === "renamed" ? "renamed" : "modified";
+      const pathCheck = sanitizeAndClassifyRepoPath(f.filename);
+      if (status === "removed" || !pathCheck.allowed || !f.sha) {
+        return {
+          path: f.filename,
+          status,
+          previousPath: f.previous_filename,
+          additions: f.additions || 0,
+          deletions: f.deletions || 0,
+          patch: f.patch,
+          remoteContent: null,
+          binaryOrTooLarge: !pathCheck.allowed
+        };
+      }
+      try {
+        const { data: blob } = await githubRequest(
+          token,
+          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs/${encodeURIComponent(f.sha)}`,
+          { fetchImpl, grantAccessUrl, context: "repo" }
+        );
+        const decoded = decodeGitHubBlobContent(blob);
+        if (decoded.isBinary || Buffer.byteLength(decoded.content, "utf8") > MAX_SINGLE_FILE_BYTES) {
+          return {
+            path: f.filename,
+            status,
+            previousPath: f.previous_filename,
+            additions: f.additions || 0,
+            deletions: f.deletions || 0,
+            patch: f.patch,
+            remoteContent: null,
+            binaryOrTooLarge: true
+          };
+        }
+        return {
+          path: f.filename,
+          status,
+          previousPath: f.previous_filename,
+          additions: f.additions || 0,
+          deletions: f.deletions || 0,
+          patch: f.patch,
+          remoteContent: decoded.content,
+          binaryOrTooLarge: false
+        };
+      } catch {
+        return {
+          path: f.filename,
+          status,
+          previousPath: f.previous_filename,
+          additions: f.additions || 0,
+          deletions: f.deletions || 0,
+          patch: f.patch,
+          remoteContent: null,
+          binaryOrTooLarge: false
+        };
+      }
+    })
+  );
+  return {
+    owner,
+    repo,
+    branch,
+    availableBranches,
+    importedCommitSha: importedSha,
+    latestCommitSha,
+    latestCommit,
+    recentCommits,
+    aheadByRemote: compareResp.data.ahead_by || recentCommits.length,
+    upToDate: false,
+    compareUrl: compareResp.data.html_url || null,
+    changedFiles,
+    truncatedCompare
+  };
+}
+var GITHUB_API_BASE, MAX_SINGLE_FILE_BYTES, MAX_IMPORT_FILES, MAX_IMPORT_TOTAL_BYTES, MAX_TREE_SUBTREE_CALLS, MAX_SYNC_DIFF_CONTENT_FILES, BLOB_DOWNLOAD_CONCURRENCY, GitHubServiceError, EXCLUDED_DIRS, BINARY_EXTENSIONS, EXCLUDED_LOCK_OR_MIN_FILES;
+var init_githubService = __esm({
+  "server/githubService.ts"() {
+    init_githubConnectionStore();
+    GITHUB_API_BASE = "https://api.github.com";
+    MAX_SINGLE_FILE_BYTES = 512 * 1024;
+    MAX_IMPORT_FILES = 250;
+    MAX_IMPORT_TOTAL_BYTES = 5 * 1024 * 1024;
+    MAX_TREE_SUBTREE_CALLS = 35;
+    MAX_SYNC_DIFF_CONTENT_FILES = 30;
+    BLOB_DOWNLOAD_CONCURRENCY = 6;
+    GitHubServiceError = class extends Error {
+      constructor(message, status, code, actionUrl = null) {
+        super(message);
+        this.name = "GitHubServiceError";
+        this.status = status;
+        this.code = code;
+        this.actionUrl = actionUrl;
+      }
+    };
+    EXCLUDED_DIRS = /* @__PURE__ */ new Set([
+      ".git",
+      "node_modules",
+      ".next",
+      ".nuxt",
+      "dist",
+      "build",
+      "out",
+      ".cache",
+      "__pycache__",
+      "__macosx",
+      "vendor",
+      ".venv",
+      "venv",
+      "target",
+      "coverage",
+      ".turbo",
+      ".parcel-cache"
+    ]);
+    BINARY_EXTENSIONS = /* @__PURE__ */ new Set([
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".webp",
+      ".bmp",
+      ".ico",
+      ".tiff",
+      ".tif",
+      ".avif",
+      ".pdf",
+      ".zip",
+      ".tar",
+      ".gz",
+      ".tgz",
+      ".bz2",
+      ".xz",
+      ".7z",
+      ".rar",
+      ".woff",
+      ".woff2",
+      ".ttf",
+      ".otf",
+      ".eot",
+      ".mp4",
+      ".webm",
+      ".mov",
+      ".avi",
+      ".mp3",
+      ".wav",
+      ".ogg",
+      ".flac",
+      ".exe",
+      ".dll",
+      ".so",
+      ".dylib",
+      ".bin",
+      ".wasm",
+      ".class",
+      ".jar",
+      ".war",
+      ".pyc",
+      ".pyo",
+      ".sqlite",
+      ".db",
+      ".lockb"
+    ]);
+    EXCLUDED_LOCK_OR_MIN_FILES = /* @__PURE__ */ new Set([
+      ".ds_store",
+      "thumbs.db",
+      "package-lock.json",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "bun.lock",
+      "bun.lockb"
+    ]);
+  }
+});
+
 // src/db/workspaceRepository.ts
 var workspaceRepository_exports = {};
 __export(workspaceRepository_exports, {
@@ -12146,10 +13779,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto11 from "node:crypto";
+import crypto13 from "node:crypto";
 import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto11.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto13.randomBytes(8).toString("hex")}`;
 }
 function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
@@ -12479,8 +14112,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto11.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto11.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto13.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto13.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -12762,7 +14395,7 @@ function createAuthApp() {
       webhookRawParser(req, res, next);
     } else if (req.path === "/api/team/docs/upload") {
       teamUploadJsonParser(req, res, next);
-    } else if (req.path.startsWith("/api/code/") || req.path === "/api/ai/providers/orchestrate") {
+    } else if (req.path.startsWith("/api/code/") || req.path.startsWith("/api/github/") || req.path === "/api/ai/providers/orchestrate") {
       codeStudioJsonParser(req, res, next);
     } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path.startsWith("/api/groq/") || req.path.startsWith("/api/team/") || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
       workspaceJsonParser(req, res, next);
@@ -12981,6 +14614,133 @@ function createAuthApp() {
       res.status(500).type("html").send(renderOAuthCallbackHtml(false, rawProvider, safeErrMsg));
     }
   }
+  app.get("/api/github/connection", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const connection = await getGitHubConnectionStatus(user.id, req);
+      res.json({ ok: true, connection });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unable to check GitHub connection status.";
+      res.status(500).json({ error: msg });
+    }
+  });
+  app.get("/api/github/connect/url", requireAuth, (req, res) => {
+    const user = res.locals["user"];
+    const config = getGitHubConnectConfig(req);
+    if (!config.oauthConfigured) {
+      res.status(422).json({
+        code: "GITHUB_NOT_CONFIGURED",
+        error: "GitHub OAuth is not configured yet. Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to your server environment variables and register the callback URL below.",
+        requiredEnvVars: ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"],
+        callbackUrl: config.callbackUrl
+      });
+      return;
+    }
+    const { state, nonce } = createGitHubConnectState(user.id, config.callbackUrl);
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...getCookieOptions(req, "/auth/callback"),
+      maxAge: 10 * 60 * 1e3
+    });
+    const params = new URLSearchParams({
+      client_id: config.clientId,
+      redirect_uri: config.callbackUrl,
+      scope: "repo read:user read:org",
+      state
+    });
+    res.json({
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+      callbackUrl: config.callbackUrl
+    });
+  });
+  async function handleGitHubConnectCallback(req, res) {
+    await syncStoreFromRemote();
+    const error = typeof req.query["error"] === "string" ? req.query["error"] : void 0;
+    const errorDesc = typeof req.query["error_description"] === "string" ? req.query["error_description"] : void 0;
+    const code = typeof req.query["code"] === "string" ? req.query["code"] : void 0;
+    const state = typeof req.query["state"] === "string" ? req.query["state"] : void 0;
+    const stateNonce = req.cookies?.[STATE_COOKIE_NAME];
+    res.clearCookie(STATE_COOKIE_NAME, getCookieOptions(req, "/auth/callback"));
+    if (error) {
+      const friendly = error === "access_denied" || error === "user_cancelled_authorize" ? "GitHub authorization was cancelled." : errorDesc || `GitHub returned error: ${error}`;
+      res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, friendly));
+      return;
+    }
+    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
+    if (!code || !stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      res.status(400).type("html").send(
+        renderGitHubConnectCallbackHtml(
+          false,
+          "Security verification failed (invalid or expired OAuth state). Please try connecting again."
+        )
+      );
+      return;
+    }
+    const cookieSid = extractSessionToken(req);
+    if (cookieSid) {
+      const sessionUser = getSessionPublicUser(cookieSid);
+      if (sessionUser && sessionUser.id !== stateCheck.prismUserId) {
+        res.status(400).type("html").send(
+          renderGitHubConnectCallbackHtml(
+            false,
+            "Active session mismatch. Please try connecting GitHub again."
+          )
+        );
+        return;
+      }
+    }
+    const config = getGitHubConnectConfig(req);
+    if (!config.oauthConfigured) {
+      res.status(500).type("html").send(renderGitHubConnectCallbackHtml(false, "GitHub OAuth credentials are not configured."));
+      return;
+    }
+    try {
+      const tokenResp = await fetch("https://github.com/login/oauth/access_token", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+          "User-Agent": "PRISM-AI-Studio/2.0"
+        },
+        body: JSON.stringify({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          code,
+          redirect_uri: stateCheck.redirectUri
+        }),
+        signal: AbortSignal.timeout(12e3)
+      });
+      const tokenJson = await tokenResp.json().catch(() => ({}));
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        const errMsg = tokenJson.error_description || tokenJson.error || "GitHub did not issue an access token.";
+        res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, errMsg));
+        return;
+      }
+      const verified = await verifyGitHubAccountWithToken(tokenJson.access_token);
+      const tokenScopes = verified.scopes.length > 0 ? verified.scopes : (tokenJson.scope || "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      await saveUserGitHubConnection({
+        userId: stateCheck.prismUserId,
+        accessToken: tokenJson.access_token,
+        refreshToken: tokenJson.refresh_token || null,
+        tokenExpiresAt: typeof tokenJson.expires_in === "number" ? new Date(Date.now() + tokenJson.expires_in * 1e3).toISOString() : null,
+        scopes: tokenScopes,
+        account: verified.account
+      });
+      res.status(200).type("html").send(renderGitHubConnectCallbackHtml(true, verified.account.login));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Unable to complete GitHub connection right now.";
+      console.error("GitHub connect callback error:", msg);
+      res.status(500).type("html").send(renderGitHubConnectCallbackHtml(false, msg));
+    }
+  }
+  app.get(
+    ["/auth/callback/github-connect", "/auth/callback/github-connect/"],
+    handleGitHubConnectCallback
+  );
+  app.post("/api/github/disconnect", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    await deleteUserGitHubConnection(user.id);
+    res.json({ ok: true });
+  });
   app.get(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
   app.post(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
   app.post("/api/auth/signup", requireSameOrigin, async (req, res) => {
@@ -13622,6 +15382,13 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       });
       return;
     }
+    let resolvedToken = token;
+    if (!resolvedToken) {
+      const ghConn = await getUserGitHubConnection(user.id);
+      if (ghConn?.accessToken) {
+        resolvedToken = ghConn.accessToken;
+      }
+    }
     try {
       const result = await publishGitHubPrReview({
         repository,
@@ -13629,7 +15396,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         summaryBody: summaryBody || "PRISM AI Multi-Agent Code Review summary.",
         comments,
         humanApproved,
-        token
+        token: resolvedToken
       });
       res.json(result);
     } catch (err) {
@@ -13639,6 +15406,187 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       }
       console.error("GitHub PR publish error:", err);
       res.status(502).json({ error: "Unable to publish PR review comments right now." });
+    }
+  });
+  app.get("/api/github/repos", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const page = Number(req.query["page"]) || 1;
+      const perPage = Number(req.query["perPage"]) || 20;
+      const q = typeof req.query["q"] === "string" ? req.query["q"] : "";
+      const rawVis = typeof req.query["visibility"] === "string" ? req.query["visibility"] : "all";
+      const visibility = rawVis === "public" || rawVis === "private" ? rawVis : "all";
+      const rawOwner = typeof req.query["ownerFilter"] === "string" ? req.query["ownerFilter"] : "all";
+      const ownerFilter = rawOwner === "personal" || rawOwner === "organization" ? rawOwner : "all";
+      const data = await listAccessibleRepositories(
+        user.id,
+        { page, perPage, q, visibility, ownerFilter },
+        req
+      );
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: "Unable to list GitHub repositories right now." });
+    }
+  });
+  app.get("/api/github/repos/:owner/:repo", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const owner = String(req.params["owner"] || "");
+    const repo = String(req.params["repo"] || "");
+    const branch = typeof req.query["branch"] === "string" ? req.query["branch"] : void 0;
+    try {
+      const details = await getRepositoryDetails(user.id, owner, repo, branch, req);
+      res.json({ ok: true, details });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: "Unable to load repository details from GitHub." });
+    }
+  });
+  app.get("/api/github/repos/:owner/:repo/branches", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const owner = String(req.params["owner"] || "");
+    const repo = String(req.params["repo"] || "");
+    const page = Number(req.query["page"]) || 1;
+    try {
+      const result = await listRepositoryBranches(user.id, owner, repo, page, req);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: "Unable to load repository branches from GitHub." });
+    }
+  });
+  app.get("/api/github/repos/:owner/:repo/commits", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const owner = String(req.params["owner"] || "");
+    const repo = String(req.params["repo"] || "");
+    const branch = typeof req.query["branch"] === "string" ? req.query["branch"] : "main";
+    const perPage = Number(req.query["perPage"]) || 15;
+    try {
+      const commits = await listRepositoryCommits(user.id, owner, repo, branch, perPage, req);
+      res.json({ ok: true, commits });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: "Unable to load repository commits from GitHub." });
+    }
+  });
+  app.post("/api/github/import/stream", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`gh_tree_import:${user.id}`, 20, 5 * 60 * 1e3)) {
+      res.status(429).json({
+        error: "Too many GitHub repository imports. Please wait a moment.",
+        code: "GITHUB_RATE_LIMIT"
+      });
+      return;
+    }
+    const owner = typeof req.body?.owner === "string" ? req.body.owner.trim() : "";
+    const repo = typeof req.body?.repo === "string" ? req.body.repo.trim() : "";
+    const branch = typeof req.body?.branch === "string" ? req.body.branch.trim() : "";
+    if (!owner || !repo || !branch) {
+      res.status(400).json({
+        error: "Repository owner, repository name, and branch are required.",
+        code: "GITHUB_VALIDATION_ERROR"
+      });
+      return;
+    }
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders();
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(": keepalive\n\n");
+      }
+    }, 15e3);
+    const writeEvent = (payload) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}
+
+`);
+      }
+    };
+    try {
+      await streamImportGitHubRepository({
+        userId: user.id,
+        owner,
+        repo,
+        branch,
+        reqForConfig: req,
+        signal: abortController.signal,
+        onProgress: (event) => {
+          writeEvent(event);
+        }
+      });
+      res.end();
+    } catch (err) {
+      const ghErr = err instanceof GitHubServiceError ? err : null;
+      writeEvent({
+        type: "error",
+        stage: "connecting",
+        stageIndex: 1,
+        totalStages: 7,
+        label: "Import stopped",
+        detail: err instanceof Error ? err.message : "Unable to import repository from GitHub.",
+        filesDiscovered: 0,
+        filesDownloaded: 0,
+        foldersCreated: 0,
+        skippedCount: 0,
+        fileErrors: [],
+        errorCode: ghErr?.code || "GITHUB_NETWORK_ERROR",
+        actionUrl: ghErr?.actionUrl || null
+      });
+      res.end();
+    } finally {
+      clearInterval(keepalive);
+    }
+  });
+  app.post("/api/github/sync/status", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const owner = typeof req.body?.owner === "string" ? req.body.owner.trim() : "";
+    const repo = typeof req.body?.repo === "string" ? req.body.repo.trim() : "";
+    const branch = typeof req.body?.branch === "string" ? req.body.branch.trim() : "";
+    const importedCommitSha = typeof req.body?.importedCommitSha === "string" ? req.body.importedCommitSha.trim() : void 0;
+    if (!owner || !repo || !branch) {
+      res.status(400).json({
+        error: "Repository owner, name, and branch are required.",
+        code: "GITHUB_VALIDATION_ERROR"
+      });
+      return;
+    }
+    try {
+      const syncStatus = await checkGitHubSyncStatus({
+        userId: user.id,
+        owner,
+        repo,
+        branch,
+        importedCommitSha,
+        reqForConfig: req
+      });
+      res.json({ ok: true, sync: syncStatus });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: "Unable to check GitHub sync status right now." });
     }
   });
   app.post("/api/code/github/webhook", async (req, res) => {
@@ -14873,6 +16821,8 @@ var init_createAuthApp = __esm({
     init_groqRoutes();
     init_teamRoutes();
     init_teamService();
+    init_githubConnectionStore();
+    init_githubService();
     sqlRepoPromise = null;
   }
 });

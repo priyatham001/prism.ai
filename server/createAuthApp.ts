@@ -119,6 +119,26 @@ import {
   finalizeArchivedAiPrompt,
   resolveTeamMemberIdentity,
 } from './teamService.ts';
+import {
+  consumeGitHubConnectState,
+  createGitHubConnectState,
+  deleteUserGitHubConnection,
+  getGitHubConnectConfig,
+  getUserGitHubConnection,
+  renderGitHubConnectCallbackHtml,
+  saveUserGitHubConnection,
+} from './githubConnectionStore.ts';
+import {
+  GitHubServiceError,
+  checkGitHubSyncStatus,
+  getGitHubConnectionStatus,
+  getRepositoryDetails,
+  listAccessibleRepositories,
+  listRepositoryBranches,
+  listRepositoryCommits,
+  streamImportGitHubRepository,
+  verifyGitHubAccountWithToken,
+} from './githubService.ts';
 
 let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
 function getSqlRepo(): Promise<typeof WorkspaceRepoModule> {
@@ -188,6 +208,7 @@ export function createAuthApp(): Express {
       teamUploadJsonParser(req, res, next);
     } else if (
       req.path.startsWith('/api/code/') ||
+      req.path.startsWith('/api/github/') ||
       req.path === '/api/ai/providers/orchestrate'
     ) {
       codeStudioJsonParser(req, res, next);
@@ -488,6 +509,188 @@ export function createAuthApp(): Express {
       res.status(500).type('html').send(renderOAuthCallbackHtml(false, rawProvider, safeErrMsg));
     }
   }
+
+  // Separate GitHub Repository Connection OAuth (independent of PRISM AI login account)
+  app.get('/api/github/connection', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const connection = await getGitHubConnectionStatus(user.id, req);
+      res.json({ ok: true, connection });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to check GitHub connection status.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.get('/api/github/connect/url', requireAuth, (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const config = getGitHubConnectConfig(req);
+    if (!config.oauthConfigured) {
+      res.status(422).json({
+        code: 'GITHUB_NOT_CONFIGURED',
+        error:
+          'GitHub OAuth is not configured yet. Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to your server environment variables and register the callback URL below.',
+        requiredEnvVars: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+        callbackUrl: config.callbackUrl,
+      });
+      return;
+    }
+
+    const { state, nonce } = createGitHubConnectState(user.id, config.callbackUrl);
+    res.cookie(STATE_COOKIE_NAME, nonce, {
+      ...getCookieOptions(req, '/auth/callback'),
+      maxAge: 10 * 60 * 1000,
+    });
+
+    const params = new URLSearchParams({
+      client_id: config.clientId,
+      redirect_uri: config.callbackUrl,
+      scope: 'repo read:user read:org',
+      state,
+    });
+    res.json({
+      url: `https://github.com/login/oauth/authorize?${params.toString()}`,
+      callbackUrl: config.callbackUrl,
+    });
+  });
+
+  async function handleGitHubConnectCallback(req: Request, res: Response): Promise<void> {
+    await syncStoreFromRemote();
+    const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+    const errorDesc =
+      typeof req.query['error_description'] === 'string'
+        ? req.query['error_description']
+        : undefined;
+    const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+    const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+    const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+    res.clearCookie(STATE_COOKIE_NAME, getCookieOptions(req, '/auth/callback'));
+
+    if (error) {
+      const friendly =
+        error === 'access_denied' || error === 'user_cancelled_authorize'
+          ? 'GitHub authorization was cancelled.'
+          : errorDesc || `GitHub returned error: ${error}`;
+      res.status(400).type('html').send(renderGitHubConnectCallbackHtml(false, friendly));
+      return;
+    }
+
+    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
+    if (!code || !stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderGitHubConnectCallbackHtml(
+            false,
+            'Security verification failed (invalid or expired OAuth state). Please try connecting again.',
+          ),
+        );
+      return;
+    }
+
+    // If a session cookie is present in this browser, ensure it belongs to the same PRISM AI user
+    const cookieSid = extractSessionToken(req);
+    if (cookieSid) {
+      const sessionUser = getSessionPublicUser(cookieSid);
+      if (sessionUser && sessionUser.id !== stateCheck.prismUserId) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderGitHubConnectCallbackHtml(
+              false,
+              'Active session mismatch. Please try connecting GitHub again.',
+            ),
+          );
+        return;
+      }
+    }
+
+    const config = getGitHubConnectConfig(req);
+    if (!config.oauthConfigured) {
+      res
+        .status(500)
+        .type('html')
+        .send(renderGitHubConnectCallbackHtml(false, 'GitHub OAuth credentials are not configured.'));
+      return;
+    }
+
+    try {
+      const tokenResp = await fetch('https://github.com/login/oauth/access_token', {
+        method: 'POST',
+        headers: {
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+          'User-Agent': 'PRISM-AI-Studio/2.0',
+        },
+        body: JSON.stringify({
+          client_id: config.clientId,
+          client_secret: config.clientSecret,
+          code,
+          redirect_uri: stateCheck.redirectUri,
+        }),
+        signal: AbortSignal.timeout(12000),
+      });
+
+      const tokenJson = (await tokenResp.json().catch(() => ({}))) as {
+        access_token?: string;
+        refresh_token?: string;
+        expires_in?: number;
+        scope?: string;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (!tokenResp.ok || !tokenJson.access_token) {
+        const errMsg =
+          tokenJson.error_description || tokenJson.error || 'GitHub did not issue an access token.';
+        res.status(400).type('html').send(renderGitHubConnectCallbackHtml(false, errMsg));
+        return;
+      }
+
+      const verified = await verifyGitHubAccountWithToken(tokenJson.access_token);
+      const tokenScopes =
+        verified.scopes.length > 0
+          ? verified.scopes
+          : (tokenJson.scope || '')
+              .split(/[\s,]+/)
+              .map((s) => s.trim())
+              .filter(Boolean);
+
+      await saveUserGitHubConnection({
+        userId: stateCheck.prismUserId,
+        accessToken: tokenJson.access_token,
+        refreshToken: tokenJson.refresh_token || null,
+        tokenExpiresAt:
+          typeof tokenJson.expires_in === 'number'
+            ? new Date(Date.now() + tokenJson.expires_in * 1000).toISOString()
+            : null,
+        scopes: tokenScopes,
+        account: verified.account,
+      });
+
+      res.status(200).type('html').send(renderGitHubConnectCallbackHtml(true, verified.account.login));
+    } catch (err) {
+      const msg =
+        err instanceof Error ? err.message : 'Unable to complete GitHub connection right now.';
+      console.error('GitHub connect callback error:', msg);
+      // Never return 502/503/504 on /auth/callback*
+      res.status(500).type('html').send(renderGitHubConnectCallbackHtml(false, msg));
+    }
+  }
+
+  app.get(
+    ['/auth/callback/github-connect', '/auth/callback/github-connect/'],
+    handleGitHubConnectCallback,
+  );
+
+  app.post('/api/github/disconnect', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    await deleteUserGitHubConnection(user.id);
+    res.json({ ok: true });
+  });
 
   // Register BOTH with and without trailing slash, and both GET + POST (for Apple form_post)
   app.get(['/auth/callback/:provider', '/auth/callback/:provider/'], handleOAuthCallback);
@@ -1266,6 +1469,14 @@ export function createAuthApp(): Express {
       return;
     }
 
+    let resolvedToken = token;
+    if (!resolvedToken) {
+      const ghConn = await getUserGitHubConnection(user.id);
+      if (ghConn?.accessToken) {
+        resolvedToken = ghConn.accessToken;
+      }
+    }
+
     try {
       const result = await publishGitHubPrReview({
         repository,
@@ -1273,7 +1484,7 @@ export function createAuthApp(): Express {
         summaryBody: summaryBody || 'PRISM AI Multi-Agent Code Review summary.',
         comments,
         humanApproved,
-        token,
+        token: resolvedToken,
       });
       res.json(result);
     } catch (err) {
@@ -1283,6 +1494,222 @@ export function createAuthApp(): Express {
       }
       console.error('GitHub PR publish error:', err);
       res.status(502).json({ error: 'Unable to publish PR review comments right now.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Real GitHub Repository Browser, Branch Selection, Git Trees Import & Sync
+  // ---------------------------------------------------------------------------
+
+  app.get('/api/github/repos', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const page = Number(req.query['page']) || 1;
+      const perPage = Number(req.query['perPage']) || 20;
+      const q = typeof req.query['q'] === 'string' ? req.query['q'] : '';
+      const rawVis = typeof req.query['visibility'] === 'string' ? req.query['visibility'] : 'all';
+      const visibility =
+        rawVis === 'public' || rawVis === 'private' ? rawVis : 'all';
+      const rawOwner =
+        typeof req.query['ownerFilter'] === 'string' ? req.query['ownerFilter'] : 'all';
+      const ownerFilter =
+        rawOwner === 'personal' || rawOwner === 'organization' ? rawOwner : 'all';
+
+      const data = await listAccessibleRepositories(
+        user.id,
+        { page, perPage, q, visibility, ownerFilter },
+        req,
+      );
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to list GitHub repositories right now.' });
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const owner = String(req.params['owner'] || '');
+    const repo = String(req.params['repo'] || '');
+    const branch = typeof req.query['branch'] === 'string' ? req.query['branch'] : undefined;
+    try {
+      const details = await getRepositoryDetails(user.id, owner, repo, branch, req);
+      res.json({ ok: true, details });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to load repository details from GitHub.' });
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/branches', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const owner = String(req.params['owner'] || '');
+    const repo = String(req.params['repo'] || '');
+    const page = Number(req.query['page']) || 1;
+    try {
+      const result = await listRepositoryBranches(user.id, owner, repo, page, req);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to load repository branches from GitHub.' });
+    }
+  });
+
+  app.get('/api/github/repos/:owner/:repo/commits', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const owner = String(req.params['owner'] || '');
+    const repo = String(req.params['repo'] || '');
+    const branch = typeof req.query['branch'] === 'string' ? req.query['branch'] : 'main';
+    const perPage = Number(req.query['perPage']) || 15;
+    try {
+      const commits = await listRepositoryCommits(user.id, owner, repo, branch, perPage, req);
+      res.json({ ok: true, commits });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to load repository commits from GitHub.' });
+    }
+  });
+
+  app.post('/api/github/import/stream', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_tree_import:${user.id}`, 20, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many GitHub repository imports. Please wait a moment.',
+        code: 'GITHUB_RATE_LIMIT',
+      });
+      return;
+    }
+
+    const owner = typeof req.body?.owner === 'string' ? req.body.owner.trim() : '';
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() : '';
+
+    if (!owner || !repo || !branch) {
+      res.status(400).json({
+        error: 'Repository owner, repository name, and branch are required.',
+        code: 'GITHUB_VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders();
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+
+    const keepalive = setInterval(() => {
+      if (!res.writableEnded) {
+        res.write(': keepalive\n\n');
+      }
+    }, 15000);
+
+    const writeEvent = (payload: unknown) => {
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+
+    try {
+      await streamImportGitHubRepository({
+        userId: user.id,
+        owner,
+        repo,
+        branch,
+        reqForConfig: req,
+        signal: abortController.signal,
+        onProgress: (event) => {
+          writeEvent(event);
+        },
+      });
+      res.end();
+    } catch (err) {
+      const ghErr = err instanceof GitHubServiceError ? err : null;
+      writeEvent({
+        type: 'error',
+        stage: 'connecting',
+        stageIndex: 1,
+        totalStages: 7,
+        label: 'Import stopped',
+        detail:
+          err instanceof Error ? err.message : 'Unable to import repository from GitHub.',
+        filesDiscovered: 0,
+        filesDownloaded: 0,
+        foldersCreated: 0,
+        skippedCount: 0,
+        fileErrors: [],
+        errorCode: ghErr?.code || 'GITHUB_NETWORK_ERROR',
+        actionUrl: ghErr?.actionUrl || null,
+      });
+      res.end();
+    } finally {
+      clearInterval(keepalive);
+    }
+  });
+
+  app.post('/api/github/sync/status', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const owner = typeof req.body?.owner === 'string' ? req.body.owner.trim() : '';
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() : '';
+    const importedCommitSha =
+      typeof req.body?.importedCommitSha === 'string'
+        ? req.body.importedCommitSha.trim()
+        : undefined;
+
+    if (!owner || !repo || !branch) {
+      res.status(400).json({
+        error: 'Repository owner, name, and branch are required.',
+        code: 'GITHUB_VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    try {
+      const syncStatus = await checkGitHubSyncStatus({
+        userId: user.id,
+        owner,
+        repo,
+        branch,
+        importedCommitSha,
+        reqForConfig: req,
+      });
+      res.json({ ok: true, sync: syncStatus });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({ error: 'Unable to check GitHub sync status right now.' });
     }
   });
 
