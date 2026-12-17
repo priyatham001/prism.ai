@@ -1,0 +1,200 @@
+{
+  "auditVersion": "V2",
+  "project": "PS-004 - PRISM AI Multi-Agent Automated Code Review Pipeline",
+  "team": "CodeCatalysts",
+  "admin": "Priyatham",
+  "promptId": "PRISM-PROMPT-001",
+  "timestampIST": "2026-12-16 20:35 IST",
+  "approvalStatus": "Pending Admin Approval",
+  "changes": [
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Environment & Secrets Template",
+      "filePath": "/.env.example",
+      "reason": "Add placeholders for Gemini, SambaNova, Mistral, Cloudflare, and NVIDIA alongside existing Groq and OpenRouter env keys.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "7-Provider AI Backend & Contracts",
+      "filePath": "/server/aiProviderRegistry.ts",
+      "reason": "Fix Groq config resolver TS errors and expand managed providers to all 7 providers (Gemini primary, Groq, SambaNova, OpenRouter, Mistral, Cloudflare, NVIDIA).",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "7-Provider AI Backend & Contracts",
+      "filePath": "/server/aiProviderChain.ts",
+      "reason": "Set silent fallback chain order starting with Gemini 2.0 Flash with 30s per-provider timeout and 90s total budget, including Cloudflare Workers AI and NVIDIA NIM.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "7-Provider AI Backend & Contracts",
+      "filePath": "/server/aiProviders.ts",
+      "reason": "Expand AI provider status and orchestration endpoints to include all 7 providers with 30s provider timeouts.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "7-Provider AI Backend & Contracts",
+      "filePath": "/server/aiService.ts",
+      "reason": "Set Gemini primary model to gemini-2.0-flash and align server AI timeout defaults.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Static & Multi-Agent Analysis",
+      "filePath": "/server/codeAnalysisEngine.ts",
+      "reason": "Fix regex character range compilation error for deterministic code scanning.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "API & Auth Server",
+      "filePath": "/server/createAuthApp.ts",
+      "reason": "Fix provider update and audit logging TS errors, add NVIDIA orchestration, 90s stream chain budget, preferredProvider streaming, and live SSE failover status events.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Shared Contracts & Team Types",
+      "filePath": "/server/teamUtils.ts",
+      "reason": "Expand ManagedAiProviderId and TeamAuditLogRecord target types for all 7 providers and prompt_audit.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Shared Contracts & Team Types",
+      "filePath": "/src/types/contracts.ts",
+      "reason": "Align frontend TypeScript contracts for all 7 AI providers, execution modes, and prompt_audit target types.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Typography & Entry Styling",
+      "filePath": "/index.html",
+      "reason": "Load Inter and JetBrains Mono fonts and align PRISM AI page metadata.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Typography & Entry Styling",
+      "filePath": "/src/index.css",
+      "reason": "Apply Inter UI font and Google AI Studio dark theme base styles.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Intro, StartPage & Auth Flow",
+      "filePath": "/src/components/PrismIntroPage.tsx",
+      "reason": "Rebuild as 2.2s pure CSS animation with immediate Get Started and Skip Intro actions.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Intro, StartPage & Auth Flow",
+      "filePath": "/src/components/StartPage.tsx",
+      "reason": "Create pre-login StartPage showcasing multi-agent architecture, View Demo Review, and Replay Intro.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Intro, StartPage & Auth Flow",
+      "filePath": "/src/App.tsx",
+      "reason": "Handle Firebase redirect results on startup and wire intro, start, auth, and demo-review routes.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Intro, StartPage & Auth Flow",
+      "filePath": "/src/components/auth/AuthPage.tsx",
+      "reason": "Fix Google and GitHub Firebase OAuth popup/redirect handling with server fallback.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Frontend API Client",
+      "filePath": "/src/services/workspaceService.ts",
+      "reason": "Add 95s chain timeouts, fetchDemoCodeFiles, admin 7-provider management calls, audit log fetcher, and preferredProvider/onStatus SSE handling.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Code Review Studio UI",
+      "filePath": "/src/modules/studio/codeSyntax.tsx",
+      "reason": "Apply Google AI Studio dark palette (#0B0D10, #111318, #1A1D23, #2A2E37) to syntax highlighter.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Code Review Studio UI",
+      "filePath": "/src/modules/studio/CodeEditorPane.tsx",
+      "reason": "Add Run Demo Review, 5 Severity Summary Cards, Coordinator metrics, Finding evidence/fix cards, human Accept/Reject controls, Report export, and Publish to PR preview modal.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "AI Workspace UI",
+      "filePath": "/src/modules/workspace/AiWorkspaceView.tsx",
+      "reason": "Support all 7 providers + auto chain + live SSE failover status, Priyatham greeting, provider badge pills, and Google AI Studio dark styling.",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "App Shell & Admin Controls",
+      "filePath": "/src/modules/app/PrismAppShell.tsx",
+      "reason": "Wire demo review trigger, intro replay, sidebar footer, provider selector sync, and Priyatham Admin Drawer (7 AI Providers + Prompt Audit Logs with Approve/Revert).",
+      "approvalStatus": "Pending Admin Approval"
+    },
+    {
+      "promptId": "PRISM-PROMPT-001",
+      "author": "Priyatham",
+      "timestampIST": "2026-12-16 20:35 IST",
+      "module": "Settings & Admin Controls",
+      "filePath": "/src/modules/settings/SettingsView.tsx",
+      "reason": "Add Replay Intro control, interactive 7-Provider AI Pipeline cards for Super Admin, and Google AI Studio dark surfaces.",
+      "approvalStatus": "Pending Admin Approval"
+    }
+  ]
+}

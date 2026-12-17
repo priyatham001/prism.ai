@@ -18,12 +18,12 @@
 }
 
 .dark {
-  --prism-bg: #060708;
-  --prism-surface: #0f1114;
-  --prism-surface-muted: #171a1f;
-  --prism-border: rgba(255, 255, 255, 0.09);
-  --prism-text: #f4f4f5;
-  --prism-text-muted: #a1a1aa;
+  --prism-bg: #0b0d10;
+  --prism-surface: #111419;
+  --prism-surface-muted: #171b22;
+  --prism-border: #272d36;
+  --prism-text: #f4f6f8;
+  --prism-text-muted: #9ba4b0;
 }
 
 @layer base {
@@ -37,16 +37,16 @@
     background-color: var(--prism-bg);
     color: var(--prism-text);
     overflow-x: hidden;
-    font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
   }
 }
 
 .font-display {
-  font-family: "Outfit", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "Outfit", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 .font-body {
-  font-family: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  font-family: "Inter", "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
 .font-mono-dev {

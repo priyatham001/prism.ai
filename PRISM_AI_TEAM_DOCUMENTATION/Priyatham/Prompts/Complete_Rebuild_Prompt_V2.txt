@@ -1,0 +1,49 @@
+Prompt ID: PRISM-PROMPT-ANTIGRAVITY-001
+Date: 2026-12-17
+Member: Priyatham (Admin - Team CodeCatalysts)
+Project: PS-004 - Hackoverflow 2K26
+
+PRISM AI — ANTIGRAVITY PARALLEL WORK - DO NOT TOUCH AI STUDIO FILES
+Project: PS-004 - Hackoverflow 2K26
+Team: CodeCatalysts - Priyatham (Admin), Sujith, Avinash, Vikas
+
+IMPORTANT - PARALLEL WORK RULE:
+Google AI Studio is CURRENTLY working on:
+- Intro animation, Start Page, Auth/Login, Main AI Studio UI, 7-provider chain, Demo Review
+
+YOU (Antigravity) MUST NOT TOUCH THOSE FILES.
+If you touch same files, code will break and dev server will fail with "dev server didn't start".
+
+YOUR WORK IS 100% SEPARATE - Only create NEW files in NEW folders:
+
+YOUR TASKS (ONLY THESE 4):
+
+1. VOICE CHAT BOT - NEW COMPONENT ONLY
+Create NEW file: src/components/VoiceChatBot.tsx (NEW FILE ONLY, do NOT edit existing Chat file)
+- Big Mic button, turns red + pulsing when listening, "Listening..." + wave animation
+- Use Web Speech API (webkitSpeechRecognition) for Speech-to-Text, SpeechSynthesis for Text-to-Speech
+- Flow: Mic -> Speech to Text -> Show transcript -> Call existing /api/ai/chat (do NOT create new API route) -> Speak answer aloud
+- Buttons: Mic ON/OFF, Speaker ON/OFF, Stop Speaking
+- Voice commands: "Review my code", "Check security", "Download report", "Stop"
+- If mic blocked, show: "Mic blocked. Please allow mic or type."
+- Do NOT touch existing Chat UI. This is a standalone component that AI Studio will plug in later.
+
+2. DEMO DATA + DEMO SCRIPT - NEW FILES ONLY
+Create NEW files:
+- src/data/demoCode.ts - Sample vulnerable Python code (SQL injection + hardcoded password + nested loop + duplicate code) + Expected 6-8 findings (Security 3, Performance 2, Quality 3) with file, line, evidence, fix.
+- DEMO_SCRIPT.md - 1-minute demo script for judges: What to say, what to click, what to speak in voice mode. In Priyatham style.
+- Do NOT edit existing demo logic.
+
+3. REPORT DOWNLOAD + GITHUB IMPORT - NEW FILES ONLY
+Create NEW files:
+- src/utils/downloadReport.ts - Function to download review findings as .md and .pdf (use window.print for PDF, Blob for .md). Do NOT edit existing Review page.
+- src/utils/githubImport.ts - Function: Input GitHub repo URL -> Fetch file list via https://api.github.com/repos/{owner}/{repo}/contents -> Return file names + code. Handle public repos only, no login needed. Show error if private repo.
+- Do NOT touch existing GitHub UI.
+
+4. PROMPT AUDIT + DOCUMENTATION - NEW FOLDER ONLY
+Create NEW folder: PRISM_AI_TEAM_DOCUMENTATION/Priyatham/
+Create files ONLY in that folder:
+- Prompts/Complete_Rebuild_Prompt_V2.txt
+- Implementation_Reports/VOICE_BOT_REPORT.md
+- Implementation_Reports/ANTIGRAVITY_PARALLEL_REPORT.md
+- Audit_Logs/PROMPT_AUDIT_LOG.md

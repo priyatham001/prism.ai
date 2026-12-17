@@ -6,12 +6,14 @@ import {
   Loader2,
   LogOut,
   Moon,
+  Play,
   ShieldCheck,
   Sun,
   Trash2,
   UserPlus,
   Zap,
 } from 'lucide-react';
+import { VoiceSettingsSection } from './VoiceSettingsSection';
 import type {
   AuthUser,
   GroqModelId,
@@ -37,6 +39,7 @@ interface SettingsViewProps {
   onSignOut: () => void;
   onSwitchToAccountAuth: () => void;
   onGroqSettingsChanged?: () => void;
+  onReplayIntro?: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
@@ -48,6 +51,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSignOut,
   onSwitchToAccountAuth,
   onGroqSettingsChanged,
+  onReplayIntro,
 }) => {
   const { theme, setTheme } = useTheme();
   const [name, setName] = useState(user.name);
@@ -258,7 +262,31 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>Dark</span>
           </button>
         </div>
+
+        {onReplayIntro && (
+          <div className="mt-4 pt-4 border-t border-zinc-100 dark:border-white/[0.07] flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                PRISM AI Opening Showcase
+              </h3>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                Replay the opening prismatic intro sequence anytime.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onReplayIntro}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.1] hover:bg-zinc-100 dark:hover:bg-white/[0.06] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Experience the intro again</span>
+            </button>
+          </div>
+        )}
       </section>
+
+      {/* Voice Capabilities & Speech Settings */}
+      <VoiceSettingsSection />
 
       {/* Groq High-Speed AI Configuration */}
       <section className="rounded-2xl border border-zinc-200/90 dark:border-white/[0.08] bg-white dark:bg-[#111216] p-5 sm:p-6 space-y-4">

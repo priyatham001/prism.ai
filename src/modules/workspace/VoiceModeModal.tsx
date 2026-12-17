@@ -4,12 +4,15 @@ import {
   AlertCircle,
   Mic,
   MicOff,
+  Pause,
+  Play,
   Send,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import type { AiConversation, AiWorkspaceMode } from '../../types/contracts';
+import type { StudioSharedContext } from './AiWorkspaceView';
 import { streamAiChatMessage } from '../../services/workspaceService';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import {
@@ -20,6 +23,11 @@ import {
   pickPreferredVoice,
   popCompleteSentences,
 } from './voiceUtils';
+import {
+  SUPPORTED_SPEECH_LANGUAGES,
+  getAvailableSpeechVoices,
+  useVoiceSettings,
+} from './voiceSettings';
 
 type VoicePhase = 'idle' | 'listening' | 'thinking' | 'speaking';
 
@@ -28,6 +36,7 @@ interface VoiceModeModalProps {
   conversationId: string | null;
   projectId: string | null;
   mode: AiWorkspaceMode;
+  studioContext?: StudioSharedContext | null;
   onClose: () => void;
   onConversationUpdated: (conversation: AiConversation) => void;
   onSelectConversation: (conversationId: string) => void;
@@ -39,13 +48,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   conversationId,
   projectId,
   mode,
+  studioContext = null,
   onClose,
   onConversationUpdated,
   onSelectConversation,
   onWorkspaceMutated,
 }) => {
+  const { settings } = useVoiceSettings();
   const [phase, setPhase] = useState<VoicePhase>('idle');
   const [mutedOutput, setMutedOutput] = useState(false);
+  const [speechPaused, setSpeechPaused] = useState(false);
   const [userTranscript, setUserTranscript] = useState('');
   const [assistantSubtitle, setAssistantSubtitle] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -59,11 +71,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const abortRef = useRef<AbortController | null>(null);
   const mutedRef = useRef(false);
   const openRef = useRef(open);
+  const settingsRef = useRef(settings);
   const audioCtxRef = useRef<AudioContext | null>(null);
   const micStreamRef = useRef<MediaStream | null>(null);
   const levelRafRef = useRef<number>(0);
   const speechQueueCountRef = useRef<number>(0);
   const streamDoneRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     activeConvIdRef.current = conversationId;
@@ -77,6 +94,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     if (mutedOutput && isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
       speechQueueCountRef.current = 0;
+      setSpeechPaused(false);
     }
   }, [mutedOutput]);
 
@@ -142,6 +160,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       window.speechSynthesis.cancel();
     }
     speechQueueCountRef.current = 0;
+    setSpeechPaused(false);
   }, []);
 
   const stopRecognition = useCallback(() => {
@@ -161,22 +180,30 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const startListeningRef = useRef<() => void>(() => {});
 
   const queueSentenceToSpeak = useCallback((sentence: string) => {
-    if (mutedRef.current || !isSpeechSynthesisSupported()) return;
+    const activeSettings = settingsRef.current;
+    if (mutedRef.current || !activeSettings.enabled || !isSpeechSynthesisSupported()) return;
     const clean = markdownToSpeechText(sentence);
     if (!clean) return;
 
     const utterance = new SpeechSynthesisUtterance(clean);
-    const voice = pickPreferredVoice();
-    if (voice) utterance.voice = voice;
-    utterance.rate = 1.04;
+    const availableVoices = getAvailableSpeechVoices();
+    const chosenVoice = activeSettings.voiceURI
+      ? availableVoices.find((v) => v.voiceURI === activeSettings.voiceURI)
+      : pickPreferredVoice();
+    if (chosenVoice) utterance.voice = chosenVoice;
+    utterance.lang = activeSettings.lang || 'en-US';
+    utterance.rate = activeSettings.rate;
+    utterance.volume = activeSettings.volume;
     utterance.pitch = 1.0;
 
     speechQueueCountRef.current += 1;
+    setSpeechPaused(false);
     setPhase('speaking');
 
     const handleEnd = () => {
       speechQueueCountRef.current = Math.max(0, speechQueueCountRef.current - 1);
       if (speechQueueCountRef.current === 0 && streamDoneRef.current && openRef.current) {
+        setSpeechPaused(false);
         // Resume hands-free listening shortly after finishing reply
         window.setTimeout(() => {
           if (openRef.current) {
@@ -211,6 +238,22 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       let sentenceBuffer = '';
       let fullReply = '';
 
+      const workspaceSnippet =
+        studioContext && studioContext.filesCount > 0 && studioContext.activeFile
+          ? [
+              {
+                name: `studio:${studioContext.activeFile.path}`,
+                mimeType: 'text/plain',
+                size: Math.min(8000, studioContext.activeFile.content.length),
+                content: `Workspace: ${studioContext.sourceLabel}\nActive file: ${studioContext.activeFile.path}\n${
+                  studioContext.selectedFinding
+                    ? `Selected finding (L${studioContext.selectedFinding.startLine}): ${studioContext.selectedFinding.title}\n`
+                    : ''
+                }\n${studioContext.activeFile.content.slice(0, 8000)}`,
+              },
+            ]
+          : undefined;
+
       try {
         const result = await streamAiChatMessage(
           {
@@ -224,6 +267,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
                 ? voiceHistoryRef.current.slice(-24)
                 : undefined,
             projectId,
+            attachments: workspaceSnippet,
           },
           {
             signal: controller.signal,
@@ -274,10 +318,16 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       projectId,
       queueSentenceToSpeak,
       stopRecognition,
+      studioContext,
     ],
   );
 
   const startListening = useCallback(() => {
+    if (!settingsRef.current.enabled) {
+      setError('Voice input is disabled in Voice Settings. Enable it in Settings to use the microphone.');
+      setPhase('idle');
+      return;
+    }
     const Ctor = getSpeechRecognitionCtor();
     if (!Ctor) {
       setPhase('idle');
@@ -292,7 +342,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     const rec = new Ctor();
     rec.continuous = false;
     rec.interimResults = true;
-    rec.lang = 'en-US';
+    rec.lang = settingsRef.current.lang || 'en-US';
     rec.maxAlternatives = 1;
     recognitionRef.current = rec;
 
@@ -360,7 +410,8 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       setError(null);
       setUserTranscript('');
       setAssistantSubtitle('');
-      if (speechSupported) {
+      setSpeechPaused(false);
+      if (speechSupported && settingsRef.current.enabled) {
         startListening();
       } else {
         setPhase('idle');
@@ -386,7 +437,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const orbScale =
     phase === 'listening'
       ? 1 + audioLevel * 0.24
-      : phase === 'speaking'
+      : phase === 'speaking' && !speechPaused
         ? 1.07
         : phase === 'thinking'
           ? 0.96
@@ -396,9 +447,11 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     phase === 'listening'
       ? 'Listening...'
       : phase === 'thinking'
-        ? 'Thinking fast...'
+        ? 'Analyzing request...'
         : phase === 'speaking'
-          ? 'Speaking · Tap orb to interrupt'
+          ? speechPaused
+            ? 'Speech paused'
+            : 'Speaking · Tap orb to interrupt'
           : speechSupported
             ? 'Tap the orb to speak'
             : 'Type below — PRISM AI will reply aloud';
@@ -412,6 +465,21 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     }
   };
 
+  const handleToggleSpeechPause = () => {
+    if (!isSpeechSynthesisSupported() || phase !== 'speaking') return;
+    try {
+      if (speechPaused) {
+        window.speechSynthesis.resume();
+        setSpeechPaused(false);
+      } else {
+        window.speechSynthesis.pause();
+        setSpeechPaused(true);
+      }
+    } catch {
+      // ignore unsupported browser pause
+    }
+  };
+
   const handleFallbackSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!fallbackInput.trim()) return;
@@ -420,23 +488,41 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     void submitVoicePrompt(text);
   };
 
+  const langLabel =
+    SUPPORTED_SPEECH_LANGUAGES.find((l) => l.code === settings.lang)?.label || settings.lang;
+
+  const workspacePrompts =
+    studioContext && studioContext.filesCount > 0
+      ? [
+          'Summarize the security risks in this codebase',
+          `Explain ${studioContext.activeFile?.path || 'the open file'}`,
+          'Suggest the highest-impact performance fix',
+        ]
+      : [
+          'Explain how PRISM multi-agent review works',
+          'Audit a sample Node API route for vulnerabilities',
+          'Give me a checklist for secure authentication',
+        ];
+
   return (
     <div
       role="dialog"
       aria-modal="true"
       aria-label="PRISM AI Voice Conversation"
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-zinc-50/96 dark:bg-[#08090d]/96 backdrop-blur-xl px-5 py-6 text-zinc-900 dark:text-zinc-100"
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-zinc-50/96 dark:bg-[#0B0D10]/96 backdrop-blur-xl px-5 py-6 text-zinc-900 dark:text-[#F4F6F8]"
     >
       {/* Top Bar */}
       <div className="w-full max-w-2xl flex items-center justify-between">
         <div className="flex items-center gap-2.5">
           <PrismLogoMark className="w-6 h-6" />
           <div>
-            <p className="font-display text-sm font-semibold tracking-[0.14em] text-zinc-950 dark:text-white">
+            <p className="font-display text-sm font-semibold tracking-[0.14em] text-zinc-950 dark:text-[#F4F6F8]">
               PRISM VOICE
             </p>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-              Fast streaming voice assistant
+            <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0]">
+              {studioContext && studioContext.filesCount > 0
+                ? `Codebase active (${studioContext.activeFile?.path || studioContext.sourceLabel}) · ${langLabel}`
+                : `Voice conversation · ${langLabel}`}
             </p>
           </div>
         </div>
@@ -444,18 +530,18 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         <button
           type="button"
           onClick={onClose}
+          title="Close Voice Mode"
           aria-label="Close Voice Mode"
-          className="p-2.5 rounded-full border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.04] hover:bg-zinc-100 dark:hover:bg-white/[0.1] text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer"
+          className="p-2.5 rounded-full border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] transition-colors cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
 
       {/* Center Reactive Prism Orb + Live Captions */}
-      <div className="w-full max-w-xl flex flex-col items-center text-center my-auto py-6">
-        <div className="relative flex items-center justify-center mb-9">
-          {/* Outer optical halo rings */}
-          {(phase === 'listening' || phase === 'speaking') && (
+      <div className="w-full max-w-xl flex flex-col items-center text-center my-auto py-4">
+        <div className="relative flex items-center justify-center mb-8">
+          {(phase === 'listening' || (phase === 'speaking' && !speechPaused)) && (
             <>
               <span
                 aria-hidden="true"
@@ -500,26 +586,40 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
           </motion.button>
         </div>
 
-        <p className="text-xs font-medium uppercase tracking-[0.18em] text-zinc-500 dark:text-zinc-400">
+        <p className="text-xs font-medium uppercase tracking-[0.18em] text-zinc-500 dark:text-[#9BA4B0]">
           {statusText}
         </p>
 
         {/* Live Transcript & Streaming Subtitle */}
-        <div className="mt-5 min-h-[110px] w-full max-w-lg space-y-3">
+        <div className="mt-5 min-h-[96px] w-full max-w-lg space-y-3">
           {userTranscript && (
-            <p className="text-sm text-zinc-500 dark:text-zinc-400 italic leading-relaxed">
-              “{userTranscript}”
+            <p className="text-sm text-zinc-500 dark:text-[#9BA4B0] italic leading-relaxed">
+              &ldquo;{userTranscript}&rdquo;
             </p>
           )}
           {assistantSubtitle && (
-            <p className="text-base sm:text-lg font-medium text-zinc-900 dark:text-zinc-100 leading-relaxed max-h-44 overflow-y-auto">
+            <p className="text-base sm:text-lg font-medium text-zinc-900 dark:text-[#F4F6F8] leading-relaxed max-h-40 overflow-y-auto">
               {assistantSubtitle}
             </p>
           )}
           {!userTranscript && !assistantSubtitle && (
-            <p className="text-sm text-zinc-500 dark:text-zinc-400">
-              Ask anything naturally — PRISM AI streams its voice answer immediately and saves the full thread to your chat.
-            </p>
+            <div className="space-y-3">
+              <p className="text-sm text-zinc-500 dark:text-[#9BA4B0]">
+                Ask a question naturally or choose a quick voice prompt below.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {workspacePrompts.map((sample) => (
+                  <button
+                    key={sample}
+                    type="button"
+                    onClick={() => void submitVoicePrompt(sample)}
+                    className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:bg-zinc-100 dark:hover:bg-[#171B22] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] transition-colors cursor-pointer"
+                  >
+                    {sample}
+                  </button>
+                ))}
+              </div>
+            </div>
           )}
         </div>
 
@@ -536,46 +636,57 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
         {(!speechSupported || error) && (
           <form
             onSubmit={handleFallbackSubmit}
-            className="flex items-center gap-2 rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#121318] px-3 py-2"
+            className="flex items-center gap-2 rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] px-3 py-2"
           >
             <input
               type="text"
               value={fallbackInput}
               onChange={(e) => setFallbackInput(e.target.value)}
               placeholder="Type a message and hear PRISM AI respond..."
-              className="flex-1 bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+              className="flex-1 bg-transparent text-sm text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 dark:placeholder:text-[#9BA4B0] focus:outline-none"
             />
             <button
               type="submit"
               disabled={!fallbackInput.trim() || phase === 'thinking'}
               aria-label="Send voice prompt"
-              className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 flex items-center justify-center cursor-pointer disabled:opacity-40"
+              className="w-8 h-8 rounded-xl bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] flex items-center justify-center cursor-pointer disabled:opacity-40"
             >
               <Send className="w-3.5 h-3.5" />
             </button>
           </form>
         )}
 
-        <div className="flex items-center justify-center gap-3">
+        <div className="flex flex-wrap items-center justify-center gap-2.5">
           {speechSupported && (
             <button
               type="button"
               onClick={handleOrbClick}
-              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-full text-xs font-medium transition-colors cursor-pointer ${
+              className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-medium transition-colors cursor-pointer ${
                 phase === 'listening'
                   ? 'bg-sky-600 text-white hover:bg-sky-700'
-                  : 'border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.05] text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.1]'
+                  : 'border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] text-zinc-800 dark:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#171B22]'
               }`}
             >
               {phase === 'listening' ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
-              <span>{phase === 'listening' ? 'Pause Mic' : 'Speak'}</span>
+              <span>{phase === 'listening' ? 'Stop Mic' : 'Speak'}</span>
+            </button>
+          )}
+
+          {phase === 'speaking' && (
+            <button
+              type="button"
+              onClick={handleToggleSpeechPause}
+              className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:bg-zinc-100 dark:hover:bg-[#171B22] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] transition-colors cursor-pointer"
+            >
+              {speechPaused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
+              <span>{speechPaused ? 'Resume Audio' : 'Pause Audio'}</span>
             </button>
           )}
 
           <button
             type="button"
             onClick={() => setMutedOutput((prev) => !prev)}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.05] hover:bg-zinc-100 dark:hover:bg-white/[0.1] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] hover:bg-zinc-100 dark:hover:bg-[#171B22] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] transition-colors cursor-pointer"
           >
             {mutedOutput ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
             <span>{mutedOutput ? 'Voice Muted' : 'Voice On'}</span>
@@ -584,7 +695,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-full bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-medium transition-colors cursor-pointer"
+            className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-[#F4F6F8] dark:hover:bg-white text-white dark:text-[#0B0D10] text-xs font-medium transition-colors cursor-pointer"
           >
             <span>Done</span>
           </button>

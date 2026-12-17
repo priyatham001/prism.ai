@@ -1823,6 +1823,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
         conversationId={activeConversation?.id ?? null}
         projectId={selectedProjectId}
         mode={mode}
+        studioContext={studioContext}
         onClose={() => onVoiceModalChange(false)}
         onConversationUpdated={onConversationUpdated}
         onSelectConversation={(id) => onSelectConversation(id)}

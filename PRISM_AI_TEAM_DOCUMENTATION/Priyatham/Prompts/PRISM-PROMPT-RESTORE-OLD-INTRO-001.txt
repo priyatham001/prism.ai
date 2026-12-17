@@ -1,0 +1,12 @@
+PROMPT_ID: PRISM-PROMPT-RESTORE-OLD-INTRO-001
+BY: Priyatham (Admin)
+SAVED IN: PRISM_AI_TEAM_DOCUMENTATION/Priyatham/Prompts/PRISM-PROMPT-RESTORE-OLD-INTRO-001.txt
+DATE (LOCAL): 2026-12-16 20:39 PST / 2026-12-17 10:09 IST
+
+REQUEST SUMMARY:
+- Immediately restore ONLY the original intro files from GitHub repo priyatham001/prism.ai before the 2.2s intro replacement:
+  - Restored from commit: d16f03455af19ea0f11465c2d6b7618c4ffcdf1d (with intro source commit 38e21e5224c7912836dd7e0339efe060b998bf80 where original intro CSS & 832-line PrismIntroPage.tsx were authored).
+  - Restored files: src/components/PrismIntroPage.tsx (with freeze comment "// FROZEN BY ADMIN PRIYATHAM - DO NOT EDIT WITHOUT ADMIN PROMPT" at top), src/App.tsx intro route/logic (removed StartPage and 2.2s auto-complete), and src/index.css intro animations (removed 2.2s CSS keyframes and restored original cursor/cloud/lite animations).
+  - Deleted src/components/StartPage.tsx so no 2.2s intro landing page remains.
+- Kept all other work intact (Dashboard, Login/Firebase Auth, Chat, GitHub Import, 7-provider fallback chain, Google AI Studio dark theme, Human Accept/Reject code review).
+- Deliver Priyatham/Implementation_Reports/RESTORE_OLD_INTRO_REPORT.md with Git commit hash and live verification screenshots.

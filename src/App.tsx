@@ -8,6 +8,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import {
   AuthUser,
+  consumeFirebaseRedirectResult,
   continueAsGuest,
   exchangeFirebaseIdToken,
   fetchCurrentUser,
@@ -128,6 +129,17 @@ function AppContent() {
   useEffect(() => {
     let mounted = true;
     (async () => {
+      const redirectRes = await consumeFirebaseRedirectResult().catch(() => ({
+        ok: false as const,
+        user: undefined,
+      }));
+      if (!mounted) return;
+      if (redirectRes.ok && redirectRes.user) {
+        applyResolvedUser(redirectRes.user);
+        navigate('app');
+        return;
+      }
+
       const [firebaseUser, serverSession] = await Promise.all([
         waitForFirebaseAuthReady().catch(() => null),
         fetchCurrentUser(),
@@ -260,6 +272,10 @@ function AppContent() {
     }
   }, [applyResolvedUser, navigate]);
 
+  const handleReplayIntro = useCallback(() => {
+    navigate('intro');
+  }, [navigate]);
+
   if (authStatus === 'checking' && route === 'app') {
     return (
       <div className="min-h-[100dvh] w-full bg-[#09090b] text-zinc-200 flex flex-col items-center justify-center gap-3">
@@ -391,6 +407,7 @@ function AppContent() {
               onSignOut={handleSignOut}
               onSwitchToAccountAuth={handleSwitchToAccountAuth}
               onRecoverGuestSession={establishGuestSession}
+              onReplayIntro={handleReplayIntro}
             />
           </Suspense>
         </motion.div>

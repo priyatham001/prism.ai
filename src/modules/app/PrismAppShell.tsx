@@ -132,6 +132,7 @@ interface PrismAppShellProps {
   onSignOut: () => void;
   onSwitchToAccountAuth: () => void;
   onRecoverGuestSession?: () => Promise<{ ok: boolean; error?: string }>;
+  onReplayIntro?: () => void;
 }
 
 function groupConversationsByRecency(conversations: AiConversation[]): Array<{
@@ -187,6 +188,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   onSignOut,
   onSwitchToAccountAuth,
   onRecoverGuestSession,
+  onReplayIntro,
 }) => {
   const { theme, setTheme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>('workspace');
@@ -1725,6 +1727,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   }}
                   onSignOut={onSignOut}
                   onSwitchToAccountAuth={onSwitchToAccountAuth}
+                  onReplayIntro={onReplayIntro}
                   onGroqSettingsChanged={() => {
                     void fetchAiProviders(true).then((list) => setAdminProviders(list)).catch(() => {});
                     void fetchGroqSettings().then((s) => setGroqSettings(s)).catch(() => {});
