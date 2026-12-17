@@ -119,12 +119,153 @@ export interface DashboardSummary {
   aiStatus: AiEngineStatus;
 }
 
+export type AiHealthState =
+  | 'connected'
+  | 'connecting'
+  | 'temporarily_unavailable'
+  | 'configuration_error';
+
 export interface AiEngineStatus {
   configured: boolean;
   provider: string;
   model: string;
   problemStatementLoaded: boolean;
   message: string;
+}
+
+export interface AiHealthReport {
+  state: AiHealthState;
+  configured: boolean;
+  provider: string;
+  model: string;
+  message: string;
+  checkedAt: string;
+  latencyMs?: number;
+  errorCode?: string;
+}
+
+export type CodeFindingAgent = 'security' | 'performance' | 'quality' | 'dependencies';
+export type CodeFindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+export type CodeFindingConfidence = 'high' | 'medium' | 'low';
+
+export interface CodeProjectFile {
+  path: string;
+  name: string;
+  content: string;
+  language: string;
+  size: number;
+  sha256?: string;
+  changed?: boolean;
+}
+
+export interface CodeFinding {
+  id: string;
+  agent: CodeFindingAgent;
+  tool: string;
+  ruleId: string;
+  title: string;
+  description: string;
+  severity: CodeFindingSeverity;
+  confidence: CodeFindingConfidence;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  recommendation: string;
+}
+
+export interface DependencyAdvisory {
+  packageName: string;
+  version: string;
+  ecosystem: string;
+  severity: CodeFindingSeverity;
+  advisoryId: string;
+  summary: string;
+  fixedVersion?: string;
+}
+
+export interface CodeReviewReport {
+  scanId: string;
+  analyzedAt: string;
+  durationMs: number;
+  sourceLabel: string;
+  filesScanned: number;
+  changedFilesPrioritized: number;
+  cacheHits: number;
+  summaryCounts: Record<CodeFindingSeverity, number>;
+  byAgent: Record<CodeFindingAgent, number>;
+  findings: CodeFinding[];
+  dependencyAdvisories: DependencyAdvisory[];
+  aiSummary?: string;
+  aiPriorities?: string[];
+  dependencyCheckStatus: 'checked' | 'skipped' | 'unavailable';
+}
+
+export interface CodeFixSuggestion {
+  findingId: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  explanation: string;
+  originalSnippet: string;
+  fixedSnippet: string;
+  fixedFileContent: string;
+  model: string;
+  durationMs: number;
+}
+
+export interface GitHubImportMetadata {
+  owner: string;
+  repo: string;
+  branch: string;
+  pullNumber?: number;
+  sourceUrl: string;
+  totalFilesFound: number;
+  importedFilesCount: number;
+  changedFilesCount: number;
+  truncated: boolean;
+}
+
+export type ExternalAiProviderId = 'gemini' | 'groq' | 'openrouter' | 'cloudflare';
+export type ProviderExecutionMode = 'all' | ExternalAiProviderId;
+
+export interface AiProviderDescriptor {
+  id: ExternalAiProviderId;
+  label: string;
+  model: string;
+  configured: boolean;
+  status: 'connected' | 'ready' | 'not_configured' | 'temporarily_unavailable' | 'configuration_error';
+  message: string;
+  latencyMs?: number;
+}
+
+export interface ProviderExecutionResult {
+  providerId: ExternalAiProviderId;
+  label: string;
+  model: string;
+  configured: boolean;
+  status: 'completed' | 'not_configured' | 'failed';
+  text?: string;
+  error?: string;
+  durationMs: number;
+}
+
+export interface MultiProviderResponse {
+  mode: ProviderExecutionMode;
+  consolidatedText: string;
+  providers: ProviderExecutionResult[];
+  durationMs: number;
+  requestId: string;
+}
+
+export interface CodeReviewHistoryEntry {
+  scanId: string;
+  sourceLabel: string;
+  analyzedAt: string;
+  durationMs: number;
+  filesScanned: number;
+  summaryCounts: Record<CodeFindingSeverity, number>;
+  aiSummary?: string;
 }
 
 /**

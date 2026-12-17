@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { and, asc, desc, eq, inArray } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, inArray } from 'drizzle-orm';
 import { getDb } from './index.ts';
 import { conversations, messages, projects, savedItems, users } from './schema.ts';
 import type { AiEngineStatus, AiProcessStep, AiWorkspaceMode } from '../../server/aiService.ts';
@@ -418,6 +418,7 @@ export async function sqlGetConversation(
 export async function sqlAppendConversationExchange(input: {
   uid: string;
   conversationId?: string | null;
+  replaceFromMessageId?: string | null;
   projectId?: string | null;
   mode: AiWorkspaceMode;
   userPrompt: string;
@@ -455,6 +456,30 @@ export async function sqlAppendConversationExchange(input: {
 
     if (existingConv) {
       convId = existingConv.id;
+      if (input.replaceFromMessageId) {
+        const anchor = await db
+          .select({ createdAt: messages.createdAt })
+          .from(messages)
+          .where(
+            and(
+              eq(messages.id, input.replaceFromMessageId),
+              eq(messages.conversationId, convId),
+              eq(messages.userId, userRow.id),
+            ),
+          )
+          .limit(1);
+        if (anchor[0]) {
+          await db
+            .delete(messages)
+            .where(
+              and(
+                eq(messages.conversationId, convId),
+                eq(messages.userId, userRow.id),
+                gte(messages.createdAt, anchor[0].createdAt),
+              ),
+            );
+        }
+      }
       await db
         .update(conversations)
         .set({

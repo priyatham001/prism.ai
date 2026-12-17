@@ -240,3 +240,119 @@ export function easeInOutQuart(t: number): number {
   const c = clamp01(t);
   return c < 0.5 ? 8 * c * c * c * c : 1 - Math.pow(-2 * c + 2, 4) / 2;
 }
+
+export type IntroQualityTier = 'high' | 'optimized' | 'lightweight' | 'reduced';
+
+export interface IntroQualityProfile {
+  tier: IntroQualityTier;
+  isMobile: boolean;
+  reducedMotion: boolean;
+  webglSupported: boolean;
+  reason: string;
+}
+
+export function isWebGLSupportedFast(): boolean {
+  if (typeof document === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function detectIntroQualityProfile(): IntroQualityProfile {
+  if (typeof window === 'undefined') {
+    return {
+      tier: 'reduced',
+      isMobile: false,
+      reducedMotion: true,
+      webglSupported: false,
+      reason: 'ssr',
+    };
+  }
+
+  const reducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false;
+  const coarsePointer = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const isMobile = coarsePointer || window.innerWidth < 768;
+
+  if (reducedMotion) {
+    return {
+      tier: 'reduced',
+      isMobile,
+      reducedMotion: true,
+      webglSupported: false,
+      reason: 'prefers-reduced-motion',
+    };
+  }
+
+  const webglSupported = isWebGLSupportedFast();
+  if (!webglSupported) {
+    return {
+      tier: 'lightweight',
+      isMobile,
+      reducedMotion: false,
+      webglSupported: false,
+      reason: 'webgl-unavailable',
+    };
+  }
+
+  const nav = navigator as Navigator & {
+    deviceMemory?: number;
+    connection?: { saveData?: boolean; effectiveType?: string };
+  };
+
+  if (nav.connection?.saveData) {
+    return {
+      tier: 'lightweight',
+      isMobile,
+      reducedMotion: false,
+      webglSupported: true,
+      reason: 'save-data',
+    };
+  }
+
+  const mem = typeof nav.deviceMemory === 'number' ? nav.deviceMemory : undefined;
+  const cores = typeof nav.hardwareConcurrency === 'number' ? nav.hardwareConcurrency : undefined;
+
+  if (isMobile) {
+    if ((mem !== undefined && mem <= 2) || (cores !== undefined && cores <= 2)) {
+      return {
+        tier: 'lightweight',
+        isMobile: true,
+        reducedMotion: false,
+        webglSupported: true,
+        reason: 'low-end-mobile-hardware',
+      };
+    }
+    return {
+      tier: 'optimized',
+      isMobile: true,
+      reducedMotion: false,
+      webglSupported: true,
+      reason: 'mobile-optimized-webgl',
+    };
+  }
+
+  if (mem !== undefined && mem <= 2) {
+    return {
+      tier: 'optimized',
+      isMobile: false,
+      reducedMotion: false,
+      webglSupported: true,
+      reason: 'low-memory-desktop',
+    };
+  }
+
+  return {
+    tier: 'high',
+    isMobile: false,
+    reducedMotion: false,
+    webglSupported: true,
+    reason: 'desktop-high',
+  };
+}
+

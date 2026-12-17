@@ -49,6 +49,8 @@ import {
 import {
   AiAttachmentInput,
   AiServiceError,
+  checkAiHealth,
+  createAiRequestId,
   generatePrismReply,
   getAiEngineStatus,
   isValidSpeedMode,
@@ -60,6 +62,7 @@ import {
   clearUserConversations,
   createUserProject,
   createUserSavedItem,
+  deleteUserCodeReview,
   deleteUserConversation,
   deleteUserProject,
   deleteUserSavedItem,
@@ -67,13 +70,27 @@ import {
   getUserConversation,
   getUserPreferences,
   getUserProject,
+  listUserCodeReviews,
   listUserConversations,
   listUserProjects,
   listUserSavedItems,
+  saveUserCodeReview,
   syncWorkspaceFromRemote,
   updateUserPreferences,
   updateUserProject,
 } from './workspaceStore.ts';
+import {
+  ProviderExecutionMode,
+  getAllAiProviderStatuses,
+  orchestrateAiProviders,
+} from './aiProviders.ts';
+import {
+  CodeFindingSeverity,
+  analyzeCodeProject,
+  generateCodeFixSuggestion,
+  importGitHubRepository,
+  parseUnifiedDiffToFiles,
+} from './codeAnalysisEngine.ts';
 import { isFirebaseAdminConfigured, verifyFirebaseIdToken } from '../src/lib/firebase-admin.ts';
 import { verifyFirebaseBearerToken } from '../src/middleware/auth.ts';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
@@ -137,8 +154,14 @@ export function createAuthApp(): Express {
   app.disable('x-powered-by');
   const smallJsonParser = express.json({ limit: '16kb' });
   const workspaceJsonParser = express.json({ limit: '512kb' });
+  const codeStudioJsonParser = express.json({ limit: '2mb' });
   app.use((req, res, next) => {
     if (
+      req.path.startsWith('/api/code/') ||
+      req.path === '/api/ai/providers/orchestrate'
+    ) {
+      codeStudioJsonParser(req, res, next);
+    } else if (
       req.path === '/api/ai/chat' ||
       req.path === '/api/ai/chat/stream' ||
       req.path === '/api/saved' ||
@@ -254,6 +277,7 @@ export function createAuthApp(): Express {
 
   app.get(['/api', '/api/health'], (req, res) => {
     const storage = getStorageStatus();
+    const aiStatus = getAiEngineStatus();
     res.json({
       ok: true,
       service: 'prism-ai-auth',
@@ -262,6 +286,10 @@ export function createAuthApp(): Express {
       storage,
       authSecretConfigured: isAuthSecretConfigured(),
       emailDeliveryConfigured: isEmailDeliveryConfigured(),
+      ai: {
+        configured: aiStatus.configured,
+        model: aiStatus.model,
+      },
     });
   });
 
@@ -908,19 +936,55 @@ export function createAuthApp(): Express {
     }
   });
 
-  app.post('/api/ai/chat', requireSameOrigin, requireAuth, async (req, res) => {
+  // Live verified Gemini AI connection health check (cached & single-flight; refresh=1 bypasses cache within cooldown)
+  app.get('/api/ai/health', requireAuth, async (req, res) => {
+    const force = req.query['refresh'] === '1' || req.query['refresh'] === 'true';
+    try {
+      const health = await checkAiHealth({ force });
+      res.json({ ok: true, health });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        error: 'Unable to check AI service status right now.',
+      });
+    }
+  });
+
+  // Individual & All-Provider AI readiness (Gemini, Groq, OpenRouter, Cloudflare Workers AI)
+  app.get('/api/ai/providers', requireAuth, async (req, res) => {
+    const force = req.query['refresh'] === '1' || req.query['refresh'] === 'true';
+    try {
+      const providers = await getAllAiProviderStatuses(force);
+      res.json({ ok: true, providers });
+    } catch {
+      res.status(503).json({ ok: false, error: 'Unable to verify AI provider readiness.' });
+    }
+  });
+
+  // Execute a prompt across All Providers or a specific provider (Gemini, Groq, OpenRouter, Cloudflare)
+  app.post('/api/ai/providers/orchestrate', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
-    const user = res.locals['user'] as PublicUser;
 
-    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1000)) {
-      res.status(429).json({ error: 'Too many AI requests in a short window. Please pause a moment.' });
+    if (!checkRateLimit(`ai_orch:${user.id}`, 25, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many multi-provider requests in a short window. Please wait a moment.',
+        code: 'RATE_LIMITED',
+        retryable: true,
+      });
       return;
     }
 
+    const rawMode = typeof req.body?.providerMode === 'string' ? req.body.providerMode : 'gemini';
+    const validModes: ProviderExecutionMode[] = ['all', 'gemini', 'groq', 'openrouter', 'cloudflare'];
+    const providerMode: ProviderExecutionMode = validModes.includes(rawMode as ProviderExecutionMode)
+      ? (rawMode as ProviderExecutionMode)
+      : 'gemini';
+
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) {
-      res.status(400).json({ error: 'Please enter a message before sending.' });
+      res.status(400).json({ error: 'Please enter a message before sending.', code: 'EMPTY_PROMPT' });
       return;
     }
     if (prompt.length > 16000) {
@@ -928,8 +992,22 @@ export function createAuthApp(): Express {
       return;
     }
 
-    const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : 'general';
-    const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : 'fast';
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const item of rawHistory.slice(-14)) {
+      if (typeof item !== 'object' || item === null) continue;
+      const rec = item as Record<string, unknown>;
+      const role = rec['role'] === 'user' || rec['role'] === 'assistant' ? rec['role'] : null;
+      const content = typeof rec['content'] === 'string' ? rec['content'].trim() : '';
+      if (role && content) history.push({ role, content: content.slice(0, 12000) });
+    }
+
+    const codeContext =
+      typeof req.body?.codeContext === 'string' ? req.body.codeContext.trim().slice(0, 48000) : '';
+    const systemPrompt = codeContext
+      ? `You are PRISM AI inside an integrated code review and software engineering studio.\n\nActive Workspace Code Context:\n${codeContext}`
+      : 'You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.';
+
     const conversationId =
       typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
         ? req.body.conversationId.trim()
@@ -939,20 +1017,344 @@ export function createAuthApp(): Express {
         ? req.body.projectId.trim()
         : null;
 
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const result = await orchestrateAiProviders({
+        mode: providerMode,
+        prompt,
+        systemPrompt,
+        history,
+        signal: abortController.signal,
+      });
+
+      const modelLabel =
+        providerMode === 'all'
+          ? `All Providers (${result.providers.filter((p) => p.status === 'completed').map((p) => p.label).join(' + ')})`
+          : result.providers[0]?.model || providerMode;
+
+      const saved = useSql
+        ? await (await getSqlRepo()).sqlAppendConversationExchange({
+            uid: user.id,
+            conversationId,
+            projectId,
+            mode: 'code',
+            userPrompt: prompt,
+            assistantReply: result.consolidatedText,
+            model: modelLabel,
+            durationMs: result.durationMs,
+          })
+        : await appendConversationExchange({
+            userId: user.id,
+            conversationId,
+            priorMessages: history,
+            projectId,
+            mode: 'code',
+            userPrompt: prompt,
+            assistantReply: result.consolidatedText,
+            model: modelLabel,
+            durationMs: result.durationMs,
+          });
+
+      res.json({
+        ok: true,
+        result,
+        conversation: saved.conversation,
+        userMessage: saved.userMessage,
+        assistantMessage: saved.assistantMessage,
+      });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+        });
+        return;
+      }
+      console.error('Multi-provider orchestration error:', err);
+      res.status(500).json({ error: 'Unable to execute AI provider request right now.' });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // 4b. PRISM Code Studio: GitHub Import, Diff Parse, Multi-Agent Scan, Fix & History
+  // ---------------------------------------------------------------------------
+
+  app.post('/api/code/github/import', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_import:${user.id}`, 15, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many GitHub imports. Please pause a moment.' });
+      return;
+    }
+
+    const repository = typeof req.body?.repository === 'string' ? req.body.repository.trim() : '';
+    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() : undefined;
+    const rawPull = req.body?.pullNumber;
+    const pullNumber =
+      typeof rawPull === 'number' && Number.isInteger(rawPull) && rawPull > 0
+        ? rawPull
+        : typeof rawPull === 'string' && /^\d+$/.test(rawPull.trim())
+          ? Number(rawPull.trim())
+          : undefined;
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : undefined;
+
+    if (!repository) {
+      res.status(400).json({ error: 'Enter a GitHub URL or owner/repo.' });
+      return;
+    }
+
+    try {
+      const imported = await importGitHubRepository({ repository, branch, pullNumber, token });
+      res.json({ ok: true, ...imported });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('GitHub import error:', err);
+      res.status(502).json({ error: 'Unable to import repository from GitHub.' });
+    }
+  });
+
+  app.post('/api/code/diff/parse', requireSameOrigin, requireAuth, async (req, res) => {
+    const diffText = typeof req.body?.diffText === 'string' ? req.body.diffText : '';
+    if (!diffText.trim()) {
+      res.status(400).json({ error: 'Paste a unified git diff or code patch first.' });
+      return;
+    }
+    const files = parseUnifiedDiffToFiles(diffText);
+    res.json({ ok: true, files });
+  });
+
+  app.post('/api/code/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    await syncWorkspaceFromRemote();
+
+    if (!checkRateLimit(`code_scan:${user.id}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many code review scans. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 80);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Import or open at least one code file before running review.' });
+      return;
+    }
+
+    const sourceLabel =
+      typeof req.body?.sourceLabel === 'string' && req.body.sourceLabel.trim()
+        ? req.body.sourceLabel.trim().slice(0, 120)
+        : 'Active Workspace';
+    const includeAiSummary = req.body?.includeAiSummary !== false;
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const report = await analyzeCodeProject({
+        files,
+        sourceLabel,
+        includeAiSummary,
+        signal: abortController.signal,
+      });
+
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        ...(report.aiSummary ? { aiSummary: report.aiSummary } : {}),
+      });
+
+      res.json({ ok: true, report });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error('Code analysis error:', err);
+      res.status(500).json({ error: 'Unable to complete code review scan.' });
+    }
+  });
+
+  app.post('/api/code/fix', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_fix:${user.id}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many fix generation requests. Please pause a moment.' });
+      return;
+    }
+
+    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
+    const fileContent = typeof req.body?.fileContent === 'string' ? req.body.fileContent : '';
+    const finding = req.body?.finding as Record<string, unknown> | undefined;
+
+    if (!filePath || !fileContent || !finding || typeof finding['title'] !== 'string') {
+      res.status(400).json({ error: 'File content and finding details are required to generate a fix.' });
+      return;
+    }
+
+    const validSeverities: CodeFindingSeverity[] = ['critical', 'high', 'medium', 'low'];
+    const severity: CodeFindingSeverity = validSeverities.includes(finding['severity'] as CodeFindingSeverity)
+      ? (finding['severity'] as CodeFindingSeverity)
+      : 'medium';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const fix = await generateCodeFixSuggestion({
+        filePath,
+        fileContent: fileContent.slice(0, 90_000),
+        finding: {
+          id: typeof finding['id'] === 'string' ? finding['id'] : 'fnd',
+          ruleId: typeof finding['ruleId'] === 'string' ? finding['ruleId'] : 'RULE',
+          title: finding['title'],
+          description: typeof finding['description'] === 'string' ? finding['description'] : '',
+          severity,
+          startLine: Math.max(1, Number(finding['startLine']) || 1),
+          endLine: Math.max(1, Number(finding['endLine']) || Number(finding['startLine']) || 1),
+          recommendation:
+            typeof finding['recommendation'] === 'string' ? finding['recommendation'] : '',
+        },
+        signal: abortController.signal,
+      });
+
+      res.json({ ok: true, fix });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error('Code fix generation error:', err);
+      res.status(500).json({ error: 'Unable to generate a code fix right now.' });
+    }
+  });
+
+  app.get('/api/code/reviews', requireAuth, async (_req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, reviews: listUserCodeReviews(user.id) });
+    } catch (err) {
+      console.error('List code reviews error:', err);
+      res.status(500).json({ error: 'Unable to load review history.' });
+    }
+  });
+
+  app.delete('/api/code/reviews/:id', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const scanId = String(req.params['id'] || '');
+    try {
+      await syncWorkspaceFromRemote();
+      const deleted = await deleteUserCodeReview(user.id, scanId);
+      if (!deleted) {
+        res.status(404).json({ error: 'Review record not found.' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error('Delete code review error:', err);
+      res.status(500).json({ error: 'Unable to delete review record.' });
+    }
+  });
+
+  app.post('/api/ai/chat', requireSameOrigin, requireAuth, async (req, res) => {
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
+    const user = res.locals['user'] as PublicUser;
+    const requestId = createAiRequestId();
+    res.setHeader('X-Request-Id', requestId);
+
+    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many AI requests in a short window. Please pause a moment.',
+        code: 'RATE_LIMITED',
+        retryable: true,
+        requestId,
+      });
+      return;
+    }
+
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+    if (!prompt) {
+      res.status(400).json({ error: 'Please enter a message before sending.', code: 'EMPTY_PROMPT', requestId });
+      return;
+    }
+    if (prompt.length > 16000) {
+      res.status(400).json({ error: 'Prompt is too long (maximum 16,000 characters).', code: 'PROMPT_TOO_LONG', requestId });
+      return;
+    }
+
+    const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : 'general';
+    const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : 'fast';
+    const conversationId =
+      typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
+        ? req.body.conversationId.trim()
+        : null;
+    const replaceFromMessageId =
+      typeof req.body?.replaceFromMessageId === 'string' && req.body.replaceFromMessageId.trim()
+        ? req.body.replaceFromMessageId.trim()
+        : null;
+    const projectId =
+      typeof req.body?.projectId === 'string' && req.body.projectId.trim()
+        ? req.body.projectId.trim()
+        : null;
+
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== 'object' || item === null) continue;
+      const rec = item as Record<string, unknown>;
+      const role = rec['role'] === 'user' || rec['role'] === 'assistant' ? rec['role'] : null;
+      const content = typeof rec['content'] === 'string' ? rec['content'].trim() : '';
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24000) });
+    }
+    const conversationTitle =
+      typeof req.body?.conversationTitle === 'string' ? req.body.conversationTitle.trim() : undefined;
+
     let existingConv = null;
     try {
       if (conversationId) {
         existingConv = useSql
           ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: 'Conversation not found.' });
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND', requestId });
           return;
         }
       }
     } catch (err) {
       console.error('Conversation lookup error:', err);
-      res.status(500).json({ error: 'Unable to load conversation.' });
+      res.status(500).json({ error: 'Unable to load conversation.', requestId });
       return;
     }
 
@@ -963,24 +1365,27 @@ export function createAuthApp(): Express {
         const proj = useSql
           ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId)
           : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: 'Selected project not found.' });
+        if (!proj && useSql) {
+          res.status(404).json({ error: 'Selected project not found.', code: 'PROJECT_NOT_FOUND', requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes,
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes,
+          };
+        }
       }
     } catch (err) {
       console.error('Project lookup error:', err);
-      res.status(500).json({ error: 'Unable to load selected project.' });
+      res.status(500).json({ error: 'Unable to load selected project.', requestId });
       return;
     }
 
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const attachments: AiAttachmentInput[] = [];
+    let totalAttachmentChars = 0;
     for (const raw of rawAttachments.slice(0, 4)) {
       if (typeof raw !== 'object' || raw === null) continue;
       const rec = raw as Record<string, unknown>;
@@ -989,15 +1394,40 @@ export function createAuthApp(): Express {
       const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'].slice(0, 80) : 'text/plain';
       if (!name || !content) continue;
       if (content.length > 100_000) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.`, requestId });
+        return;
+      }
+      totalAttachmentChars += content.length;
+      if (totalAttachmentChars > 130_000) {
+        res.status(413).json({
+          error: 'Combined attachments are too large. Keep total attached text under 130KB.',
+          code: 'CONTEXT_TOO_LARGE',
+          requestId,
+        });
         return;
       }
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history = existingConv
+    let history = existingConv
       ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-      : [];
+      : clientHistory;
+
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages
+          .slice(0, cutIdx)
+          .map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
 
     try {
       const reply = await generatePrismReply({
@@ -1007,12 +1437,16 @@ export function createAuthApp(): Express {
         history,
         attachments,
         projectContext,
+        signal: abortController.signal,
+        requestId,
+        endpoint: '/api/ai/chat',
       });
 
       const saved = useSql
         ? await (await getSqlRepo()).sqlAppendConversationExchange({
             uid: user.id,
             conversationId: existingConv?.id ?? null,
+            replaceFromMessageId,
             projectId: resolvedProjectId,
             mode,
             userPrompt: prompt,
@@ -1023,7 +1457,10 @@ export function createAuthApp(): Express {
           })
         : await appendConversationExchange({
             userId: user.id,
-            conversationId: existingConv?.id ?? null,
+            conversationId: existingConv?.id ?? conversationId ?? null,
+            conversationTitle,
+            priorMessages: existingConv ? undefined : clientHistory,
+            replaceFromMessageId,
             projectId: resolvedProjectId,
             mode,
             userPrompt: prompt,
@@ -1035,17 +1472,27 @@ export function createAuthApp(): Express {
 
       res.json({
         ok: true,
+        requestId: reply.requestId,
         conversation: saved.conversation,
         userMessage: saved.userMessage,
         assistantMessage: saved.assistantMessage,
       });
     } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       if (err instanceof AiServiceError) {
-        res.status(err.status).json({ error: err.message, code: err.code });
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          requestId,
+        });
         return;
       }
       console.error('Unexpected AI route error:', err);
-      res.status(500).json({ error: 'PRISM AI could not process your request right now.' });
+      res.status(500).json({ error: 'PRISM AI could not process your request right now.', requestId });
     }
   });
 
@@ -1053,19 +1500,26 @@ export function createAuthApp(): Express {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
+    const requestId = createAiRequestId();
+    res.setHeader('X-Request-Id', requestId);
 
     if (!checkRateLimit(`ai_chat:${user.id}`, 45, 5 * 60 * 1000)) {
-      res.status(429).json({ error: 'Too many AI requests in a short window. Please pause a moment.' });
+      res.status(429).json({
+        error: 'Too many AI requests in a short window. Please pause a moment.',
+        code: 'RATE_LIMITED',
+        retryable: true,
+        requestId,
+      });
       return;
     }
 
     const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
     if (!prompt) {
-      res.status(400).json({ error: 'Please enter a message before sending.' });
+      res.status(400).json({ error: 'Please enter a message before sending.', code: 'EMPTY_PROMPT', requestId });
       return;
     }
     if (prompt.length > 16000) {
-      res.status(400).json({ error: 'Prompt is too long (maximum 16,000 characters).' });
+      res.status(400).json({ error: 'Prompt is too long (maximum 16,000 characters).', code: 'PROMPT_TOO_LONG', requestId });
       return;
     }
 
@@ -1076,10 +1530,37 @@ export function createAuthApp(): Express {
       typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
         ? req.body.conversationId.trim()
         : null;
+    const replaceFromMessageId =
+      typeof req.body?.replaceFromMessageId === 'string' && req.body.replaceFromMessageId.trim()
+        ? req.body.replaceFromMessageId.trim()
+        : null;
     const projectId =
       typeof req.body?.projectId === 'string' && req.body.projectId.trim()
         ? req.body.projectId.trim()
         : null;
+
+    if (!getAiEngineStatus().configured) {
+      res.status(422).json({
+        error: 'AI configuration is missing.',
+        code: 'MISSING_API_KEY',
+        retryable: false,
+        requestId,
+      });
+      return;
+    }
+
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== 'object' || item === null) continue;
+      const rec = item as Record<string, unknown>;
+      const role = rec['role'] === 'user' || rec['role'] === 'assistant' ? rec['role'] : null;
+      const content = typeof rec['content'] === 'string' ? rec['content'].trim() : '';
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24000) });
+    }
+    const conversationTitle =
+      typeof req.body?.conversationTitle === 'string' ? req.body.conversationTitle.trim() : undefined;
 
     let existingConv = null;
     try {
@@ -1087,14 +1568,14 @@ export function createAuthApp(): Express {
         existingConv = useSql
           ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: 'Conversation not found.' });
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND', requestId });
           return;
         }
       }
     } catch (err) {
       console.error('Stream conversation lookup error:', err);
-      res.status(500).json({ error: 'Unable to load conversation.' });
+      res.status(500).json({ error: 'Unable to load conversation.', requestId });
       return;
     }
 
@@ -1105,24 +1586,27 @@ export function createAuthApp(): Express {
         const proj = useSql
           ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId)
           : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: 'Selected project not found.' });
+        if (!proj && useSql) {
+          res.status(404).json({ error: 'Selected project not found.', code: 'PROJECT_NOT_FOUND', requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes,
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes,
+          };
+        }
       }
     } catch (err) {
       console.error('Stream project lookup error:', err);
-      res.status(500).json({ error: 'Unable to load selected project.' });
+      res.status(500).json({ error: 'Unable to load selected project.', requestId });
       return;
     }
 
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const attachments: AiAttachmentInput[] = [];
+    let totalAttachmentChars = 0;
     for (const raw of rawAttachments.slice(0, 4)) {
       if (typeof raw !== 'object' || raw === null) continue;
       const rec = raw as Record<string, unknown>;
@@ -1131,15 +1615,33 @@ export function createAuthApp(): Express {
       const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'].slice(0, 80) : 'text/plain';
       if (!name || !content) continue;
       if (content.length > 100_000) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.`, requestId });
+        return;
+      }
+      totalAttachmentChars += content.length;
+      if (totalAttachmentChars > 130_000) {
+        res.status(413).json({
+          error: 'Combined attachments are too large. Keep total attached text under 130KB.',
+          code: 'CONTEXT_TOO_LARGE',
+          requestId,
+        });
         return;
       }
       attachments.push({ name, mimeType, size: content.length, content });
     }
 
-    const history = existingConv
+    let history = existingConv
       ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
-      : [];
+      : clientHistory;
+
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages
+          .slice(0, cutIdx)
+          .map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
 
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -1155,7 +1657,21 @@ export function createAuthApp(): Express {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
-    req.on('close', () => {
+    const heartbeatTimer = setInterval(() => {
+      if (streamClosed || res.writableEnded) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      try {
+        res.write(': keepalive\n\n');
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 8_000);
+    heartbeatTimer.unref?.();
+
+    res.on('close', () => {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         streamClosed = true;
         abortController.abort();
@@ -1172,6 +1688,8 @@ export function createAuthApp(): Express {
         attachments,
         projectContext,
         signal: abortController.signal,
+        requestId,
+        endpoint: '/api/ai/chat/stream',
         onEvent: (ev) => sendSse(ev as unknown as Record<string, unknown>),
       });
 
@@ -1180,6 +1698,7 @@ export function createAuthApp(): Express {
           ? await (await getSqlRepo()).sqlAppendConversationExchange({
               uid: user.id,
               conversationId: existingConv?.id ?? null,
+              replaceFromMessageId,
               projectId: resolvedProjectId,
               mode,
               userPrompt: prompt,
@@ -1192,7 +1711,10 @@ export function createAuthApp(): Express {
             })
           : await appendConversationExchange({
               userId: user.id,
-              conversationId: existingConv?.id ?? null,
+              conversationId: existingConv?.id ?? conversationId ?? null,
+              conversationTitle,
+              priorMessages: existingConv ? undefined : clientHistory,
+              replaceFromMessageId,
               projectId: resolvedProjectId,
               mode,
               userPrompt: prompt,
@@ -1206,31 +1728,53 @@ export function createAuthApp(): Express {
 
         sendSse({
           type: 'done',
+          requestId: result.requestId,
           aborted: result.aborted,
           durationMs: result.durationMs,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
           assistantMessage: saved.assistantMessage,
         });
+      } else if (!result.aborted) {
+        sendSse({
+          type: 'error',
+          error: 'AI returned an invalid response. Please retry.',
+          code: 'INVALID_AI_RESPONSE',
+          retryable: true,
+          status: 502,
+          requestId,
+        });
       } else {
         sendSse({
           type: 'done',
-          aborted: result.aborted,
+          requestId: result.requestId,
+          aborted: true,
           durationMs: result.durationMs,
         });
       }
     } catch (err) {
       if (err instanceof AiServiceError) {
-        sendSse({ type: 'error', error: err.message, code: err.code, status: err.status });
+        sendSse({
+          type: 'error',
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          status: err.status,
+          requestId,
+        });
       } else {
         console.error('Unexpected AI stream route error:', err);
         sendSse({
           type: 'error',
-          error: 'PRISM AI could not complete that request right now.',
-          status: 500,
+          error: 'AI service temporarily unavailable. Please retry.',
+          code: 'AI_UPSTREAM_UNAVAILABLE',
+          retryable: true,
+          status: 503,
+          requestId,
         });
       }
     } finally {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         res.end();
       }

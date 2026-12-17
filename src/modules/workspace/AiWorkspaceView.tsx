@@ -11,6 +11,7 @@ import {
   FileText,
   FolderKanban,
   Lightbulb,
+  Loader2,
   Mic,
   MicOff,
   Paperclip,
@@ -22,17 +23,32 @@ import {
   VolumeX,
   X,
   Zap,
+  ChevronDown,
+  ChevronUp,
+  Layers,
+  RefreshCw,
 } from 'lucide-react';
 import type {
   AiAttachment,
   AiConversation,
+  AiHealthReport,
   AiProcessStep,
+  AiProviderDescriptor,
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
+  CodeFinding,
+  CodeProjectFile,
+  CodeReviewReport,
   PrismProject,
+  ProviderExecutionMode,
+  ProviderExecutionResult,
 } from '../../types/contracts';
 import {
+  WorkspaceApiError,
+  fetchAiHealthStatus,
+  fetchAiProviders,
+  orchestrateAiProviders,
   saveItem,
   streamAiChatMessage,
 } from '../../services/workspaceService';
@@ -48,6 +64,14 @@ import {
   pickPreferredVoice,
 } from './voiceUtils';
 
+export interface StudioSharedContext {
+  sourceLabel: string;
+  filesCount: number;
+  activeFile: CodeProjectFile | null;
+  selectedFinding: CodeFinding | null;
+  report: CodeReviewReport | null;
+}
+
 interface AiWorkspaceViewProps {
   user: AuthUser;
   conversations: AiConversation[];
@@ -57,7 +81,9 @@ interface AiWorkspaceViewProps {
   speed: AiSpeedMode;
   mode: AiWorkspaceMode;
   voiceModalOpen: boolean;
-  pendingQuickPrompt: { prompt: string; mode: AiWorkspaceMode } | null;
+  embedded?: boolean;
+  studioContext?: StudioSharedContext | null;
+  pendingQuickPrompt: { prompt: string; mode: AiWorkspaceMode; id?: number } | null;
   onModeChange: (mode: AiWorkspaceMode) => void;
   onSpeedChange: (speed: AiSpeedMode) => void;
   onVoiceModalChange: (open: boolean) => void;
@@ -120,12 +146,28 @@ const ALLOWED_TEXT_EXTENSIONS =
   /\.(txt|md|markdown|json|ts|tsx|js|jsx|py|java|go|rs|c|cpp|h|css|html|xml|yaml|yml|csv|sql|sh|env\.example)$/i;
 
 interface StreamingState {
+  conversationKey: string;
   userPrompt: string;
   attachmentNames: string[];
   text: string;
   thoughts: string;
   steps: AiProcessStep[];
   startedAt: number;
+  speed: AiSpeedMode;
+}
+
+interface FailedTurnState {
+  id: string;
+  conversationKey: string;
+  userPrompt: string;
+  attachmentNames: string[];
+  attachments: AiAttachment[];
+  errorMessage: string;
+  partialText?: string;
+  mode: AiWorkspaceMode;
+  speed: AiSpeedMode;
+  conversationId: string | null;
+  replaceFromMessageId?: string | null;
 }
 
 export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
@@ -137,6 +179,8 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   speed,
   mode,
   voiceModalOpen,
+  embedded = false,
+  studioContext = null,
   pendingQuickPrompt,
   onModeChange,
   onSpeedChange,
@@ -149,11 +193,26 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 }) => {
   const activeConversation =
     conversations.find((c) => c.id === activeConversationId) || null;
+  const activeConvKey = activeConversationId ?? '__new__';
 
   const [prompt, setPrompt] = useState('');
   const [attachments, setAttachments] = useState<AiAttachment[]>([]);
   const [streaming, setStreaming] = useState<StreamingState | null>(null);
+  const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [providerMode, setProviderMode] = useState<ProviderExecutionMode>('gemini');
+  const [providers, setProviders] = useState<AiProviderDescriptor[]>([]);
+  const [providerStatusOpen, setProviderStatusOpen] = useState(false);
+  const [lastMultiProviderRuns, setLastMultiProviderRuns] = useState<ProviderExecutionResult[]>([]);
+  const [aiHealth, setAiHealth] = useState<AiHealthReport>({
+    state: 'connecting',
+    configured: true,
+    provider: 'Google Gemini',
+    model: 'gemini-3.5-flash-lite',
+    message: 'Connecting to Gemini...',
+    checkedAt: new Date().toISOString(),
+  });
+  const [refreshingHealth, setRefreshingHealth] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [savedIds, setSavedIds] = useState<Record<string, boolean>>({});
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -165,13 +224,102 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const inFlightRef = useRef<boolean>(false);
+  const activeConvIdRef = useRef<string | null>(activeConversationId);
   const dictationRef = useRef<SpeechRecognitionInstance | null>(null);
   const dictationBasePromptRef = useRef<string>('');
   const toolsPopoverRef = useRef<HTMLDivElement | null>(null);
 
+  useEffect(() => {
+    activeConvIdRef.current = activeConversationId;
+  }, [activeConversationId]);
+
+  // Verify live Gemini + multi-provider readiness once on mount (cached server-side, never polls in a loop)
+  useEffect(() => {
+    let active = true;
+    Promise.all([fetchAiHealthStatus(false), fetchAiProviders(false).catch(() => [])])
+      .then(([report, list]) => {
+        if (!active) return;
+        setAiHealth(report);
+        if (list.length > 0) setProviders(list);
+      })
+      .catch(() => {
+        if (active) {
+          setAiHealth((prev) => ({
+            ...prev,
+            state: 'temporarily_unavailable',
+            message: 'Unable to verify AI service status.',
+          }));
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const handleRefreshAiHealth = useCallback(async () => {
+    if (refreshingHealth) return;
+    setRefreshingHealth(true);
+    setAiHealth((prev) => ({ ...prev, state: 'connecting', message: 'Verifying connection...' }));
+    try {
+      const [report, list] = await Promise.all([
+        fetchAiHealthStatus(true),
+        fetchAiProviders(true).catch(() => []),
+      ]);
+      setAiHealth(report);
+      if (list.length > 0) setProviders(list);
+    } catch {
+      setAiHealth((prev) => ({
+        ...prev,
+        state: 'temporarily_unavailable',
+        message: 'Unable to verify AI service status.',
+      }));
+    } finally {
+      setRefreshingHealth(false);
+    }
+  }, [refreshingHealth]);
+
+  const buildStudioContextAttachment = useCallback((): AiAttachment | null => {
+    if (!studioContext || studioContext.filesCount === 0) return null;
+    const parts: string[] = [
+      `Workspace: ${studioContext.sourceLabel} (${studioContext.filesCount} files loaded)`,
+    ];
+    if (studioContext.report) {
+      parts.push(
+        `Latest scan findings: ${studioContext.report.summaryCounts.critical} critical, ${studioContext.report.summaryCounts.high} high, ${studioContext.report.summaryCounts.medium} medium, ${studioContext.report.summaryCounts.low} low.`,
+      );
+    }
+    if (studioContext.selectedFinding) {
+      const f = studioContext.selectedFinding;
+      parts.push(
+        `Focused finding (${f.severity.toUpperCase()} ${f.ruleId}): ${f.title} at ${f.filePath}:${f.startLine}. ${f.description}`,
+      );
+    }
+    if (studioContext.activeFile) {
+      parts.push(
+        `Active file in editor: ${studioContext.activeFile.path} (${studioContext.activeFile.language})\n\`\`\`${studioContext.activeFile.language}\n${studioContext.activeFile.content.slice(0, 18000)}\n\`\`\``,
+      );
+    }
+    const text = parts.join('\n\n');
+    return {
+      name: studioContext.activeFile ? `studio:${studioContext.activeFile.path}` : 'studio:workspace',
+      mimeType: 'text/plain',
+      size: text.length,
+      content: text,
+    };
+  }, [studioContext]);
+
+  const visibleStreaming = streaming && streaming.conversationKey === activeConvKey ? streaming : null;
+  const visibleFailedTurn =
+    failedTurn && failedTurn.conversationKey === activeConvKey ? failedTurn : null;
   const isGenerating = Boolean(streaming);
+  const isViewingStreaming = Boolean(visibleStreaming);
   const activeProject = projects.find((p) => p.id === selectedProjectId) || null;
-  const hasMessages = Boolean((activeConversation && activeConversation.messages.length > 0) || streaming);
+  const hasMessages = Boolean(
+    (activeConversation && activeConversation.messages.length > 0) ||
+      visibleStreaming ||
+      visibleFailedTurn,
+  );
 
   // Sync mode when switching conversations
   useEffect(() => {
@@ -190,8 +338,8 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 
   // Keep latest streaming tokens gently scrolled into view
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: streaming ? 'auto' : 'smooth' });
-  }, [activeConversation?.messages.length, streaming?.text.length, streaming?.steps.length]);
+    messagesEndRef.current?.scrollIntoView({ behavior: visibleStreaming ? 'auto' : 'smooth' });
+  }, [activeConversation?.messages.length, visibleStreaming?.text.length, visibleStreaming?.steps.length, visibleStreaming]);
 
   // Close tools popover on outside click
   useEffect(() => {
@@ -297,6 +445,11 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     abortControllerRef.current?.abort();
   };
 
+  // Clear failed turn banner only if it belongs to a different thread or when starting a fresh view
+  useEffect(() => {
+    setError(null);
+  }, [activeConversationId]);
+
   const executeSend = useCallback(
     async (
       rawPrompt: string,
@@ -304,106 +457,226 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
       chosenSpeed: AiSpeedMode,
       chosenAttachments: AiAttachment[],
       convId: string | null,
+      options?: {
+        customHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
+        replaceFromMessageId?: string | null;
+      },
     ) => {
       const trimmed = rawPrompt.trim();
-      if (!trimmed || abortControllerRef.current) return;
+      if (!trimmed) return;
+      if (inFlightRef.current || abortControllerRef.current) {
+        setError('A reply is currently finishing. Stop it or wait a moment before sending another.');
+        return;
+      }
 
+      const convKey = convId ?? '__new__';
+      inFlightRef.current = true;
       stopDictation();
       setError(null);
+      setFailedTurn((prev) => (prev && prev.conversationKey === convKey ? null : prev));
       setPrompt('');
       setAttachments([]);
 
       const controller = new AbortController();
       abortControllerRef.current = controller;
 
+      const convForHistory =
+        convId && activeConversation?.id === convId
+          ? activeConversation
+          : convId
+            ? conversations.find((c) => c.id === convId) || null
+            : null;
+      const historyPayload = options?.customHistory
+        ? options.customHistory.slice(-24)
+        : convForHistory
+          ? convForHistory.messages.slice(-24).map((m) => ({
+              role: m.role,
+              content: m.content,
+            }))
+          : undefined;
+
       const startedAt = Date.now();
       setStreaming({
+        conversationKey: convKey,
         userPrompt: trimmed,
         attachmentNames: chosenAttachments.map((a) => a.name),
         text: '',
         thoughts: '',
-        steps: [
-          {
-            id: 'connect',
-            label: chosenSpeed === 'deep' ? 'Connecting to PRISM Deep' : 'Connecting to PRISM Fast',
-            status: 'running',
-          },
-        ],
+        steps: [],
         startedAt,
+        speed: chosenSpeed,
       });
 
       try {
-        const result = await streamAiChatMessage(
-          {
-            prompt: trimmed,
-            mode: chosenMode,
-            speed: chosenSpeed,
-            conversationId: convId,
-            projectId: selectedProjectId,
-            attachments: chosenAttachments,
-          },
-          {
-            signal: controller.signal,
-            onStep: (step) => {
-              setStreaming((prev) => {
-                if (!prev) return prev;
-                const filtered = prev.steps.filter((s) => s.id !== 'connect');
-                const idx = filtered.findIndex((s) => s.id === step.id);
-                const nextSteps =
-                  idx >= 0
-                    ? filtered.map((s, i) => (i === idx ? step : s))
-                    : [...filtered, step];
-                return { ...prev, steps: nextSteps };
-              });
-            },
-            onThought: (thoughtDelta) => {
-              setStreaming((prev) =>
-                prev ? { ...prev, thoughts: prev.thoughts + thoughtDelta } : prev,
-              );
-            },
-            onDelta: (textDelta) => {
-              setStreaming((prev) =>
-                prev ? { ...prev, text: prev.text + textDelta } : prev,
-              );
-            },
-          },
-        );
+        const studioAttach = buildStudioContextAttachment();
+        const combinedAttachments =
+          studioAttach && chosenAttachments.length < 4
+            ? [studioAttach, ...chosenAttachments]
+            : chosenAttachments;
 
-        if (result.conversation) {
-          onConversationUpdated(result.conversation);
-          onSelectConversation(result.conversation.id);
+        if (providerMode !== 'gemini') {
+          const orch = await orchestrateAiProviders(
+            {
+              providerMode,
+              prompt: trimmed,
+              codeContext: studioAttach?.content,
+              conversationId: convId,
+              projectId: selectedProjectId,
+              history: historyPayload,
+            },
+            controller.signal,
+          );
+          setLastMultiProviderRuns(orch.result.providers);
+          onConversationUpdated(orch.conversation);
+          if (activeConvIdRef.current === convId) {
+            onSelectConversation(orch.conversation.id);
+          }
           onWorkspaceMutated();
+        } else {
+          const result = await streamAiChatMessage(
+            {
+              prompt: trimmed,
+              mode: chosenMode,
+              speed: chosenSpeed,
+              conversationId: convId,
+              conversationTitle: convForHistory?.title,
+              replaceFromMessageId: options?.replaceFromMessageId ?? null,
+              history: historyPayload,
+              projectId: selectedProjectId,
+              attachments: combinedAttachments,
+            },
+            {
+              signal: controller.signal,
+              onStep: (step) => {
+                setStreaming((prev) => {
+                  if (!prev || prev.conversationKey !== convKey) return prev;
+                  const idx = prev.steps.findIndex((s) => s.id === step.id);
+                  const nextSteps =
+                    idx >= 0
+                      ? prev.steps.map((s, i) => (i === idx ? step : s))
+                      : [...prev.steps, step];
+                  return { ...prev, steps: nextSteps };
+                });
+              },
+              onThought: (thoughtDelta) => {
+                setStreaming((prev) =>
+                  prev && prev.conversationKey === convKey
+                    ? { ...prev, thoughts: prev.thoughts + thoughtDelta }
+                    : prev,
+                );
+              },
+              onDelta: (textDelta) => {
+                setStreaming((prev) =>
+                  prev && prev.conversationKey === convKey
+                    ? { ...prev, text: prev.text + textDelta }
+                    : prev,
+                );
+              },
+            },
+          );
+
+          if (result.conversation) {
+            setLastMultiProviderRuns([]);
+            setAiHealth((prev) => ({
+              ...prev,
+              state: 'connected',
+              configured: true,
+              message: `Connected to ${prev.model}`,
+              checkedAt: new Date().toISOString(),
+            }));
+            onConversationUpdated(result.conversation);
+            if (activeConvIdRef.current === convId) {
+              onSelectConversation(result.conversation.id);
+            }
+            onWorkspaceMutated();
+          } else if (result.aborted) {
+            if (activeConvIdRef.current === convId) {
+              setPrompt(trimmed);
+              setAttachments(chosenAttachments);
+            }
+          }
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Unable to get a response right now.');
-        setPrompt(trimmed);
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (activeConvIdRef.current === convId) {
+            setPrompt(trimmed);
+            setAttachments(chosenAttachments);
+          }
+          return;
+        }
+        const message =
+          err instanceof Error && err.message.trim()
+            ? err.message
+            : 'AI service temporarily unavailable. Please retry.';
+        const apiErr = err instanceof WorkspaceApiError ? err : null;
+        if (
+          apiErr?.code === 'MISSING_API_KEY' ||
+          apiErr?.code === 'API_KEY_INVALID' ||
+          apiErr?.code === 'PERMISSION_DENIED' ||
+          apiErr?.code === 'MODEL_UNAVAILABLE'
+        ) {
+          setAiHealth((prev) => ({
+            ...prev,
+            state: 'configuration_error',
+            message,
+            errorCode: apiErr.code,
+            checkedAt: new Date().toISOString(),
+          }));
+        } else if (apiErr && (apiErr.status >= 500 || apiErr.status === 429 || apiErr.status === 0)) {
+          setAiHealth((prev) => ({
+            ...prev,
+            state: 'temporarily_unavailable',
+            message,
+            errorCode: apiErr.code,
+            checkedAt: new Date().toISOString(),
+          }));
+        }
+
+        setFailedTurn({
+          id: `err_${Date.now()}`,
+          conversationKey: convKey,
+          userPrompt: trimmed,
+          attachmentNames: chosenAttachments.map((a) => a.name),
+          attachments: chosenAttachments,
+          errorMessage: message,
+          partialText: apiErr?.partialText,
+          mode: chosenMode,
+          speed: chosenSpeed,
+          conversationId: convId,
+          replaceFromMessageId: options?.replaceFromMessageId ?? null,
+        });
       } finally {
+        inFlightRef.current = false;
         abortControllerRef.current = null;
         setStreaming(null);
         textareaRef.current?.focus();
       }
     },
     [
+      activeConversation,
+      buildStudioContextAttachment,
+      conversations,
       onConversationUpdated,
       onSelectConversation,
       onWorkspaceMutated,
+      providerMode,
       selectedProjectId,
       stopDictation,
     ],
   );
 
-  // Auto-run quick prompt dispatched from Overview
+  // Auto-run quick prompt dispatched from Overview or Code Studio finding Explain button
   useEffect(() => {
     if (!pendingQuickPrompt || isGenerating) return;
     const { prompt: qPrompt, mode: qMode } = pendingQuickPrompt;
     onClearPendingQuickPrompt();
     onModeChange(qMode);
-    void executeSend(qPrompt, qMode, speed, [], null);
-  }, [pendingQuickPrompt, isGenerating, onClearPendingQuickPrompt, onModeChange, executeSend, speed]);
+    void executeSend(qPrompt, qMode, speed, [], activeConversation?.id ?? null);
+  }, [pendingQuickPrompt, isGenerating, onClearPendingQuickPrompt, onModeChange, executeSend, speed, activeConversation?.id]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (isGenerating) {
+    if (isViewingStreaming) {
       handleStopGeneration();
       return;
     }
@@ -412,11 +685,17 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 
   const handleRegenerate = (assistantIndex: number) => {
     if (!activeConversation || isGenerating) return;
-    // Find the preceding user message
     for (let i = assistantIndex - 1; i >= 0; i -= 1) {
       const m = activeConversation.messages[i];
       if (m.role === 'user') {
-        void executeSend(m.content, mode, speed, [], activeConversation.id);
+        const priorHistory = activeConversation.messages.slice(0, i).map((turn) => ({
+          role: turn.role,
+          content: turn.content,
+        }));
+        void executeSend(m.content, mode, speed, [], activeConversation.id, {
+          customHistory: priorHistory,
+          replaceFromMessageId: m.id,
+        });
         return;
       }
     }
@@ -594,7 +873,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               handleSubmit(e);
             }
           }}
-          disabled={isGenerating}
+          disabled={isViewingStreaming}
           placeholder={dictating ? 'Listening... speak clearly' : 'Ask anything'}
           className="w-full max-h-[180px] min-h-[28px] px-2 py-1 resize-none bg-transparent text-[15px] leading-relaxed text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 dark:placeholder:text-zinc-400 focus:outline-none"
         />
@@ -755,7 +1034,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               {dictating ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4" />}
             </button>
 
-            {isGenerating ? (
+            {isViewingStreaming ? (
               <button
                 type="submit"
                 title="Stop generating"
@@ -790,30 +1069,232 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     </div>
   );
 
+  const healthMeta =
+    aiHealth.state === 'connected'
+      ? {
+          label: 'Connected',
+          dotClass: 'bg-emerald-500',
+          textClass: 'text-zinc-500 dark:text-zinc-400',
+        }
+      : aiHealth.state === 'connecting'
+        ? {
+            label: 'Connecting',
+            dotClass: 'bg-amber-500',
+            textClass: 'text-zinc-500 dark:text-zinc-400',
+          }
+        : aiHealth.state === 'configuration_error'
+          ? {
+              label: 'Configuration error',
+              dotClass: 'bg-rose-500',
+              textClass: 'text-rose-600 dark:text-rose-400',
+            }
+          : {
+              label: 'Temporarily unavailable',
+              dotClass: 'bg-amber-500',
+              textClass: 'text-amber-700 dark:text-amber-300',
+            };
+
+  const providerModes: Array<{ id: ProviderExecutionMode; label: string }> = [
+    { id: 'gemini', label: 'Gemini' },
+    { id: 'all', label: 'All Providers' },
+    { id: 'groq', label: 'Groq' },
+    { id: 'openrouter', label: 'OpenRouter' },
+    { id: 'cloudflare', label: 'Cloudflare' },
+  ];
+
+  const studioProviderBar = (
+    <div className="border-b border-zinc-200/75 dark:border-white/[0.06] bg-zinc-50/85 dark:bg-[#19191d] px-3 py-2 shrink-0 space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 overflow-x-auto">
+          {providerModes.map((pm) => {
+            const active = providerMode === pm.id;
+            const desc = providers.find((p) => p.id === pm.id);
+            const unconfigured = pm.id !== 'all' && desc && !desc.configured;
+            return (
+              <button
+                key={pm.id}
+                type="button"
+                onClick={() => setProviderMode(pm.id)}
+                title={desc ? desc.message : pm.label}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
+                  active
+                    ? 'bg-zinc-900 dark:bg-white text-white dark:text-zinc-950'
+                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/[0.07]'
+                } ${unconfigured ? 'opacity-65' : ''}`}
+              >
+                {pm.id === 'all' && <Layers className="w-3 h-3" />}
+                <span>{pm.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setProviderStatusOpen((prev) => !prev)}
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] ${healthMeta.textClass} hover:bg-zinc-200/60 dark:hover:bg-white/[0.07] transition-colors cursor-pointer`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${healthMeta.dotClass}`} aria-hidden="true" />
+            <span>{healthMeta.label}</span>
+            {providerStatusOpen ? (
+              <ChevronUp className="w-3 h-3" />
+            ) : (
+              <ChevronDown className="w-3 h-3" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {studioContext && studioContext.filesCount > 0 && (
+        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400 px-1">
+          <span className="truncate">
+            Context: <strong className="font-medium text-zinc-800 dark:text-zinc-200">{studioContext.activeFile?.path || studioContext.sourceLabel}</strong>
+            {studioContext.selectedFinding ? ` · Line ${studioContext.selectedFinding.startLine}` : ''}
+          </span>
+          <span className="shrink-0 tabular-nums">{studioContext.filesCount} files</span>
+        </div>
+      )}
+
+      {providerStatusOpen && (
+        <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141416] p-2.5 space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
+              AI Provider Execution Status
+            </span>
+            <button
+              type="button"
+              onClick={() => void handleRefreshAiHealth()}
+              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+            >
+              <RefreshCw className={`w-3 h-3 ${refreshingHealth ? 'animate-spin' : ''}`} />
+              <span>Verify</span>
+            </button>
+          </div>
+          <div className="space-y-1.5">
+            {providers.map((p) => (
+              <div
+                key={p.id}
+                className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
+              >
+                <div className="min-w-0">
+                  <span className="font-medium text-zinc-800 dark:text-zinc-200">{p.label}</span>
+                  <span className="ml-1.5 font-mono-dev text-[10px] text-zinc-400">{p.model}</span>
+                </div>
+                <span
+                  title={p.message}
+                  className={`shrink-0 font-medium ${
+                    p.status === 'connected' || p.status === 'ready'
+                      ? 'text-emerald-600 dark:text-emerald-400'
+                      : p.status === 'not_configured'
+                        ? 'text-zinc-400'
+                        : 'text-amber-600 dark:text-amber-400'
+                  }`}
+                >
+                  {p.status === 'connected'
+                    ? `Connected${p.latencyMs ? ` (${p.latencyMs}ms)` : ''}`
+                    : p.status === 'ready'
+                      ? 'Ready'
+                      : p.status === 'not_configured'
+                        ? 'Key needed'
+                        : 'Unavailable'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {lastMultiProviderRuns.length > 0 && (
+        <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141416] p-2 space-y-1">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 px-1">
+            Last Orchestrated Run
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {lastMultiProviderRuns.map((run) => (
+              <span
+                key={run.providerId}
+                title={run.error || run.model}
+                className={`px-2 py-0.5 rounded text-[10.5px] font-medium ${
+                  run.status === 'completed'
+                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : run.status === 'not_configured'
+                      ? 'bg-zinc-200/70 dark:bg-white/[0.06] text-zinc-500'
+                      : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
+                }`}
+              >
+                {run.label}:{' '}
+                {run.status === 'completed'
+                  ? `${run.durationMs}ms`
+                  : run.status === 'not_configured'
+                    ? 'Not configured'
+                    : 'Failed'}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+
   return (
-    <div className="h-[calc(100dvh-3.5rem)] flex flex-col bg-white dark:bg-[#212121]">
+    <div
+      className={`${
+        embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
+      } flex flex-col bg-white dark:bg-[#212121] min-h-0`}
+    >
+      {studioProviderBar}
+
       {!hasMessages ? (
-        /* Centered ChatGPT Welcome & Composer View */
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 flex flex-col items-center justify-center">
-          <div className="w-full max-w-[768px] flex flex-col items-center -mt-10">
-            <div className="mb-4 flex items-center justify-center">
-              <PrismLogoMark className="w-9 h-9" />
+        /* Centered Welcome & Composer View */
+        <div className={`flex-1 overflow-y-auto ${embedded ? 'px-3.5 py-6' : 'px-4 sm:px-6'} flex flex-col items-center justify-center`}>
+          <div className={`w-full ${embedded ? 'max-w-full' : 'max-w-[768px] -mt-6'} flex flex-col items-center`}>
+            <div className="mb-3 flex items-center justify-center">
+              <PrismLogoMark className="w-8 h-8" />
             </div>
-            <h1 className="font-display text-2xl sm:text-[1.95rem] font-semibold tracking-tight text-zinc-950 dark:text-white text-center mb-7">
-              {greetingText}
+            <h1 className={`font-display ${embedded ? 'text-xl' : 'text-2xl sm:text-[1.95rem]'} font-semibold tracking-tight text-zinc-950 dark:text-white text-center mb-5`}>
+              {studioContext && studioContext.filesCount > 0
+                ? 'Ask about this codebase'
+                : greetingText}
             </h1>
 
             {composerCard}
 
-            {/* Clean ChatGPT-style quick starter row */}
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2 max-w-2xl">
-              {QUICK_STARTERS.map(({ label, prompt: starterPrompt, mode: starterMode, Icon, accentClass }) => (
+            {/* Clean Quick Starters */}
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2 max-w-2xl">
+              {(studioContext && studioContext.filesCount > 0
+                ? [
+                    {
+                      label: 'Audit open file',
+                      prompt:
+                        'Inspect the currently open file for security vulnerabilities, subtle bugs, and performance bottlenecks. Cite exact line numbers.',
+                      mode: 'code' as AiWorkspaceMode,
+                      Icon: Code2,
+                      accentClass: 'text-sky-500',
+                    },
+                    {
+                      label: 'Architecture summary',
+                      prompt:
+                        'Explain the structure and key responsibilities of the loaded workspace context concisely.',
+                      mode: 'analyze' as AiWorkspaceMode,
+                      Icon: FileText,
+                      accentClass: 'text-emerald-500',
+                    },
+                  ]
+                : QUICK_STARTERS
+              ).map(({ label, prompt: starterPrompt, mode: starterMode, Icon, accentClass }) => (
                 <button
                   key={label}
                   type="button"
                   onClick={() => {
                     onModeChange(starterMode);
-                    void executeSend(starterPrompt, starterMode, speed, [], null);
+                    void executeSend(
+                      starterPrompt,
+                      starterMode,
+                      speed,
+                      [],
+                      activeConversation?.id ?? null,
+                    );
                   }}
                   className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full border border-zinc-200/90 dark:border-white/[0.1] bg-white dark:bg-white/[0.03] hover:bg-zinc-50 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
                 >
@@ -945,14 +1426,14 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               ))}
 
               {/* Active Streaming Exchange */}
-              {streaming && (
+              {visibleStreaming && (
                 <>
                   <div className="flex justify-end">
                     <div className="max-w-[78%] rounded-3xl bg-[#f4f4f4] dark:bg-[#2f2f2f] text-zinc-900 dark:text-zinc-100 px-5 py-3 text-[15px] leading-relaxed whitespace-pre-wrap">
-                      {streaming.userPrompt}
-                      {streaming.attachmentNames.length > 0 && (
+                      {visibleStreaming.userPrompt}
+                      {visibleStreaming.attachmentNames.length > 0 && (
                         <div className="mt-2 pt-2 border-t border-zinc-200/80 dark:border-white/[0.1] flex flex-wrap gap-2">
-                          {streaming.attachmentNames.map((fileName) => (
+                          {visibleStreaming.attachmentNames.map((fileName) => (
                             <span
                               key={fileName}
                               className="inline-flex items-center gap-1 text-[11px] text-zinc-600 dark:text-zinc-300"
@@ -971,15 +1452,100 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                       <PrismLogoMark className="w-4 h-4" />
                     </div>
                     <div className="flex-1 min-w-0">
-                      <ProcessStepsPanel
-                        steps={streaming.steps}
-                        thoughts={streaming.thoughts}
-                        isStreaming={true}
-                        startedAt={streaming.startedAt}
-                      />
-                      {streaming.text && (
-                        <MarkdownMessage content={streaming.text} isStreaming={true} />
+                      {visibleStreaming.speed === 'deep' || visibleStreaming.thoughts.length > 0 ? (
+                        <ProcessStepsPanel
+                          steps={visibleStreaming.steps}
+                          thoughts={visibleStreaming.thoughts}
+                          isStreaming={true}
+                          startedAt={visibleStreaming.startedAt}
+                        />
+                      ) : !visibleStreaming.text ? (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          className="inline-flex items-center gap-2 py-1 text-sm text-zinc-500 dark:text-zinc-400"
+                        >
+                          <Loader2 className="w-4 h-4 animate-spin text-zinc-500 dark:text-zinc-300" />
+                          <span>Generating response...</span>
+                        </div>
+                      ) : null}
+                      {visibleStreaming.text && (
+                        <MarkdownMessage content={visibleStreaming.text} isStreaming={true} />
                       )}
+                    </div>
+                  </div>
+                </>
+              )}
+
+              {/* Failed Turn with Clean Inline Error + Preserved Partial Output + Retry */}
+              {visibleFailedTurn && !visibleStreaming && (
+                <>
+                  <div className="flex justify-end">
+                    <div className="max-w-[78%] rounded-3xl bg-[#f4f4f4] dark:bg-[#2f2f2f] text-zinc-900 dark:text-zinc-100 px-5 py-3 text-[15px] leading-relaxed whitespace-pre-wrap">
+                      {visibleFailedTurn.userPrompt}
+                      {visibleFailedTurn.attachmentNames.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-zinc-200/80 dark:border-white/[0.1] flex flex-wrap gap-2">
+                          {visibleFailedTurn.attachmentNames.map((fileName) => (
+                            <span
+                              key={fileName}
+                              className="inline-flex items-center gap-1 text-[11px] text-zinc-600 dark:text-zinc-300"
+                            >
+                              <Paperclip className="w-3 h-3" />
+                              {fileName}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="flex items-start gap-3.5">
+                    <div className="w-7 h-7 rounded-full border border-rose-500/30 bg-rose-500/10 flex items-center justify-center shrink-0 mt-0.5">
+                      <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-300" />
+                    </div>
+                    <div className="flex-1 min-w-0 space-y-3">
+                      {visibleFailedTurn.partialText && (
+                        <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.1] bg-zinc-50/70 dark:bg-white/[0.03] px-4 py-3">
+                          <MarkdownMessage content={visibleFailedTurn.partialText} />
+                        </div>
+                      )}
+                      <div className="rounded-2xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-sm text-rose-800 dark:text-rose-200 space-y-2.5">
+                        <p className="leading-relaxed">{visibleFailedTurn.errorMessage}</p>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const retry = visibleFailedTurn;
+                              void executeSend(
+                                retry.userPrompt,
+                                retry.mode,
+                                retry.speed,
+                                retry.attachments,
+                                retry.conversationId,
+                                retry.replaceFromMessageId
+                                  ? { replaceFromMessageId: retry.replaceFromMessageId }
+                                  : undefined,
+                              );
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-xs font-medium hover:opacity-90 transition-opacity cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>Retry</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPrompt(visibleFailedTurn.userPrompt);
+                              setAttachments(visibleFailedTurn.attachments);
+                              setFailedTurn(null);
+                              textareaRef.current?.focus();
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-xs font-medium hover:bg-rose-500/10 transition-colors cursor-pointer"
+                          >
+                            Edit prompt
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </>
@@ -992,9 +1558,19 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           {/* Bottom Floating Composer */}
           <div className="shrink-0 px-4 sm:px-6 pb-3 pt-2 bg-gradient-to-t from-white via-white/95 to-transparent dark:from-[#212121] dark:via-[#212121]/95 dark:to-transparent">
             {composerCard}
-            <p className="mt-2 text-center text-[11px] text-zinc-400 dark:text-zinc-500">
-              PRISM AI can make mistakes. Check important information.
-            </p>
+            <div className="mt-2 flex items-center justify-center gap-2 text-[11px] text-zinc-400 dark:text-zinc-500">
+              <span>PRISM AI can make mistakes. Check important information.</span>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => void handleRefreshAiHealth()}
+                title={`${aiHealth.message} · Click to verify AI connection`}
+                className={`inline-flex items-center gap-1.5 ${healthMeta.textClass} hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors cursor-pointer`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${healthMeta.dotClass}`} aria-hidden="true" />
+                <span>{healthMeta.label}</span>
+              </button>
+            </div>
           </div>
         </>
       )}

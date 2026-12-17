@@ -1279,18 +1279,46 @@ var init_emailDelivery = __esm({
 });
 
 // server/aiService.ts
+import crypto2 from "node:crypto";
+function createAiRequestId() {
+  return `req_${Date.now().toString(36)}_${crypto2.randomBytes(4).toString("hex")}`;
+}
+function logAiDiagnostic(diag) {
+  const line = JSON.stringify({
+    event: "prism_ai_diagnostic",
+    requestId: diag.requestId,
+    timestamp: diag.timestamp,
+    endpoint: diag.endpoint,
+    model: diag.model,
+    durationMs: Math.max(0, Math.round(diag.durationMs)),
+    httpStatus: diag.httpStatus,
+    retryAttempts: diag.retryAttempts,
+    errorCategory: diag.errorCategory,
+    responseReceived: diag.responseReceived
+  });
+  if (diag.errorCategory) {
+    console.warn(line);
+  } else {
+    console.info(line);
+  }
+}
 function getConfiguredApiKey() {
-  const key = (process.env["GEMINI_API_KEY"] || "").trim();
-  if (!key || key === "MY_GEMINI_API_KEY") return null;
+  const raw = process.env["GEMINI_API_KEY"];
+  if (typeof raw !== "string") return null;
+  const key = raw.trim();
+  if (!key || key === "MY_GEMINI_API_KEY" || key.length < 12 || /\s/.test(key)) {
+    return null;
+  }
   return key;
 }
 async function getGenAiClient() {
   const apiKey = getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
-      "AI responses require GEMINI_API_KEY in your server environment variables.",
+      "AI configuration is missing.",
       422,
-      "MISSING_API_KEY"
+      "MISSING_API_KEY",
+      { category: "CONFIGURATION_MISSING", retryable: false }
     );
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
@@ -1315,8 +1343,105 @@ function getAiEngineStatus() {
     provider: "Google Gemini",
     model: PRISM_AI_MODEL,
     problemStatementLoaded: true,
-    message: configured ? `Connected to ${PRISM_AI_MODEL}` : "GEMINI_API_KEY is not configured on the server yet."
+    message: configured ? `Configured for ${PRISM_AI_MODEL}` : "AI configuration is missing."
   };
+}
+function recordRuntimeHealthHint(state, message, errorCode, latencyMs) {
+  const now = Date.now();
+  const ttl = state === "connected" ? HEALTH_CACHE_TTL_MS : HEALTH_UNAVAILABLE_TTL_MS;
+  cachedHealthReport = {
+    report: {
+      state,
+      configured: Boolean(getConfiguredApiKey()),
+      provider: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      message,
+      checkedAt: new Date(now).toISOString(),
+      ...typeof latencyMs === "number" ? { latencyMs } : {},
+      ...errorCode ? { errorCode } : {}
+    },
+    expiresAt: now + ttl,
+    checkedAtMs: now
+  };
+}
+async function checkAiHealth(options) {
+  const apiKey = getConfiguredApiKey();
+  const now = Date.now();
+  if (!apiKey) {
+    const report = {
+      state: "configuration_error",
+      configured: false,
+      provider: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      message: "AI configuration is missing.",
+      checkedAt: new Date(now).toISOString(),
+      errorCode: "MISSING_API_KEY"
+    };
+    cachedHealthReport = { report, expiresAt: now + HEALTH_UNAVAILABLE_TTL_MS, checkedAtMs: now };
+    return report;
+  }
+  if (cachedHealthReport) {
+    const withinCache = now < cachedHealthReport.expiresAt;
+    const withinForceCooldown = now - cachedHealthReport.checkedAtMs < HEALTH_FORCE_COOLDOWN_MS;
+    if (!options?.force && withinCache || options?.force && withinForceCooldown) {
+      return cachedHealthReport.report;
+    }
+  }
+  if (inFlightHealthCheck) {
+    return inFlightHealthCheck;
+  }
+  inFlightHealthCheck = (async () => {
+    const startedAt = Date.now();
+    try {
+      const { ai } = await getGenAiClient();
+      const timeoutPromise = new Promise((_, reject) => {
+        const timer = setTimeout(() => {
+          reject(
+            new AiServiceError("Request timed out.", 504, "AI_TIMEOUT", {
+              category: "TIMEOUT",
+              retryable: true
+            })
+          );
+        }, HEALTH_CHECK_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const modelInfo = await Promise.race([
+        ai.models.get({ model: PRISM_AI_MODEL }),
+        timeoutPromise
+      ]);
+      const latencyMs = Date.now() - startedAt;
+      if (!modelInfo || !modelInfo.name) {
+        recordRuntimeHealthHint(
+          "temporarily_unavailable",
+          "AI service temporarily unavailable.",
+          "MODEL_CHECK_INCOMPLETE",
+          latencyMs
+        );
+        return cachedHealthReport.report;
+      }
+      recordRuntimeHealthHint(
+        "connected",
+        `Connected to ${PRISM_AI_MODEL}`,
+        void 0,
+        latencyMs
+      );
+      return cachedHealthReport.report;
+    } catch (err) {
+      const mapped = mapProviderError(err);
+      const latencyMs = Date.now() - startedAt;
+      const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+      recordRuntimeHealthHint(
+        isConfigErr ? "configuration_error" : "temporarily_unavailable",
+        mapped.message,
+        mapped.code,
+        latencyMs
+      );
+      return cachedHealthReport.report;
+    } finally {
+      inFlightHealthCheck = null;
+    }
+  })();
+  return inFlightHealthCheck;
 }
 function isValidWorkspaceMode(value) {
   return value === "general" || value === "code" || value === "writing" || value === "analyze";
@@ -1324,23 +1449,27 @@ function isValidWorkspaceMode(value) {
 function isValidSpeedMode(value) {
   return value === "fast" || value === "deep";
 }
-function buildSystemInstruction(mode, projectContext, voiceMode) {
-  const base = (MODE_INSTRUCTIONS[mode] || MODE_INSTRUCTIONS.general) + (voiceMode ? VOICE_ADDENDUM : "");
-  if (!projectContext) return base;
-  const lines = [
-    base,
-    "",
-    "Active user project context:",
-    `Project Name: ${projectContext.name}`
+function buildSystemInstruction(mode, projectContext, voiceMode, truncatedEarlierHistory) {
+  const parts = [
+    (MODE_INSTRUCTIONS[mode] || MODE_INSTRUCTIONS.general) + (voiceMode ? VOICE_ADDENDUM : "")
   ];
-  if (projectContext.description.trim()) {
-    lines.push(`Description: ${projectContext.description.trim().slice(0, 600)}`);
+  if (truncatedEarlierHistory) {
+    parts.push(
+      "Note: Earlier turns in this long conversation were omitted to stay within context window limits. Focus accurately on the recent turns provided."
+    );
   }
-  if (projectContext.notes.trim()) {
-    lines.push(`Notes:
+  if (projectContext) {
+    const lines = ["Active user project context:", `Project Name: ${projectContext.name}`];
+    if (projectContext.description.trim()) {
+      lines.push(`Description: ${projectContext.description.trim().slice(0, 600)}`);
+    }
+    if (projectContext.notes.trim()) {
+      lines.push(`Notes:
 ${projectContext.notes.trim().slice(0, 3e3)}`);
+    }
+    parts.push(lines.join("\n"));
   }
-  return lines.join("\n");
+  return parts.join("\n\n");
 }
 function formatCurrentPromptWithAttachments(prompt, attachments) {
   if (!attachments.length) return prompt;
@@ -1354,81 +1483,564 @@ ${file.content}
 
 ${blocks.join("\n\n")}`;
 }
-function buildContents(history, prompt, attachments) {
-  const recentHistory = history.slice(-14).map((turn) => ({
-    role: turn.role === "assistant" ? "model" : "user",
-    parts: [{ text: turn.content }]
-  }));
-  const currentUserText = formatCurrentPromptWithAttachments(prompt, attachments);
-  return [
-    ...recentHistory,
+function prepareConversationContents(params) {
+  const currentUserText = formatCurrentPromptWithAttachments(params.prompt, params.attachments);
+  const baseSystemChars = buildSystemInstruction(
+    params.mode,
+    params.projectContext,
+    params.voiceMode,
+    false
+  ).length;
+  if (baseSystemChars + currentUserText.length > MAX_TOTAL_PAYLOAD_CHARS) {
+    throw new AiServiceError(
+      "Conversation is too large. Please shorten your prompt or remove large attachments.",
+      413,
+      "CONTEXT_TOO_LARGE",
+      { category: "CONTEXT_TOO_LARGE", retryable: false }
+    );
+  }
+  const cleanTurns = [];
+  for (const raw of params.history || []) {
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.role !== "user" && raw.role !== "assistant") continue;
+    if (typeof raw.content !== "string") continue;
+    const text2 = raw.content.trim();
+    if (!text2) continue;
+    const mappedRole = raw.role === "assistant" ? "model" : "user";
+    const clippedText = text2.slice(0, 24e3);
+    const prev = cleanTurns[cleanTurns.length - 1];
+    if (prev && prev.role === mappedRole) {
+      if (prev.text !== clippedText) {
+        prev.text = `${prev.text}
+
+${clippedText}`.slice(0, 28e3);
+      }
+    } else {
+      cleanTurns.push({ role: mappedRole, text: clippedText });
+    }
+  }
+  const normalizedPrompt = params.prompt.trim();
+  if (cleanTurns.length > 0 && cleanTurns[cleanTurns.length - 1].role === "user" && cleanTurns[cleanTurns.length - 1].text === normalizedPrompt) {
+    cleanTurns.pop();
+  }
+  let truncatedHistory = cleanTurns.length > MAX_HISTORY_TURNS;
+  let boundedTurns = cleanTurns.slice(-MAX_HISTORY_TURNS);
+  while (boundedTurns.length > 0 && boundedTurns[0].role !== "user") {
+    boundedTurns.shift();
+    truncatedHistory = true;
+  }
+  const remainingBudget = Math.min(
+    MAX_HISTORY_CHARS,
+    Math.max(0, MAX_TOTAL_PAYLOAD_CHARS - baseSystemChars - currentUserText.length - 400)
+  );
+  const selectedReversed = [];
+  let accumulatedChars = 0;
+  for (let i = boundedTurns.length - 1; i >= 0; i -= 1) {
+    const turn = boundedTurns[i];
+    if (accumulatedChars + turn.text.length > remainingBudget) {
+      truncatedHistory = true;
+      break;
+    }
+    selectedReversed.push(turn);
+    accumulatedChars += turn.text.length;
+  }
+  const selectedHistory = selectedReversed.reverse();
+  while (selectedHistory.length > 0 && selectedHistory[0].role !== "user") {
+    selectedHistory.shift();
+    truncatedHistory = true;
+  }
+  let mergedCurrentText = currentUserText;
+  if (selectedHistory.length > 0 && selectedHistory[selectedHistory.length - 1].role === "user") {
+    const trailingUser = selectedHistory.pop();
+    if (trailingUser.text !== currentUserText.trim()) {
+      mergedCurrentText = `${trailingUser.text}
+
+${currentUserText}`;
+    }
+  }
+  const contents = [
+    ...selectedHistory.map((t) => ({
+      role: t.role,
+      parts: [{ text: t.text }]
+    })),
     {
       role: "user",
-      parts: [{ text: currentUserText }]
+      parts: [{ text: mergedCurrentText }]
     }
   ];
+  const systemInstruction = buildSystemInstruction(
+    params.mode,
+    params.projectContext,
+    params.voiceMode,
+    truncatedHistory
+  );
+  return {
+    contents,
+    systemInstruction,
+    includedHistoryCount: selectedHistory.length,
+    truncatedHistory
+  };
+}
+function parseRetryAfterHeader(raw) {
+  if (!raw) return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1e3);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? delta : 0;
+  }
+  return void 0;
+}
+function parseGoogleRetryDelay(text2) {
+  const secMatch = text2.match(/retryDelay["']?\s*:\s*["']?(\d+(?:\.\d+)?)s["']?/i);
+  if (secMatch) {
+    return Math.round(Number(secMatch[1]) * 1e3);
+  }
+  const msMatch = text2.match(/retryDelay["']?\s*:\s*["']?(\d+(?:\.\d+)?)ms["']?/i);
+  if (msMatch) {
+    return Math.round(Number(msMatch[1]));
+  }
+  return void 0;
+}
+function readHeadersRetryAfter(err) {
+  if (typeof err !== "object" || err === null) return void 0;
+  const rec = err;
+  const candidates = [rec["headers"], rec["response"]?.["headers"]];
+  for (const h of candidates) {
+    if (!h) continue;
+    if (typeof h.get === "function") {
+      const val = h.get("retry-after");
+      const parsed = parseRetryAfterHeader(val);
+      if (parsed !== void 0) return parsed;
+    } else if (typeof h === "object") {
+      const obj = h;
+      const rawVal = obj["retry-after"] ?? obj["Retry-After"];
+      if (typeof rawVal === "string") {
+        const parsed = parseRetryAfterHeader(rawVal);
+        if (parsed !== void 0) return parsed;
+      }
+    }
+  }
+  return void 0;
+}
+function extractUpstreamErrorInfo(err) {
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return {
+      status: null,
+      grpcStatus: null,
+      message: err.message,
+      retryAfterMs: void 0,
+      isAbort: true,
+      isNetwork: false
+    };
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return {
+      status: null,
+      grpcStatus: null,
+      message: err.message,
+      retryAfterMs: void 0,
+      isAbort: true,
+      isNetwork: false
+    };
+  }
+  let status = null;
+  let grpcStatus = null;
+  const rawMessage = err instanceof Error ? err.message : typeof err === "object" && err !== null && typeof err.message === "string" ? err.message : String(err);
+  let retryAfterMs = readHeadersRetryAfter(err);
+  if (typeof err === "object" && err !== null) {
+    const rec = err;
+    if (typeof rec["status"] === "number" && Number.isFinite(rec["status"])) {
+      status = rec["status"];
+    } else if (typeof rec["statusCode"] === "number" && Number.isFinite(rec["statusCode"])) {
+      status = rec["statusCode"];
+    } else if (typeof rec["cause"] === "object" && rec["cause"] !== null) {
+      const causeStatus = rec["cause"]["status"];
+      if (typeof causeStatus === "number" && Number.isFinite(causeStatus)) {
+        status = causeStatus;
+      }
+    }
+  }
+  const jsonStart = rawMessage.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart));
+      if (parsed?.error) {
+        if (status === null && typeof parsed.error.code === "number") {
+          status = parsed.error.code;
+        }
+        if (typeof parsed.error.status === "string") {
+          grpcStatus = parsed.error.status.toUpperCase();
+        }
+      }
+    } catch {
+    }
+  }
+  if (retryAfterMs === void 0) {
+    retryAfterMs = parseGoogleRetryDelay(rawMessage);
+  }
+  const lower = rawMessage.toLowerCase();
+  const networkCodes = [
+    "econnrefused",
+    "enotfound",
+    "etimedout",
+    "econnreset",
+    "eai_again",
+    "epipe",
+    "socket hang up",
+    "fetch failed",
+    "und_err_connect_timeout",
+    "und_err_headers_timeout",
+    "network error",
+    "networkerror"
+  ];
+  const causeCode = typeof err === "object" && err !== null && "cause" in err && typeof err.cause?.code === "string" ? err.cause.code.toLowerCase() : "";
+  const directCode = typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code.toLowerCase() : "";
+  const isNetwork = networkCodes.some(
+    (token) => lower.includes(token) || causeCode.includes(token) || directCode.includes(token)
+  );
+  return {
+    status,
+    grpcStatus,
+    message: rawMessage,
+    retryAfterMs,
+    isAbort: false,
+    isNetwork
+  };
 }
 function mapProviderError(err) {
   if (err instanceof AiServiceError) return err;
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const lower = rawMessage.toLowerCase();
-  if (lower.includes("api key") || lower.includes("permission denied") || lower.includes("401") || lower.includes("403")) {
+  const info = extractUpstreamErrorInfo(err);
+  const lower = info.message.toLowerCase();
+  const grpc = info.grpcStatus || "";
+  if (info.status === 401 || grpc === "UNAUTHENTICATED" || lower.includes("api_key_invalid") || lower.includes("api key not valid") || lower.includes("invalid api key")) {
     return new AiServiceError(
-      "The configured GEMINI_API_KEY was rejected by the AI provider. Verify the key in your environment settings.",
+      "AI configuration is missing or invalid.",
       422,
-      "API_KEY_INVALID"
+      "API_KEY_INVALID",
+      { category: "API_KEY_INVALID", retryable: false }
     );
   }
-  if (lower.includes("429") || lower.includes("quota") || lower.includes("rate limit") || lower.includes("resource_exhausted")) {
+  if (info.status === 403 || grpc === "PERMISSION_DENIED" || lower.includes("permission_denied") || lower.includes("caller does not have permission")) {
     return new AiServiceError(
-      "AI request limit reached briefly. Please wait a moment and try again.",
-      429,
-      "RATE_LIMITED"
+      "AI configuration is missing or lacks permission for this Gemini model.",
+      403,
+      "PERMISSION_DENIED",
+      { category: "PERMISSION_DENIED", retryable: false }
     );
   }
-  console.error("PRISM AI generation error:", err);
+  if (info.status === 404 || grpc === "NOT_FOUND" || lower.includes("is not found for api version") || lower.includes("is not supported for generatecontent")) {
+    return new AiServiceError(
+      `Configured AI model (${PRISM_AI_MODEL}) is unavailable.`,
+      404,
+      "MODEL_UNAVAILABLE",
+      { category: "MODEL_UNAVAILABLE", retryable: false }
+    );
+  }
+  if (info.status === 400 && (lower.includes("token") || lower.includes("too large") || lower.includes("exceeds the maximum"))) {
+    return new AiServiceError(
+      "Conversation is too large. Please shorten your prompt or start a new chat.",
+      413,
+      "CONTEXT_TOO_LARGE",
+      { category: "CONTEXT_TOO_LARGE", retryable: false }
+    );
+  }
+  if (info.status === 400 || grpc === "INVALID_ARGUMENT") {
+    return new AiServiceError(
+      "The AI request could not be processed due to an invalid input format.",
+      400,
+      "INVALID_REQUEST",
+      { category: "INVALID_REQUEST", retryable: false }
+    );
+  }
+  if (info.status === 429 || grpc === "RESOURCE_EXHAUSTED" || lower.includes("resource_exhausted") || lower.includes("quota exceeded") || lower.includes("rate limit")) {
+    return new AiServiceError(
+      "Gemini API quota exceeded. Please wait a moment and retry.",
+      429,
+      "RATE_LIMITED",
+      {
+        category: "RATE_LIMITED",
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
+  if (info.status === 408 || info.status === 504 || grpc === "DEADLINE_EXCEEDED" || lower.includes("deadline_exceeded") || lower.includes("timed out") || lower.includes("timeout")) {
+    return new AiServiceError(
+      "Request timed out. Please retry.",
+      504,
+      "AI_TIMEOUT",
+      {
+        category: "TIMEOUT",
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
+  if (info.status === 500 || info.status === 502 || info.status === 503 || grpc === "UNAVAILABLE" || grpc === "INTERNAL" || info.isNetwork || lower.includes("high demand") || lower.includes("temporarily unavailable")) {
+    return new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      {
+        category: info.isNetwork ? "NETWORK_ERROR" : `UPSTREAM_${info.status ?? 503}`,
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
   return new AiServiceError(
-    "PRISM AI could not complete that request right now. Please try again shortly.",
-    500,
-    "AI_UPSTREAM_ERROR"
+    "AI service temporarily unavailable. Please retry.",
+    503,
+    "AI_UPSTREAM_ERROR",
+    { category: "UNKNOWN_UPSTREAM_ERROR", retryable: false }
   );
 }
+function isSafetyOrPolicyFinishReason(reason) {
+  if (typeof reason !== "string") return false;
+  return reason === "SAFETY" || reason === "RECITATION" || reason === "PROHIBITED_CONTENT" || reason === "BLOCKLIST" || reason === "SPII" || reason === "IMAGE_SAFETY";
+}
+function computeRetryDelayMs(attemptIndex, retryAfterMs) {
+  const exponential = BASE_RETRY_DELAY_MS * Math.pow(2, attemptIndex);
+  const jitter = Math.floor(Math.random() * 350);
+  const computed = Math.min(MAX_RETRY_DELAY_MS, exponential + jitter);
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(8e3, Math.max(350, retryAfterMs));
+  }
+  return computed;
+}
+async function sleepWithAbort(ms, signal) {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function createAttemptSignal(callerSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("Attempt timed out"));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    }
+  };
+}
 async function generatePrismReply(params) {
-  const { ai, ThinkingLevel } = await getGenAiClient();
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || "/api/ai/chat";
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
-  const contents = buildContents(params.history, params.prompt, params.attachments);
+  let retryAttempts = 0;
   try {
-    const response = await ai.models.generateContent({
-      model: PRISM_AI_MODEL,
-      contents,
-      config: {
-        systemInstruction: buildSystemInstruction(params.mode, params.projectContext),
-        ...speed === "deep" ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } } : {}
-      }
+    const { ai, ThinkingLevel } = await getGenAiClient();
+    const { contents, systemInstruction } = prepareConversationContents({
+      history: params.history,
+      prompt: params.prompt,
+      attachments: params.attachments,
+      mode: params.mode,
+      projectContext: params.projectContext
     });
-    const text2 = (response.text || "").trim();
-    if (!text2) {
-      throw new AiServiceError(
-        "PRISM AI did not return a text response for that prompt. Please rephrase and try again.",
-        500,
-        "EMPTY_RESPONSE"
+    const perAttemptBudget = speed === "deep" ? DEEP_ATTEMPT_TIMEOUT_MS : FAST_ATTEMPT_TIMEOUT_MS;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const elapsed = Date.now() - startedAt;
+      const remainingBudget = MAX_TOTAL_REQUEST_BUDGET_MS - elapsed;
+      if (remainingBudget < 2500) {
+        throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: false
+        });
+      }
+      const attemptSignal = createAttemptSignal(
+        params.signal,
+        Math.min(perAttemptBudget, remainingBudget)
       );
+      try {
+        const useThinking = speed === "deep" && attempt < MAX_RETRIES;
+        const response = await ai.models.generateContent({
+          model: PRISM_AI_MODEL,
+          contents,
+          config: {
+            systemInstruction,
+            abortSignal: attemptSignal.signal,
+            ...useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } } : {}
+          }
+        });
+        attemptSignal.cleanup();
+        const finishReason = response.candidates?.[0]?.finishReason;
+        const text2 = typeof response.text === "string" ? response.text.trim() : "";
+        if (!text2) {
+          if (isSafetyOrPolicyFinishReason(finishReason)) {
+            throw new AiServiceError(
+              "PRISM AI could not respond to that prompt because it triggered a safety or content policy filter.",
+              422,
+              "CONTENT_BLOCKED",
+              { category: "CONTENT_BLOCKED", retryable: false }
+            );
+          }
+          throw new AiServiceError(
+            "AI returned an invalid response. Please retry.",
+            502,
+            "INVALID_AI_RESPONSE",
+            { category: "EMPTY_RESPONSE", retryable: true }
+          );
+        }
+        const durationMs = Date.now() - startedAt;
+        recordRuntimeHealthHint("connected", `Connected to ${PRISM_AI_MODEL}`, void 0, durationMs);
+        logAiDiagnostic({
+          requestId,
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          endpoint,
+          model: PRISM_AI_MODEL,
+          durationMs,
+          httpStatus: 200,
+          retryAttempts,
+          errorCategory: null,
+          responseReceived: true
+        });
+        return {
+          text: text2,
+          model: PRISM_AI_MODEL,
+          durationMs,
+          retryAttempts,
+          requestId
+        };
+      } catch (err) {
+        attemptSignal.cleanup();
+        if (params.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const mapped = attemptSignal.didTimeout() ? new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: true
+        }) : mapProviderError(err);
+        const canRetry = mapped.retryable && attempt < MAX_RETRIES;
+        if (canRetry) {
+          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const budgetLeftAfterDelay = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
+          if (budgetLeftAfterDelay >= 4e3) {
+            retryAttempts += 1;
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+        }
+        throw mapped;
+      }
     }
-    return {
-      text: text2,
-      model: PRISM_AI_MODEL,
-      durationMs: Date.now() - startedAt
-    };
+    throw new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      { category: "RETRY_EXHAUSTED", retryable: false }
+    );
   } catch (err) {
-    throw mapProviderError(err);
+    const durationMs = Date.now() - startedAt;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      logAiDiagnostic({
+        requestId,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        endpoint,
+        model: PRISM_AI_MODEL,
+        durationMs,
+        httpStatus: 499,
+        retryAttempts,
+        errorCategory: "CLIENT_ABORTED",
+        responseReceived: false
+      });
+      throw err;
+    }
+    const mapped = mapProviderError(err);
+    const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+    if (isConfigErr) {
+      recordRuntimeHealthHint("configuration_error", mapped.message, mapped.code);
+    } else if (mapped.retryable || mapped.status >= 500 || mapped.status === 429) {
+      recordRuntimeHealthHint("temporarily_unavailable", mapped.message, mapped.code);
+    }
+    logAiDiagnostic({
+      requestId,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      endpoint,
+      model: PRISM_AI_MODEL,
+      durationMs,
+      httpStatus: mapped.status,
+      retryAttempts,
+      errorCategory: mapped.category,
+      responseReceived: false
+    });
+    throw mapped;
+  }
+}
+async function nextStreamChunkWithTimeout(iterator, timeoutMs, signal) {
+  let timer;
+  let onAbort;
+  const guardPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "STREAM_TIMEOUT",
+          retryable: true
+        })
+      );
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([iterator.next(), guardPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 async function streamPrismReply(params) {
-  const { ai, ThinkingLevel } = await getGenAiClient();
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || "/api/ai/chat/stream";
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
   const steps = [];
+  let retryAttempts = 0;
   const emitStep = (step) => {
     const existingIdx = steps.findIndex((s) => s.id === step.id);
     if (existingIdx >= 0) {
@@ -1438,76 +2050,140 @@ async function streamPrismReply(params) {
     }
     params.onEvent({ type: "step", step });
   };
-  const prepStart = Date.now();
-  const modeLabel = params.mode === "code" ? "Code mode" : params.mode === "writing" ? "Writing mode" : params.mode === "analyze" ? "Analyze mode" : params.voiceMode ? "Voice conversation" : "General assistant";
-  const contextParts = [modeLabel];
-  if (params.history.length > 0) {
-    const turns = Math.min(params.history.length, 14);
-    contextParts.push(`${turns} prior ${turns === 1 ? "message" : "messages"}`);
-  }
-  if (params.projectContext) {
-    contextParts.push(`Project: ${params.projectContext.name}`);
-  }
-  if (params.attachments.length > 0) {
-    contextParts.push(
-      `${params.attachments.length} ${params.attachments.length === 1 ? "file" : "files"}`
-    );
-  }
-  const contents = buildContents(params.history, params.prompt, params.attachments);
-  const systemInstruction = buildSystemInstruction(
-    params.mode,
-    params.projectContext,
-    params.voiceMode
-  );
-  emitStep({
-    id: "prepare",
-    label: "Prepared prompt & context",
-    detail: contextParts.join(" \xB7 "),
-    status: "done",
-    durationMs: Math.max(1, Date.now() - prepStart)
-  });
-  const thinkStart = Date.now();
-  const isDeep = speed === "deep";
-  emitStep({
-    id: "reason",
-    label: isDeep ? "Reasoning deeply with Gemini" : "Analyzing with Gemini Fast",
-    detail: isDeep ? "Balanced thinking depth" : "Low-latency instant path",
-    status: "running"
-  });
-  let fullText = "";
-  let fullThoughts = "";
-  let firstTextReceived = false;
-  let streamStart = 0;
-  let aborted = false;
   try {
-    const stream = await ai.models.generateContentStream({
-      model: PRISM_AI_MODEL,
-      contents,
-      config: {
-        systemInstruction,
-        ...isDeep ? {
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MEDIUM,
-            includeThoughts: true
-          }
-        } : {},
-        ...params.signal ? { abortSignal: params.signal } : {}
-      }
+    const { ai, ThinkingLevel } = await getGenAiClient();
+    const prepStart = Date.now();
+    const { contents, systemInstruction, includedHistoryCount, truncatedHistory } = prepareConversationContents({
+      history: params.history,
+      prompt: params.prompt,
+      attachments: params.attachments,
+      mode: params.mode,
+      projectContext: params.projectContext,
+      voiceMode: params.voiceMode
     });
-    for await (const chunk of stream) {
+    const modeLabel = params.mode === "code" ? "Code mode" : params.mode === "writing" ? "Writing mode" : params.mode === "analyze" ? "Analyze mode" : params.voiceMode ? "Voice conversation" : "General assistant";
+    const contextParts = [modeLabel];
+    if (includedHistoryCount > 0) {
+      contextParts.push(
+        `${includedHistoryCount} prior ${includedHistoryCount === 1 ? "message" : "messages"}${truncatedHistory ? " (trimmed to fit)" : ""}`
+      );
+    }
+    if (params.projectContext) {
+      contextParts.push(`Project: ${params.projectContext.name}`);
+    }
+    if (params.attachments.length > 0) {
+      contextParts.push(
+        `${params.attachments.length} ${params.attachments.length === 1 ? "file" : "files"}`
+      );
+    }
+    emitStep({
+      id: "prepare",
+      label: "Prepared prompt & context",
+      detail: contextParts.join(" \xB7 "),
+      status: "done",
+      durationMs: Math.max(1, Date.now() - prepStart)
+    });
+    const isDeep = speed === "deep";
+    const perAttemptBudget = isDeep ? DEEP_ATTEMPT_TIMEOUT_MS : FAST_ATTEMPT_TIMEOUT_MS;
+    let fullText = "";
+    let fullThoughts = "";
+    let firstTextReceived = false;
+    let emittedAnyOutput = false;
+    let streamStart = 0;
+    let aborted = false;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (params.signal?.aborted) {
         aborted = true;
         break;
       }
-      const parts = chunk.candidates?.[0]?.content?.parts;
-      if (Array.isArray(parts) && parts.length > 0) {
-        for (const part of parts) {
-          const partText = typeof part.text === "string" ? part.text : "";
-          if (!partText) continue;
-          if (part.thought) {
-            fullThoughts += partText;
-            params.onEvent({ type: "thought", text: partText });
-          } else {
+      const elapsed = Date.now() - startedAt;
+      const remainingBudget = MAX_TOTAL_REQUEST_BUDGET_MS - elapsed;
+      if (remainingBudget < 2500) {
+        throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: false
+        });
+      }
+      const thinkStart = Date.now();
+      emitStep({
+        id: "reason",
+        label: attempt === 0 ? isDeep ? "Reasoning deeply with Gemini" : "Analyzing with Gemini Fast" : `Retrying Gemini connection (attempt ${attempt + 1}/${MAX_RETRIES + 1})`,
+        detail: isDeep ? "Balanced thinking depth" : "Low-latency instant path",
+        status: "running"
+      });
+      const attemptSignal = createAttemptSignal(
+        params.signal,
+        Math.min(perAttemptBudget + STREAM_CHUNK_IDLE_TIMEOUT_MS, remainingBudget)
+      );
+      let lastFinishReason;
+      try {
+        const useThinking = isDeep && attempt < MAX_RETRIES;
+        const stream = await ai.models.generateContentStream({
+          model: PRISM_AI_MODEL,
+          contents,
+          config: {
+            systemInstruction,
+            abortSignal: attemptSignal.signal,
+            ...useThinking ? {
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.MEDIUM,
+                includeThoughts: true
+              }
+            } : {}
+          }
+        });
+        const iterator = stream[Symbol.asyncIterator]();
+        while (true) {
+          const totalRemaining = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt);
+          if (totalRemaining <= 500) {
+            throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+              category: "TIMEOUT",
+              retryable: false
+            });
+          }
+          const chunkTimeout = Math.min(
+            firstTextReceived ? STREAM_CHUNK_IDLE_TIMEOUT_MS : perAttemptBudget,
+            totalRemaining
+          );
+          const step = await nextStreamChunkWithTimeout(iterator, chunkTimeout, attemptSignal.signal);
+          if (step.done) break;
+          const chunk = step.value;
+          const candidate = chunk.candidates?.[0];
+          if (candidate?.finishReason) {
+            lastFinishReason = candidate.finishReason;
+          }
+          const parts = candidate?.content?.parts;
+          if (Array.isArray(parts) && parts.length > 0) {
+            for (const part of parts) {
+              const partText = typeof part.text === "string" ? part.text : "";
+              if (!partText) continue;
+              if (part.thought) {
+                emittedAnyOutput = true;
+                fullThoughts += partText;
+                params.onEvent({ type: "thought", text: partText });
+              } else {
+                if (!firstTextReceived) {
+                  firstTextReceived = true;
+                  streamStart = Date.now();
+                  emitStep({
+                    id: "reason",
+                    label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
+                    detail: isDeep ? "Deep reasoning ready" : "Fast path ready",
+                    status: "done",
+                    durationMs: Date.now() - thinkStart
+                  });
+                  emitStep({
+                    id: "generate",
+                    label: "Streaming response",
+                    status: "running"
+                  });
+                }
+                emittedAnyOutput = true;
+                fullText += partText;
+                params.onEvent({ type: "delta", text: partText });
+              }
+            }
+          } else if (typeof chunk.text === "string" && chunk.text.length > 0) {
             if (!firstTextReceived) {
               firstTextReceived = true;
               streamStart = Date.now();
@@ -1524,99 +2200,184 @@ async function streamPrismReply(params) {
                 status: "running"
               });
             }
-            fullText += partText;
-            params.onEvent({ type: "delta", text: partText });
+            emittedAnyOutput = true;
+            fullText += chunk.text;
+            params.onEvent({ type: "delta", text: chunk.text });
           }
         }
-      } else if (typeof chunk.text === "string" && chunk.text.length > 0) {
+        attemptSignal.cleanup();
+        const trimmedText = fullText.trim();
+        if (!trimmedText && !aborted) {
+          if (isSafetyOrPolicyFinishReason(lastFinishReason)) {
+            throw new AiServiceError(
+              "PRISM AI could not respond to that prompt because it triggered a safety or content policy filter.",
+              422,
+              "CONTENT_BLOCKED",
+              { category: "CONTENT_BLOCKED", retryable: false }
+            );
+          }
+          if (!firstTextReceived && attempt < MAX_RETRIES) {
+            retryAttempts += 1;
+            const delayMs = computeRetryDelayMs(attempt);
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+          throw new AiServiceError(
+            "AI returned an invalid response. Please retry.",
+            502,
+            "INVALID_AI_RESPONSE",
+            { category: "EMPTY_RESPONSE", retryable: false }
+          );
+        }
+        const totalMs = Date.now() - startedAt;
         if (!firstTextReceived) {
-          firstTextReceived = true;
-          streamStart = Date.now();
           emitStep({
             id: "reason",
             label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
-            detail: isDeep ? "Deep reasoning ready" : "Fast path ready",
             status: "done",
             durationMs: Date.now() - thinkStart
           });
+        } else {
           emitStep({
             id: "generate",
-            label: "Streaming response",
-            status: "running"
+            label: aborted ? "Response stopped early" : "Generated response",
+            detail: `${Math.max(1, trimmedText.split(/\s+/).length)} words`,
+            status: "done",
+            durationMs: Math.max(1, Date.now() - streamStart)
           });
         }
-        fullText += chunk.text;
-        params.onEvent({ type: "delta", text: chunk.text });
-      }
-    }
-    const totalMs = Date.now() - startedAt;
-    if (!firstTextReceived) {
-      emitStep({
-        id: "reason",
-        label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
-        status: "done",
-        durationMs: Date.now() - thinkStart
-      });
-    } else {
-      emitStep({
-        id: "generate",
-        label: aborted ? "Response stopped early" : "Generated response",
-        detail: `${Math.max(1, fullText.trim().split(/\s+/).length)} words`,
-        status: "done",
-        durationMs: Math.max(1, Date.now() - streamStart)
-      });
-    }
-    const trimmedText = fullText.trim();
-    if (!trimmedText && !aborted) {
-      throw new AiServiceError(
-        "PRISM AI did not return a text response for that prompt. Please rephrase and try again.",
-        500,
-        "EMPTY_RESPONSE"
-      );
-    }
-    return {
-      text: trimmedText,
-      thoughts: fullThoughts.trim(),
-      model: PRISM_AI_MODEL,
-      processSteps: steps,
-      durationMs: totalMs,
-      aborted
-    };
-  } catch (err) {
-    if (params.signal?.aborted) {
-      const totalMs = Date.now() - startedAt;
-      if (firstTextReceived) {
-        emitStep({
-          id: "generate",
-          label: "Response stopped",
-          status: "done",
-          durationMs: Math.max(1, Date.now() - streamStart)
+        recordRuntimeHealthHint("connected", `Connected to ${PRISM_AI_MODEL}`, void 0, totalMs);
+        logAiDiagnostic({
+          requestId,
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          endpoint,
+          model: PRISM_AI_MODEL,
+          durationMs: totalMs,
+          httpStatus: 200,
+          retryAttempts,
+          errorCategory: aborted ? "CLIENT_ABORTED" : null,
+          responseReceived: trimmedText.length > 0
         });
+        return {
+          text: trimmedText,
+          thoughts: fullThoughts.trim(),
+          model: PRISM_AI_MODEL,
+          processSteps: steps,
+          durationMs: totalMs,
+          aborted,
+          retryAttempts,
+          requestId
+        };
+      } catch (err) {
+        attemptSignal.cleanup();
+        if (params.signal?.aborted) {
+          aborted = true;
+          const totalMs = Date.now() - startedAt;
+          if (firstTextReceived) {
+            emitStep({
+              id: "generate",
+              label: "Response stopped",
+              status: "done",
+              durationMs: Math.max(1, Date.now() - streamStart)
+            });
+          }
+          logAiDiagnostic({
+            requestId,
+            timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+            endpoint,
+            model: PRISM_AI_MODEL,
+            durationMs: totalMs,
+            httpStatus: 499,
+            retryAttempts,
+            errorCategory: "CLIENT_ABORTED",
+            responseReceived: fullText.trim().length > 0
+          });
+          return {
+            text: fullText.trim(),
+            thoughts: fullThoughts.trim(),
+            model: PRISM_AI_MODEL,
+            processSteps: steps,
+            durationMs: totalMs,
+            aborted: true,
+            retryAttempts,
+            requestId
+          };
+        }
+        const mapped = attemptSignal.didTimeout() ? new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: true
+        }) : mapProviderError(err);
+        const canRetry = !emittedAnyOutput && mapped.retryable && attempt < MAX_RETRIES;
+        if (canRetry) {
+          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const budgetLeft = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
+          if (budgetLeft >= 4e3) {
+            retryAttempts += 1;
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+        }
+        throw mapped;
       }
-      return {
-        text: fullText.trim(),
-        thoughts: fullThoughts.trim(),
-        model: PRISM_AI_MODEL,
-        processSteps: steps,
-        durationMs: totalMs,
-        aborted: true
-      };
     }
-    throw mapProviderError(err);
+    throw new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      { category: "RETRY_EXHAUSTED", retryable: false }
+    );
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const mapped = mapProviderError(err);
+    const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+    if (isConfigErr) {
+      recordRuntimeHealthHint("configuration_error", mapped.message, mapped.code);
+    } else if (mapped.retryable || mapped.status >= 500 || mapped.status === 429) {
+      recordRuntimeHealthHint("temporarily_unavailable", mapped.message, mapped.code);
+    }
+    logAiDiagnostic({
+      requestId,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      endpoint,
+      model: PRISM_AI_MODEL,
+      durationMs,
+      httpStatus: mapped.status,
+      retryAttempts,
+      errorCategory: mapped.category,
+      responseReceived: false
+    });
+    throw mapped;
   }
 }
-var AiServiceError, PRISM_AI_MODEL, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient;
+var AiServiceError, PRISM_AI_MODEL, MAX_TOTAL_REQUEST_BUDGET_MS, FAST_ATTEMPT_TIMEOUT_MS, DEEP_ATTEMPT_TIMEOUT_MS, STREAM_CHUNK_IDLE_TIMEOUT_MS, HEALTH_CHECK_TIMEOUT_MS, HEALTH_CACHE_TTL_MS, HEALTH_UNAVAILABLE_TTL_MS, HEALTH_FORCE_COOLDOWN_MS, MAX_RETRIES, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS, MAX_HISTORY_TURNS, MAX_HISTORY_CHARS, MAX_TOTAL_PAYLOAD_CHARS, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient, cachedHealthReport, inFlightHealthCheck;
 var init_aiService = __esm({
   "server/aiService.ts"() {
     AiServiceError = class extends Error {
-      constructor(message, status, code) {
+      constructor(message, status, code, options) {
         super(message);
         this.name = "AiServiceError";
         this.status = status;
         this.code = code;
+        this.category = options?.category || code;
+        this.retryable = Boolean(options?.retryable);
+        this.retryAfterMs = options?.retryAfterMs;
       }
     };
     PRISM_AI_MODEL = "gemini-3.5-flash-lite";
+    MAX_TOTAL_REQUEST_BUDGET_MS = 52e3;
+    FAST_ATTEMPT_TIMEOUT_MS = 22e3;
+    DEEP_ATTEMPT_TIMEOUT_MS = 32e3;
+    STREAM_CHUNK_IDLE_TIMEOUT_MS = 24e3;
+    HEALTH_CHECK_TIMEOUT_MS = 7e3;
+    HEALTH_CACHE_TTL_MS = 6e4;
+    HEALTH_UNAVAILABLE_TTL_MS = 2e4;
+    HEALTH_FORCE_COOLDOWN_MS = 1e4;
+    MAX_RETRIES = 4;
+    BASE_RETRY_DELAY_MS = 550;
+    MAX_RETRY_DELAY_MS = 4500;
+    MAX_HISTORY_TURNS = 24;
+    MAX_HISTORY_CHARS = 64e3;
+    MAX_TOTAL_PAYLOAD_CHARS = 165e3;
     MODE_INSTRUCTIONS = {
       general: "You are PRISM AI, a clear, sharp, and fast assistant. Give direct, well-structured answers using clean Markdown formatting when helpful.",
       code: "You are PRISM AI in Code mode. Provide accurate, production-ready code with concise explanations, edge-case awareness, and properly labeled Markdown code fences.",
@@ -1625,11 +2386,13 @@ var init_aiService = __esm({
     };
     VOICE_ADDENDUM = "\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.";
     cachedClient = null;
+    cachedHealthReport = null;
+    inFlightHealthCheck = null;
   }
 });
 
 // server/workspaceStore.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import fs2 from "node:fs";
 import path2 from "node:path";
 function getStore2() {
@@ -1639,11 +2402,15 @@ function getStore2() {
       conversationsById: /* @__PURE__ */ new Map(),
       savedById: /* @__PURE__ */ new Map(),
       prefsByUserId: /* @__PURE__ */ new Map(),
+      codeReviewsById: /* @__PURE__ */ new Map(),
       initialized: false,
       lastKvSyncAt: 0
     };
   }
   const store = globalRef2.__prismWorkspaceStore;
+  if (!store.codeReviewsById) {
+    store.codeReviewsById = /* @__PURE__ */ new Map();
+  }
   if (!store.initialized) {
     store.initialized = true;
     loadFromDisk2(store);
@@ -1664,7 +2431,8 @@ function serializeStore2(store) {
     preferences: Array.from(store.prefsByUserId.entries()).map(([userId, prefs]) => ({
       userId,
       prefs
-    }))
+    })),
+    codeReviews: Array.from(store.codeReviewsById.values())
   };
 }
 function hydrateStore2(store, parsed) {
@@ -1696,6 +2464,13 @@ function hydrateStore2(store, parsed) {
       }
     }
   }
+  if (Array.isArray(parsed.codeReviews)) {
+    for (const rev of parsed.codeReviews) {
+      if (rev?.scanId && rev?.userId) {
+        store.codeReviewsById.set(rev.scanId, rev);
+      }
+    }
+  }
 }
 function loadFromDisk2(store) {
   try {
@@ -1714,7 +2489,7 @@ function persistToDisk2(store) {
       fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
     const payload = serializeStore2(store);
-    const tmpFile = `${resolvedDb}.${crypto2.randomBytes(6).toString("hex")}.tmp`;
+    const tmpFile = `${resolvedDb}.${crypto3.randomBytes(6).toString("hex")}.tmp`;
     fs2.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
     fs2.renameSync(tmpFile, resolvedDb);
   } catch {
@@ -1787,7 +2562,7 @@ async function createUserProject(userId, input) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const project = {
-    id: `prj_${crypto2.randomBytes(8).toString("hex")}`,
+    id: `prj_${crypto3.randomBytes(8).toString("hex")}`,
     userId,
     name: input.name.trim().slice(0, 80),
     description: (input.description || "").trim().slice(0, 400),
@@ -1871,13 +2646,20 @@ async function appendConversationExchange(params) {
       const oldest = existingList[existingList.length - 1];
       if (oldest) store.conversationsById.delete(oldest.id);
     }
+    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto3.randomBytes(8).toString("hex")}`;
+    const rehydratedMessages = Array.isArray(params.priorMessages) ? params.priorMessages.slice(-24).map((turn, idx) => ({
+      id: `msg_prev_${idx}_${crypto3.randomBytes(3).toString("hex")}`,
+      role: turn.role,
+      content: turn.content,
+      createdAt: now
+    })) : [];
     conversation = {
-      id: `cnv_${crypto2.randomBytes(8).toString("hex")}`,
+      id: safeConversationId,
       userId: params.userId,
-      title: buildConversationTitle(params.userPrompt),
+      title: params.conversationTitle && params.conversationTitle.trim().slice(0, 80) || buildConversationTitle(rehydratedMessages[0]?.content || params.userPrompt),
       projectId: params.projectId ?? null,
       mode: params.mode,
-      messages: [],
+      messages: rehydratedMessages,
       createdAt: now,
       updatedAt: now
     };
@@ -1887,16 +2669,22 @@ async function appendConversationExchange(params) {
     if (params.projectId !== void 0) {
       conversation.projectId = params.projectId;
     }
+    if (params.replaceFromMessageId) {
+      const cutIdx = conversation.messages.findIndex((m) => m.id === params.replaceFromMessageId);
+      if (cutIdx >= 0) {
+        conversation.messages = conversation.messages.slice(0, cutIdx);
+      }
+    }
   }
   const userMessage = {
-    id: `msg_${crypto2.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto3.randomBytes(6).toString("hex")}`,
     role: "user",
     content: params.userPrompt,
     createdAt: now,
     ...params.attachmentNames && params.attachmentNames.length > 0 ? { attachmentNames: params.attachmentNames } : {}
   };
   const assistantMessage = {
-    id: `msg_${crypto2.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto3.randomBytes(6).toString("hex")}`,
     role: "assistant",
     content: params.assistantReply,
     createdAt: replyNow,
@@ -1947,7 +2735,7 @@ async function createUserSavedItem(userId, input) {
     if (oldest) store.savedById.delete(oldest.id);
   }
   const item = {
-    id: `sav_${crypto2.randomBytes(8).toString("hex")}`,
+    id: `sav_${crypto3.randomBytes(8).toString("hex")}`,
     userId,
     title: input.title.trim().slice(0, 120) || "Saved response",
     content: input.content.trim().slice(0, 32e3),
@@ -2033,7 +2821,36 @@ function getDashboardSummary(userId, aiStatus) {
     aiStatus
   };
 }
-var KV_WORKSPACE_KEY, isVercel2, DATA_DIR2, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, globalRef2;
+function listUserCodeReviews(userId) {
+  const store = getStore2();
+  return Array.from(store.codeReviewsById.values()).filter((r) => r.userId === userId).sort((a, b) => (Date.parse(b.analyzedAt) || 0) - (Date.parse(a.analyzedAt) || 0));
+}
+async function saveUserCodeReview(userId, review) {
+  const store = getStore2();
+  const existing = listUserCodeReviews(userId);
+  if (existing.length >= MAX_REVIEWS_PER_USER) {
+    const oldest = existing[existing.length - 1];
+    if (oldest) store.codeReviewsById.delete(oldest.scanId);
+  }
+  const record = {
+    ...review,
+    userId,
+    sourceLabel: review.sourceLabel.slice(0, 120),
+    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}
+  };
+  store.codeReviewsById.set(record.scanId, record);
+  await flushWorkspaceStore();
+  return record;
+}
+async function deleteUserCodeReview(userId, scanId) {
+  const store = getStore2();
+  const record = store.codeReviewsById.get(scanId);
+  if (!record || record.userId !== userId) return false;
+  store.codeReviewsById.delete(scanId);
+  await flushWorkspaceStore();
+  return true;
+}
+var KV_WORKSPACE_KEY, isVercel2, DATA_DIR2, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, MAX_REVIEWS_PER_USER, globalRef2;
 var init_workspaceStore = __esm({
   "server/workspaceStore.ts"() {
     KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
@@ -2044,7 +2861,1694 @@ var init_workspaceStore = __esm({
     MAX_CONVERSATIONS_PER_USER = 100;
     MAX_MESSAGES_PER_CONVERSATION = 100;
     MAX_SAVED_PER_USER = 120;
+    MAX_REVIEWS_PER_USER = 25;
     globalRef2 = globalThis;
+  }
+});
+
+// server/aiProviders.ts
+function hasValidEnvToken(name) {
+  const val = process.env[name];
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length < 10) return null;
+  return trimmed;
+}
+async function getAllAiProviderStatuses(forceGeminiCheck = false) {
+  const geminiHealth = await checkAiHealth({ force: forceGeminiCheck });
+  const groqKey = hasValidEnvToken("GROQ_API_KEY");
+  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
+  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
+  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  return [
+    {
+      id: "gemini",
+      label: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      configured: geminiHealth.configured,
+      status: geminiHealth.state === "connecting" ? "ready" : geminiHealth.state,
+      message: geminiHealth.message,
+      ...typeof geminiHealth.latencyMs === "number" ? { latencyMs: geminiHealth.latencyMs } : {}
+    },
+    {
+      id: "groq",
+      label: "Groq",
+      model: GROQ_MODEL,
+      configured: Boolean(groqKey),
+      status: groqKey ? "ready" : "not_configured",
+      message: groqKey ? `Ready (${GROQ_MODEL})` : "Add GROQ_API_KEY on server to enable Groq."
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      model: OPENROUTER_MODEL,
+      configured: Boolean(openRouterKey),
+      status: openRouterKey ? "ready" : "not_configured",
+      message: openRouterKey ? `Ready (${OPENROUTER_MODEL})` : "Add OPENROUTER_API_KEY on server to enable OpenRouter."
+    },
+    {
+      id: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: Boolean(cfToken && cfAccount),
+      status: cfToken && cfAccount ? "ready" : "not_configured",
+      message: cfToken && cfAccount ? `Ready (${CLOUDFLARE_MODEL})` : "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI."
+    }
+  ];
+}
+async function callOpenAiCompatibleProvider(params) {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("Provider timeout")), PROVIDER_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const messages2 = [
+      { role: "system", content: params.systemPrompt },
+      ...params.history.slice(-10).map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 6e3)
+      })),
+      { role: "user", content: params.userPrompt }
+    ];
+    const resp = await fetch(params.endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.apiKey}`,
+        ...params.extraHeaders || {}
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages: messages2,
+        temperature: 0.25,
+        max_tokens: 1400
+      })
+    });
+    const durationMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      const cleanErr = resp.status === 401 || resp.status === 403 ? `${params.label} API key is invalid or unauthorized.` : resp.status === 429 ? `${params.label} rate limit exceeded. Please wait and retry.` : `${params.label} returned HTTP ${resp.status}${errText ? "." : "."}`;
+      return {
+        providerId: params.providerId,
+        label: params.label,
+        model: params.model,
+        configured: true,
+        status: "failed",
+        error: cleanErr,
+        durationMs
+      };
+    }
+    const data = await resp.json();
+    const text2 = data.choices?.[0]?.message?.content?.trim() || "";
+    if (!text2) {
+      return {
+        providerId: params.providerId,
+        label: params.label,
+        model: params.model,
+        configured: true,
+        status: "failed",
+        error: `${params.label} returned an empty response.`,
+        durationMs
+      };
+    }
+    return {
+      providerId: params.providerId,
+      label: params.label,
+      model: params.model,
+      configured: true,
+      status: "completed",
+      text: text2,
+      durationMs
+    };
+  } catch (err) {
+    return {
+      providerId: params.providerId,
+      label: params.label,
+      model: params.model,
+      configured: true,
+      status: "failed",
+      error: err instanceof Error && err.name === "AbortError" ? `${params.label} request timed out.` : `${params.label} service temporarily unavailable.`,
+      durationMs: Date.now() - startedAt
+    };
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+async function callCloudflareProvider(params) {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("Cloudflare timeout")), PROVIDER_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const messages2 = [
+      { role: "system", content: params.systemPrompt },
+      ...params.history.slice(-8).map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 4e3)
+      })),
+      { role: "user", content: params.userPrompt }
+    ];
+    const resp = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/ai/run/${CLOUDFLARE_MODEL}`,
+      {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${params.apiToken}`
+        },
+        body: JSON.stringify({ messages: messages2 })
+      }
+    );
+    const durationMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: true,
+        status: "failed",
+        error: resp.status === 401 || resp.status === 403 ? "Cloudflare API token is invalid or lacks Workers AI permission." : `Cloudflare Workers AI returned HTTP ${resp.status}.`,
+        durationMs
+      };
+    }
+    const data = await resp.json();
+    const text2 = data.result?.response?.trim() || "";
+    if (!text2) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: true,
+        status: "failed",
+        error: "Cloudflare Workers AI returned an empty response.",
+        durationMs
+      };
+    }
+    return {
+      providerId: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: true,
+      status: "completed",
+      text: text2,
+      durationMs
+    };
+  } catch (err) {
+    return {
+      providerId: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: true,
+      status: "failed",
+      error: err instanceof Error && err.name === "AbortError" ? "Cloudflare Workers AI request timed out." : "Cloudflare Workers AI temporarily unavailable.",
+      durationMs: Date.now() - startedAt
+    };
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+async function orchestrateAiProviders(params) {
+  const startedAt = Date.now();
+  const requestId = createAiRequestId();
+  const geminiKey = getConfiguredApiKey();
+  const groqKey = hasValidEnvToken("GROQ_API_KEY");
+  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
+  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
+  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  const runGemini = async () => {
+    const pStart = Date.now();
+    if (!geminiKey) {
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "GEMINI_API_KEY is not configured.",
+        durationMs: 0
+      };
+    }
+    try {
+      const reply = await generatePrismReply({
+        prompt: `${params.systemPrompt}
+
+User request:
+${params.prompt}`,
+        mode: "code",
+        speed: "fast",
+        history: params.history,
+        attachments: [],
+        signal: params.signal,
+        requestId: `${requestId}_gem`,
+        endpoint: "/api/ai/providers/orchestrate"
+      });
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: true,
+        status: "completed",
+        text: reply.text,
+        durationMs: reply.durationMs
+      };
+    } catch (err) {
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: true,
+        status: "failed",
+        error: err instanceof Error ? err.message : "Google Gemini request failed.",
+        durationMs: Date.now() - pStart
+      };
+    }
+  };
+  const runGroq = async () => {
+    if (!groqKey) {
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: GROQ_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "Add GROQ_API_KEY on server to enable Groq.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "groq",
+      label: "Groq",
+      endpoint: "https://api.groq.com/openai/v1/chat/completions",
+      apiKey: groqKey,
+      model: GROQ_MODEL,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal
+    });
+  };
+  const runOpenRouter = async () => {
+    if (!openRouterKey) {
+      return {
+        providerId: "openrouter",
+        label: "OpenRouter",
+        model: OPENROUTER_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "Add OPENROUTER_API_KEY on server to enable OpenRouter.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "openrouter",
+      label: "OpenRouter",
+      endpoint: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: openRouterKey,
+      model: OPENROUTER_MODEL,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      extraHeaders: {
+        "X-Title": "PRISM AI Workspace"
+      },
+      signal: params.signal
+    });
+  };
+  const runCloudflare = async () => {
+    if (!cfToken || !cfAccount) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI.",
+        durationMs: 0
+      };
+    }
+    return callCloudflareProvider({
+      accountId: cfAccount,
+      apiToken: cfToken,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal
+    });
+  };
+  let results = [];
+  if (params.mode === "all") {
+    results = await Promise.all([runGemini(), runGroq(), runOpenRouter(), runCloudflare()]);
+  } else if (params.mode === "gemini") {
+    results = [await runGemini()];
+  } else if (params.mode === "groq") {
+    results = [await runGroq()];
+  } else if (params.mode === "openrouter") {
+    results = [await runOpenRouter()];
+  } else {
+    results = [await runCloudflare()];
+  }
+  const completed = results.filter((r) => r.status === "completed" && r.text);
+  if (completed.length === 0) {
+    const firstErr = results.find((r) => r.status === "failed")?.error || results[0]?.error;
+    const anyConfigured = results.some((r) => r.configured);
+    throw new AiServiceError(
+      firstErr || "No configured AI provider could complete this request.",
+      anyConfigured ? 503 : 422,
+      anyConfigured ? "AI_UPSTREAM_UNAVAILABLE" : "MISSING_API_KEY",
+      { retryable: anyConfigured }
+    );
+  }
+  let consolidatedText = completed[0].text;
+  if (params.mode === "all" && completed.length > 1 && geminiKey) {
+    try {
+      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate, non-redundant answer.
+
+Original request:
+${params.prompt.slice(0, 3e3)}
+
+${completed.map((c) => `### ${c.label} (${c.model}):
+${c.text.slice(0, 3500)}`).join("\n\n")}`;
+      const synth = await generatePrismReply({
+        prompt: synthesisPrompt,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        signal: params.signal,
+        requestId: `${requestId}_synth`,
+        endpoint: "/api/ai/providers/orchestrate"
+      });
+      if (synth.text.trim()) {
+        consolidatedText = synth.text.trim();
+      }
+    } catch {
+    }
+  }
+  const durationMs = Date.now() - startedAt;
+  logAiDiagnostic({
+    requestId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    endpoint: "/api/ai/providers/orchestrate",
+    model: params.mode === "all" ? `all(${completed.map((c) => c.providerId).join(",")})` : completed[0].model,
+    durationMs,
+    httpStatus: 200,
+    retryAttempts: 0,
+    errorCategory: null,
+    responseReceived: true
+  });
+  return {
+    mode: params.mode,
+    consolidatedText,
+    providers: results,
+    durationMs,
+    requestId
+  };
+}
+var PROVIDER_TIMEOUT_MS, GROQ_MODEL, OPENROUTER_MODEL, CLOUDFLARE_MODEL;
+var init_aiProviders = __esm({
+  "server/aiProviders.ts"() {
+    init_aiService();
+    PROVIDER_TIMEOUT_MS = 22e3;
+    GROQ_MODEL = "llama-3.3-70b-versatile";
+    OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
+    CLOUDFLARE_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+  }
+});
+
+// server/codeAnalysisEngine.ts
+import crypto4 from "node:crypto";
+function setCacheEntry(cacheKey, findings) {
+  if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = fileAnalysisCache.keys().next().value;
+    if (firstKey) fileAnalysisCache.delete(firstKey);
+  }
+  fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
+}
+function sha256Text(text2) {
+  return crypto4.createHash("sha256").update(text2).digest("hex");
+}
+function inferLanguageFromPath(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "typescript";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".json")) return "json";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
+  if (lower.endsWith(".css") || lower.endsWith(".scss")) return "css";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".sh") || lower.endsWith(".bash")) return "bash";
+  if (lower.endsWith(".md")) return "markdown";
+  if (lower.endsWith("dockerfile")) return "dockerfile";
+  return "text";
+}
+function isSupportedCodePath(filePath) {
+  const normalized = filePath.replace(/\\/g, "/").toLowerCase();
+  if (normalized.includes("node_modules/") || normalized.includes("/dist/") || normalized.startsWith("dist/") || normalized.includes("/build/") || normalized.startsWith("build/") || normalized.includes("/.git/") || normalized.startsWith(".git/") || normalized.includes("/.next/") || normalized.includes("__pycache__/") || normalized.includes("/vendor/")) {
+    return false;
+  }
+  const base = normalized.split("/").pop() || "";
+  if (base === "package-lock.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || normalized.endsWith(".min.js") || normalized.endsWith(".min.css") || normalized.endsWith(".map")) {
+    return false;
+  }
+  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
+    base
+  ) || base === "dockerfile" || base === "requirements.txt";
+}
+function shannonEntropy(str) {
+  if (!str) return 0;
+  const counts = /* @__PURE__ */ new Map();
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / str.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+function maskSecretLine(line) {
+  return line.replace(
+    /(['"`])([A-Za-z0-9_/+=-]{12,})\1/g,
+    (_m, quote, val) => `${quote}${val.slice(0, 4)}${"\u2022".repeat(Math.min(10, Math.max(4, val.length - 8)))}${val.slice(-4)}${quote}`
+  );
+}
+function isLikelyCommentLine(trimmed, lang) {
+  if (!trimmed) return true;
+  if (lang === "python" || lang === "bash" || lang === "yaml") {
+    return trimmed.startsWith("#");
+  }
+  return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ") || trimmed === "*" || trimmed === "*/";
+}
+function makeFinding(params) {
+  const hash = crypto4.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  return {
+    id: `fnd_${hash}`,
+    ...params
+  };
+}
+function isPlaceholderSecret(val) {
+  const lower = val.toLowerCase();
+  return lower.includes("example") || lower.includes("placeholder") || lower.includes("changeme") || lower.includes("your_") || lower.includes("dummy") || lower.includes("test_only") || /^[x*•.-]+$/i.test(val);
+}
+function scanSingleFileAgents(file) {
+  const lines = file.content.split(/\r?\n/);
+  const security = [];
+  const performance = [];
+  const quality = [];
+  const isDocOrExample = file.language === "markdown" || file.path.toLowerCase().endsWith(".env.example");
+  let anyTypeCount = 0;
+  let todoCount = 0;
+  const lineBlockCounts = /* @__PURE__ */ new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    const isComment = isLikelyCommentLine(trimmed, file.language);
+    if (!isDocOrExample) {
+      for (const sp of SECRET_PATTERNS) {
+        const match = rawLine.match(sp.pattern);
+        if (!match) continue;
+        if (sp.needsEntropyCheck) {
+          const captured = match[1] || "";
+          if (!captured || isPlaceholderSecret(captured) || shannonEntropy(captured) < 3.25) {
+            continue;
+          }
+        }
+        security.push(
+          makeFinding({
+            agent: "security",
+            tool: "PRISM Secret Scanner (Gitleaks Rules)",
+            ruleId: sp.ruleId,
+            title: sp.title,
+            description: "Credential or secret pattern detected directly inside repository source code. Exposed keys in git history or client bundles can be abused immediately.",
+            severity: sp.severity,
+            confidence: sp.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: maskSecretLine(trimmed.slice(0, 220)),
+            recommendation: "Revoke/rotate this credential immediately and load it exclusively from server-side environment variables (process.env)."
+          })
+        );
+      }
+    }
+    if (isDocOrExample) continue;
+    for (const rule of SECURITY_SAST_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.excludePattern && rule.excludePattern.test(rawLine)) continue;
+      if (rule.pattern.test(rawLine)) {
+        security.push(
+          makeFinding({
+            agent: "security",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    for (const rule of PERFORMANCE_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.excludePattern && rule.excludePattern.test(rawLine)) continue;
+      if (rule.pattern.test(rawLine)) {
+        performance.push(
+          makeFinding({
+            agent: "performance",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    if (!isComment && /\b(for|while)\s*\(/.test(trimmed) && !/\bfor\s+await\b/.test(trimmed)) {
+      const lookaheadEnd = Math.min(lines.length, i + 14);
+      let braceDepth = (rawLine.match(/\{/g) || []).length - (rawLine.match(/\}/g) || []).length;
+      for (let j = i + 1; j < lookaheadEnd; j += 1) {
+        const inner = lines[j];
+        braceDepth += (inner.match(/\{/g) || []).length - (inner.match(/\}/g) || []).length;
+        if (/\bawait\b/.test(inner) && !isLikelyCommentLine(inner.trim(), file.language)) {
+          performance.push(
+            makeFinding({
+              agent: "performance",
+              tool: "PRISM Performance Analyzer",
+              ruleId: "PERF-AWAIT-LOOP-002",
+              title: "Sequential await inside loop body",
+              description: "Awaiting async I/O operations sequentially inside a loop multiplies total latency linearly.",
+              severity: "medium",
+              confidence: "medium",
+              filePath: file.path,
+              startLine: j + 1,
+              endLine: j + 1,
+              snippet: inner.trim().slice(0, 220),
+              recommendation: "Batch independent async calls with Promise.all() or bounded concurrency instead of serializing every iteration."
+            })
+          );
+          break;
+        }
+        if (braceDepth <= 0 && j > i + 1) break;
+      }
+    }
+    for (const rule of QUALITY_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.pattern.test(rawLine)) {
+        if (rule.ruleId === "QUAL-TS-ANY-003") {
+          anyTypeCount += 1;
+          if (anyTypeCount > 2) continue;
+        }
+        quality.push(
+          makeFinding({
+            agent: "quality",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    if (/\b(TODO|FIXME|HACK)\b/.test(trimmed) && todoCount < 2) {
+      todoCount += 1;
+      quality.push(
+        makeFinding({
+          agent: "quality",
+          tool: "PRISM Quality Analyzer",
+          ruleId: "QUAL-DEBT-004",
+          title: "Unresolved technical debt marker (TODO/FIXME/HACK)",
+          description: "Pending engineering marker indicates incomplete edge-case handling or workaround.",
+          severity: "low",
+          confidence: "high",
+          filePath: file.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          snippet: trimmed.slice(0, 220),
+          recommendation: "Resolve the tracked note or convert it into an explicit issue before release."
+        })
+      );
+    }
+    if (i + 3 < lines.length && trimmed.length >= 18) {
+      const normalizedWindow = [lines[i], lines[i + 1], lines[i + 2], lines[i + 3]].map((l) => l.trim()).filter((l) => l.length > 0 && l !== "{" && l !== "}");
+      if (normalizedWindow.length === 4) {
+        const sig = normalizedWindow.join("\n");
+        if (sig.length >= 64) {
+          const hits = lineBlockCounts.get(sig) || [];
+          hits.push(lineNum);
+          lineBlockCounts.set(sig, hits);
+        }
+      }
+    }
+  }
+  for (const [sig, hitLines] of lineBlockCounts.entries()) {
+    if (hitLines.length >= 2 && hitLines[hitLines.length - 1] - hitLines[0] >= 5) {
+      quality.push(
+        makeFinding({
+          agent: "quality",
+          tool: "PRISM Quality Analyzer",
+          ruleId: "QUAL-DUP-005",
+          title: `Duplicated multi-line code block (lines ${hitLines[0]} and ${hitLines[1]})`,
+          description: "Repeated multi-line logic increases maintenance cost and risks inconsistent bug fixes.",
+          severity: "medium",
+          confidence: "medium",
+          filePath: file.path,
+          startLine: hitLines[1],
+          endLine: hitLines[1] + 3,
+          snippet: sig.split("\n")[0].slice(0, 220),
+          recommendation: "Extract the repeated logic into a shared helper function."
+        })
+      );
+      break;
+    }
+  }
+  if (!isDocOrExample && lines.length > 550) {
+    quality.push(
+      makeFinding({
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        ruleId: "QUAL-SIZE-006",
+        title: `Large module (${lines.length} lines)`,
+        description: "Very large source files are harder to review, test, and maintain cleanly.",
+        severity: "low",
+        confidence: "high",
+        filePath: file.path,
+        startLine: 1,
+        endLine: Math.min(10, lines.length),
+        snippet: `${file.path} (${lines.length} lines)`,
+        recommendation: "Split cohesive responsibilities into smaller focused modules."
+      })
+    );
+  }
+  return { security, performance, quality };
+}
+function cleanDependencyVersion(raw) {
+  const cleaned = raw.trim().replace(/^[\^~>=<=\s]+/, "").split(/\s+/)[0];
+  if (!cleaned || cleaned === "*" || cleaned === "latest" || cleaned.startsWith("workspace:")) {
+    return null;
+  }
+  if (/^\d+\.\d+(\.\d+)?/.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+function findLineForString(content, needle) {
+  const lines = content.split(/\r?\n/);
+  const idx = lines.findIndex((l) => l.includes(needle));
+  return idx >= 0 ? idx + 1 : 1;
+}
+function mapCvssOrTextSeverity(vuln) {
+  const dbSev = (vuln.database_specific?.severity || "").toUpperCase();
+  if (dbSev === "CRITICAL") return "critical";
+  if (dbSev === "HIGH") return "high";
+  if (dbSev === "MODERATE" || dbSev === "MEDIUM") return "medium";
+  if (dbSev === "LOW") return "low";
+  return "high";
+}
+async function scanDependenciesWithOsv(files) {
+  const specs = [];
+  for (const file of files) {
+    const base = file.path.split("/").pop()?.toLowerCase() || "";
+    if (base === "package.json") {
+      try {
+        const parsed = JSON.parse(file.content);
+        const groups = [parsed.dependencies, parsed.devDependencies];
+        for (const group of groups) {
+          if (!group || typeof group !== "object") continue;
+          for (const [pkg, ver] of Object.entries(group)) {
+            if (typeof ver !== "string") continue;
+            const cleaned = cleanDependencyVersion(ver);
+            if (!cleaned) continue;
+            specs.push({
+              name: pkg,
+              version: cleaned,
+              ecosystem: "npm",
+              filePath: file.path,
+              line: findLineForString(file.content, `"${pkg}"`)
+            });
+          }
+        }
+      } catch {
+      }
+    } else if (base === "requirements.txt") {
+      const lines = file.content.split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) return;
+        const m = trimmed.match(/^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.-]+)/);
+        if (m) {
+          specs.push({
+            name: m[1],
+            version: m[2],
+            ecosystem: "PyPI",
+            filePath: file.path,
+            line: idx + 1
+          });
+        }
+      });
+    }
+  }
+  if (specs.length === 0) {
+    return { status: "skipped", findings: [], advisories: [] };
+  }
+  const boundedSpecs = specs.slice(0, 60);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  timer.unref?.();
+  try {
+    const resp = await fetch("https://api.osv.dev/v1/querybatch", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({
+        queries: boundedSpecs.map((s) => ({
+          package: { name: s.name, ecosystem: s.ecosystem },
+          version: s.version
+        }))
+      })
+    });
+    if (!resp.ok) {
+      return { status: "unavailable", findings: [], advisories: [] };
+    }
+    const data = await resp.json();
+    const findings = [];
+    const advisories = [];
+    (data.results || []).forEach((resItem, idx) => {
+      const spec = boundedSpecs[idx];
+      if (!spec || !Array.isArray(resItem?.vulns) || resItem.vulns.length === 0) return;
+      for (const vuln of resItem.vulns.slice(0, 3)) {
+        const severity = mapCvssOrTextSeverity(vuln);
+        let fixedVersion;
+        for (const aff of vuln.affected || []) {
+          for (const rng of aff.ranges || []) {
+            for (const ev of rng.events || []) {
+              if (ev.fixed) {
+                fixedVersion = ev.fixed;
+                break;
+              }
+            }
+            if (fixedVersion) break;
+          }
+          if (fixedVersion) break;
+        }
+        const summary = (vuln.summary || vuln.details || "Known security vulnerability advisory.").replace(/\s+/g, " ").trim().slice(0, 200);
+        advisories.push({
+          packageName: spec.name,
+          version: spec.version,
+          ecosystem: spec.ecosystem,
+          severity,
+          advisoryId: vuln.id,
+          summary,
+          ...fixedVersion ? { fixedVersion } : {}
+        });
+        findings.push(
+          makeFinding({
+            agent: "dependencies",
+            tool: "OSV.dev Dependency Check",
+            ruleId: vuln.id,
+            title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
+            description: summary,
+            severity,
+            confidence: "high",
+            filePath: spec.filePath,
+            startLine: spec.line,
+            endLine: spec.line,
+            snippet: `"${spec.name}": "${spec.version}"`,
+            recommendation: fixedVersion ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.` : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`
+          })
+        );
+      }
+    });
+    return { status: "checked", findings, advisories };
+  } catch {
+    return { status: "unavailable", findings: [], advisories: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function analyzeCodeProject(params) {
+  const startedAt = Date.now();
+  const scanId = `scan_${Date.now().toString(36)}_${crypto4.randomBytes(3).toString("hex")}`;
+  const normalizedFiles = [];
+  let totalChars = 0;
+  const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
+  for (const f of sortedInputs) {
+    if (!f || typeof f.path !== "string" || typeof f.content !== "string") continue;
+    const cleanPath = f.path.replace(/^\/+/, "").replace(/\\/g, "/").slice(0, 260);
+    if (!cleanPath || cleanPath.includes("..") || !isSupportedCodePath(cleanPath)) continue;
+    const clippedContent = f.content.slice(0, MAX_FILE_CHARS);
+    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) continue;
+    totalChars += clippedContent.length;
+    normalizedFiles.push({
+      path: cleanPath,
+      content: clippedContent,
+      language: inferLanguageFromPath(cleanPath),
+      sha256: sha256Text(clippedContent),
+      changed: Boolean(f.changed)
+    });
+    if (normalizedFiles.length >= MAX_ANALYZE_FILES) break;
+  }
+  let cacheHits = 0;
+  const changedCount = normalizedFiles.filter((f) => f.changed).length;
+  const [perFileResults, depResult] = await Promise.all([
+    Promise.all(
+      normalizedFiles.map(async (file) => {
+        const cacheKey = `${RULE_ENGINE_VERSION}:${file.path}:${file.sha256}`;
+        const cached = fileAnalysisCache.get(cacheKey);
+        if (cached && !file.changed) {
+          cacheHits += 1;
+          return cached.findings;
+        }
+        const results = await Promise.resolve().then(() => scanSingleFileAgents(file));
+        const combined = [...results.security, ...results.performance, ...results.quality];
+        setCacheEntry(cacheKey, combined);
+        return combined;
+      })
+    ),
+    scanDependenciesWithOsv(normalizedFiles)
+  ]);
+  const seenKeys = /* @__PURE__ */ new Set();
+  const allFindings = [];
+  for (const list of [...perFileResults, depResult.findings]) {
+    for (const item of list) {
+      const dedupeKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      allFindings.push(item);
+    }
+  }
+  const changedSet = new Set(normalizedFiles.filter((f) => f.changed).map((f) => f.path));
+  allFindings.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const changedDiff = Number(changedSet.has(b.filePath)) - Number(changedSet.has(a.filePath));
+    if (changedDiff !== 0) return changedDiff;
+    if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath);
+    return a.startLine - b.startLine;
+  });
+  const summaryCounts = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0
+  };
+  const byAgent = {
+    security: 0,
+    performance: 0,
+    quality: 0,
+    dependencies: 0
+  };
+  for (const f of allFindings) {
+    summaryCounts[f.severity] += 1;
+    byAgent[f.agent] += 1;
+  }
+  let aiSummary;
+  let aiPriorities;
+  if (params.includeAiSummary !== false && getConfiguredApiKey() && normalizedFiles.length > 0) {
+    try {
+      const topDigest = allFindings.slice(0, 18).map((f) => ({
+        severity: f.severity,
+        agent: f.agent,
+        tool: f.tool,
+        file: `${f.filePath}:${f.startLine}`,
+        title: f.title
+      }));
+      const summaryPrompt = `You are consolidating static-analysis scan results for a ${normalizedFiles.length}-file codebase (${params.sourceLabel || "Uploaded workspace"}).
+Severity totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
+Dependency scanner status: ${depResult.status}.
+Top findings from real static scanners:
+${topDigest.length > 0 ? JSON.stringify(topDigest, null, 2) : "No static issues flagged."}
+
+Return a JSON object (no markdown fences) with exact keys:
+- "summary": 2 concise, grounded sentences summarizing the overall security/performance/quality posture based strictly on these findings.
+- "priorities": array of up to 4 short actionable remediation strings citing exact file:line locations.`;
+      const aiRes = await generatePrismReply({
+        prompt: summaryPrompt,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        signal: params.signal,
+        endpoint: "/api/code/analyze"
+      });
+      const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+          aiSummary = parsed.summary.trim();
+        }
+        if (Array.isArray(parsed.priorities)) {
+          aiPriorities = parsed.priorities.filter((p) => typeof p === "string" && p.trim().length > 0).slice(0, 4);
+        }
+      }
+    } catch {
+    }
+  }
+  const durationMs = Date.now() - startedAt;
+  logAiDiagnostic({
+    requestId: scanId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    endpoint: "/api/code/analyze",
+    model: PRISM_AI_MODEL,
+    durationMs,
+    httpStatus: 200,
+    retryAttempts: 0,
+    errorCategory: null,
+    responseReceived: true
+  });
+  return {
+    scanId,
+    analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    durationMs,
+    sourceLabel: params.sourceLabel || "Workspace",
+    filesScanned: normalizedFiles.length,
+    changedFilesPrioritized: changedCount,
+    cacheHits,
+    summaryCounts,
+    byAgent,
+    findings: allFindings.slice(0, 200),
+    dependencyAdvisories: depResult.advisories,
+    ...aiSummary ? { aiSummary } : {},
+    ...aiPriorities ? { aiPriorities } : {},
+    dependencyCheckStatus: depResult.status
+  };
+}
+async function generateCodeFixSuggestion(params) {
+  const requestId = createAiRequestId();
+  const lines = params.fileContent.split(/\r?\n/);
+  const windowStart = Math.max(1, params.finding.startLine - 12);
+  const windowEnd = Math.min(lines.length, params.finding.endLine + 12);
+  const contextLines = lines.slice(windowStart - 1, windowEnd).map((text2, idx) => `${windowStart + idx}: ${text2}`).join("\n");
+  const prompt = `Fix the following verified code issue precisely with minimal, idiomatic changes.
+File: ${params.filePath}
+Issue (${params.finding.ruleId}, severity ${params.finding.severity}): ${params.finding.title}
+Details: ${params.finding.description}
+Recommendation: ${params.finding.recommendation}
+Lines ${windowStart}-${windowEnd} (numbered):
+\`\`\`
+${contextLines}
+\`\`\`
+
+Return STRICT JSON only (no markdown code fences around the JSON) with these exact keys:
+{
+  "explanation": "1-2 sentences explaining why this change fixes the root cause at line ${params.finding.startLine}.",
+  "startLine": <1-indexed integer >= ${windowStart} and <= ${windowEnd}>,
+  "endLine": <1-indexed integer >= startLine and <= ${windowEnd}>,
+  "fixedSnippet": "exact replacement source lines (NO line number prefixes, preserve original indentation)"
+}`;
+  const reply = await generatePrismReply({
+    prompt,
+    mode: "code",
+    speed: "fast",
+    history: [],
+    attachments: [],
+    signal: params.signal,
+    requestId,
+    endpoint: "/api/code/fix"
+  });
+  const jsonMatch = reply.text.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    throw new AiServiceError(
+      "AI returned an unparseable fix diff. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "INVALID_DIFF", retryable: true }
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new AiServiceError(
+      "AI returned malformed JSON for the fix suggestion. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "INVALID_DIFF", retryable: true }
+    );
+  }
+  const startLine = Math.max(
+    1,
+    Math.min(lines.length, Math.round(Number(parsed.startLine) || params.finding.startLine))
+  );
+  const endLine = Math.max(
+    startLine,
+    Math.min(lines.length, Math.round(Number(parsed.endLine) || params.finding.endLine))
+  );
+  const fixedSnippet = typeof parsed.fixedSnippet === "string" ? parsed.fixedSnippet.replace(/\r\n/g, "\n") : "";
+  if (!fixedSnippet.trim()) {
+    throw new AiServiceError(
+      "AI returned an empty code fix. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "EMPTY_DIFF", retryable: true }
+    );
+  }
+  const originalSnippet = lines.slice(startLine - 1, endLine).join("\n");
+  const nextLines = [
+    ...lines.slice(0, startLine - 1),
+    ...fixedSnippet.split("\n"),
+    ...lines.slice(endLine)
+  ];
+  return {
+    findingId: params.finding.id,
+    filePath: params.filePath,
+    startLine,
+    endLine,
+    explanation: typeof parsed.explanation === "string" && parsed.explanation.trim() || params.finding.recommendation,
+    originalSnippet,
+    fixedSnippet,
+    fixedFileContent: nextLines.join("\n"),
+    model: reply.model,
+    durationMs: reply.durationMs
+  };
+}
+function parseGitHubTarget(input, explicitBranch, explicitPull) {
+  const trimmed = input.trim();
+  let owner = "";
+  let repo = "";
+  let branch = explicitBranch?.trim() || void 0;
+  let pullNumber = typeof explicitPull === "number" && Number.isInteger(explicitPull) && explicitPull > 0 ? explicitPull : void 0;
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      throw new AiServiceError("Please enter a valid GitHub repository URL or owner/repo.", 400, "INVALID_GITHUB_REPO");
+    }
+    if (parsedUrl.hostname !== "github.com" && parsedUrl.hostname !== "www.github.com") {
+      throw new AiServiceError("Only github.com repositories are permitted.", 400, "INVALID_GITHUB_HOST");
+    }
+    const parts = parsedUrl.pathname.replace(/^\/+|\/+$/g, "").split("/");
+    if (parts.length < 2) {
+      throw new AiServiceError("GitHub URL must include owner and repository name.", 400, "INVALID_GITHUB_REPO");
+    }
+    owner = parts[0];
+    repo = parts[1].replace(/\.git$/i, "");
+    if (!pullNumber && parts[2] === "pull" && /^\d+$/.test(parts[3] || "")) {
+      pullNumber = Number(parts[3]);
+    } else if (!branch && parts[2] === "tree" && parts[3]) {
+      branch = parts.slice(3).join("/");
+    }
+  } else {
+    const clean = trimmed.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+    const parts = clean.split("/");
+    if (parts.length !== 2) {
+      throw new AiServiceError('Use "owner/repo" or a full https://github.com/owner/repo URL.', 400, "INVALID_GITHUB_REPO");
+    }
+    [owner, repo] = parts;
+  }
+  const validSegment = /^[A-Za-z0-9_.-]{1,100}$/;
+  if (!validSegment.test(owner) || !validSegment.test(repo)) {
+    throw new AiServiceError("Repository owner or name contains unsupported characters.", 400, "INVALID_GITHUB_REPO");
+  }
+  return { owner, repo, branch, pullNumber };
+}
+async function importGitHubRepository(params) {
+  const target = parseGitHubTarget(params.repository, params.branch, params.pullNumber);
+  const authToken = params.token?.trim() || process.env["GITHUB_IMPORT_TOKEN"]?.trim() || "";
+  const ghHeaders = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "PRISM-AI-Code-Studio",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+  if (authToken) {
+    ghHeaders["Authorization"] = `Bearer ${authToken}`;
+  }
+  const controller = new AbortController();
+  const timeoutTimer = setTimeout(() => controller.abort(), 18e3);
+  timeoutTimer.unref?.();
+  try {
+    const repoResp = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`,
+      { headers: ghHeaders, signal: controller.signal }
+    );
+    if (repoResp.status === 404) {
+      throw new AiServiceError(
+        `GitHub repository "${target.owner}/${target.repo}" was not found or is private (provide a read-only GitHub token for private repos).`,
+        404,
+        "GITHUB_NOT_FOUND"
+      );
+    }
+    if (repoResp.status === 403 || repoResp.status === 429) {
+      throw new AiServiceError(
+        "GitHub API rate limit reached. Provide a GitHub personal access token or upload a project ZIP archive.",
+        429,
+        "GITHUB_RATE_LIMIT"
+      );
+    }
+    if (!repoResp.ok) {
+      throw new AiServiceError(
+        `GitHub API returned HTTP ${repoResp.status}. Please check repository details and retry.`,
+        502,
+        "GITHUB_UPSTREAM_ERROR"
+      );
+    }
+    const repoData = await repoResp.json();
+    let resolvedBranch = target.branch || repoData.default_branch || "main";
+    const changedFilesSet = /* @__PURE__ */ new Set();
+    if (target.pullNumber) {
+      const [prResp, prFilesResp] = await Promise.all([
+        fetch(
+          `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls/${target.pullNumber}`,
+          { headers: ghHeaders, signal: controller.signal }
+        ),
+        fetch(
+          `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls/${target.pullNumber}/files?per_page=100`,
+          { headers: ghHeaders, signal: controller.signal }
+        )
+      ]);
+      if (!prResp.ok) {
+        throw new AiServiceError(
+          `Pull request #${target.pullNumber} was not found in ${target.owner}/${target.repo}.`,
+          prResp.status === 404 ? 404 : 502,
+          "GITHUB_PR_ERROR"
+        );
+      }
+      const prInfo = await prResp.json();
+      if (!target.branch && prInfo.head?.sha) {
+        resolvedBranch = prInfo.head.sha;
+      } else if (!target.branch && prInfo.head?.ref) {
+        resolvedBranch = prInfo.head.ref;
+      }
+      if (prFilesResp.ok) {
+        const prFiles = await prFilesResp.json();
+        for (const pf of prFiles) {
+          if (pf.filename && pf.status !== "removed") {
+            changedFilesSet.add(pf.filename);
+          }
+        }
+      }
+    }
+    const treeResp = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/git/trees/${encodeURIComponent(resolvedBranch)}?recursive=1`,
+      { headers: ghHeaders, signal: controller.signal }
+    );
+    if (!treeResp.ok) {
+      throw new AiServiceError(
+        `Could not read file tree for ref "${resolvedBranch}". Verify the branch or PR exists.`,
+        treeResp.status === 404 ? 404 : 502,
+        "GITHUB_TREE_ERROR"
+      );
+    }
+    const treeData = await treeResp.json();
+    const candidates = (treeData.tree || []).filter(
+      (item) => item.type === "blob" && typeof item.path === "string" && isSupportedCodePath(item.path) && (typeof item.size !== "number" || item.size <= MAX_FILE_CHARS)
+    ).sort((a, b) => {
+      const aChanged = Number(changedFilesSet.has(a.path));
+      const bChanged = Number(changedFilesSet.has(b.path));
+      if (aChanged !== bChanged) return bChanged - aChanged;
+      const aScore = a.path.includes("package.json") ? 3 : a.path.startsWith("src/") || a.path.startsWith("server/") ? 2 : 1;
+      const bScore = b.path.includes("package.json") ? 3 : b.path.startsWith("src/") || b.path.startsWith("server/") ? 2 : 1;
+      return bScore - aScore || a.path.localeCompare(b.path);
+    });
+    const selected = candidates.slice(0, MAX_GITHUB_FILES);
+    const importedFiles = [];
+    let totalBytes = 0;
+    const CONCURRENCY = 6;
+    for (let i = 0; i < selected.length; i += CONCURRENCY) {
+      const batch = selected.slice(i, i + CONCURRENCY);
+      const batchResults = await Promise.all(
+        batch.map(async (item) => {
+          const encodedPath = item.path.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+          const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/${encodeURIComponent(resolvedBranch)}/${encodedPath}`;
+          const fResp = await fetch(rawUrl, {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : void 0,
+            signal: controller.signal
+          });
+          if (!fResp.ok) return null;
+          const text2 = await fResp.text();
+          if (text2.includes("\0")) return null;
+          const clipped = text2.slice(0, MAX_FILE_CHARS);
+          return {
+            path: item.path,
+            name: item.path.split("/").pop() || item.path,
+            content: clipped,
+            language: inferLanguageFromPath(item.path),
+            size: clipped.length,
+            sha256: sha256Text(clipped),
+            changed: changedFilesSet.has(item.path)
+          };
+        })
+      );
+      for (const f of batchResults) {
+        if (!f) continue;
+        if (totalBytes + f.size > MAX_GITHUB_TOTAL_BYTES) break;
+        totalBytes += f.size;
+        importedFiles.push(f);
+      }
+      if (totalBytes >= MAX_GITHUB_TOTAL_BYTES) break;
+    }
+    return {
+      files: importedFiles,
+      metadata: {
+        owner: target.owner,
+        repo: target.repo,
+        branch: resolvedBranch,
+        ...target.pullNumber ? { pullNumber: target.pullNumber } : {},
+        sourceUrl: target.pullNumber ? `https://github.com/${target.owner}/${target.repo}/pull/${target.pullNumber}` : `https://github.com/${target.owner}/${target.repo}/tree/${resolvedBranch}`,
+        totalFilesFound: candidates.length,
+        importedFilesCount: importedFiles.length,
+        changedFilesCount: importedFiles.filter((f) => f.changed).length,
+        truncated: candidates.length > importedFiles.length
+      }
+    };
+  } catch (err) {
+    if (err instanceof AiServiceError) throw err;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new AiServiceError("GitHub repository import timed out. Please retry.", 504, "GITHUB_TIMEOUT");
+    }
+    throw new AiServiceError("Unable to fetch repository from GitHub right now.", 502, "GITHUB_UPSTREAM_ERROR");
+  } finally {
+    clearTimeout(timeoutTimer);
+  }
+}
+function parseUnifiedDiffToFiles(diffText) {
+  const normalized = diffText.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const filesMap = /* @__PURE__ */ new Map();
+  let currentPath = null;
+  let inHunk = false;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
+      if (m?.[1]) {
+        const clean = m[1].replace(/^\/+/, "").replace(/\\/g, "/");
+        if (clean && !clean.includes("..") && clean !== "/dev/null") {
+          currentPath = clean;
+          if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
+        }
+      }
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const rawTarget = line.slice(4).trim().replace(/^b\//, "");
+      if (rawTarget && rawTarget !== "/dev/null" && !rawTarget.includes("..")) {
+        currentPath = rawTarget.replace(/^\/+/, "").replace(/\\/g, "/");
+        if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
+      }
+      continue;
+    }
+    if (line.startsWith("--- ")) continue;
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      continue;
+    }
+    if (!currentPath || !inHunk) continue;
+    if (line.startsWith("+")) {
+      filesMap.get(currentPath)?.push(line.slice(1));
+    } else if (line.startsWith(" ")) {
+      filesMap.get(currentPath)?.push(line.slice(1));
+    }
+  }
+  if (filesMap.size === 0 && normalized.trim().length > 0) {
+    const trimmed = normalized.slice(0, MAX_FILE_CHARS);
+    return [
+      {
+        path: "pasted-diff.ts",
+        name: "pasted-diff.ts",
+        content: trimmed,
+        language: "typescript",
+        size: trimmed.length,
+        sha256: sha256Text(trimmed),
+        changed: true
+      }
+    ];
+  }
+  const results = [];
+  for (const [filePath, contentLines] of filesMap.entries()) {
+    const content = contentLines.join("\n").slice(0, MAX_FILE_CHARS);
+    if (!content.trim()) continue;
+    results.push({
+      path: filePath,
+      name: filePath.split("/").pop() || filePath,
+      content,
+      language: inferLanguageFromPath(filePath),
+      size: content.length,
+      sha256: sha256Text(content),
+      changed: true
+    });
+    if (results.length >= MAX_ANALYZE_FILES) break;
+  }
+  return results;
+}
+var RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, SEVERITY_RANK;
+var init_codeAnalysisEngine = __esm({
+  "server/codeAnalysisEngine.ts"() {
+    init_aiService();
+    RULE_ENGINE_VERSION = "2026-12-v1";
+    MAX_ANALYZE_FILES = 75;
+    MAX_FILE_CHARS = 9e4;
+    MAX_TOTAL_CHARS = 18e5;
+    MAX_CACHE_ENTRIES = 600;
+    MAX_GITHUB_FILES = 60;
+    MAX_GITHUB_TOTAL_BYTES = 15e5;
+    fileAnalysisCache = /* @__PURE__ */ new Map();
+    SECURITY_SAST_RULES = [
+      {
+        ruleId: "SEC-SQLI-001",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential SQL injection via dynamic string interpolation",
+        description: "Constructing SQL queries with template interpolation or string concatenation allows attackers to alter query logic.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|\+\s*(req\.|params\.|query\.|body\.|input|user))/i,
+        recommendation: "Use parameterized queries or prepared statements (e.g. $1 placeholders or ORM query builders) instead of interpolating variables.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CMD-002",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Command execution with dynamic input or shell enabled",
+        description: "Passing unsanitized input to shell-enabled process execution enables arbitrary OS command execution.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(execSync|exec|execFile)\s*\(.*(\$\{|req\.|params\.|query\.|body\.|\+)|(\bspawnSync|\bspawn|subprocess\.\w+)\s*\([^)]*shell\s*[:=]\s*(true|True)|\bos\.system\s*\(/,
+        recommendation: "Pass static argument arrays with shell: false, validate inputs against strict allowlists, or avoid shelling out altogether.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-EVAL-003",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Unsafe dynamic code evaluation or deserialization",
+        description: "Evaluating strings as executable code or loading untrusted serialized objects can lead to remote code execution.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(eval|new\s+Function|pickle\.loads|marshal\.loads)\s*\(/,
+        excludePattern: /\/\/\s*safe|test/i,
+        recommendation: "Replace eval/new Function with structured JSON parsing or explicit dispatch maps; use yaml.safe_load / JSON instead of pickle.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-XSS-004",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential Cross-Site Scripting (XSS) HTML sink",
+        description: "Writing unescaped HTML directly into DOM sinks exposes users to script injection.",
+        severity: "high",
+        confidence: "high",
+        pattern: /(dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|v-html\s*=)/,
+        recommendation: "Render plain text via framework bindings or sanitize untrusted markup with a strict HTML sanitizer (e.g. DOMPurify) first.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-PATH-005",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential path traversal via unvalidated file path input",
+        description: "Joining or reading file paths from request inputs without canonical root verification can leak sensitive server files.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile|path\.join|path\.resolve)\s*\([^)]*(req\.(query|params|body)|filePath|userPath|filename)/,
+        recommendation: "Resolve paths with path.resolve(baseDir, untrustedName) and verify resolved.startsWith(path.resolve(baseDir) + path.sep).",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-SSRF-006",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential Server-Side Request Forgery (SSRF)",
+        description: "Issuing outbound HTTP requests using a URL controlled by request parameters can expose internal metadata or private endpoints.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(fetch|axios\.(get|post|request)|http\.get|https\.get)\s*\(\s*(req\.(query|body|params)|url\b)/,
+        recommendation: "Validate target URLs against an explicit host/protocol allowlist and block loopback/private IP ranges.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-TLS-007",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "TLS certificate validation disabled",
+        description: "Disabling TLS verification allows man-in-the-middle attackers to intercept or tamper with encrypted traffic.",
+        severity: "high",
+        confidence: "high",
+        pattern: /(rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]|verify\s*=\s*False\b)/,
+        recommendation: "Keep TLS verification enabled and configure valid CA certificates instead of bypassing verification.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CORS-008",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Overly permissive wildcard CORS configuration",
+        description: "Allowing wildcard origins alongside credentials or authentication headers weakens cross-origin isolation.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /(Access-Control-Allow-Origin['"]?\s*[:,]\s*['"]\*['"]|origin\s*:\s*['"]\*['"]\s*,\s*credentials\s*:\s*true)/,
+        recommendation: "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CRYPTO-009",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Weak cryptographic hash algorithm (MD5/SHA-1)",
+        description: "MD5 and SHA-1 are vulnerable to collision attacks and unsuitable for integrity or credential hashing.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /(createHash\s*\(\s*['"](md5|sha1)['"]\s*\)|hashlib\.(md5|sha1)\s*\()/i,
+        recommendation: "Use SHA-256/SHA-512 for digests or scrypt/Argon2/bcrypt for password hashing.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-RAND-010",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Non-cryptographic Math.random() used in security-sensitive context",
+        description: "Math.random() is predictable and should not generate tokens, session IDs, API keys, or verification codes.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /(token|secret|session|otp|nonce|apiKey|password|reset).*Math\.random\s*\(|Math\.random\s*\(.*(token|secret|session|otp|nonce|apiKey)/i,
+        recommendation: "Use crypto.randomBytes(), crypto.randomUUID(), or Web Crypto crypto.getRandomValues().",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-PROTO-011",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential prototype pollution vector",
+        description: "Assigning properties using untrusted keys like __proto__ or constructor can mutate built-in object prototypes.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /(__proto__|\[['"]?constructor['"]?\]\s*\[)/,
+        recommendation: 'Guard dynamic object keys against "__proto__", "constructor", and "prototype", or use Map instead of plain objects.',
+        skipComments: true
+      }
+    ];
+    PERFORMANCE_RULES = [
+      {
+        ruleId: "PERF-SYNC-IO-001",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Synchronous blocking I/O call on runtime execution path",
+        description: "Synchronous filesystem or subprocess calls block the Node.js event loop and stall concurrent user requests.",
+        severity: "high",
+        confidence: "high",
+        pattern: /\b(readFileSync|writeFileSync|readdirSync|statSync|existsSync|appendFileSync|execSync)\s*\(/,
+        excludePattern: /flush|persistToDisk|loadFromDisk|vite\.config|cli/i,
+        recommendation: "Prefer async non-blocking fs/promises APIs (readFile, writeFile, stat) inside request handlers.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-SQL-STAR-002",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Unbounded SELECT * query without explicit column selection or LIMIT",
+        description: "Fetching all columns without row bounds can cause excessive memory consumption and slow database queries.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /SELECT\s+\*\s+FROM\s+[a-zA-Z0-9_."`]+(?![\s\S]{0,60}\bLIMIT\b)/i,
+        recommendation: "Select only needed columns and add an explicit LIMIT / pagination clause.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-CLONE-003",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Expensive JSON.parse(JSON.stringify(...)) deep clone",
+        description: "Serializing and reparsing entire objects via JSON is slow and blocks rendering on large state objects.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
+        recommendation: "Use structuredClone() or shallow immutable updates instead of JSON round-trip cloning.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-NESTED-SCAN-004",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Potential O(n\xB2) nested array scan (.find/.includes inside .map/.forEach)",
+        description: "Linear array lookups inside collection loops degrade quadratically as dataset sizes grow.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /\.(map|forEach|filter)\s*\([^)]*=>[^;]*\.(find|includes|some|indexOf)\s*\(/,
+        recommendation: "Pre-index the lookup collection in a Set or Map once before iterating for O(1) lookups.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-REDOS-005",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Potentially catastrophic nested regex quantifier (ReDoS risk)",
+        description: "Nested quantifiers like (.+)+ or (a+)* can trigger exponential backtracking on crafted input strings.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\([^)]*[+*][^)]*\)[+*]/,
+        excludePattern: /https?:\/\//,
+        recommendation: "Simplify repeated group quantifiers or bound input length prior to regex evaluation.",
+        skipComments: true
+      }
+    ];
+    QUALITY_RULES = [
+      {
+        ruleId: "QUAL-CATCH-001",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: "Empty catch block silently swallows errors",
+        description: "Swallowing exceptions without logging or recovery hides failures and complicates debugging intermittent bugs.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
+        recommendation: "Handle, recover, or log the failure context explicitly (without logging sensitive secrets).",
+        skipComments: true
+      },
+      {
+        ruleId: "QUAL-DEBUG-002",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: "Leftover debugger statement in source code",
+        description: "Active debugger statements pause execution when developer tools are open.",
+        severity: "low",
+        confidence: "high",
+        pattern: /^\s*debugger\s*;?\s*$/,
+        recommendation: "Remove debugger statements before shipping to production.",
+        skipComments: true
+      },
+      {
+        ruleId: "QUAL-TS-ANY-003",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: 'Explicit "any" type escape bypasses TypeScript safety',
+        description: "Using any disables static type checking and can hide runtime property mismatches.",
+        severity: "low",
+        confidence: "medium",
+        pattern: /(:\s*any\b|\bas\s+any\b)/,
+        languages: ["typescript", "tsx"],
+        recommendation: "Replace any with unknown and explicit runtime narrowing or specific interfaces.",
+        skipComments: true
+      }
+    ];
+    SECRET_PATTERNS = [
+      {
+        ruleId: "SEC-GITLEAKS-001",
+        title: "Exposed Google / Gemini API key",
+        severity: "critical",
+        confidence: "high",
+        pattern: /AIza[0-9A-Za-z\-_]{35}/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-002",
+        title: "Exposed AWS Access Key ID",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-003",
+        title: "Exposed GitHub Personal Access Token",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-004",
+        title: "Exposed Stripe secret or restricted key",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-005",
+        title: "Exposed Slack token",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-006",
+        title: "Private cryptographic key embedded in source file",
+        severity: "critical",
+        confidence: "high",
+        pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-007",
+        title: "Database connection string with embedded password",
+        severity: "critical",
+        confidence: "high",
+        pattern: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s'"`]+:[^@\s'"`]{4,}@[^/\s'"`]+/i
+      },
+      {
+        ruleId: "SEC-GITLEAKS-008",
+        title: "Hardcoded secret, password, or token literal",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(?:api_?key|secret_?key|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-]{14,})['"`]/i,
+        needsEntropyCheck: true
+      }
+    ];
+    SEVERITY_RANK = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3
+    };
   }
 });
 
@@ -2068,7 +4572,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto3 from "node:crypto";
+import crypto5 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -2136,7 +4640,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto3.createVerify("RSA-SHA256");
+  const verifier = crypto5.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -2394,10 +4898,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto4 from "node:crypto";
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import crypto6 from "node:crypto";
+import { and, asc, desc, eq, gte, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto4.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto6.randomBytes(8).toString("hex")}`;
 }
 function toIso(date) {
   if (date instanceof Date) return date.toISOString();
@@ -2690,6 +5194,24 @@ async function sqlAppendConversationExchange(input) {
     }
     if (existingConv) {
       convId = existingConv.id;
+      if (input.replaceFromMessageId) {
+        const anchor = await db.select({ createdAt: messages.createdAt }).from(messages).where(
+          and(
+            eq(messages.id, input.replaceFromMessageId),
+            eq(messages.conversationId, convId),
+            eq(messages.userId, userRow.id)
+          )
+        ).limit(1);
+        if (anchor[0]) {
+          await db.delete(messages).where(
+            and(
+              eq(messages.conversationId, convId),
+              eq(messages.userId, userRow.id),
+              gte(messages.createdAt, anchor[0].createdAt)
+            )
+          );
+        }
+      }
       await db.update(conversations).set({
         projectId: input.projectId ?? existingConv.projectId,
         mode: input.mode,
@@ -2708,8 +5230,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto4.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto4.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto6.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto6.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -2982,8 +5504,11 @@ function createAuthApp() {
   app.disable("x-powered-by");
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "512kb" });
+  const codeStudioJsonParser = express.json({ limit: "2mb" });
   app.use((req, res, next) => {
-    if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
+    if (req.path.startsWith("/api/code/") || req.path === "/api/ai/providers/orchestrate") {
+      codeStudioJsonParser(req, res, next);
+    } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
       workspaceJsonParser(req, res, next);
     } else {
       smallJsonParser(req, res, next);
@@ -3063,6 +5588,7 @@ function createAuthApp() {
   }
   app.get(["/api", "/api/health"], (req, res) => {
     const storage = getStorageStatus();
+    const aiStatus = getAiEngineStatus();
     res.json({
       ok: true,
       service: "prism-ai-auth",
@@ -3070,7 +5596,11 @@ function createAuthApp() {
       origin: getAppUrl(req),
       storage,
       authSecretConfigured: isAuthSecretConfigured(),
-      emailDeliveryConfigured: isEmailDeliveryConfigured()
+      emailDeliveryConfigured: isEmailDeliveryConfigured(),
+      ai: {
+        configured: aiStatus.configured,
+        model: aiStatus.model
+      }
     });
   });
   app.get("/api/auth/providers", (req, res) => {
@@ -3602,39 +6132,334 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load workspace summary." });
     }
   });
-  app.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
+  app.get("/api/ai/health", requireAuth, async (req, res) => {
+    const force = req.query["refresh"] === "1" || req.query["refresh"] === "true";
+    try {
+      const health = await checkAiHealth({ force });
+      res.json({ ok: true, health });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        error: "Unable to check AI service status right now."
+      });
+    }
+  });
+  app.get("/api/ai/providers", requireAuth, async (req, res) => {
+    const force = req.query["refresh"] === "1" || req.query["refresh"] === "true";
+    try {
+      const providers = await getAllAiProviderStatuses(force);
+      res.json({ ok: true, providers });
+    } catch {
+      res.status(503).json({ ok: false, error: "Unable to verify AI provider readiness." });
+    }
+  });
+  app.post("/api/ai/providers/orchestrate", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
-    const user = res.locals["user"];
-    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1e3)) {
-      res.status(429).json({ error: "Too many AI requests in a short window. Please pause a moment." });
+    if (!checkRateLimit(`ai_orch:${user.id}`, 25, 5 * 60 * 1e3)) {
+      res.status(429).json({
+        error: "Too many multi-provider requests in a short window. Please wait a moment.",
+        code: "RATE_LIMITED",
+        retryable: true
+      });
       return;
     }
+    const rawMode = typeof req.body?.providerMode === "string" ? req.body.providerMode : "gemini";
+    const validModes = ["all", "gemini", "groq", "openrouter", "cloudflare"];
+    const providerMode = validModes.includes(rawMode) ? rawMode : "gemini";
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!prompt) {
-      res.status(400).json({ error: "Please enter a message before sending." });
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT" });
       return;
     }
     if (prompt.length > 16e3) {
       res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
       return;
     }
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history = [];
+    for (const item of rawHistory.slice(-14)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (role && content) history.push({ role, content: content.slice(0, 12e3) });
+    }
+    const codeContext = typeof req.body?.codeContext === "string" ? req.body.codeContext.trim().slice(0, 48e3) : "";
+    const systemPrompt = codeContext ? `You are PRISM AI inside an integrated code review and software engineering studio.
+
+Active Workspace Code Context:
+${codeContext}` : "You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.";
+    const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const result = await orchestrateAiProviders({
+        mode: providerMode,
+        prompt,
+        systemPrompt,
+        history,
+        signal: abortController.signal
+      });
+      const modelLabel = providerMode === "all" ? `All Providers (${result.providers.filter((p) => p.status === "completed").map((p) => p.label).join(" + ")})` : result.providers[0]?.model || providerMode;
+      const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
+        uid: user.id,
+        conversationId,
+        projectId,
+        mode: "code",
+        userPrompt: prompt,
+        assistantReply: result.consolidatedText,
+        model: modelLabel,
+        durationMs: result.durationMs
+      }) : await appendConversationExchange({
+        userId: user.id,
+        conversationId,
+        priorMessages: history,
+        projectId,
+        mode: "code",
+        userPrompt: prompt,
+        assistantReply: result.consolidatedText,
+        model: modelLabel,
+        durationMs: result.durationMs
+      });
+      res.json({
+        ok: true,
+        result,
+        conversation: saved.conversation,
+        userMessage: saved.userMessage,
+        assistantMessage: saved.assistantMessage
+      });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable
+        });
+        return;
+      }
+      console.error("Multi-provider orchestration error:", err);
+      res.status(500).json({ error: "Unable to execute AI provider request right now." });
+    }
+  });
+  app.post("/api/code/github/import", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`gh_import:${user.id}`, 15, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many GitHub imports. Please pause a moment." });
+      return;
+    }
+    const repository = typeof req.body?.repository === "string" ? req.body.repository.trim() : "";
+    const branch = typeof req.body?.branch === "string" ? req.body.branch.trim() : void 0;
+    const rawPull = req.body?.pullNumber;
+    const pullNumber = typeof rawPull === "number" && Number.isInteger(rawPull) && rawPull > 0 ? rawPull : typeof rawPull === "string" && /^\d+$/.test(rawPull.trim()) ? Number(rawPull.trim()) : void 0;
+    const token = typeof req.body?.token === "string" ? req.body.token.trim() : void 0;
+    if (!repository) {
+      res.status(400).json({ error: "Enter a GitHub URL or owner/repo." });
+      return;
+    }
+    try {
+      const imported = await importGitHubRepository({ repository, branch, pullNumber, token });
+      res.json({ ok: true, ...imported });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("GitHub import error:", err);
+      res.status(502).json({ error: "Unable to import repository from GitHub." });
+    }
+  });
+  app.post("/api/code/diff/parse", requireSameOrigin, requireAuth, async (req, res) => {
+    const diffText = typeof req.body?.diffText === "string" ? req.body.diffText : "";
+    if (!diffText.trim()) {
+      res.status(400).json({ error: "Paste a unified git diff or code patch first." });
+      return;
+    }
+    const files = parseUnifiedDiffToFiles(diffText);
+    res.json({ ok: true, files });
+  });
+  app.post("/api/code/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    await syncWorkspaceFromRemote();
+    if (!checkRateLimit(`code_scan:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many code review scans. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 80);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Import or open at least one code file before running review." });
+      return;
+    }
+    const sourceLabel = typeof req.body?.sourceLabel === "string" && req.body.sourceLabel.trim() ? req.body.sourceLabel.trim().slice(0, 120) : "Active Workspace";
+    const includeAiSummary = req.body?.includeAiSummary !== false;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const report = await analyzeCodeProject({
+        files,
+        sourceLabel,
+        includeAiSummary,
+        signal: abortController.signal
+      });
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        ...report.aiSummary ? { aiSummary: report.aiSummary } : {}
+      });
+      res.json({ ok: true, report });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Code analysis error:", err);
+      res.status(500).json({ error: "Unable to complete code review scan." });
+    }
+  });
+  app.post("/api/code/fix", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_fix:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many fix generation requests. Please pause a moment." });
+      return;
+    }
+    const filePath = typeof req.body?.filePath === "string" ? req.body.filePath.trim() : "";
+    const fileContent = typeof req.body?.fileContent === "string" ? req.body.fileContent : "";
+    const finding = req.body?.finding;
+    if (!filePath || !fileContent || !finding || typeof finding["title"] !== "string") {
+      res.status(400).json({ error: "File content and finding details are required to generate a fix." });
+      return;
+    }
+    const validSeverities = ["critical", "high", "medium", "low"];
+    const severity = validSeverities.includes(finding["severity"]) ? finding["severity"] : "medium";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const fix = await generateCodeFixSuggestion({
+        filePath,
+        fileContent: fileContent.slice(0, 9e4),
+        finding: {
+          id: typeof finding["id"] === "string" ? finding["id"] : "fnd",
+          ruleId: typeof finding["ruleId"] === "string" ? finding["ruleId"] : "RULE",
+          title: finding["title"],
+          description: typeof finding["description"] === "string" ? finding["description"] : "",
+          severity,
+          startLine: Math.max(1, Number(finding["startLine"]) || 1),
+          endLine: Math.max(1, Number(finding["endLine"]) || Number(finding["startLine"]) || 1),
+          recommendation: typeof finding["recommendation"] === "string" ? finding["recommendation"] : ""
+        },
+        signal: abortController.signal
+      });
+      res.json({ ok: true, fix });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error("Code fix generation error:", err);
+      res.status(500).json({ error: "Unable to generate a code fix right now." });
+    }
+  });
+  app.get("/api/code/reviews", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, reviews: listUserCodeReviews(user.id) });
+    } catch (err) {
+      console.error("List code reviews error:", err);
+      res.status(500).json({ error: "Unable to load review history." });
+    }
+  });
+  app.delete("/api/code/reviews/:id", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const scanId = String(req.params["id"] || "");
+    try {
+      await syncWorkspaceFromRemote();
+      const deleted = await deleteUserCodeReview(user.id, scanId);
+      if (!deleted) {
+        res.status(404).json({ error: "Review record not found." });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete code review error:", err);
+      res.status(500).json({ error: "Unable to delete review record." });
+    }
+  });
+  app.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
+    const user = res.locals["user"];
+    const requestId = createAiRequestId();
+    res.setHeader("X-Request-Id", requestId);
+    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({
+        error: "Too many AI requests in a short window. Please pause a moment.",
+        code: "RATE_LIMITED",
+        retryable: true,
+        requestId
+      });
+      return;
+    }
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!prompt) {
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT", requestId });
+      return;
+    }
+    if (prompt.length > 16e3) {
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters).", code: "PROMPT_TOO_LONG", requestId });
+      return;
+    }
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : "general";
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : "fast";
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24e3) });
+    }
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
     let existingConv = null;
     try {
       if (conversationId) {
         existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: "Conversation not found." });
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
       }
     } catch (err) {
       console.error("Conversation lookup error:", err);
-      res.status(500).json({ error: "Unable to load conversation." });
+      res.status(500).json({ error: "Unable to load conversation.", requestId });
       return;
     }
     let projectContext = null;
@@ -3642,23 +6467,26 @@ This link expires in 30 minutes.`,
     try {
       if (resolvedProjectId) {
         const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: "Selected project not found." });
+        if (!proj && useSql) {
+          res.status(404).json({ error: "Selected project not found.", code: "PROJECT_NOT_FOUND", requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes
+          };
+        }
       }
     } catch (err) {
       console.error("Project lookup error:", err);
-      res.status(500).json({ error: "Unable to load selected project." });
+      res.status(500).json({ error: "Unable to load selected project.", requestId });
       return;
     }
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const attachments = [];
+    let totalAttachmentChars = 0;
     for (const raw of rawAttachments.slice(0, 4)) {
       if (typeof raw !== "object" || raw === null) continue;
       const rec = raw;
@@ -3667,12 +6495,33 @@ This link expires in 30 minutes.`,
       const mimeType = typeof rec["mimeType"] === "string" ? rec["mimeType"].slice(0, 80) : "text/plain";
       if (!name || !content) continue;
       if (content.length > 1e5) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.`, requestId });
+        return;
+      }
+      totalAttachmentChars += content.length;
+      if (totalAttachmentChars > 13e4) {
+        res.status(413).json({
+          error: "Combined attachments are too large. Keep total attached text under 130KB.",
+          code: "CONTEXT_TOO_LARGE",
+          requestId
+        });
         return;
       }
       attachments.push({ name, mimeType, size: content.length, content });
     }
-    const history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : [];
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
     try {
       const reply = await generatePrismReply({
         prompt,
@@ -3680,11 +6529,15 @@ This link expires in 30 minutes.`,
         speed,
         history,
         attachments,
-        projectContext
+        projectContext,
+        signal: abortController.signal,
+        requestId,
+        endpoint: "/api/ai/chat"
       });
       const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
         uid: user.id,
         conversationId: existingConv?.id ?? null,
+        replaceFromMessageId,
         projectId: resolvedProjectId,
         mode,
         userPrompt: prompt,
@@ -3694,7 +6547,10 @@ This link expires in 30 minutes.`,
         durationMs: reply.durationMs
       }) : await appendConversationExchange({
         userId: user.id,
-        conversationId: existingConv?.id ?? null,
+        conversationId: existingConv?.id ?? conversationId ?? null,
+        conversationTitle,
+        priorMessages: existingConv ? void 0 : clientHistory,
+        replaceFromMessageId,
         projectId: resolvedProjectId,
         mode,
         userPrompt: prompt,
@@ -3705,53 +6561,91 @@ This link expires in 30 minutes.`,
       });
       res.json({
         ok: true,
+        requestId: reply.requestId,
         conversation: saved.conversation,
         userMessage: saved.userMessage,
         assistantMessage: saved.assistantMessage
       });
     } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
       if (err instanceof AiServiceError) {
-        res.status(err.status).json({ error: err.message, code: err.code });
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          requestId
+        });
         return;
       }
       console.error("Unexpected AI route error:", err);
-      res.status(500).json({ error: "PRISM AI could not process your request right now." });
+      res.status(500).json({ error: "PRISM AI could not process your request right now.", requestId });
     }
   });
   app.post("/api/ai/chat/stream", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
+    const requestId = createAiRequestId();
+    res.setHeader("X-Request-Id", requestId);
     if (!checkRateLimit(`ai_chat:${user.id}`, 45, 5 * 60 * 1e3)) {
-      res.status(429).json({ error: "Too many AI requests in a short window. Please pause a moment." });
+      res.status(429).json({
+        error: "Too many AI requests in a short window. Please pause a moment.",
+        code: "RATE_LIMITED",
+        retryable: true,
+        requestId
+      });
       return;
     }
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!prompt) {
-      res.status(400).json({ error: "Please enter a message before sending." });
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT", requestId });
       return;
     }
     if (prompt.length > 16e3) {
-      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters).", code: "PROMPT_TOO_LONG", requestId });
       return;
     }
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : "general";
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : "fast";
     const voiceMode = req.body?.voiceMode === true;
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    if (!getAiEngineStatus().configured) {
+      res.status(422).json({
+        error: "AI configuration is missing.",
+        code: "MISSING_API_KEY",
+        retryable: false,
+        requestId
+      });
+      return;
+    }
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24e3) });
+    }
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
     let existingConv = null;
     try {
       if (conversationId) {
         existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: "Conversation not found." });
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
       }
     } catch (err) {
       console.error("Stream conversation lookup error:", err);
-      res.status(500).json({ error: "Unable to load conversation." });
+      res.status(500).json({ error: "Unable to load conversation.", requestId });
       return;
     }
     let projectContext = null;
@@ -3759,23 +6653,26 @@ This link expires in 30 minutes.`,
     try {
       if (resolvedProjectId) {
         const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: "Selected project not found." });
+        if (!proj && useSql) {
+          res.status(404).json({ error: "Selected project not found.", code: "PROJECT_NOT_FOUND", requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes
+          };
+        }
       }
     } catch (err) {
       console.error("Stream project lookup error:", err);
-      res.status(500).json({ error: "Unable to load selected project." });
+      res.status(500).json({ error: "Unable to load selected project.", requestId });
       return;
     }
     const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
     const attachments = [];
+    let totalAttachmentChars = 0;
     for (const raw of rawAttachments.slice(0, 4)) {
       if (typeof raw !== "object" || raw === null) continue;
       const rec = raw;
@@ -3784,12 +6681,27 @@ This link expires in 30 minutes.`,
       const mimeType = typeof rec["mimeType"] === "string" ? rec["mimeType"].slice(0, 80) : "text/plain";
       if (!name || !content) continue;
       if (content.length > 1e5) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.`, requestId });
+        return;
+      }
+      totalAttachmentChars += content.length;
+      if (totalAttachmentChars > 13e4) {
+        res.status(413).json({
+          error: "Combined attachments are too large. Keep total attached text under 130KB.",
+          code: "CONTEXT_TOO_LARGE",
+          requestId
+        });
         return;
       }
       attachments.push({ name, mimeType, size: content.length, content });
     }
-    const history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : [];
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
@@ -3803,7 +6715,20 @@ This link expires in 30 minutes.`,
 
 `);
     };
-    req.on("close", () => {
+    const heartbeatTimer = setInterval(() => {
+      if (streamClosed || res.writableEnded) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 8e3);
+    heartbeatTimer.unref?.();
+    res.on("close", () => {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         streamClosed = true;
         abortController.abort();
@@ -3819,12 +6744,15 @@ This link expires in 30 minutes.`,
         attachments,
         projectContext,
         signal: abortController.signal,
+        requestId,
+        endpoint: "/api/ai/chat/stream",
         onEvent: (ev) => sendSse(ev)
       });
       if (result.text) {
         const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
           uid: user.id,
           conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
           projectId: resolvedProjectId,
           mode,
           userPrompt: prompt,
@@ -3836,7 +6764,10 @@ This link expires in 30 minutes.`,
           durationMs: result.durationMs
         }) : await appendConversationExchange({
           userId: user.id,
-          conversationId: existingConv?.id ?? null,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
           projectId: resolvedProjectId,
           mode,
           userPrompt: prompt,
@@ -3849,31 +6780,53 @@ This link expires in 30 minutes.`,
         });
         sendSse({
           type: "done",
+          requestId: result.requestId,
           aborted: result.aborted,
           durationMs: result.durationMs,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
           assistantMessage: saved.assistantMessage
         });
+      } else if (!result.aborted) {
+        sendSse({
+          type: "error",
+          error: "AI returned an invalid response. Please retry.",
+          code: "INVALID_AI_RESPONSE",
+          retryable: true,
+          status: 502,
+          requestId
+        });
       } else {
         sendSse({
           type: "done",
-          aborted: result.aborted,
+          requestId: result.requestId,
+          aborted: true,
           durationMs: result.durationMs
         });
       }
     } catch (err) {
       if (err instanceof AiServiceError) {
-        sendSse({ type: "error", error: err.message, code: err.code, status: err.status });
+        sendSse({
+          type: "error",
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          status: err.status,
+          requestId
+        });
       } else {
         console.error("Unexpected AI stream route error:", err);
         sendSse({
           type: "error",
-          error: "PRISM AI could not complete that request right now.",
-          status: 500
+          error: "AI service temporarily unavailable. Please retry.",
+          code: "AI_UPSTREAM_UNAVAILABLE",
+          retryable: true,
+          status: 503,
+          requestId
         });
       }
     } finally {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         res.end();
       }
@@ -4182,6 +7135,8 @@ var init_createAuthApp = __esm({
     init_emailDelivery();
     init_aiService();
     init_workspaceStore();
+    init_aiProviders();
+    init_codeAnalysisEngine();
     init_firebase_admin();
     init_auth();
     init_db();
