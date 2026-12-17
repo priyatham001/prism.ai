@@ -450,6 +450,7 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
       uInsideFactor: { value: 0 },
       uBeamCharge: { value: 0 },
       uDispersion: { value: 0 },
+      uPulseGlow: { value: 0 },
       uLightning: { value: 0 },
       uAlpha: { value: 1.0 },
     },
@@ -519,6 +520,7 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
       uniform float uInsideFactor;
       uniform float uBeamCharge;
       uniform float uDispersion;
+      uniform float uPulseGlow;
       uniform float uLightning;
       uniform float uAlpha;
 
@@ -532,13 +534,13 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 
       vec3 spectralColor(float t) {
         t = clamp(t, 0.0, 1.0);
-        vec3 c0 = vec3(0.96, 0.17, 0.17); // Red
+        vec3 c0 = vec3(0.96, 0.17, 0.17); // Red (top)
         vec3 c1 = vec3(0.98, 0.45, 0.09); // Orange
         vec3 c2 = vec3(0.98, 0.78, 0.10); // Yellow
         vec3 c3 = vec3(0.14, 0.82, 0.38); // Green
         vec3 c4 = vec3(0.18, 0.56, 0.98); // Blue
         vec3 c5 = vec3(0.39, 0.37, 0.96); // Indigo
-        vec3 c6 = vec3(0.66, 0.31, 0.97); // Violet
+        vec3 c6 = vec3(0.66, 0.31, 0.97); // Violet (bottom)
 
         float s = t * 6.0;
         if (s < 1.0) return mix(c0, c1, s);
@@ -563,10 +565,11 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
         vec3 labEnv = mix(vec3(0.015, 0.017, 0.022), vec3(0.12, 0.13, 0.145), smoothstep(0.22, 0.95, y));
         vec3 env = mix(overcastEnv, labEnv, studioDarken);
 
-        // Crisp overhead & side photographic softbox strips for razor-sharp glass reflections
-        float keySoftbox = pow(max(0.0, dot(dir, normalize(vec3(-0.52, 0.78, 0.40)))), 34.0);
-        float rimSoftbox = pow(max(0.0, dot(dir, normalize(vec3(0.68, 0.40, 0.60)))), 48.0);
-        float edgeStrip = pow(max(0.0, dot(dir, normalize(vec3(-0.84, -0.08, 0.54)))), 26.0);
+        // Crisp overhead & side photographic softbox strips with gentle dynamic light movement
+        float shift = sin(uTime * 0.65) * 0.06;
+        float keySoftbox = pow(max(0.0, dot(dir, normalize(vec3(-0.52 + shift, 0.78, 0.40)))), 34.0);
+        float rimSoftbox = pow(max(0.0, dot(dir, normalize(vec3(0.68 - shift, 0.40, 0.60)))), 48.0);
+        float edgeStrip = pow(max(0.0, dot(dir, normalize(vec3(-0.84, -0.08 + shift * 0.5, 0.54)))), 26.0);
 
         env += vec3(0.96, 0.98, 1.0) * (keySoftbox * 1.48 + rimSoftbox * 1.2);
         env += vec3(0.80, 0.84, 0.88) * edgeStrip * 0.62;
@@ -595,7 +598,7 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 
         // Physical refraction: water IOR 1.333 -> optical flint/BK7 glass IOR 1.56
         float etaBase = mix(1.0 / 1.333, 1.0 / 1.56, vLocalMorph);
-        float dispSpread = mix(0.004, 0.018 + uDispersion * 0.038, vLocalMorph);
+        float dispSpread = mix(0.004, 0.020 + uDispersion * 0.042 + uPulseGlow * 0.015, vLocalMorph);
         vec3 refrR = refract(-V, N, etaBase - dispSpread);
         vec3 refrG = refract(-V, N, etaBase);
         vec3 refrB = refract(-V, N, etaBase + dispSpread);
@@ -613,13 +616,19 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
         vec3 waterBody = mix(vec3(0.022, 0.026, 0.032), envRefr * 0.84, 0.66);
         waterBody += vec3(0.76, 0.81, 0.86) * lowerCaustic * (0.72 + uInsideFactor * 0.25);
 
+        // Living internal refraction caustics inside the optical prism
+        float causticFlowA = sin(vLocalPos.x * 7.5 - uTime * 1.45 + vLocalPos.y * 4.2);
+        float causticFlowB = cos(vLocalPos.y * 8.2 + uTime * 1.15 - vLocalPos.z * 5.4);
+        float internalCaustic = pow(clamp(0.5 + 0.5 * causticFlowA * causticFlowB, 0.0, 1.0), 3.0) * vLocalMorph * uDispersion;
+
         // Crystal-clear optical glass interior
-        vec3 glassBody = mix(vec3(0.014, 0.017, 0.022), envRefr * 0.78, 0.56);
+        vec3 glassBody = mix(vec3(0.014, 0.017, 0.022), envRefr * 0.82, 0.60);
+        glassBody += vec3(0.86, 0.91, 0.98) * internalCaustic * (0.14 + uPulseGlow * 0.26);
         vec3 bodyColor = mix(waterBody, glassBody, vLocalMorph);
 
-        // Razor-sharp studio specular glints
-        vec3 L1 = normalize(vec3(-0.55, 0.80, 0.68));
-        vec3 L2 = normalize(vec3(0.72, 0.36, 0.66));
+        // Razor-sharp studio specular glints with gentle movement
+        vec3 L1 = normalize(vec3(-0.55 + sin(uTime * 0.5) * 0.05, 0.80, 0.68));
+        vec3 L2 = normalize(vec3(0.72, 0.36 + cos(uTime * 0.45) * 0.04, 0.66));
         vec3 H1 = normalize(L1 + V);
         vec3 H2 = normalize(L2 + V);
         float specPow = mix(130.0, 260.0, vLocalMorph);
@@ -629,7 +638,7 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
         // Crystalline edge formation + polished optical bevel glints
         float edgeCrease = 1.0 - smoothstep(0.0, 0.16, vEdgeDist);
         float edgeSharp = 1.0 - smoothstep(0.0, 0.082, vEdgeDist);
-        float shimmerWave = 0.85 + 0.15 * sin(uTime * 1.4 + vLocalPos.y * 3.5 + vLocalPos.x * 2.2);
+        float shimmerWave = 0.84 + 0.16 * sin(uTime * 1.65 + vLocalPos.y * 3.8 + vLocalPos.x * 2.4);
         vec3 creaseHighlight = vec3(0.90, 0.93, 0.96) * edgeCrease * uFacetLines * 0.58;
 
         float bevelReflect = vIsBevel * (0.46 + fresnel * 1.42) * vLocalMorph * shimmerWave;
@@ -637,7 +646,7 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
 
         // Crisp white beam entry impact flare on the left incident glass face
         float entryDist = length(vLocalPos.xy - vec2(-0.46, 0.02));
-        float entryFlare = exp(-entryDist * entryDist * 14.0) * uBeamCharge;
+        float entryFlare = exp(-entryDist * entryDist * 14.0) * uBeamCharge * (1.0 + uPulseGlow * 0.55);
 
         // Physical spectral dispersion blooming along the right exit glass face
         float rightExitMask = smoothstep(0.06, 0.60, vLocalPos.x) * (1.0 - smoothstep(0.32, 0.78, abs(vLocalPos.y)));
@@ -648,20 +657,25 @@ export function createDropletPrismMaterial(): THREE.ShaderMaterial {
         float beamPathY = vLocalPos.y - (vLocalPos.x * 0.05 - 0.02);
         float internalRay = exp(-beamPathY * beamPathY * 24.0) * uBeamCharge;
         vec3 internalRayCol = mix(vec3(1.0), exitSpectrum, smoothstep(-0.16, 0.48, vLocalPos.x));
+        internalRayCol = mix(internalRayCol, vec3(1.0), uPulseGlow * 0.62);
+
+        // Stage B internal core pulse inside the prism
+        float corePulse = exp(-dot(vLocalPos.xy, vLocalPos.xy) * 3.8) * uPulseGlow * vLocalMorph;
 
         vec3 finalCol = mix(bodyColor, envRefl, clamp(fresnel * 0.94, 0.0, 0.96));
         finalCol += vec3(0.99, 0.995, 1.0) * (spec1 * 1.6 + spec2 * 1.0);
         finalCol += creaseHighlight;
-        finalCol += glassRimCol;
+        finalCol += glassRimCol * (1.0 + uPulseGlow * 0.35);
         finalCol += vec3(1.0, 0.99, 0.98) * entryFlare * 0.95;
-        finalCol += exitSpectrum * (rightExitMask * (edgeSharp * 0.88 + fresnel * 0.62)) * uDispersion * 0.88;
-        finalCol += internalRayCol * internalRay * 0.78;
+        finalCol += exitSpectrum * (rightExitMask * (edgeSharp * 0.88 + fresnel * 0.62)) * uDispersion * (0.88 + internalCaustic * 0.28);
+        finalCol += internalRayCol * internalRay * (0.78 + uPulseGlow * 0.55);
+        finalCol += vec3(0.96, 0.98, 1.0) * corePulse * 0.72;
 
         float baseAlpha = isInsideWall
           ? mix(0.22, 0.20, vLocalMorph)
           : mix(0.34, 0.24, vLocalMorph);
         float opticalAlpha = clamp(
-          baseAlpha + fresnel * 0.74 + edgeSharp * 0.58 * vLocalMorph + edgeCrease * uFacetLines * 0.28 + internalRay * 0.42 + entryFlare * 0.45,
+          baseAlpha + fresnel * 0.74 + edgeSharp * 0.58 * vLocalMorph + edgeCrease * uFacetLines * 0.28 + internalRay * 0.42 + entryFlare * 0.45 + corePulse * 0.28,
           0.0,
           0.98
         ) * uAlpha;
@@ -760,6 +774,9 @@ export function createOpticalBeamMaterial(
       uProgress: { value: 0 },
       uIntensity: { value: 1.0 },
       uIsWhite: { value: isWhiteBeam ? 1.0 : 0.0 },
+      uWhiteWave: { value: -0.25 },
+      uPulseBoost: { value: 0.0 },
+      uCodeLine: { value: 0.0 },
       uTime: { value: 0 },
     },
     vertexShader: /* glsl */ `
@@ -776,6 +793,9 @@ export function createOpticalBeamMaterial(
       uniform float uProgress;
       uniform float uIntensity;
       uniform float uIsWhite;
+      uniform float uWhiteWave;
+      uniform float uPulseBoost;
+      uniform float uCodeLine;
       uniform float uTime;
 
       void main() {
@@ -787,26 +807,37 @@ export function createOpticalBeamMaterial(
         // Subtle bright wavefront pulse right at the leading tip as the beam travels outward
         float tipPulse = exp(-pow((vUv.x - uProgress) * 18.0, 2.0)) * (1.0 - smoothstep(0.88, 1.0, uProgress));
 
-        // Realistic optical beam divergence: crisp narrow prism exit fanning smoothly outward
-        float spread = mix(0.38, mix(1.16, 0.72, uIsWhite), vUv.x);
-        float d = abs(vUv.y - 0.5) * 2.0 / spread;
+        // Optical beam divergence smoothly transitions into razor-thin code-like lines during Stage E
+        float normalSpread = mix(0.38, mix(1.16, 0.72, uIsWhite), vUv.x);
+        float codeSpread = mix(0.075, 0.095, vUv.x);
+        float spread = mix(normalSpread, codeSpread, uCodeLine);
+        float d = abs(vUv.y - 0.5) * 2.0 / max(spread, 0.04);
 
-        // Flowing micro-shimmer along the beam (evokes light traveling through fine studio air)
-        float flow = 0.90 + 0.10 * sin(vUv.x * 16.0 - uTime * 2.4 + (vUv.y - 0.5) * 5.0);
+        // Living travelling highlights & subtle optical caustics along the beam
+        float flowA = 0.88 + 0.12 * sin(vUv.x * 16.0 - uTime * 2.4 + (vUv.y - 0.5) * 5.0);
+        float travelSpark = exp(-pow(fract(vUv.x * 1.45 - uTime * 0.28) - 0.5, 2.0) * 55.0) * 0.34;
+        float codePulse = 1.0 + uCodeLine * (0.22 * sin(vUv.x * 38.0 - uTime * 3.8));
 
-        float core = exp(-d * d * mix(22.0, 34.0, uIsWhite));
-        float midGlow = exp(-d * d * mix(6.5, 10.0, uIsWhite));
-        float softScatter = exp(-d * d * mix(2.2, 4.0, uIsWhite));
+        // Stage B-C travelling pure white activation wavefront from prism outward
+        float whiteWaveDist = vUv.x - uWhiteWave;
+        float whiteWaveMask = exp(-whiteWaveDist * whiteWaveDist * 75.0) * step(-0.15, uWhiteWave) * (1.0 - smoothstep(1.05, 1.25, uWhiteWave));
+
+        float core = exp(-d * d * mix(mix(22.0, 34.0, uIsWhite), 42.0, uCodeLine));
+        float midGlow = exp(-d * d * mix(mix(6.5, 10.0, uIsWhite), 14.0, uCodeLine));
+        float softScatter = exp(-d * d * mix(2.2, 4.0, uIsWhite)) * (1.0 - uCodeLine * 0.72);
 
         float startFade = smoothstep(0.0, 0.02, vUv.x);
-        float farFade = mix(1.0 - smoothstep(0.72, 1.0, vUv.x), 1.0, uIsWhite * 0.85);
+        float farFade = mix(1.0 - smoothstep(0.72, 1.0, vUv.x), 1.0, max(uIsWhite * 0.85, uCodeLine * 0.6));
 
-        vec3 coreColor = mix(uColor, vec3(1.0), mix(0.38, 0.98, uIsWhite));
-        vec3 col = coreColor * core * (1.22 + tipPulse * 0.55)
-                 + uColor * midGlow * 0.58 * flow
-                 + uColor * softScatter * 0.26 * flow;
+        vec3 coreColor = mix(uColor, vec3(1.0), clamp(mix(0.38, 0.98, uIsWhite) + whiteWaveMask * 0.62, 0.0, 1.0));
+        float boostMult = 1.0 + uPulseBoost * 0.42;
 
-        float alpha = (core * 0.94 + midGlow * 0.44 + softScatter * 0.22) * headEdge * startFade * farFade * uIntensity;
+        vec3 col = coreColor * core * (1.22 + tipPulse * 0.55 + travelSpark + whiteWaveMask * 1.15) * boostMult * codePulse
+                 + mix(uColor, vec3(1.0), whiteWaveMask * 0.68) * midGlow * (0.58 + uPulseBoost * 0.25) * flowA
+                 + uColor * softScatter * 0.26 * flowA;
+
+        float alpha = (core * 0.94 + midGlow * 0.44 + softScatter * 0.22 + whiteWaveMask * core * 0.55)
+                    * headEdge * startFade * farFade * uIntensity;
         if (alpha < 0.002) discard;
 
         gl_FragColor = vec4(col * alpha, alpha);

@@ -625,8 +625,14 @@ export const AuthPage: React.FC<AuthPageProps> = ({
           <div className="px-6 py-7 sm:px-8 sm:py-8">
             {/* PRISM AI Brand Lockup */}
             <div className="flex items-center justify-center gap-2.5 mb-6">
-              <PrismLogoMark className="w-7 h-7 shrink-0" />
-              <span className="font-display text-lg font-semibold tracking-[0.16em] prism-brand-wordmark">
+              <div className="relative flex items-center justify-center w-7 h-7 shrink-0">
+                <span
+                  aria-hidden="true"
+                  className="prism-auth-mark-glow pointer-events-none absolute -inset-2 rounded-full"
+                />
+                <PrismLogoMark className="relative w-7 h-7 shrink-0 prism-auth-mark-icon" />
+              </div>
+              <span className="font-display text-lg font-semibold tracking-[0.16em] prism-brand-wordmark prism-auth-wordmark-sweep">
                 PRISM AI
               </span>
             </div>
