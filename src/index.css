@@ -18,10 +18,10 @@
 }
 
 .dark {
-  --prism-bg: #060708;
-  --prism-surface: #0f1114;
-  --prism-surface-muted: #171a1f;
-  --prism-border: rgba(255, 255, 255, 0.09);
+  --prism-bg: #0b0d10;
+  --prism-surface: #111318;
+  --prism-surface-muted: #1a1d23;
+  --prism-border: #2a2e37;
   --prism-text: #f4f4f5;
   --prism-text-muted: #a1a1aa;
 }
@@ -60,29 +60,7 @@
   text-shadow: 0 2px 24px rgba(0, 0, 0, 0.72);
 }
 
-/* Subtle terminal cursor blink for Scene 7 Git command reveal */
-@keyframes prismCursorBlink {
-  0%,
-  49% {
-    opacity: 0.92;
-  }
-  50%,
-  100% {
-    opacity: 0.14;
-  }
-}
-
-.prism-terminal-cursor {
-  display: inline-block;
-  width: 0.52em;
-  height: 1.08em;
-  margin-left: 3px;
-  vertical-align: -0.16em;
-  border-radius: 1px;
-  animation: prismCursorBlink 1.05s steps(2, start) infinite;
-}
-
-/* Refined optical spectrum hairline border for the Get Started button */
+/* Refined optical spectrum hairline border for primary CTA */
 @keyframes prismBorderShift {
   0% {
     background-position: 0% 50%;
@@ -101,14 +79,14 @@
   padding: 1px;
   background: linear-gradient(
     105deg,
-    rgba(239, 68, 68, 0.8),
-    rgba(249, 115, 22, 0.8),
-    rgba(234, 179, 8, 0.8),
-    rgba(34, 197, 94, 0.8),
-    rgba(59, 130, 246, 0.8),
-    rgba(99, 102, 241, 0.82),
-    rgba(168, 85, 247, 0.82),
-    rgba(239, 68, 68, 0.8)
+    rgba(239, 68, 68, 0.85),
+    rgba(249, 115, 22, 0.85),
+    rgba(234, 179, 8, 0.85),
+    rgba(34, 197, 94, 0.85),
+    rgba(59, 130, 246, 0.85),
+    rgba(99, 102, 241, 0.85),
+    rgba(168, 85, 247, 0.85),
+    rgba(239, 68, 68, 0.85)
   );
   background-size: 240% 240%;
   animation: prismBorderShift 9s ease-in-out infinite;
@@ -130,8 +108,8 @@
 .prism-cta-inner {
   background: linear-gradient(
     180deg,
-    rgba(20, 22, 26, 0.96) 0%,
-    rgba(10, 11, 13, 0.98) 100%
+    rgba(20, 22, 28, 0.96) 0%,
+    rgba(11, 13, 16, 0.98) 100%
   );
   transition: background 180ms cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -139,38 +117,9 @@
 .prism-cta-frame:hover .prism-cta-inner {
   background: linear-gradient(
     180deg,
-    rgba(30, 33, 38, 0.96) 0%,
-    rgba(16, 18, 21, 0.98) 100%
+    rgba(28, 32, 40, 0.96) 0%,
+    rgba(16, 18, 24, 0.98) 100%
   );
-}
-
-/* Subtle natural monsoon cloud drift for PRISM AI Auth backdrop */
-@keyframes prismCloudDriftSlow {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(26px, -10px, 0) scale(1.035);
-  }
-}
-
-@keyframes prismCloudDriftReverse {
-  0%,
-  100% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-  50% {
-    transform: translate3d(-24px, 12px, 0) scale(1.03);
-  }
-}
-
-.prism-cloud-drift-slow {
-  animation: prismCloudDriftSlow 28s ease-in-out infinite;
-}
-
-.prism-cloud-drift-reverse {
-  animation: prismCloudDriftReverse 32s ease-in-out infinite;
 }
 
 /* Subtle charcoal button interaction for OAuth providers */
@@ -224,7 +173,7 @@
   animation: prismStreamCaret 0.85s ease-in-out infinite;
 }
 
-/* Subtle Claude-style thinking shimmer text */
+/* Subtle thinking shimmer text */
 @keyframes prismProcessShimmer {
   0% { background-position: 200% 50%; }
   100% { background-position: -200% 50%; }
@@ -266,54 +215,93 @@
   animation: prismVoiceSpin 7s linear infinite;
 }
 
-@keyframes prismLiteDrop {
+/* Pure CSS 2.2s Prism Intro timeline (GPU transform + opacity only) */
+@keyframes prismCssTriangleReveal {
   0% {
     opacity: 0;
-    transform: translate3d(0, -14px, 0) scale(0.92);
-  }
-  20% {
-    opacity: 0.9;
-  }
-  70% {
-    opacity: 0.95;
-    transform: translate3d(0, 6px, 0) scale(1.03);
+    transform: scale(0.92);
   }
   100% {
     opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
+    transform: scale(1);
   }
 }
 
-@keyframes prismLiteBeamReveal {
+@keyframes prismCssWhiteBeam {
   0% {
     opacity: 0;
-    transform: scaleX(0.08);
+    transform: scaleX(0);
   }
   100% {
-    opacity: 0.72;
+    opacity: 0.96;
     transform: scaleX(1);
   }
 }
 
-.prism-lite-prism {
-  animation: prismLiteDrop 1.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+@keyframes prismCssRainbowBeam {
+  0% {
+    opacity: 0;
+    transform: scaleX(0);
+  }
+  100% {
+    opacity: 0.85;
+    transform: scaleX(1);
+  }
 }
 
-.prism-lite-beam {
+@keyframes prismCssBrandUp {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.prism-css-triangle {
+  transform-origin: center;
+  animation: prismCssTriangleReveal 0.8s cubic-bezier(0.16, 1, 0.3, 1) 0s forwards;
+  opacity: 0;
+}
+
+.prism-css-beam-white {
   transform-origin: left center;
-  animation: prismLiteBeamReveal 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  animation: prismCssWhiteBeam 0.45s cubic-bezier(0.16, 1, 0.3, 1) 0.72s forwards;
+  opacity: 0;
+}
+
+.prism-css-beam-rainbow {
+  transform-origin: left center;
+  animation: prismCssRainbowBeam 0.55s cubic-bezier(0.16, 1, 0.3, 1) 0.9s forwards;
+  opacity: 0;
+}
+
+.prism-css-title {
+  animation: prismCssBrandUp 0.65s cubic-bezier(0.16, 1, 0.3, 1) 1.4s forwards;
+  opacity: 0;
+}
+
+.prism-css-tagline {
+  animation: prismCssBrandUp 0.55s cubic-bezier(0.16, 1, 0.3, 1) 1.6s forwards;
+  opacity: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
-  .prism-cloud-drift-slow,
-  .prism-cloud-drift-reverse,
-  .prism-terminal-cursor,
   .prism-stream-caret,
   .prism-process-shimmer,
-  .prism-voice-ring,
-  .prism-lite-prism,
-  .prism-lite-beam {
+  .prism-voice-ring {
     animation: none;
+  }
+  .prism-css-triangle,
+  .prism-css-beam-white,
+  .prism-css-beam-rainbow,
+  .prism-css-title,
+  .prism-css-tagline {
+    animation: none;
+    opacity: 1;
+    transform: none;
   }
 }

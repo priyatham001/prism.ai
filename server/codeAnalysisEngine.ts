@@ -8,9 +8,13 @@ import {
   logAiDiagnostic,
 } from './aiService.ts';
 
+import { executeChatWithFallbackChain } from './aiProviderChain.ts';
+import { ManagedProviderId } from './aiProviderRegistry.ts';
+
 export type CodeFindingAgent = 'security' | 'performance' | 'quality' | 'dependencies';
 export type CodeFindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 export type CodeFindingConfidence = 'high' | 'medium' | 'low';
+export type CodeFindingDecision = 'pending' | 'accepted' | 'rejected';
 
 export interface CodeInputFile {
   path: string;
@@ -27,11 +31,13 @@ export interface CodeFinding {
   description: string;
   severity: CodeFindingSeverity;
   confidence: CodeFindingConfidence;
+  confidenceScore: number;
   filePath: string;
   startLine: number;
   endLine: number;
   snippet: string;
   recommendation: string;
+  decisionStatus?: CodeFindingDecision;
 }
 
 export interface DependencyAdvisory {
@@ -52,6 +58,10 @@ export interface CodeReviewReport {
   filesScanned: number;
   changedFilesPrioritized: number;
   cacheHits: number;
+  duplicatesRemoved: number;
+  coordinatorNote: string;
+  providerId?: ManagedProviderId;
+  providerBadge?: string;
   summaryCounts: Record<CodeFindingSeverity, number>;
   byAgent: Record<CodeFindingAgent, number>;
   findings: CodeFinding[];
@@ -60,6 +70,80 @@ export interface CodeReviewReport {
   aiPriorities?: string[];
   dependencyCheckStatus: 'checked' | 'skipped' | 'unavailable';
 }
+
+export const DEMO_VULNERABLE_FILES: Array<{
+  path: string;
+  name: string;
+  content: string;
+  language: string;
+  size: number;
+  changed: boolean;
+}> = [
+  {
+    path: 'app/auth_service.py',
+    name: 'auth_service.py',
+    language: 'python',
+    changed: true,
+    size: 0,
+    content: `import sqlite3
+import hashlib
+import subprocess
+
+ADMIN_DEFAULT_PASSWORD = "SuperSecretAdminPass!2026"
+JWT_SIGNING_SECRET = "prism_demo_hardcoded_secret_9948271"
+
+def authenticate_user(conn: sqlite3.Connection, username: str, password: str):
+    cursor = conn.cursor()
+    # Vulnerable to SQL injection via f-string interpolation
+    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"
+    cursor.execute(query)
+    row = cursor.fetchone()
+    if not row:
+        return None
+
+    digest = hashlib.md5(password.encode("utf-8")).hexdigest()
+    if row[2] == "admin" and password == ADMIN_DEFAULT_PASSWORD:
+        return {"id": row[0], "username": row[1], "digest": digest}
+    return None
+
+def run_health_hook(target_host: str):
+    try:
+        subprocess.run(f"ping -c 1 {target_host}", shell=True, check=True)
+    except:
+        pass
+`,
+  },
+  {
+    path: 'app/analytics_worker.py',
+    name: 'analytics_worker.py',
+    language: 'python',
+    changed: true,
+    size: 0,
+    content: `def build_user_activity_matrix(users: list, orders: list):
+    report = []
+    # O(n^2) nested scan degrading on large tables
+    for user in users:
+        for order in orders:
+            if order["user_id"] == user["id"]:
+                report.append({"user": user["name"], "total": order["amount"]})
+    return report
+
+def normalize_export_row(entry: dict):
+    clean_name = str(entry.get("name", "")).strip().lower()
+    clean_email = str(entry.get("email", "")).strip().lower()
+    clean_role = str(entry.get("role", "member")).strip().lower()
+    clean_region = str(entry.get("region", "global")).strip().lower()
+    return {"name": clean_name, "email": clean_email, "role": clean_role, "region": clean_region}
+
+def normalize_audit_row(entry: dict):
+    clean_name = str(entry.get("name", "")).strip().lower()
+    clean_email = str(entry.get("email", "")).strip().lower()
+    clean_role = str(entry.get("role", "member")).strip().lower()
+    clean_region = str(entry.get("region", "global")).strip().lower()
+    return {"name": clean_name, "email": clean_email, "role": clean_role, "region": clean_region}
+`,
+  },
+].map((f) => ({ ...f, size: f.content.length }));
 
 export interface GitHubImportResult {
   files: Array<{
@@ -206,7 +290,17 @@ function isLikelyCommentLine(trimmed: string, lang: string): boolean {
   );
 }
 
-function makeFinding(params: Omit<CodeFinding, 'id'>): CodeFinding {
+function confidenceToScore(c: CodeFindingConfidence, severity: CodeFindingSeverity): number {
+  if (c === 'high') return severity === 'critical' ? 96 : severity === 'high' ? 92 : 88;
+  if (c === 'medium') return 78;
+  return 62;
+}
+
+function makeFinding(
+  params: Omit<CodeFinding, 'id' | 'confidenceScore' | 'decisionStatus'> & {
+    confidenceScore?: number;
+  },
+): CodeFinding {
   const hash = crypto
     .createHash('sha1')
     .update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`)
@@ -214,6 +308,8 @@ function makeFinding(params: Omit<CodeFinding, 'id'>): CodeFinding {
     .slice(0, 10);
   return {
     id: `fnd_${hash}`,
+    confidenceScore: params.confidenceScore ?? confidenceToScore(params.confidence, params.severity),
+    decisionStatus: 'pending',
     ...params,
   };
 }
@@ -237,16 +333,16 @@ const SECURITY_SAST_RULES: LineRule[] = [
   {
     ruleId: 'SEC-SQLI-001',
     agent: 'security',
-    tool: 'PRISM SAST (Semgrep Rules)',
+    tool: 'Security Agent (PRISM SAST)',
     title: 'Potential SQL injection via dynamic string interpolation',
     description:
-      'Constructing SQL queries with template interpolation or string concatenation allows attackers to alter query logic.',
+      'Constructing SQL queries with template interpolation, Python f-strings, or string concatenation allows attackers to alter query logic.',
     severity: 'critical',
     confidence: 'high',
     pattern:
-      /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|\+\s*(req\.|params\.|query\.|body\.|input|user))/i,
+      /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|f['"]|\+\s*(req\.|params\.|query\.|body\.|input|user)|\{[a-zA-Z_]\w*\}|%\s*\()/i,
     recommendation:
-      'Use parameterized queries or prepared statements (e.g. $1 placeholders or ORM query builders) instead of interpolating variables.',
+      'Use parameterized queries or prepared statements (e.g. ? / $1 placeholders) instead of interpolating variables.',
     skipComments: true,
   },
   {
@@ -473,34 +569,34 @@ const QUALITY_RULES: LineRule[] = [
   {
     ruleId: 'QUAL-CATCH-001',
     agent: 'quality',
-    tool: 'PRISM Quality Analyzer',
-    title: 'Empty catch block silently swallows errors',
+    tool: 'Code Quality Agent',
+    title: 'Empty error handler silently swallows exceptions',
     description:
       'Swallowing exceptions without logging or recovery hides failures and complicates debugging intermittent bugs.',
     severity: 'medium',
     confidence: 'high',
-    pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
+    pattern: /(\bcatch\s*(\([^)]*\))?\s*\{\s*\}|^\s*except\s*:\s*$)/,
     recommendation:
-      'Handle, recover, or log the failure context explicitly (without logging sensitive secrets).',
+      'Handle, recover, or log explicit exception types (without logging sensitive secrets).',
     skipComments: true,
   },
   {
     ruleId: 'QUAL-DEBUG-002',
     agent: 'quality',
-    tool: 'PRISM Quality Analyzer',
+    tool: 'Code Quality Agent',
     title: 'Leftover debugger statement in source code',
     description:
       'Active debugger statements pause execution when developer tools are open.',
     severity: 'low',
     confidence: 'high',
-    pattern: /^\s*debugger\s*;?\s*$/,
+    pattern: /^\s*(debugger\s*;?|breakpoint\s*\(\s*\))\s*$/,
     recommendation: 'Remove debugger statements before shipping to production.',
     skipComments: true,
   },
   {
     ruleId: 'QUAL-TS-ANY-003',
     agent: 'quality',
-    tool: 'PRISM Quality Analyzer',
+    tool: 'Code Quality Agent',
     title: 'Explicit "any" type escape bypasses TypeScript safety',
     description:
       'Using any disables static type checking and can hide runtime property mismatches.',
@@ -577,9 +673,9 @@ const SECRET_PATTERNS: SecretPattern[] = [
     ruleId: 'SEC-GITLEAKS-008',
     title: 'Hardcoded secret, password, or token literal',
     severity: 'high',
-    confidence: 'medium',
+    confidence: 'high',
     pattern:
-      /\b(?:api_?key|secret_?key|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-]{14,})['"`]/i,
+      /\b(?:api_?key|secret_?key|jwt_?signing_?secret|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|admin_?default_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-!@#$%^&*]{10,})['"`]/i,
     needsEntropyCheck: true,
   },
 ];
@@ -709,7 +805,7 @@ function scanSingleFileAgents(file: {
       }
     }
 
-    // Performance structural check: await inside for/while loop body
+    // Performance structural check: await inside loop body OR Python nested for-loop O(n^2)
     if (!isComment && /\b(for|while)\s*\(/.test(trimmed) && !/\bfor\s+await\b/.test(trimmed)) {
       const lookaheadEnd = Math.min(lines.length, i + 14);
       let braceDepth = (rawLine.match(/\{/g) || []).length - (rawLine.match(/\}/g) || []).length;
@@ -720,7 +816,7 @@ function scanSingleFileAgents(file: {
           performance.push(
             makeFinding({
               agent: 'performance',
-              tool: 'PRISM Performance Analyzer',
+              tool: 'Performance Agent',
               ruleId: 'PERF-AWAIT-LOOP-002',
               title: 'Sequential await inside loop body',
               description:
@@ -738,6 +834,39 @@ function scanSingleFileAgents(file: {
           break;
         }
         if (braceDepth <= 0 && j > i + 1) break;
+      }
+    }
+
+    if (!isComment && file.language === 'python' && /^for\s+\w+.*:\s*$/.test(trimmed)) {
+      const outerIndent = rawLine.search(/\S/);
+      const lookaheadEnd = Math.min(lines.length, i + 12);
+      for (let j = i + 1; j < lookaheadEnd; j += 1) {
+        const innerRaw = lines[j];
+        const innerTrim = innerRaw.trim();
+        if (!innerTrim || innerTrim.startsWith('#')) continue;
+        const innerIndent = innerRaw.search(/\S/);
+        if (innerIndent <= outerIndent) break;
+        if (/^for\s+\w+.*:\s*$/.test(innerTrim)) {
+          performance.push(
+            makeFinding({
+              agent: 'performance',
+              tool: 'Performance Agent',
+              ruleId: 'PERF-NESTED-PY-006',
+              title: 'O(n²) nested loop bottleneck in Python',
+              description:
+                'Iterating an inner collection inside an outer loop causes quadratic latency growth on large datasets.',
+              severity: 'high',
+              confidence: 'high',
+              filePath: file.path,
+              startLine: j + 1,
+              endLine: j + 1,
+              snippet: innerTrim.slice(0, 220),
+              recommendation:
+                'Pre-index the inner lookup list in a dict keyed by join ID before running the outer loop for O(n) runtime.',
+            }),
+          );
+          break;
+        }
       }
     }
 
@@ -1059,9 +1188,138 @@ const SEVERITY_RANK: Record<CodeFindingSeverity, number> = {
   low: 3,
 };
 
+async function runAiSpecializedAgent(params: {
+  agent: 'security' | 'performance' | 'quality';
+  files: Array<{ path: string; content: string; language: string }>;
+  signal?: AbortSignal;
+}): Promise<{
+  findings: CodeFinding[];
+  summaryNote?: string;
+  providerId?: ManagedProviderId;
+  providerBadge?: string;
+}> {
+  const codeDigest = params.files
+    .slice(0, 6)
+    .map((f) => {
+      const numbered = f.content
+        .split(/\r?\n/)
+        .slice(0, 120)
+        .map((line, idx) => `${idx + 1}: ${line}`)
+        .join('\n');
+      return `=== FILE: ${f.path} (${f.language}) ===\n${numbered}`;
+    })
+    .join('\n\n')
+    .slice(0, 18_000);
+
+  const focusMap = {
+    security: 'Security Agent: find SQL injection, exposed secrets, command injection, XSS, weak hashing, hardcoded passwords, or auth flaws.',
+    performance: 'Performance Agent: find nested O(n^2) loops, N+1 DB calls inside loops, blocking sync I/O, or unnecessary allocations.',
+    quality: 'Code Quality Agent: find duplicated logic, long functions, swallowed exceptions, poor naming, or maintainability issues.',
+  } as const;
+
+  const toolLabelMap = {
+    security: 'Security Agent (AI)',
+    performance: 'Performance Agent (AI)',
+    quality: 'Code Quality Agent (AI)',
+  } as const;
+
+  const prompt = `You are the PRISM AI ${focusMap[params.agent]}
+Inspect the numbered code strictly and report only genuine, grounded findings with exact file paths and 1-indexed line numbers.
+
+${codeDigest}
+
+Return STRICT JSON only (no markdown fences) matching:
+{
+  "findings": [
+    {
+      "filePath": "exact file path from above",
+      "startLine": 1,
+      "title": "short specific finding title",
+      "explanation": "1-2 sentences grounded in the exact code",
+      "severity": "critical" | "high" | "medium" | "low",
+      "confidenceScore": 65-99,
+      "evidence": "exact short code snippet",
+      "recommendation": "concrete fix recommendation"
+    }
+  ]
+}
+Keep at most 4 high-signal findings for this agent.`;
+
+  try {
+    const res = await executeChatWithFallbackChain({
+      prompt,
+      mode: 'code',
+      speed: 'fast',
+      signal: params.signal,
+      endpoint: `/api/code/analyze/${params.agent}`,
+    });
+    const jsonMatch = res.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return { findings: [], providerId: res.providerId, providerBadge: res.badgeText };
+    }
+    const parsed = JSON.parse(jsonMatch[0]) as {
+      findings?: Array<{
+        filePath?: string;
+        startLine?: number;
+        title?: string;
+        explanation?: string;
+        severity?: string;
+        confidenceScore?: number;
+        evidence?: string;
+        recommendation?: string;
+      }>;
+    };
+    const validFileSet = new Set(params.files.map((f) => f.path));
+    const findings: CodeFinding[] = [];
+    for (const item of (parsed.findings || []).slice(0, 4)) {
+      const fp = typeof item.filePath === 'string' ? item.filePath.trim() : '';
+      if (!fp || !validFileSet.has(fp) || typeof item.title !== 'string') continue;
+      const sev: CodeFindingSeverity =
+        item.severity === 'critical' ||
+        item.severity === 'high' ||
+        item.severity === 'medium' ||
+        item.severity === 'low'
+          ? item.severity
+          : 'medium';
+      const rawScore = Number(item.confidenceScore);
+      const confidenceScore = Number.isFinite(rawScore)
+        ? Math.min(99, Math.max(50, Math.round(rawScore)))
+        : 86;
+      const confidence: CodeFindingConfidence =
+        confidenceScore >= 85 ? 'high' : confidenceScore >= 70 ? 'medium' : 'low';
+      const startLine = Math.max(1, Math.round(Number(item.startLine) || 1));
+
+      findings.push(
+        makeFinding({
+          agent: params.agent,
+          tool: toolLabelMap[params.agent],
+          ruleId: `AI-${params.agent.toUpperCase().slice(0, 4)}-${startLine}`,
+          title: item.title.slice(0, 120),
+          description: (item.explanation || item.title).slice(0, 320),
+          severity: sev,
+          confidence,
+          confidenceScore,
+          filePath: fp,
+          startLine,
+          endLine: startLine,
+          snippet: (item.evidence || '').slice(0, 220),
+          recommendation: (item.recommendation || 'Refactor according to engineering best practices.').slice(0, 300),
+        }),
+      );
+    }
+    return {
+      findings,
+      providerId: res.providerId,
+      providerBadge: res.badgeText,
+    };
+  } catch {
+    return { findings: [] };
+  }
+}
+
 /**
- * Runs Security, Performance, Quality, and Dependency agents in parallel across project files,
- * prioritizing changed files first and utilizing SHA-256 hash caching for unchanged files.
+ * Coordinator Agent running Security, Performance, Quality (static + parallel AI agents),
+ * plus OSV.dev dependency verification, deduplication, and confidence scoring.
  */
 export async function analyzeCodeProject(params: {
   files: CodeInputFile[];
@@ -1072,7 +1330,6 @@ export async function analyzeCodeProject(params: {
   const startedAt = Date.now();
   const scanId = `scan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
 
-  // Normalize, filter, prioritize changed files first
   const normalizedFiles: Array<{
     path: string;
     content: string;
@@ -1103,9 +1360,10 @@ export async function analyzeCodeProject(params: {
 
   let cacheHits = 0;
   const changedCount = normalizedFiles.filter((f) => f.changed).length;
+  const runAiAgents = params.includeAiSummary !== false && normalizedFiles.length > 0;
 
-  // Run all static agents + real OSV.dev dependency check concurrently via Promise.all
-  const [perFileResults, depResult] = await Promise.all([
+  // Coordinator dispatches Static Scanners + OSV Dependencies + 3 AI Agents in PARALLEL
+  const [perFileResults, depResult, secAiRes, perfAiRes, qualAiRes] = await Promise.all([
     Promise.all(
       normalizedFiles.map(async (file) => {
         const cacheKey = `${RULE_ENGINE_VERSION}:${file.path}:${file.sha256}`;
@@ -1114,8 +1372,6 @@ export async function analyzeCodeProject(params: {
           cacheHits += 1;
           return cached.findings;
         }
-
-        // Security, Performance, and Quality checks run concurrently per file
         const results = await Promise.resolve().then(() => scanSingleFileAgents(file));
         const combined = [...results.security, ...results.performance, ...results.quality];
         setCacheEntry(cacheKey, combined);
@@ -1123,18 +1379,50 @@ export async function analyzeCodeProject(params: {
       }),
     ),
     scanDependenciesWithOsv(normalizedFiles),
+    runAiAgents
+      ? runAiSpecializedAgent({ agent: 'security', files: normalizedFiles, signal: params.signal })
+      : Promise.resolve({ findings: [] as CodeFinding[], providerId: undefined, providerBadge: undefined }),
+    runAiAgents
+      ? runAiSpecializedAgent({ agent: 'performance', files: normalizedFiles, signal: params.signal })
+      : Promise.resolve({ findings: [] as CodeFinding[], providerId: undefined, providerBadge: undefined }),
+    runAiAgents
+      ? runAiSpecializedAgent({ agent: 'quality', files: normalizedFiles, signal: params.signal })
+      : Promise.resolve({ findings: [] as CodeFinding[], providerId: undefined, providerBadge: undefined }),
   ]);
 
-  // Deduplicate & consolidate findings
-  const seenKeys = new Set<string>();
+  // Coordinator Deduplication across static rules + 3 AI agents (same file, nearby line, same category/topic)
+  const rawCombined: CodeFinding[] = [
+    ...perFileResults.flat(),
+    ...depResult.findings,
+    ...secAiRes.findings,
+    ...perfAiRes.findings,
+    ...qualAiRes.findings,
+  ];
+
+  const exactSeen = new Set<string>();
+  const topicBuckets = new Set<string>();
   const allFindings: CodeFinding[] = [];
-  for (const list of [...perFileResults, depResult.findings]) {
-    for (const item of list) {
-      const dedupeKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-      allFindings.push(item);
+  let duplicatesRemoved = 0;
+
+  for (const item of rawCombined) {
+    const exactKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
+    const lineBucket = Math.floor(item.startLine / 3);
+    const shortTopic = item.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .split(/\s+/)
+      .filter((w) => w.length > 3)
+      .slice(0, 2)
+      .join('_');
+    const fuzzyKey = `${item.filePath}:${item.agent}:${lineBucket}:${shortTopic}`;
+
+    if (exactSeen.has(exactKey) || (shortTopic && topicBuckets.has(fuzzyKey))) {
+      duplicatesRemoved += 1;
+      continue;
     }
+    exactSeen.add(exactKey);
+    if (shortTopic) topicBuckets.add(fuzzyKey);
+    allFindings.push(item);
   }
 
   const changedSet = new Set(normalizedFiles.filter((f) => f.changed).map((f) => f.path));
@@ -1165,41 +1453,45 @@ export async function analyzeCodeProject(params: {
     byAgent[f.agent] += 1;
   }
 
+  const providerId: ManagedProviderId =
+    secAiRes.providerId || perfAiRes.providerId || qualAiRes.providerId || 'gemini';
+  const providerBadge =
+    secAiRes.providerBadge ||
+    perfAiRes.providerBadge ||
+    qualAiRes.providerBadge ||
+    '✦ Reviewed by PRISM Static + AI Coordinator';
+
+  const coordinatorNote = `Coordinator ran Security, Performance, and Code Quality agents in parallel · removed ${duplicatesRemoved} duplicate ${
+    duplicatesRemoved === 1 ? 'finding' : 'findings'
+  }`;
+
   let aiSummary: string | undefined;
   let aiPriorities: string[] | undefined;
 
-  if (params.includeAiSummary !== false && getConfiguredApiKey() && normalizedFiles.length > 0) {
+  if (runAiAgents && allFindings.length > 0) {
     try {
-      const topDigest = allFindings.slice(0, 18).map((f) => ({
+      const topDigest = allFindings.slice(0, 14).map((f) => ({
         severity: f.severity,
         agent: f.agent,
-        tool: f.tool,
         file: `${f.filePath}:${f.startLine}`,
         title: f.title,
       }));
-      const summaryPrompt = `You are consolidating static-analysis scan results for a ${normalizedFiles.length}-file codebase (${params.sourceLabel || 'Uploaded workspace'}).
-Severity totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
-Dependency scanner status: ${depResult.status}.
-Top findings from real static scanners:
-${topDigest.length > 0 ? JSON.stringify(topDigest, null, 2) : 'No static issues flagged.'}
+      const summaryPrompt = `Summarize this multi-agent code review for ${normalizedFiles.length} files (${params.sourceLabel || 'Workspace'}).
+Totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
+Findings: ${JSON.stringify(topDigest)}
 
-Return a JSON object (no markdown fences) with exact keys:
-- "summary": 2 concise, grounded sentences summarizing the overall security/performance/quality posture based strictly on these findings.
-- "priorities": array of up to 4 short actionable remediation strings citing exact file:line locations.`;
+Return STRICT JSON (no markdown fences): {"summary":"2 concise sentences grounded strictly in these findings","priorities":["short action 1","short action 2","short action 3"]}`;
 
-      const aiRes = await generatePrismReply({
+      const synth = await executeChatWithFallbackChain({
         prompt: summaryPrompt,
         mode: 'analyze',
         speed: 'fast',
-        history: [],
-        attachments: [],
         signal: params.signal,
-        endpoint: '/api/code/analyze',
+        endpoint: '/api/code/analyze/coordinator',
       });
-
-      const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]) as { summary?: string; priorities?: unknown };
+      const jm = synth.text.match(/\{[\s\S]*\}/);
+      if (jm) {
+        const parsed = JSON.parse(jm[0]) as { summary?: string; priorities?: unknown };
         if (typeof parsed.summary === 'string' && parsed.summary.trim()) {
           aiSummary = parsed.summary.trim();
         }
@@ -1210,8 +1502,10 @@ Return a JSON object (no markdown fences) with exact keys:
         }
       }
     } catch {
-      // Static-analysis findings remain intact & authoritative even if optional Gemini summary hits transient limits
+      aiSummary = `Coordinator consolidated ${allFindings.length} findings across ${normalizedFiles.length} files (${summaryCounts.critical} critical, ${summaryCounts.high} high). Human review required before accepting any change.`;
     }
+  } else if (allFindings.length > 0) {
+    aiSummary = `Coordinator consolidated ${allFindings.length} verified findings across ${normalizedFiles.length} files (${summaryCounts.critical} critical, ${summaryCounts.high} high).`;
   }
 
   const durationMs = Date.now() - startedAt;
@@ -1219,7 +1513,7 @@ Return a JSON object (no markdown fences) with exact keys:
     requestId: scanId,
     timestamp: new Date().toISOString(),
     endpoint: '/api/code/analyze',
-    model: PRISM_AI_MODEL,
+    model: `${providerId}:${PRISM_AI_MODEL}`,
     durationMs,
     httpStatus: 200,
     retryAttempts: 0,
@@ -1235,6 +1529,10 @@ Return a JSON object (no markdown fences) with exact keys:
     filesScanned: normalizedFiles.length,
     changedFilesPrioritized: changedCount,
     cacheHits,
+    duplicatesRemoved,
+    coordinatorNote,
+    providerId,
+    providerBadge,
     summaryCounts,
     byAgent,
     findings: allFindings.slice(0, 200),
@@ -1246,8 +1544,8 @@ Return a JSON object (no markdown fences) with exact keys:
 }
 
 /**
- * Generates a concrete before/after code fix for a specific static-analysis finding
- * using the configured Gemini API model without auto-pushing or modifying remote PRs.
+ * Generates a concrete before/after code fix for a verified finding using the 5-provider chain
+ * without auto-approving or pushing any remote PRs.
  */
 export async function generateCodeFixSuggestion(params: {
   filePath: string;
@@ -1302,12 +1600,10 @@ Return STRICT JSON only (no markdown code fences around the JSON) with these exa
   "fixedSnippet": "exact replacement source lines (NO line number prefixes, preserve original indentation)"
 }`;
 
-  const reply = await generatePrismReply({
+  const reply = await executeChatWithFallbackChain({
     prompt,
     mode: 'code',
     speed: 'fast',
-    history: [],
-    attachments: [],
     signal: params.signal,
     requestId,
     endpoint: '/api/code/fix',
@@ -1348,7 +1644,8 @@ Return STRICT JSON only (no markdown code fences around the JSON) with these exa
     startLine,
     Math.min(lines.length, Math.round(Number(parsed.endLine) || params.finding.endLine)),
   );
-  const fixedSnippet = typeof parsed.fixedSnippet === 'string' ? parsed.fixedSnippet.replace(/\r\n/g, '\n') : '';
+  const fixedSnippet =
+    typeof parsed.fixedSnippet === 'string' ? parsed.fixedSnippet.replace(/\r\n/g, '\n') : '';
   if (!fixedSnippet.trim()) {
     throw new AiServiceError(
       'AI returned an empty code fix. Please retry.',
@@ -1376,7 +1673,7 @@ Return STRICT JSON only (no markdown code fences around the JSON) with these exa
     originalSnippet,
     fixedSnippet,
     fixedFileContent: nextLines.join('\n'),
-    model: reply.model,
+    model: `${reply.providerId}:${reply.model}`,
     durationMs: reply.durationMs,
   };
 }

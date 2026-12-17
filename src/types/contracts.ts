@@ -71,6 +71,9 @@ export interface AiMessage {
   content: string;
   createdAt: string;
   model?: string;
+  providerId?: ManagedAiProviderId;
+  providerBadge?: string;
+  switchedFromProvider?: ManagedAiProviderId | null;
   attachmentNames?: string[];
   processSteps?: AiProcessStep[];
   thoughts?: string;
@@ -154,6 +157,7 @@ export interface AiHealthReport {
 export type CodeFindingAgent = 'security' | 'performance' | 'quality' | 'dependencies';
 export type CodeFindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 export type CodeFindingConfidence = 'high' | 'medium' | 'low';
+export type CodeFindingDecision = 'pending' | 'accepted' | 'rejected';
 
 export interface CodeProjectFile {
   path: string;
@@ -174,11 +178,13 @@ export interface CodeFinding {
   description: string;
   severity: CodeFindingSeverity;
   confidence: CodeFindingConfidence;
+  confidenceScore: number;
   filePath: string;
   startLine: number;
   endLine: number;
   snippet: string;
   recommendation: string;
+  decisionStatus?: CodeFindingDecision;
 }
 
 export interface DependencyAdvisory {
@@ -199,6 +205,10 @@ export interface CodeReviewReport {
   filesScanned: number;
   changedFilesPrioritized: number;
   cacheHits: number;
+  duplicatesRemoved: number;
+  coordinatorNote: string;
+  providerId?: ManagedAiProviderId;
+  providerBadge?: string;
   summaryCounts: Record<CodeFindingSeverity, number>;
   byAgent: Record<CodeFindingAgent, number>;
   findings: CodeFinding[];
@@ -233,17 +243,58 @@ export interface GitHubImportMetadata {
   truncated: boolean;
 }
 
-export type ExternalAiProviderId = 'gemini' | 'groq' | 'openrouter' | 'cloudflare';
-export type ProviderExecutionMode = 'all' | ExternalAiProviderId;
+export type ManagedAiProviderId = 'gemini' | 'groq' | 'sambanova' | 'openrouter' | 'mistral';
+export type ExternalAiProviderId = ManagedAiProviderId | 'cloudflare';
+export type ProviderExecutionMode = 'all' | 'auto' | ExternalAiProviderId;
 
 export interface AiProviderDescriptor {
   id: ExternalAiProviderId;
   label: string;
+  roleLabel?: string;
+  badgeText?: string;
   model: string;
   configured: boolean;
-  status: 'connected' | 'ready' | 'not_configured' | 'temporarily_unavailable' | 'configuration_error';
+  enabled?: boolean;
+  status:
+    | 'connected'
+    | 'ready'
+    | 'not_configured'
+    | 'temporarily_unavailable'
+    | 'configuration_error'
+    | 'disabled';
   message: string;
   latencyMs?: number;
+}
+
+export interface ManagedProviderPublic {
+  id: ManagedAiProviderId;
+  name: string;
+  shortLabel: string;
+  roleLabel: string;
+  model: string;
+  badgeText: string;
+  envVar: string;
+  enabled: boolean;
+  configured: boolean;
+  hasEnvKey: boolean;
+  hasStoredKey: boolean;
+  keySource: 'admin_settings' | 'env' | 'none';
+  maskedKey: string | null;
+  status: 'connected' | 'ready' | 'failed' | 'not_configured' | 'disabled';
+  lastError: string | null;
+  lastLatencyMs: number | null;
+  updatedAt: string | null;
+  updatedBy: string | null;
+}
+
+export interface ManagedProviderTestResult {
+  ok: boolean;
+  providerId: ManagedAiProviderId;
+  name: string;
+  model: string;
+  latencyMs: number;
+  reply?: string;
+  error?: string;
 }
 
 export interface ProviderExecutionResult {

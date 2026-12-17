@@ -21,6 +21,9 @@ export interface AiMessage {
   content: string;
   createdAt: string;
   model?: string;
+  providerId?: string;
+  providerBadge?: string;
+  switchedFromProvider?: string | null;
   attachmentNames?: string[];
   processSteps?: AiProcessStep[];
   thoughts?: string;
@@ -432,6 +435,9 @@ export async function appendConversationExchange(params: {
   attachmentNames?: string[];
   assistantReply: string;
   model: string;
+  providerId?: string;
+  providerBadge?: string;
+  switchedFromProvider?: string | null;
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
@@ -517,6 +523,11 @@ export async function appendConversationExchange(params: {
     content: params.assistantReply,
     createdAt: replyNow,
     model: params.model,
+    ...(params.providerId ? { providerId: params.providerId } : {}),
+    ...(params.providerBadge ? { providerBadge: params.providerBadge } : {}),
+    ...(params.switchedFromProvider !== undefined
+      ? { switchedFromProvider: params.switchedFromProvider }
+      : {}),
     ...(params.processSteps && params.processSteps.length > 0
       ? { processSteps: params.processSteps }
       : {}),

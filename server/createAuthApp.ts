@@ -51,12 +51,24 @@ import {
   AiServiceError,
   checkAiHealth,
   createAiRequestId,
-  generatePrismReply,
   getAiEngineStatus,
   isValidSpeedMode,
   isValidWorkspaceMode,
   streamPrismReply,
 } from './aiService.ts';
+import {
+  ChatProviderChoice,
+  executeChatWithFallbackChain,
+} from './aiProviderChain.ts';
+import {
+  MANAGED_PROVIDERS,
+  isValidManagedProviderId,
+  listManagedProvidersPublic,
+  recordProviderRuntimeOutcome,
+  resolveProviderRuntimeConfig,
+  testManagedProviderConnection,
+  updateManagedProviderSettings,
+} from './aiProviderRegistry.ts';
 import {
   appendConversationExchange,
   clearUserConversations,
@@ -86,6 +98,7 @@ import {
 } from './aiProviders.ts';
 import {
   CodeFindingSeverity,
+  DEMO_VULNERABLE_FILES,
   analyzeCodeProject,
   generateCodeFixSuggestion,
   importGitHubRepository,
@@ -97,7 +110,12 @@ import { isCloudSqlConfigured } from '../src/db/index.ts';
 import type * as WorkspaceRepoModule from '../src/db/workspaceRepository.ts';
 import { registerGroqRoutes } from './groqRoutes.ts';
 import { registerTeamRoutes } from './teamRoutes.ts';
-import { archiveSubmittedAiPrompt, finalizeArchivedAiPrompt } from './teamService.ts';
+import {
+  appendTeamAuditLog,
+  archiveSubmittedAiPrompt,
+  finalizeArchivedAiPrompt,
+  resolveTeamMemberIdentity,
+} from './teamService.ts';
 
 let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
 function getSqlRepo(): Promise<typeof WorkspaceRepoModule> {
@@ -234,16 +252,20 @@ export function createAuthApp(): Express {
       if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
         const bearerToken = authHeader.slice(7).trim();
         const decoded = await verifyFirebaseBearerToken(bearerToken);
-        if (decoded && decoded.uid && decoded.email && decoded.email_verified) {
+        const signInProvider = (decoded as { firebase?: { sign_in_provider?: string } } | null)?.firebase?.sign_in_provider;
+        const isGitHub = signInProvider === 'github.com';
+        const resolvedEmail =
+          decoded?.email || (isGitHub && decoded?.uid ? `${decoded.uid}@users.noreply.github.com` : '');
+        if (decoded && decoded.uid && resolvedEmail && (isGitHub || decoded.email_verified)) {
           const synced = await upsertOAuthUser({
-            provider: 'google',
+            provider: isGitHub ? 'github' : 'google',
             providerUserId: decoded.uid,
             preferredId: decoded.uid,
-            email: decoded.email,
+            email: resolvedEmail,
             emailVerified: true,
             name:
               (typeof decoded.name === 'string' && decoded.name.trim()) ||
-              decoded.email.split('@')[0] ||
+              resolvedEmail.split('@')[0] ||
               'Prism User',
             avatarUrl:
               typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
@@ -867,15 +889,26 @@ export function createAuthApp(): Express {
       return;
     }
 
-    if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
-      res.status(401).json({ error: 'Please sign in with a verified Google account.' });
+    const signInProvider = (decoded as { firebase?: { sign_in_provider?: string } }).firebase?.sign_in_provider;
+    const isGitHub = signInProvider === 'github.com';
+    const oauthProvider: 'google' | 'github' = isGitHub ? 'github' : 'google';
+    const resolvedEmail =
+      (typeof decoded.email === 'string' && decoded.email.trim()) ||
+      (isGitHub && decoded.uid ? `${decoded.uid}@users.noreply.github.com` : '');
+
+    if (!decoded.uid || !resolvedEmail || (!isGitHub && decoded.email_verified !== true)) {
+      res.status(401).json({
+        error: isGitHub
+          ? 'Unable to verify your GitHub account details.'
+          : 'Please sign in with a verified Google account.',
+      });
       return;
     }
 
     try {
       const displayName =
         (typeof decoded.name === 'string' && decoded.name.trim().slice(0, 80)) ||
-        decoded.email.split('@')[0] ||
+        resolvedEmail.split('@')[0] ||
         'Prism User';
       const avatarUrl =
         typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
@@ -883,11 +916,11 @@ export function createAuthApp(): Express {
           : null;
 
       const user = await upsertOAuthUser({
-        provider: 'google',
+        provider: oauthProvider,
         providerUserId: decoded.uid,
         preferredId: decoded.uid,
-        email: decoded.email,
-        emailVerified: true,
+        email: resolvedEmail,
+        emailVerified: Boolean(decoded.email_verified || isGitHub),
         name: displayName,
         avatarUrl,
       });
@@ -985,7 +1018,16 @@ export function createAuthApp(): Express {
     }
 
     const rawMode = typeof req.body?.providerMode === 'string' ? req.body.providerMode : 'gemini';
-    const validModes: ProviderExecutionMode[] = ['all', 'gemini', 'groq', 'openrouter', 'cloudflare'];
+    const validModes: ProviderExecutionMode[] = [
+      'all',
+      'auto',
+      'gemini',
+      'groq',
+      'sambanova',
+      'openrouter',
+      'mistral',
+      'cloudflare',
+    ];
     const providerMode: ProviderExecutionMode = validModes.includes(rawMode as ProviderExecutionMode)
       ? (rawMode as ProviderExecutionMode)
       : 'gemini';
@@ -1125,8 +1167,16 @@ export function createAuthApp(): Express {
   });
 
   // ---------------------------------------------------------------------------
-  // 4b. PRISM Code Studio: GitHub Import, Diff Parse, Multi-Agent Scan, Fix & History
+  // 4b. PRISM Code Studio: Demo Sample, GitHub Import, Diff Parse, Multi-Agent Scan
   // ---------------------------------------------------------------------------
+
+  app.get('/api/code/demo', requireAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      sourceLabel: 'PRISM Demo Vulnerable Python App',
+      files: DEMO_VULNERABLE_FILES,
+    });
+  });
 
   app.post('/api/code/github/import', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
@@ -1473,23 +1523,31 @@ export function createAuthApp(): Express {
       }
     });
 
+    const preferredRaw =
+      typeof req.body?.preferredProvider === 'string' ? req.body.preferredProvider.trim().toLowerCase() : 'auto';
+    const preferredProvider: ChatProviderChoice =
+      preferredRaw === 'auto' || isValidManagedProviderId(preferredRaw) ? (preferredRaw as ChatProviderChoice) : 'auto';
+
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
       rawPrompt: prompt,
-      provider: 'gemini',
-      model: getAiEngineStatus().model,
+      provider: preferredProvider === 'auto' ? 'gemini' : preferredProvider,
+      model:
+        MANAGED_PROVIDERS.find((p) => p.id === (preferredProvider === 'auto' ? 'gemini' : preferredProvider))
+          ?.model || getAiEngineStatus().model,
       projectId: resolvedProjectId,
       taskId,
     });
 
     try {
-      const reply = await generatePrismReply({
+      const reply = await executeChatWithFallbackChain({
         prompt,
         mode,
         speed,
         history,
         attachments,
         projectContext,
+        preferredProvider,
         signal: abortController.signal,
         requestId,
         endpoint: '/api/ai/chat',
@@ -1507,6 +1565,7 @@ export function createAuthApp(): Express {
             assistantReply: reply.text,
             model: reply.model,
             durationMs: reply.durationMs,
+            tokensUsed: reply.tokensUsed,
           })
         : await appendConversationExchange({
             userId: user.id,
@@ -1520,25 +1579,48 @@ export function createAuthApp(): Express {
             attachmentNames: attachments.map((a) => a.name),
             assistantReply: reply.text,
             model: reply.model,
+            providerId: reply.providerId,
+            providerBadge: reply.badgeText,
+            switchedFromProvider: reply.switchedFromProvider,
             durationMs: reply.durationMs,
+            tokensUsed: reply.tokensUsed,
           });
 
       await finalizeArchivedAiPrompt(promptArchiveId, {
         executionStatus: 'Completed',
-        provider: 'gemini',
+        provider: reply.providerId,
         model: reply.model,
         conversationId: saved.conversation.id,
         assistantMessageId: saved.assistantMessage.id,
         responseText: reply.text,
         durationMs: reply.durationMs,
+        tokensUsed: reply.tokensUsed,
       });
+
+      const enrichedAssistant = {
+        ...saved.assistantMessage,
+        providerId: reply.providerId,
+        providerBadge: reply.badgeText,
+        switchedFromProvider: reply.switchedFromProvider,
+      };
 
       res.json({
         ok: true,
         requestId: reply.requestId,
+        reply: {
+          text: reply.text,
+          providerId: reply.providerId,
+          providerLabel: reply.providerLabel,
+          badgeText: reply.badgeText,
+          model: reply.model,
+          durationMs: reply.durationMs,
+          tokensUsed: reply.tokensUsed,
+          switchedFromProvider: reply.switchedFromProvider,
+          fallbackEvents: reply.fallbackEvents,
+        },
         conversation: saved.conversation,
         userMessage: saved.userMessage,
-        assistantMessage: saved.assistantMessage,
+        assistantMessage: enrichedAssistant,
       });
     } catch (err) {
       if (abortController.signal.aborted) {
@@ -1598,6 +1680,15 @@ export function createAuthApp(): Express {
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : 'general';
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : 'fast';
     const voiceMode = req.body?.voiceMode === true;
+    const preferredRaw =
+      typeof req.body?.preferredProvider === 'string'
+        ? req.body.preferredProvider.trim().toLowerCase()
+        : 'auto';
+    const preferredProvider: ChatProviderChoice =
+      preferredRaw === 'auto' || isValidManagedProviderId(preferredRaw)
+        ? (preferredRaw as ChatProviderChoice)
+        : 'auto';
+
     const conversationId =
       typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
         ? req.body.conversationId.trim()
@@ -1614,16 +1705,6 @@ export function createAuthApp(): Express {
       typeof req.body?.taskId === 'string' && req.body.taskId.trim()
         ? req.body.taskId.trim().slice(0, 80)
         : null;
-
-    if (!getAiEngineStatus().configured) {
-      res.status(422).json({
-        error: 'AI configuration is missing.',
-        code: 'MISSING_API_KEY',
-        retryable: false,
-        requestId,
-      });
-      return;
-    }
 
     const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
     const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
@@ -1754,31 +1835,158 @@ export function createAuthApp(): Express {
       }
     });
 
+    const initialProvider = preferredProvider === 'auto' ? 'gemini' : preferredProvider;
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
       rawPrompt: prompt,
-      provider: voiceMode ? 'gemini-voice' : 'gemini',
-      model: getAiEngineStatus().model,
+      provider: voiceMode ? 'gemini-voice' : initialProvider,
+      model: MANAGED_PROVIDERS.find((p) => p.id === initialProvider)?.model || getAiEngineStatus().model,
       projectId: resolvedProjectId,
       taskId,
     });
 
-    try {
-      const result = await streamPrismReply({
-        prompt,
-        mode,
-        speed,
-        voiceMode,
-        history,
-        attachments,
-        projectContext,
-        signal: abortController.signal,
-        requestId,
-        endpoint: '/api/ai/chat/stream',
-        onEvent: (ev) => sendSse(ev as unknown as Record<string, unknown>),
-      });
+    const streamStartedAt = Date.now();
+    const geminiMeta = MANAGED_PROVIDERS.find((p) => p.id === 'gemini')!;
 
-      if (result.text) {
+    try {
+      const geminiRuntime = await resolveProviderRuntimeConfig('gemini');
+      const shouldTryLiveGeminiStream =
+        (preferredProvider === 'auto' || preferredProvider === 'gemini') &&
+        geminiRuntime.enabled &&
+        Boolean(geminiRuntime.apiKey);
+
+      let emittedVisibleText = false;
+      let resolvedText = '';
+      let resolvedThoughts = '';
+      let resolvedModel = geminiMeta.model;
+      let resolvedProviderId: string = 'gemini';
+      let resolvedProviderBadge: string = geminiMeta.badgeText;
+      let resolvedSwitchedFrom: string | null = null;
+      let resolvedSteps: Array<{
+        id: string;
+        label: string;
+        detail?: string;
+        status: 'running' | 'done';
+        durationMs?: number;
+      }> = [];
+      let resolvedDurationMs = 0;
+      let resolvedTokensUsed: number | undefined;
+      let resolvedAborted = false;
+      let geminiStreamFailedPreOutput = false;
+
+      if (shouldTryLiveGeminiStream) {
+        try {
+          const result = await streamPrismReply({
+            prompt,
+            mode,
+            speed,
+            voiceMode,
+            history,
+            attachments,
+            projectContext,
+            apiKeyOverride: geminiRuntime.apiKey || undefined,
+            signal: abortController.signal,
+            requestId,
+            endpoint: '/api/ai/chat/stream',
+            onEvent: (ev) => {
+              if (ev.type === 'delta' && ev.text.length > 0) {
+                emittedVisibleText = true;
+              }
+              sendSse(ev as unknown as Record<string, unknown>);
+            },
+          });
+
+          if (result.text) {
+            recordProviderRuntimeOutcome('gemini', { ok: true, latencyMs: result.durationMs });
+            resolvedText = result.text;
+            resolvedThoughts = result.thoughts || '';
+            resolvedModel = result.model;
+            resolvedProviderId = 'gemini';
+            resolvedProviderBadge = geminiMeta.badgeText;
+            resolvedSwitchedFrom = null;
+            resolvedSteps = result.processSteps;
+            resolvedDurationMs = result.durationMs;
+            resolvedAborted = result.aborted;
+          } else if (result.aborted) {
+            resolvedAborted = true;
+            resolvedDurationMs = result.durationMs;
+          } else {
+            geminiStreamFailedPreOutput = !emittedVisibleText;
+          }
+        } catch (geminiErr) {
+          if (abortController.signal.aborted || emittedVisibleText) {
+            throw geminiErr;
+          }
+          const msg = geminiErr instanceof Error ? geminiErr.message : 'Gemini busy';
+          recordProviderRuntimeOutcome('gemini', {
+            ok: false,
+            latencyMs: Date.now() - streamStartedAt,
+            error: msg,
+          });
+          geminiStreamFailedPreOutput = true;
+        }
+      }
+
+      if (!resolvedText && !resolvedAborted) {
+        const remainingMs = Math.max(8_000, 30_000 - (Date.now() - streamStartedAt));
+        if (geminiStreamFailedPreOutput) {
+          sendSse({
+            type: 'status',
+            message: 'Gemini busy... switching to Groq...',
+            activeProvider: 'groq',
+          });
+        } else if (preferredProvider === 'auto' && (!geminiRuntime.enabled || !geminiRuntime.apiKey)) {
+          sendSse({
+            type: 'status',
+            message: !geminiRuntime.enabled
+              ? 'Gemini disabled... switching to Groq...'
+              : 'Gemini unavailable... switching to Groq...',
+            activeProvider: 'groq',
+          });
+        }
+
+        const chainResult = await executeChatWithFallbackChain({
+          prompt,
+          mode,
+          speed,
+          voiceMode,
+          history,
+          attachments,
+          projectContext,
+          preferredProvider,
+          skipProviders: geminiStreamFailedPreOutput ? ['gemini'] : [],
+          timeoutBudgetMs: remainingMs,
+          signal: abortController.signal,
+          requestId,
+          endpoint: '/api/ai/chat/stream',
+          onStatus: (message, activeProvider) => {
+            sendSse({ type: 'status', message, activeProvider });
+          },
+        });
+
+        resolvedText = chainResult.text;
+        resolvedModel = chainResult.model;
+        resolvedProviderId = chainResult.providerId;
+        resolvedProviderBadge = chainResult.badgeText;
+        resolvedSwitchedFrom =
+          chainResult.switchedFromProvider || (geminiStreamFailedPreOutput ? 'gemini' : null);
+        resolvedDurationMs = Date.now() - streamStartedAt;
+        resolvedTokensUsed = chainResult.tokensUsed;
+
+        sendSse({
+          type: 'step',
+          step: {
+            id: 'fallback',
+            label: `Answered via ${chainResult.providerLabel}`,
+            detail: resolvedSwitchedFrom ? `Auto-switched from ${resolvedSwitchedFrom}` : 'Direct route',
+            status: 'done',
+            durationMs: resolvedDurationMs,
+          },
+        });
+        sendSse({ type: 'delta', text: resolvedText });
+      }
+
+      if (resolvedText) {
         const saved = useSql
           ? await (await getSqlRepo()).sqlAppendConversationExchange({
               uid: user.id,
@@ -1788,11 +1996,12 @@ export function createAuthApp(): Express {
               mode,
               userPrompt: prompt,
               attachmentNames: attachments.map((a) => a.name),
-              assistantReply: result.text,
-              model: result.model,
-              processSteps: result.processSteps,
-              thoughts: result.thoughts || undefined,
-              durationMs: result.durationMs,
+              assistantReply: resolvedText,
+              model: resolvedModel,
+              processSteps: resolvedSteps,
+              thoughts: resolvedThoughts || undefined,
+              durationMs: resolvedDurationMs,
+              tokensUsed: resolvedTokensUsed,
             })
           : await appendConversationExchange({
               userId: user.id,
@@ -1804,33 +2013,48 @@ export function createAuthApp(): Express {
               mode,
               userPrompt: prompt,
               attachmentNames: attachments.map((a) => a.name),
-              assistantReply: result.text,
-              model: result.model,
-              processSteps: result.processSteps,
-              thoughts: result.thoughts || undefined,
-              durationMs: result.durationMs,
+              assistantReply: resolvedText,
+              model: resolvedModel,
+              providerId: resolvedProviderId,
+              providerBadge: resolvedProviderBadge,
+              switchedFromProvider: resolvedSwitchedFrom,
+              processSteps: resolvedSteps,
+              thoughts: resolvedThoughts || undefined,
+              durationMs: resolvedDurationMs,
+              tokensUsed: resolvedTokensUsed,
             });
 
         await finalizeArchivedAiPrompt(promptArchiveId, {
-          executionStatus: result.aborted ? 'Cancelled' : 'Completed',
-          provider: voiceMode ? 'gemini-voice' : 'gemini',
-          model: result.model,
+          executionStatus: resolvedAborted ? 'Cancelled' : 'Completed',
+          provider: voiceMode ? 'gemini-voice' : resolvedProviderId,
+          model: resolvedModel,
           conversationId: saved.conversation.id,
           assistantMessageId: saved.assistantMessage.id,
-          responseText: result.text,
-          durationMs: result.durationMs,
+          responseText: resolvedText,
+          durationMs: resolvedDurationMs,
+          tokensUsed: resolvedTokensUsed,
         });
+
+        const enrichedAssistant = {
+          ...saved.assistantMessage,
+          providerId: resolvedProviderId,
+          providerBadge: resolvedProviderBadge,
+          switchedFromProvider: resolvedSwitchedFrom,
+        };
 
         sendSse({
           type: 'done',
-          requestId: result.requestId,
-          aborted: result.aborted,
-          durationMs: result.durationMs,
+          requestId,
+          aborted: resolvedAborted,
+          durationMs: resolvedDurationMs,
+          providerId: resolvedProviderId,
+          providerBadge: resolvedProviderBadge,
+          switchedFromProvider: resolvedSwitchedFrom,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
-          assistantMessage: saved.assistantMessage,
+          assistantMessage: enrichedAssistant,
         });
-      } else if (!result.aborted) {
+      } else if (!resolvedAborted) {
         await finalizeArchivedAiPrompt(promptArchiveId, {
           executionStatus: 'Failed',
           errorMessage: 'AI returned an invalid response.',
@@ -1846,14 +2070,14 @@ export function createAuthApp(): Express {
       } else {
         await finalizeArchivedAiPrompt(promptArchiveId, {
           executionStatus: 'Cancelled',
-          durationMs: result.durationMs,
+          durationMs: resolvedDurationMs,
           errorMessage: 'Generation stopped by user.',
         });
         sendSse({
           type: 'done',
-          requestId: result.requestId,
+          requestId,
           aborted: true,
-          durationMs: result.durationMs,
+          durationMs: resolvedDurationMs,
         });
       }
     } catch (err) {
@@ -2224,6 +2448,94 @@ export function createAuthApp(): Express {
     } catch (err) {
       console.error('Update settings error:', err);
       res.status(500).json({ error: 'Unable to update settings.' });
+    }
+  });
+
+  // Super Admin Provider Controls (Priyatham only — verified server-side)
+  app.get('/api/admin/providers', requireAuth, async (_req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Super Admin access is restricted to Priyatham.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
+    try {
+      const providers = await listManagedProvidersPublic();
+      res.json({ ok: true, providers });
+    } catch (err) {
+      console.error('List admin providers error:', err);
+      res.status(500).json({ error: 'Unable to load provider settings.' });
+    }
+  });
+
+  app.patch('/api/admin/providers/:id', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Super Admin access is restricted to Priyatham.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
+    const rawId = String(req.params['id'] || '').trim().toLowerCase();
+    if (!isValidManagedProviderId(rawId)) {
+      res.status(400).json({ error: 'Invalid AI provider identifier.' });
+      return;
+    }
+
+    const enabled = typeof req.body?.enabled === 'boolean' ? req.body.enabled : undefined;
+    const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : undefined;
+    const clearStoredKey = req.body?.clearStoredKey === true;
+
+    try {
+      const updated = await updateManagedProviderSettings({
+        providerId: rawId,
+        ...(enabled !== undefined ? { enabled } : {}),
+        ...(apiKey ? { apiKey } : {}),
+        ...(clearStoredKey ? { clearStoredKey: true } : {}),
+        actor: user.email || user.name || 'Priyatham',
+      });
+      await appendTeamAuditLog({
+        actorMemberKey: 'priyatham',
+        actorUserId: user.id,
+        action: 'admin.provider_updated',
+        targetType: 'provider',
+        targetId: rawId,
+        summary: `Updated ${updated.name} provider settings (${enabled !== undefined ? `enabled=${enabled}` : 'key updated'})`,
+      });
+      res.json({ ok: true, provider: updated });
+    } catch (err) {
+      console.error('Update admin provider error:', err);
+      res.status(500).json({ error: 'Unable to update AI provider settings.' });
+    }
+  });
+
+  app.post('/api/admin/providers/:id/test', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Super Admin access is restricted to Priyatham.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
+    const rawId = String(req.params['id'] || '').trim().toLowerCase();
+    if (!isValidManagedProviderId(rawId)) {
+      res.status(400).json({ error: 'Invalid AI provider identifier.' });
+      return;
+    }
+    try {
+      const result = await testManagedProviderConnection(rawId);
+      const providers = await listManagedProvidersPublic();
+      res.json({ ok: true, result, providers });
+    } catch (err) {
+      console.error('Test admin provider error:', err);
+      res.status(500).json({ error: 'Unable to test AI provider connection right now.' });
     }
   });
 

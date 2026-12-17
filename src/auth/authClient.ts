@@ -1,5 +1,10 @@
-import { signInWithPopup, signOut } from 'firebase/auth';
-import { auth, googleProvider } from '../firebase/firebase';
+import {
+  getRedirectResult,
+  signInWithPopup,
+  signInWithRedirect,
+  signOut,
+} from 'firebase/auth';
+import { auth, githubProvider, googleProvider } from '../firebase/firebase';
 import { ensureFirestoreUserProfile } from '../firebase/firestoreWorkspace';
 import {
   clearInMemorySessionToken,
@@ -647,10 +652,38 @@ export async function exchangeFirebaseIdToken(idToken: string): Promise<{
   return { ok: true, user: result.data.user };
 }
 
+export async function consumeFirebaseRedirectResult(): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  error?: string;
+}> {
+  try {
+    const result = await getRedirectResult(auth);
+    if (!result?.user) return { ok: false };
+    const idToken = await result.user.getIdToken();
+    const exchanged = await exchangeFirebaseIdToken(idToken);
+    if (!exchanged.ok || !exchanged.user) {
+      return { ok: false, error: exchanged.error };
+    }
+    try {
+      await ensureFirestoreUserProfile(result.user);
+    } catch {
+      // Non-fatal profile sync warning
+    }
+    return { ok: true, user: exchanged.user };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : undefined,
+    };
+  }
+}
+
 export async function signInWithFirebaseGoogle(): Promise<{
   ok: boolean;
   user?: AuthUser;
   cancelled?: boolean;
+  redirecting?: boolean;
   error?: string;
 }> {
   try {
@@ -677,11 +710,16 @@ export async function signInWithFirebaseGoogle(): Promise<{
       return { ok: false, cancelled: true };
     }
     if (code === 'auth/popup-blocked') {
-      return {
-        ok: false,
-        error:
-          'Pop-up window was blocked by your browser. Please allow pop-ups for this site and try again.',
-      };
+      try {
+        await signInWithRedirect(auth, googleProvider);
+        return { ok: false, redirecting: true };
+      } catch {
+        return {
+          ok: false,
+          error:
+            'Pop-up window was blocked by your browser. Please allow pop-ups for this site and try again.',
+        };
+      }
     }
     if (code === 'auth/unauthorized-domain') {
       const currentHost =
@@ -696,6 +734,76 @@ export async function signInWithFirebaseGoogle(): Promise<{
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Unable to sign in with Google right now.',
+    };
+  }
+}
+
+export async function signInWithFirebaseGitHub(): Promise<{
+  ok: boolean;
+  user?: AuthUser;
+  cancelled?: boolean;
+  redirecting?: boolean;
+  fallbackToServerOAuth?: boolean;
+  error?: string;
+}> {
+  try {
+    const credential = await signInWithPopup(auth, githubProvider);
+    const idToken = await credential.user.getIdToken();
+    const exchanged = await exchangeFirebaseIdToken(idToken);
+    if (!exchanged.ok || !exchanged.user) {
+      return { ok: false, error: exchanged.error || 'Unable to complete GitHub sign-in.' };
+    }
+
+    try {
+      await ensureFirestoreUserProfile(credential.user);
+    } catch (profileErr) {
+      console.error('Firestore profile initialization warning:', profileErr);
+    }
+
+    return { ok: true, user: exchanged.user };
+  } catch (err) {
+    const code =
+      typeof err === 'object' && err !== null && 'code' in err
+        ? String((err as { code?: unknown }).code)
+        : '';
+    if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+      return { ok: false, cancelled: true };
+    }
+    if (code === 'auth/popup-blocked') {
+      try {
+        await signInWithRedirect(auth, githubProvider);
+        return { ok: false, redirecting: true };
+      } catch {
+        return {
+          ok: false,
+          error:
+            'Pop-up window was blocked by your browser. Please allow pop-ups for this site and try again.',
+        };
+      }
+    }
+    if (code === 'auth/operation-not-allowed') {
+      return { ok: false, fallbackToServerOAuth: true };
+    }
+    if (code === 'auth/account-exists-with-different-credential') {
+      return {
+        ok: false,
+        error:
+          'An account already exists with this email using another sign-in provider (such as Google or Email). Sign in with that method first.',
+      };
+    }
+    if (code === 'auth/unauthorized-domain') {
+      const currentHost =
+        typeof window !== 'undefined' && window.location.hostname
+          ? window.location.hostname
+          : 'this domain';
+      return {
+        ok: false,
+        error: `Domain "${currentHost}" is not authorized in Firebase Auth (project modular-hangout-3t3g1). Add "${currentHost}" under Firebase Console → Authentication → Settings → Authorized domains.`,
+      };
+    }
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unable to sign in with GitHub right now.',
     };
   }
 }

@@ -103,19 +103,19 @@ export class AiServiceError extends Error {
 
 export const PRISM_AI_MODEL = 'gemini-3.5-flash-lite';
 
-// Safe context & timeout limits tuned for Vercel (maxDuration: 60s) and Node runtime
-const MAX_TOTAL_REQUEST_BUDGET_MS = 52_000;
-const FAST_ATTEMPT_TIMEOUT_MS = 22_000;
-const DEEP_ATTEMPT_TIMEOUT_MS = 32_000;
-const STREAM_CHUNK_IDLE_TIMEOUT_MS = 24_000;
-const HEALTH_CHECK_TIMEOUT_MS = 7_000;
+// Safe context & timeout limits strictly bounded inside 30s total chain budget
+const MAX_TOTAL_REQUEST_BUDGET_MS = 26_000;
+const FAST_ATTEMPT_TIMEOUT_MS = 12_000;
+const DEEP_ATTEMPT_TIMEOUT_MS = 18_000;
+const STREAM_CHUNK_IDLE_TIMEOUT_MS = 14_000;
+const HEALTH_CHECK_TIMEOUT_MS = 6_000;
 const HEALTH_CACHE_TTL_MS = 60_000;
 const HEALTH_UNAVAILABLE_TTL_MS = 20_000;
 const HEALTH_FORCE_COOLDOWN_MS = 10_000;
 
-const MAX_RETRIES = 4; // Up to 5 attempts strictly bounded by MAX_TOTAL_REQUEST_BUDGET_MS (52s)
-const BASE_RETRY_DELAY_MS = 550;
-const MAX_RETRY_DELAY_MS = 4_500;
+const MAX_RETRIES = 1; // Fast fail-over within total 30s budget
+const BASE_RETRY_DELAY_MS = 350;
+const MAX_RETRY_DELAY_MS = 1_500;
 
 const MAX_HISTORY_TURNS = 24;
 const MAX_HISTORY_CHARS = 64_000;
@@ -190,11 +190,11 @@ export function getConfiguredApiKey(): string | null {
   return key;
 }
 
-async function getGenAiClient(): Promise<{
+async function getGenAiClient(apiKeyOverride?: string): Promise<{
   ai: GoogleGenAIClient;
   ThinkingLevel: typeof ThinkingLevelEnum;
 }> {
-  const apiKey = getConfiguredApiKey();
+  const apiKey = (apiKeyOverride && apiKeyOverride.trim()) || getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
       'AI configuration is missing.',
@@ -1170,6 +1170,7 @@ export async function streamPrismReply(params: {
   signal?: AbortSignal;
   requestId?: string;
   endpoint?: string;
+  apiKeyOverride?: string;
   onEvent: (event: AiStreamEvent) => void;
 }): Promise<{
   text: string;
@@ -1199,7 +1200,7 @@ export async function streamPrismReply(params: {
   };
 
   try {
-    const { ai, ThinkingLevel } = await getGenAiClient();
+    const { ai, ThinkingLevel } = await getGenAiClient(params.apiKeyOverride);
 
     // Step 1: Context validation, role normalization & size budgeting
     const prepStart = Date.now();

@@ -12,16 +12,30 @@ import {
   askGroq,
   getSanitizedGroqSettings,
 } from './groqService.ts';
+import {
+  MANAGED_PROVIDERS,
+  ManagedProviderId,
+  resolveProviderRuntimeConfig,
+} from './aiProviderRegistry.ts';
 
-export type ExternalAiProviderId = 'gemini' | 'groq' | 'openrouter' | 'cloudflare';
-export type ProviderExecutionMode = 'all' | ExternalAiProviderId;
+export type ExternalAiProviderId = ManagedProviderId | 'cloudflare';
+export type ProviderExecutionMode = 'all' | 'auto' | ExternalAiProviderId;
 
 export interface AiProviderDescriptor {
   id: ExternalAiProviderId;
   label: string;
+  roleLabel?: string;
+  badgeText?: string;
   model: string;
   configured: boolean;
-  status: 'connected' | 'ready' | 'not_configured' | 'temporarily_unavailable' | 'configuration_error';
+  enabled?: boolean;
+  status:
+    | 'connected'
+    | 'ready'
+    | 'not_configured'
+    | 'temporarily_unavailable'
+    | 'configuration_error'
+    | 'disabled';
   message: string;
   latencyMs?: number;
 }
@@ -37,10 +51,12 @@ export interface ProviderExecutionResult {
   durationMs: number;
 }
 
-const PROVIDER_TIMEOUT_MS = 22_000;
+const PROVIDER_TIMEOUT_MS = 15_000;
 
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
-const OPENROUTER_MODEL = 'meta-llama/llama-3.3-70b-instruct:free';
+const SAMBANOVA_MODEL = 'Meta-Llama-3.1-70B-Instruct';
+const OPENROUTER_MODEL = 'meta-llama/llama-3.1-8b-instruct:free';
+const MISTRAL_MODEL = 'mistral-small-latest';
 const CLOUDFLARE_MODEL = '@cf/meta/llama-3.1-8b-instruct';
 
 function hasValidEnvToken(name: string): string | null {
@@ -51,65 +67,124 @@ function hasValidEnvToken(name: string): string | null {
   return trimmed;
 }
 
-export async function getAllAiProviderStatuses(forceGeminiCheck = false): Promise<AiProviderDescriptor[]> {
-  const [geminiHealth, groqInfo] = await Promise.all([
+export async function getAllAiProviderStatuses(
+  forceGeminiCheck = false,
+): Promise<AiProviderDescriptor[]> {
+  const [geminiHealth, geminiRt, groqRt, sambanovaRt, openrouterRt, mistralRt] = await Promise.all([
     checkAiHealth({ force: forceGeminiCheck }),
-    getSanitizedGroqSettings(false).catch(() => null),
+    resolveProviderRuntimeConfig('gemini'),
+    resolveProviderRuntimeConfig('groq'),
+    resolveProviderRuntimeConfig('sambanova'),
+    resolveProviderRuntimeConfig('openrouter'),
+    resolveProviderRuntimeConfig('mistral'),
   ]);
-  const openRouterKey = hasValidEnvToken('OPENROUTER_API_KEY');
+
   const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
   const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
-  const groqConfigured = Boolean(groqInfo?.configured && groqInfo?.enabled);
-  const groqModel = groqInfo?.defaultModel || GROQ_MODEL;
+
+  const geminiConfigured = Boolean(geminiRt.apiKey);
+  const groqConfigured = Boolean(groqRt.apiKey && groqRt.enabled);
+  const sambaConfigured = Boolean(sambanovaRt.apiKey && sambanovaRt.enabled);
+  const orConfigured = Boolean(openrouterRt.apiKey && openrouterRt.enabled);
+  const mistralConfigured = Boolean(mistralRt.apiKey && mistralRt.enabled);
 
   return [
     {
       id: 'gemini',
       label: 'Google Gemini',
-      model: PRISM_AI_MODEL,
-      configured: geminiHealth.configured,
-      status: geminiHealth.state === 'connecting' ? 'ready' : geminiHealth.state,
-      message: geminiHealth.message,
+      roleLabel: 'Primary',
+      badgeText: '✦ Answered by Gemini - 3.5 Flash Lite',
+      model: geminiRt.model || PRISM_AI_MODEL,
+      configured: geminiConfigured,
+      enabled: geminiRt.enabled,
+      status: !geminiRt.enabled
+        ? 'disabled'
+        : geminiHealth.state === 'connecting'
+          ? 'ready'
+          : geminiHealth.state,
+      message: !geminiRt.enabled
+        ? 'Disabled by Super Admin (automatic backup active)'
+        : geminiHealth.message,
       ...(typeof geminiHealth.latencyMs === 'number' ? { latencyMs: geminiHealth.latencyMs } : {}),
     },
     {
       id: 'groq',
       label: 'Groq',
-      model: groqModel,
-      configured: groqConfigured,
-      status: groqConfigured ? 'ready' : 'not_configured',
-      message: !groqInfo?.enabled
-        ? 'Groq is disabled by Super Admin in Settings.'
+      roleLabel: 'Backup 1',
+      badgeText: '⚡ Answered by Groq - Llama 3.3',
+      model: groqRt.model || GROQ_MODEL,
+      configured: Boolean(groqRt.apiKey),
+      enabled: groqRt.enabled,
+      status: !groqRt.enabled ? 'disabled' : groqConfigured ? 'ready' : 'not_configured',
+      message: !groqRt.enabled
+        ? 'Disabled by Super Admin in Admin Controls.'
         : groqConfigured
-          ? `Ready (${groqModel})`
-          : 'Groq API Key not configured. Ask Priyatham to add key in Settings.',
+          ? `Ready (${groqRt.model || GROQ_MODEL})`
+          : 'Add GROQ_API_KEY in .env or Admin Settings.',
+    },
+    {
+      id: 'sambanova',
+      label: 'SambaNova',
+      roleLabel: 'Backup 2',
+      badgeText: '◆ Answered by SambaNova - Llama 3.1 70B',
+      model: sambanovaRt.model || SAMBANOVA_MODEL,
+      configured: Boolean(sambanovaRt.apiKey),
+      enabled: sambanovaRt.enabled,
+      status: !sambanovaRt.enabled ? 'disabled' : sambaConfigured ? 'ready' : 'not_configured',
+      message: !sambanovaRt.enabled
+        ? 'Disabled by Super Admin.'
+        : sambaConfigured
+          ? `Ready (${sambanovaRt.model || SAMBANOVA_MODEL})`
+          : 'Add SAMBANOVA_API_KEY in .env or Admin Settings.',
     },
     {
       id: 'openrouter',
       label: 'OpenRouter',
-      model: OPENROUTER_MODEL,
-      configured: Boolean(openRouterKey),
-      status: openRouterKey ? 'ready' : 'not_configured',
-      message: openRouterKey
-        ? `Ready (${OPENROUTER_MODEL})`
-        : 'Add OPENROUTER_API_KEY on server to enable OpenRouter.',
+      roleLabel: 'Backup 3',
+      badgeText: '◆ Answered by OpenRouter - Llama 3.1 Free',
+      model: openrouterRt.model || OPENROUTER_MODEL,
+      configured: Boolean(openrouterRt.apiKey),
+      enabled: openrouterRt.enabled,
+      status: !openrouterRt.enabled ? 'disabled' : orConfigured ? 'ready' : 'not_configured',
+      message: !openrouterRt.enabled
+        ? 'Disabled by Super Admin.'
+        : orConfigured
+          ? `Ready (${openrouterRt.model || OPENROUTER_MODEL})`
+          : 'Add OPENROUTER_API_KEY in .env or Admin Settings.',
+    },
+    {
+      id: 'mistral',
+      label: 'Mistral',
+      roleLabel: 'Backup 4',
+      badgeText: '◆ Answered by Mistral - Small',
+      model: mistralRt.model || MISTRAL_MODEL,
+      configured: Boolean(mistralRt.apiKey),
+      enabled: mistralRt.enabled,
+      status: !mistralRt.enabled ? 'disabled' : mistralConfigured ? 'ready' : 'not_configured',
+      message: !mistralRt.enabled
+        ? 'Disabled by Super Admin.'
+        : mistralConfigured
+          ? `Ready (${mistralRt.model || MISTRAL_MODEL})`
+          : 'Add MISTRAL_API_KEY in .env or Admin Settings.',
     },
     {
       id: 'cloudflare',
       label: 'Cloudflare Workers AI',
+      roleLabel: 'Edge',
       model: CLOUDFLARE_MODEL,
       configured: Boolean(cfToken && cfAccount),
+      enabled: true,
       status: cfToken && cfAccount ? 'ready' : 'not_configured',
       message:
         cfToken && cfAccount
           ? `Ready (${CLOUDFLARE_MODEL})`
-          : 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI.',
+          : 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to enable.',
     },
   ];
 }
 
 async function callOpenAiCompatibleProvider(params: {
-  providerId: 'groq' | 'openrouter';
+  providerId: 'groq' | 'sambanova' | 'openrouter' | 'mistral';
   label: string;
   endpoint: string;
   apiKey: string;
@@ -332,9 +407,13 @@ export async function orchestrateAiProviders(params: {
   const startedAt = Date.now();
   const requestId = createAiRequestId();
 
-  const geminiKey = getConfiguredApiKey();
-  const groqInfo = await getSanitizedGroqSettings(false).catch(() => null);
-  const openRouterKey = hasValidEnvToken('OPENROUTER_API_KEY');
+  const [geminiKey, groqInfo, sambaRt, orRt, mistralRt] = await Promise.all([
+    Promise.resolve(getConfiguredApiKey()),
+    getSanitizedGroqSettings(false).catch(() => null),
+    resolveProviderRuntimeConfig('sambanova'),
+    resolveProviderRuntimeConfig('openrouter'),
+    resolveProviderRuntimeConfig('mistral'),
+  ]);
   const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
   const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
 
@@ -394,7 +473,7 @@ export async function orchestrateAiProviders(params: {
         status: 'not_configured',
         error: !groqInfo?.enabled
           ? 'Groq is disabled in Settings.'
-          : 'Groq API Key not configured. Ask Priyatham to add key in Settings.',
+          : 'Groq API Key not configured.',
         durationMs: 0,
       };
     }
@@ -418,7 +497,7 @@ export async function orchestrateAiProviders(params: {
         providerId: 'groq',
         label: 'Groq',
         model: groqInfo.defaultModel,
-        configured: err instanceof GroqServiceError && err.code === 'GROQ_NOT_CONFIGURED' ? false : true,
+        configured: !(err instanceof GroqServiceError && err.code === 'GROQ_NOT_CONFIGURED'),
         status:
           err instanceof GroqServiceError && err.code === 'GROQ_NOT_CONFIGURED'
             ? 'not_configured'
@@ -429,30 +508,78 @@ export async function orchestrateAiProviders(params: {
     }
   };
 
+  const runSambaNova = async (): Promise<ProviderExecutionResult> => {
+    if (!sambaRt.apiKey || !sambaRt.enabled) {
+      return {
+        providerId: 'sambanova',
+        label: 'SambaNova',
+        model: sambaRt.model,
+        configured: false,
+        status: 'not_configured',
+        error: 'Add SAMBANOVA_API_KEY to enable SambaNova.',
+        durationMs: 0,
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: 'sambanova',
+      label: 'SambaNova',
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === 'sambanova')!.endpoint!,
+      apiKey: sambaRt.apiKey,
+      model: sambaRt.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal,
+    });
+  };
+
   const runOpenRouter = async (): Promise<ProviderExecutionResult> => {
-    if (!openRouterKey) {
+    if (!orRt.apiKey || !orRt.enabled) {
       return {
         providerId: 'openrouter',
         label: 'OpenRouter',
-        model: OPENROUTER_MODEL,
+        model: orRt.model,
         configured: false,
         status: 'not_configured',
-        error: 'Add OPENROUTER_API_KEY on server to enable OpenRouter.',
+        error: 'Add OPENROUTER_API_KEY to enable OpenRouter.',
         durationMs: 0,
       };
     }
     return callOpenAiCompatibleProvider({
       providerId: 'openrouter',
       label: 'OpenRouter',
-      endpoint: 'https://openrouter.ai/api/v1/chat/completions',
-      apiKey: openRouterKey,
-      model: OPENROUTER_MODEL,
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === 'openrouter')!.endpoint!,
+      apiKey: orRt.apiKey,
+      model: orRt.model,
       systemPrompt: params.systemPrompt,
       userPrompt: params.prompt,
       history: params.history,
-      extraHeaders: {
-        'X-Title': 'PRISM AI Workspace',
-      },
+      extraHeaders: { 'X-Title': 'PRISM AI Workspace' },
+      signal: params.signal,
+    });
+  };
+
+  const runMistral = async (): Promise<ProviderExecutionResult> => {
+    if (!mistralRt.apiKey || !mistralRt.enabled) {
+      return {
+        providerId: 'mistral',
+        label: 'Mistral',
+        model: mistralRt.model,
+        configured: false,
+        status: 'not_configured',
+        error: 'Add MISTRAL_API_KEY to enable Mistral.',
+        durationMs: 0,
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: 'mistral',
+      label: 'Mistral',
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === 'mistral')!.endpoint!,
+      apiKey: mistralRt.apiKey,
+      model: mistralRt.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
       signal: params.signal,
     });
   };
@@ -465,7 +592,7 @@ export async function orchestrateAiProviders(params: {
         model: CLOUDFLARE_MODEL,
         configured: false,
         status: 'not_configured',
-        error: 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI.',
+        error: 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to enable Cloudflare AI.',
         durationMs: 0,
       };
     }
@@ -481,13 +608,24 @@ export async function orchestrateAiProviders(params: {
 
   let results: ProviderExecutionResult[] = [];
   if (params.mode === 'all') {
-    results = await Promise.all([runGemini(), runGroq(), runOpenRouter(), runCloudflare()]);
-  } else if (params.mode === 'gemini') {
+    results = await Promise.all([
+      runGemini(),
+      runGroq(),
+      runSambaNova(),
+      runOpenRouter(),
+      runMistral(),
+      runCloudflare(),
+    ]);
+  } else if (params.mode === 'gemini' || params.mode === 'auto') {
     results = [await runGemini()];
   } else if (params.mode === 'groq') {
     results = [await runGroq()];
+  } else if (params.mode === 'sambanova') {
+    results = [await runSambaNova()];
   } else if (params.mode === 'openrouter') {
     results = [await runOpenRouter()];
+  } else if (params.mode === 'mistral') {
+    results = [await runMistral()];
   } else {
     results = [await runCloudflare()];
   }
@@ -507,7 +645,7 @@ export async function orchestrateAiProviders(params: {
   let consolidatedText = completed[0].text!;
   if (params.mode === 'all' && completed.length > 1 && geminiKey) {
     try {
-      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate, non-redundant answer.\n\nOriginal request:\n${params.prompt.slice(0, 3000)}\n\n${completed
+      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate answer.\n\nOriginal request:\n${params.prompt.slice(0, 3000)}\n\n${completed
         .map((c) => `### ${c.label} (${c.model}):\n${c.text!.slice(0, 3500)}`)
         .join('\n\n')}`;
       const synth = await generatePrismReply({
@@ -524,7 +662,7 @@ export async function orchestrateAiProviders(params: {
         consolidatedText = synth.text.trim();
       }
     } catch {
-      // Fall back to primary completed provider text cleanly
+      // Keep primary result
     }
   }
 
@@ -533,7 +671,10 @@ export async function orchestrateAiProviders(params: {
     requestId,
     timestamp: new Date().toISOString(),
     endpoint: '/api/ai/providers/orchestrate',
-    model: params.mode === 'all' ? `all(${completed.map((c) => c.providerId).join(',')})` : completed[0].model,
+    model:
+      params.mode === 'all'
+        ? `all(${completed.map((c) => c.providerId).join(',')})`
+        : completed[0].model,
     durationMs,
     httpStatus: 200,
     retryAttempts: 0,
