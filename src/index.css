@@ -232,32 +232,32 @@
   animation: prismCloudDriftReverse 32s ease-in-out infinite;
 }
 
-/* Subtle holographic breathing aura & directional optical sweep for Auth PRISM AI lockup */
+/* Subtle iridescent glass aura & directional optical sweep for Auth PRISM AI lockup (prism-free) */
 @keyframes prismAuthAuraBreath {
   0%,
   100% {
-    opacity: 0.24;
-    transform: scale(0.94);
+    opacity: 0.28;
+    transform: scale(0.95);
   }
   50% {
-    opacity: 0.5;
-    transform: scale(1.08);
+    opacity: 0.56;
+    transform: scale(1.06);
   }
 }
 
 @keyframes prismAuthIconReflect {
   0%,
   100% {
-    filter: drop-shadow(0 0 8px rgba(168, 85, 247, 0.16)) drop-shadow(0 0 12px rgba(59, 130, 246, 0.14));
+    filter: drop-shadow(0 0 8px rgba(139, 92, 246, 0.22)) drop-shadow(0 0 14px rgba(56, 189, 248, 0.16));
   }
   50% {
-    filter: drop-shadow(0 0 11px rgba(236, 72, 153, 0.26)) drop-shadow(0 0 16px rgba(56, 189, 248, 0.24));
+    filter: drop-shadow(0 0 12px rgba(168, 85, 247, 0.34)) drop-shadow(0 0 18px rgba(56, 189, 248, 0.28));
   }
 }
 
 @keyframes prismAuthWordmarkSweep {
   0%,
-  58% {
+  56% {
     background-position: 118% 50%;
   }
   78% {
@@ -269,18 +269,14 @@
 }
 
 .prism-auth-mark-glow {
-  background: conic-gradient(
-    from 210deg,
-    rgba(239, 68, 68, 0.5),
-    rgba(249, 115, 22, 0.44),
-    rgba(234, 179, 8, 0.42),
-    rgba(34, 197, 94, 0.42),
-    rgba(59, 130, 246, 0.48),
-    rgba(99, 102, 241, 0.48),
-    rgba(168, 85, 247, 0.52),
-    rgba(239, 68, 68, 0.5)
+  background: radial-gradient(
+    circle at 50% 50%,
+    rgba(56, 189, 248, 0.38) 0%,
+    rgba(139, 92, 246, 0.34) 50%,
+    rgba(232, 121, 249, 0.18) 76%,
+    transparent 100%
   );
-  filter: blur(11px);
+  filter: blur(10px);
   animation: prismAuthAuraBreath 6.4s ease-in-out infinite;
 }
 
@@ -292,11 +288,11 @@
   background-image: linear-gradient(
     108deg,
     #f8fafc 0%,
-    #f8fafc 41%,
+    #f8fafc 40%,
     #ffffff 47%,
-    #dbeafe 50%,
-    #f5d0fe 53%,
-    #f8fafc 59%,
+    #bae6fd 50%,
+    #e9d5ff 53%,
+    #f8fafc 60%,
     #f8fafc 100%
   );
   background-size: 260% 100%;
@@ -310,38 +306,147 @@
   animation: prismAuthWordmarkSweep 7.6s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
-/* Subtle charcoal button interaction for OAuth providers */
+/* Futuristic Frosted Glass Login Card with cursor reflection & holographic edge sheen */
+.prism-auth-glass-card {
+  --card-mx: 50%;
+  --card-my: 24%;
+  --card-prox: 0;
+  position: relative;
+  background: linear-gradient(
+    158deg,
+    rgba(18, 22, 32, 0.76) 0%,
+    rgba(11, 13, 20, 0.84) 52%,
+    rgba(9, 11, 16, 0.88) 100%
+  );
+  backdrop-filter: blur(22px) saturate(145%);
+  -webkit-backdrop-filter: blur(22px) saturate(145%);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  box-shadow:
+    0 28px 84px -18px rgba(0, 0, 0, 0.92),
+    0 0 42px -16px rgba(99, 102, 241, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    inset 0 -1px 0 rgba(168, 85, 247, 0.1);
+  transition:
+    border-color 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 260ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 240ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-auth-glass-card::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  padding: 1px;
+  background: radial-gradient(
+    260px circle at var(--card-mx) var(--card-my),
+    rgba(186, 230, 253, 0.56),
+    rgba(168, 85, 247, 0.38) 38%,
+    rgba(236, 72, 153, 0.22) 62%,
+    rgba(255, 255, 255, 0.06) 82%,
+    transparent 100%
+  );
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: calc(0.28 + var(--card-prox, 0) * 0.68);
+  transition: opacity 200ms ease-out;
+}
+
+.prism-auth-glass-card::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  background:
+    radial-gradient(
+      340px circle at var(--card-mx) var(--card-my),
+      rgba(125, 211, 252, 0.095),
+      rgba(168, 85, 247, 0.065) 42%,
+      transparent 74%
+    ),
+    linear-gradient(
+      115deg,
+      transparent 20%,
+      rgba(255, 255, 255, 0.045) 46%,
+      rgba(186, 230, 253, 0.07) 50%,
+      rgba(233, 213, 255, 0.045) 54%,
+      transparent 80%
+    );
+  opacity: calc(0.35 + var(--card-prox, 0) * 0.65);
+  transition: opacity 220ms ease-out;
+}
+
+.prism-auth-glass-card:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  box-shadow:
+    0 32px 92px -18px rgba(0, 0, 0, 0.94),
+    0 0 56px -14px rgba(139, 92, 246, 0.34),
+    inset 0 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 0 rgba(56, 189, 248, 0.14);
+}
+
+/* Subtle glass button interaction for OAuth providers */
 .prism-provider-btn {
   position: relative;
+  overflow: hidden;
   transition:
     background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
     border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+    transform 170ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    filter 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-provider-btn::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    112deg,
+    transparent 24%,
+    rgba(255, 255, 255, 0.12) 48%,
+    rgba(186, 230, 253, 0.14) 52%,
+    transparent 76%
+  );
+  transform: translate3d(-120%, 0, 0);
+  transition: transform 520ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
 .prism-provider-btn:hover:not(:disabled) {
-  transform: translateY(-1px);
-  border-color: rgba(255, 255, 255, 0.24);
-  box-shadow: 0 8px 22px -10px rgba(0, 0, 0, 0.72);
+  transform: translateY(-1px) scale(1.008);
+  border-color: rgba(196, 181, 253, 0.36);
+  box-shadow:
+    0 10px 24px -10px rgba(0, 0, 0, 0.78),
+    0 0 20px -8px rgba(99, 102, 241, 0.28);
+  filter: brightness(1.06);
+}
+
+.prism-provider-btn:hover:not(:disabled)::after {
+  transform: translate3d(120%, 0, 0);
 }
 
 .prism-provider-btn:active:not(:disabled) {
-  transform: translateY(0px);
+  transform: translateY(0px) scale(0.985);
 }
 
-/* Seven-colour optical spectrum hairline accent */
+/* Holographic spectral hairline accent */
 .prism-spectrum-line {
   background: linear-gradient(
     90deg,
-    #ef4444 0%,
-    #f97316 17%,
-    #eab308 33%,
-    #22c55e 50%,
-    #3b82f6 67%,
-    #6366f1 83%,
-    #a855f7 100%
+    #38bdf8 0%,
+    #6366f1 24%,
+    #a855f7 48%,
+    #ec4899 72%,
+    #38bdf8 100%
   );
+  background-size: 220% 100%;
+  animation: prismBorderShift 8s ease-in-out infinite;
 }
 
 /* Smooth AI streaming caret */
@@ -441,6 +546,130 @@
   animation: prismLiteBeamReveal 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* ============================================================================
+   Upload Dropzone, File Constellation, Project Analysis & Workspace Polish
+   ============================================================================ */
+@keyframes prismDropRipple {
+  0% {
+    opacity: 0.88;
+    transform: translate(-50%, -50%) scale(0.08);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(3.2);
+  }
+}
+
+@keyframes prismScanSweep {
+  0% {
+    transform: translate3d(-100%, 0, 0);
+    opacity: 0.1;
+  }
+  45% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translate3d(180%, 0, 0);
+    opacity: 0.1;
+  }
+}
+
+@keyframes prismMessageReveal {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes prismConfirmPop {
+  0% {
+    opacity: 0;
+    transform: scale(0.84);
+  }
+  60% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.prism-dropzone-rainbow-border {
+  background: linear-gradient(
+    115deg,
+    rgba(56, 189, 248, 0.52),
+    rgba(99, 102, 241, 0.56),
+    rgba(168, 85, 247, 0.56),
+    rgba(236, 72, 153, 0.46),
+    rgba(56, 189, 248, 0.52)
+  );
+  background-size: 240% 240%;
+  animation: prismBorderShift 5.5s linear infinite;
+}
+
+.prism-drop-ripple {
+  position: absolute;
+  width: 240px;
+  height: 240px;
+  border-radius: 9999px;
+  pointer-events: none;
+  background: radial-gradient(
+    circle,
+    rgba(56, 189, 248, 0.36) 0%,
+    rgba(139, 92, 246, 0.24) 38%,
+    rgba(236, 72, 153, 0.12) 62%,
+    transparent 74%
+  );
+  border: 1px solid rgba(186, 230, 253, 0.55);
+  animation: prismDropRipple 0.72s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.prism-scan-sweep {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(56, 189, 248, 0.08) 38%,
+    rgba(139, 92, 246, 0.14) 52%,
+    transparent 100%
+  );
+  width: 55%;
+  animation: prismScanSweep 2.6s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+}
+
+.prism-message-enter {
+  animation: prismMessageReveal 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.prism-confirm-pop {
+  animation: prismConfirmPop 280ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.prism-workspace-btn {
+  transition:
+    background-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-workspace-btn:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+}
+
+.prism-workspace-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
   .prism-wordmark-sweep .prism-glyph,
@@ -454,7 +683,13 @@
   .prism-lite-beam,
   .prism-auth-mark-glow,
   .prism-auth-mark-icon,
-  .prism-auth-wordmark-sweep {
+  .prism-auth-wordmark-sweep,
+  .prism-spectrum-line,
+  .prism-dropzone-rainbow-border,
+  .prism-drop-ripple,
+  .prism-scan-sweep,
+  .prism-message-enter,
+  .prism-confirm-pop {
     animation: none;
   }
 
@@ -463,4 +698,17 @@
     color: #f8fafc;
     -webkit-text-fill-color: #f8fafc;
   }
+
+  .prism-provider-btn,
+  .prism-cta-frame,
+  .prism-workspace-btn,
+  .prism-auth-glass-card {
+    transition-duration: 0.01ms;
+  }
+
+  .prism-provider-btn::after,
+  .prism-cta-inner::after {
+    display: none;
+  }
 }
+

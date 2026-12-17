@@ -283,10 +283,10 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
       return (
         <div
           key={`file:${node.path}`}
-          className={`group flex items-center gap-0.5 rounded-md transition-colors ${
+          className={`group flex items-center gap-0.5 rounded-md transition-all duration-150 ${
             active
-              ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] font-medium'
-              : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/40 dark:hover:bg-[#171B22]/60'
+              ? 'bg-indigo-500/12 dark:bg-indigo-500/16 text-zinc-950 dark:text-[#F4F6F8] font-medium ring-1 ring-inset ring-indigo-500/25'
+              : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/45 dark:hover:bg-[#171B22]/75'
           }`}
         >
           <button

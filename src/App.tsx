@@ -21,10 +21,14 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { PrismIntroPage } from './components/PrismIntroPage';
 import { AuthPage } from './components/auth/AuthPage';
+import { EnergyPortalTransition } from './components/auth/EnergyPortalTransition';
 
-const PrismAppShell = lazy(() =>
-  import('./modules/app/PrismAppShell').then((m) => ({ default: m.PrismAppShell })),
-);
+const loadPrismAppShell = () =>
+  import('./modules/app/PrismAppShell').then((m) => ({ default: m.PrismAppShell }));
+
+const PrismAppShell = lazy(loadPrismAppShell);
+
+type PortalPhase = 'idle' | 'entering' | 'revealing';
 
 type AppRoute = 'intro' | 'auth' | 'app';
 type AuthStatus = 'checking' | 'authenticated' | 'guest' | 'signed_out';
@@ -63,6 +67,7 @@ function AppContent() {
   const [recoveringGuest, setRecoveringGuest] = useState<boolean>(false);
   const [signingOut, setSigningOut] = useState<boolean>(false);
   const [urlTokens, setUrlTokens] = useState(readUrlTokens);
+  const [portalPhase, setPortalPhase] = useState<PortalPhase>('idle');
 
   const navigate = useCallback((next: AppRoute) => {
     const hashMap: Record<AppRoute, string> = {
@@ -240,16 +245,27 @@ function AppContent() {
 
   const handleAuthenticated = useCallback(
     (authenticatedUser: AuthUser) => {
+      void loadPrismAppShell();
       applyResolvedUser(authenticatedUser);
       consumeUrlTokens();
+      setPortalPhase('entering');
       navigate('app');
     },
     [applyResolvedUser, consumeUrlTokens, navigate],
   );
 
+  const handlePortalRevealWorkspace = useCallback(() => {
+    setPortalPhase('revealing');
+  }, []);
+
+  const handlePortalComplete = useCallback(() => {
+    setPortalPhase('idle');
+  }, []);
+
   const handleSignOut = useCallback(async () => {
     if (signingOut) return;
     setSigningOut(true);
+    setPortalPhase('idle');
     try {
       await logoutSession();
     } finally {
@@ -260,6 +276,7 @@ function AppContent() {
   }, [applyResolvedUser, navigate, signingOut]);
 
   const handleSwitchToAccountAuth = useCallback(async () => {
+    setPortalPhase('idle');
     try {
       await logoutSession();
     } finally {
@@ -269,6 +286,7 @@ function AppContent() {
   }, [applyResolvedUser, navigate]);
 
   const handleReplayIntro = useCallback(() => {
+    setPortalPhase('idle');
     navigate('intro');
   }, [navigate]);
 
@@ -291,7 +309,8 @@ function AppContent() {
           : 'guest-recovery';
 
   return (
-    <AnimatePresence mode="wait">
+    <>
+      <AnimatePresence mode="wait">
       {effectiveKey === 'intro' && (
         <motion.div
           key="intro"
@@ -376,10 +395,14 @@ function AppContent() {
       {effectiveKey === 'app' && user && (
         <motion.div
           key="app"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
+          initial={portalPhase === 'entering' ? { opacity: 0, scale: 0.985 } : { opacity: 0 }}
+          animate={
+            portalPhase === 'entering'
+              ? { opacity: 0, scale: 0.985 }
+              : { opacity: 1, scale: 1 }
+          }
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.28, ease: [0.16, 1, 0.3, 1] }}
+          transition={{ duration: portalPhase === 'revealing' ? 0.45 : 0.28, ease: [0.16, 1, 0.3, 1] }}
         >
           <Suspense
             fallback={
@@ -401,6 +424,25 @@ function AppContent() {
         </motion.div>
       )}
     </AnimatePresence>
+
+    {portalPhase === 'entering' && (
+      <div className="fixed inset-0 z-[65] pointer-events-none" aria-hidden="true">
+        <AuthPage
+          onAuthenticated={handleAuthenticated}
+          initialVerifyToken={null}
+          initialResetToken={null}
+          isExiting
+        />
+      </div>
+    )}
+
+    {portalPhase !== 'idle' && (
+      <EnergyPortalTransition
+        onRevealWorkspace={handlePortalRevealWorkspace}
+        onComplete={handlePortalComplete}
+      />
+    )}
+    </>
   );
 }
 

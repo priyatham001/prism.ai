@@ -1679,7 +1679,7 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                       activeConversation?.id ?? null,
                     );
                   }}
-                  className="inline-flex items-center gap-2 px-3.5 py-2 rounded-full border border-zinc-200/90 dark:border-white/[0.1] bg-white dark:bg-white/[0.03] hover:bg-zinc-50 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
+                  className="prism-workspace-btn inline-flex items-center gap-2 px-3.5 py-2 rounded-full border border-zinc-200/90 dark:border-white/[0.1] bg-white dark:bg-white/[0.03] hover:bg-zinc-50 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
                 >
                   <Icon className={`w-3.5 h-3.5 ${accentClass}`} />
                   <span>{label}</span>
@@ -1696,7 +1696,7 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
               {(activeConversation?.messages || []).map((msg, idx) => (
                 <div
                   key={msg.id}
-                  className={msg.role === 'user' ? 'flex justify-end' : 'flex justify-start'}
+                  className={`prism-message-enter ${msg.role === 'user' ? 'flex justify-end' : 'flex justify-start'}`}
                 >
                   {msg.role === 'user' ? (
                     <div className="max-w-[78%] rounded-2xl bg-[#f4f4f4] dark:bg-[#171B22] dark:border dark:border-[#272D36] text-zinc-900 dark:text-[#F4F6F8] px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap">

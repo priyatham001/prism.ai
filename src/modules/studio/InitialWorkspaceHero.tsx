@@ -22,6 +22,7 @@ import {
   type UploadProgressState,
   type UploadedFileEntry,
 } from './ImportModals';
+import { CodeUploadDropzone, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { VoiceRecordingBar } from '../workspace/VoiceRecordingBar';
 import {
@@ -269,26 +270,35 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
           </p>
         </div>
 
-        {/* Upload Progress & Validation Notification */}
+        {/* Upload Progress & Real-Stage Pipeline */}
         {uploadProgress?.active && (
-          <div
-            role="status"
-            aria-live="polite"
-            className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5 text-xs space-y-1.5"
-          >
-            <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
-              <span className="inline-flex items-center gap-2 min-w-0 truncate">
-                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                <span className="truncate">{uploadProgress.label}</span>
-              </span>
-              <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+          <div className="space-y-3">
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5 text-xs space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
+                <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span className="truncate">{uploadProgress.label}</span>
+                </span>
+                <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+              </div>
+              <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
+                <div
+                  className="h-full bg-sky-500 transition-all duration-150"
+                  style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
+                />
+              </div>
             </div>
-            <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
-              <div
-                className="h-full bg-sky-500 transition-all duration-150"
-                style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
-              />
-            </div>
+            <ProjectAnalysisPipeline
+              uploadProgress={uploadProgress}
+              fileCount={0}
+              analyzing={false}
+              report={null}
+              analysisError={null}
+            />
           </div>
         )}
 
@@ -505,6 +515,14 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Glassmorphic Code Dropzone */}
+        <CodeUploadDropzone
+          onDropFiles={onUploadFiles}
+          onBrowseFiles={() => fileInputRef.current?.click()}
+          onBrowseZip={() => zipInputRef.current?.click()}
+          uploading={Boolean(uploadProgress?.active)}
+        />
 
         {/* 4 Action Cards */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">

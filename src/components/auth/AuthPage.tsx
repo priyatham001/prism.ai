@@ -57,6 +57,7 @@ export interface AuthPageProps {
   initialVerifyToken?: string | null;
   initialResetToken?: string | null;
   onConsumeUrlTokens?: () => void;
+  isExiting?: boolean;
 }
 
 const PROVIDER_LIST: Array<{
@@ -76,12 +77,47 @@ export const AuthPage: React.FC<AuthPageProps> = ({
   initialVerifyToken,
   initialResetToken,
   onConsumeUrlTokens,
+  isExiting = false,
 }) => {
   const [view, setView] = useState<AuthView>(() => {
     if (initialVerifyToken) return 'verify-email';
     if (initialResetToken) return 'reset-password';
     return 'providers';
   });
+
+  const glassCardRef = useRef<HTMLDivElement | null>(null);
+  const finePointerRef = useRef(true);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const coarse = window.matchMedia('(pointer: coarse)').matches;
+    const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    finePointerRef.current = !coarse && !reduced;
+  }, []);
+
+  const handleCardSurfaceMove = useCallback((e: React.PointerEvent<HTMLElement>) => {
+    if (!finePointerRef.current || e.pointerType === 'touch' || isExiting) return;
+    const card = glassCardRef.current;
+    if (!card) return;
+    const rect = card.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    card.style.setProperty('--card-mx', `${x.toFixed(1)}px`);
+    card.style.setProperty('--card-my', `${y.toFixed(1)}px`);
+
+    // Smooth proximity falloff around the card so border reflection responds as cursor approaches
+    const dx = Math.max(0, rect.left - e.clientX, e.clientX - rect.right);
+    const dy = Math.max(0, rect.top - e.clientY, e.clientY - rect.bottom);
+    const dist = Math.hypot(dx, dy);
+    const prox = Math.max(0, Math.min(1, 1 - dist / 260));
+    card.style.setProperty('--card-prox', prox.toFixed(3));
+  }, [isExiting]);
+
+  const handleCardSurfaceLeave = useCallback(() => {
+    const card = glassCardRef.current;
+    if (!card) return;
+    card.style.setProperty('--card-prox', '0');
+  }, []);
 
   // OAuth provider readiness & popup tracking
   const [providerStatuses, setProviderStatuses] = useState<
@@ -606,6 +642,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   return (
     <main
+      onPointerMove={handleCardSurfaceMove}
+      onPointerLeave={handleCardSurfaceLeave}
       className="relative min-h-[100dvh] w-full flex flex-col items-center justify-center px-4 py-10 sm:px-6 overflow-x-hidden"
       aria-label="PRISM AI Authentication"
     >
@@ -613,16 +651,23 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
       <motion.div
         initial={{ opacity: 0, y: 16, scale: 0.985 }}
-        animate={{ opacity: 1, y: 0, scale: 1 }}
-        transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
+        animate={
+          isExiting
+            ? { opacity: 0, y: -6, scale: 0.955 }
+            : { opacity: 1, y: 0, scale: 1 }
+        }
+        transition={{ duration: isExiting ? 0.38 : 0.42, ease: [0.16, 1, 0.3, 1] }}
         className="relative z-10 w-full max-w-[432px]"
       >
         {/* Frosted Glass Authentication Card */}
-        <div className="relative overflow-hidden rounded-2xl bg-[#0e1013]/86 backdrop-blur-xl border border-white/[0.11] shadow-[0_28px_84px_-18px_rgba(0,0,0,0.92)]">
-          {/* Subtle Seven-Colour Prism Spectrum Top Accent */}
+        <div
+          ref={glassCardRef}
+          className="prism-auth-glass-card relative overflow-hidden rounded-2xl"
+        >
+          {/* Subtle Holographic Spectral Top Accent */}
           <div className="prism-spectrum-line h-[2px] w-full opacity-90" aria-hidden="true" />
 
-          <div className="px-6 py-7 sm:px-8 sm:py-8">
+          <div className="relative z-10 px-6 py-7 sm:px-8 sm:py-8">
             {/* PRISM AI Brand Lockup */}
             <div className="flex items-center justify-center gap-2.5 mb-6">
               <div className="relative flex items-center justify-center w-7 h-7 shrink-0">

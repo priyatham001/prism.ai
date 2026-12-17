@@ -2229,7 +2229,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         <>
           <aside
             style={{ width: `${sidebarWidth}px` }}
-            className="hidden lg:block shrink-0 h-full"
+            className="hidden lg:block shrink-0 h-full transition-[width] duration-200 ease-out"
           >
             {sidebarContent}
           </aside>
@@ -2242,7 +2242,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       ) : (
         <aside
           aria-label="Collapsed Navigation Rail"
-          className="hidden lg:flex w-16 shrink-0 h-full flex-col items-center justify-between py-3 bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36]"
+          className="hidden lg:flex w-16 shrink-0 h-full flex-col items-center justify-between py-3 bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36] transition-[width] duration-200 ease-out"
         >
           <div className="flex flex-col items-center gap-2">
             <button
@@ -2250,7 +2250,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               onClick={() => setSidebarOpen(true)}
               title="Expand sidebar"
               aria-label="Expand sidebar"
-              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+              className="prism-workspace-btn p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
             >
               <PanelLeftOpen className="w-4 h-4" />
             </button>
@@ -2259,7 +2259,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               onClick={handleStartNewWorkspace}
               title="New workspace"
               aria-label="New workspace"
-              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+              className="prism-workspace-btn p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
             >
               <SquarePen className="w-4 h-4" />
             </button>

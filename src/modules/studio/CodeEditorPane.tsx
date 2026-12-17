@@ -12,6 +12,7 @@ import {
   FolderKanban,
   GitBranch,
   GitCompare,
+  Layers,
   RefreshCw,
   GitPullRequest,
   Info,
@@ -50,6 +51,7 @@ import type {
 } from '../../types/contracts';
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
+import { FileConstellationPanel, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import type {
   UploadNoticeState,
   UploadProgressState,
@@ -276,6 +278,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [prPublishResult, setPrPublishResult] = useState<GitHubPrPublishResult | null>(null);
   const [prPublishError, setPrPublishError] = useState<string | null>(null);
   const [compareModalOpen, setCompareModalOpen] = useState(false);
+  const [constellationOpen, setConstellationOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -669,13 +672,30 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             </button>
           )}
 
+          {files.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setConstellationOpen((prev) => !prev)}
+              aria-pressed={constellationOpen || analyzing || Boolean(uploadProgress?.active) || demoLoading}
+              title="Toggle File Constellation & Project Analysis Pipeline"
+              className={`prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-xl border text-xs font-medium transition-colors cursor-pointer ${
+                constellationOpen
+                  ? 'border-indigo-500/45 bg-indigo-500/12 text-indigo-700 dark:text-indigo-200'
+                  : 'border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-zinc-700 dark:text-[#F4F6F8]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-300" />
+              <span className="hidden lg:inline">Constellation</span>
+            </button>
+          )}
+
           {onRunDemoReview && (
             <button
               type="button"
               onClick={() => onRunDemoReview('all')}
               disabled={demoLoading || analyzing}
               title="Load vulnerable sample Python app and run all review agents"
-              className="inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45"
+              className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-sky-700 dark:text-sky-300 text-xs font-medium transition-colors cursor-pointer disabled:opacity-45"
             >
               {demoLoading ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -690,7 +710,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             type="button"
             onClick={onRunCodeReview}
             disabled={analyzing || files.length === 0}
-            className="inline-flex items-center gap-1.5 min-h-[34px] px-3.5 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 disabled:opacity-45 transition-opacity cursor-pointer"
+            className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-3.5 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 disabled:opacity-45 transition-opacity cursor-pointer"
           >
             {analyzing ? (
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -749,6 +769,32 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             >
               <X className="w-3.5 h-3.5" />
             </button>
+          )}
+        </div>
+      )}
+
+      {(constellationOpen || uploadProgress?.active || demoLoading) && files.length > 0 && (
+        <div className="px-3.5 py-3 border-b border-zinc-200/80 dark:border-[#272D36] bg-zinc-50/80 dark:bg-[#0D1017] space-y-2.5 max-h-[480px] overflow-y-auto shrink-0">
+          <FileConstellationPanel
+            sourceLabel={sourceLabel}
+            files={files}
+            activeFilePath={activeFilePath}
+            analyzing={analyzing}
+            report={report}
+            onSelectFile={(path) => {
+              onSelectTab(path);
+              setConstellationOpen(false);
+            }}
+          />
+          {(uploadProgress?.active || analyzing || demoLoading || report || analysisError) && (
+            <ProjectAnalysisPipeline
+              uploadProgress={uploadProgress}
+              fileCount={files.length}
+              analyzing={analyzing}
+              demoLoading={demoLoading}
+              report={report}
+              analysisError={analysisError}
+            />
           )}
         </div>
       )}
@@ -1026,9 +1072,15 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             )}
 
             {analyzing ? (
-              <div className="px-4 py-6 text-xs text-zinc-500 dark:text-[#9BA4B0] flex items-center justify-center gap-2">
-                <Loader2 className="w-4 h-4 animate-spin text-sky-500" />
-                <span>Running deterministic scanners + Security, Performance, Quality AI agents &amp; Coordinator...</span>
+              <div className="p-3.5 overflow-y-auto">
+                <ProjectAnalysisPipeline
+                  uploadProgress={uploadProgress}
+                  fileCount={files.length}
+                  analyzing
+                  demoLoading={demoLoading}
+                  report={report}
+                  analysisError={analysisError}
+                />
               </div>
             ) : !report ? (
               <div className="px-4 py-5 text-xs text-zinc-500 dark:text-[#9BA4B0] text-center space-y-2">
@@ -1447,14 +1499,20 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                           : vStatus === 'likely'
                             ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
                             : 'border-zinc-300 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0]';
+                      const hasSecurityTone =
+                        finding.agent === 'security' || finding.severity === 'critical';
                       return (
                         <div
                           key={finding.id}
                           onClick={() => onSelectFinding(finding)}
                           className={`px-3.5 py-3 transition-colors cursor-pointer ${
                             isSel
-                              ? 'bg-amber-500/[0.08]'
-                              : 'hover:bg-zinc-100/80 dark:hover:bg-[#171B22]'
+                              ? hasSecurityTone
+                                ? 'bg-rose-500/[0.08] ring-1 ring-inset ring-rose-500/25'
+                                : 'bg-amber-500/[0.08]'
+                              : hasSecurityTone
+                                ? 'hover:bg-rose-500/[0.04]'
+                                : 'hover:bg-zinc-100/80 dark:hover:bg-[#171B22]'
                           }`}
                         >
                           <div className="flex flex-wrap items-start justify-between gap-3">

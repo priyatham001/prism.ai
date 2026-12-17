@@ -204,6 +204,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
   const [findQuery, setFindQuery] = useState('');
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
   const [dragOver, setDragOver] = useState(false);
+  const [dropRipple, setDropRipple] = useState<{ id: number; x: number; y: number } | null>(null);
 
   const lines = useMemo(() => file.content.split(/\r?\n/), [file.content]);
   const foldRanges = useMemo(
@@ -383,6 +384,15 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
         if (!onDropFiles) return;
         e.preventDefault();
         setDragOver(false);
+        const box = containerRef.current?.getBoundingClientRect();
+        if (box) {
+          setDropRipple({
+            id: Date.now(),
+            x: Math.max(24, Math.min(box.width - 24, e.clientX - box.left)),
+            y: Math.max(24, Math.min(box.height - 24, e.clientY - box.top)),
+          });
+          window.setTimeout(() => setDropRipple(null), 740);
+        }
         void collectDroppedFilesFromDataTransfer(e.dataTransfer).then((entries) => {
           if (entries.length > 0) {
             onDropFiles(entries);
@@ -390,13 +400,24 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
         });
       }}
       className={`relative flex flex-col h-full min-h-0 outline-none ${
-        dragOver ? 'ring-2 ring-inset ring-sky-500/60 bg-sky-500/[0.03]' : ''
+        dragOver ? 'bg-sky-500/[0.03]' : ''
       }`}
     >
+      {dropRipple && (
+        <span
+          key={dropRipple.id}
+          aria-hidden="true"
+          className="prism-drop-ripple z-30"
+          style={{ left: `${dropRipple.x}px`, top: `${dropRipple.y}px` }}
+        />
+      )}
+
       {dragOver && (
-        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-sky-500/10 backdrop-blur-[1px]">
-          <div className="rounded-xl border border-sky-500/40 bg-white/95 dark:bg-[#171B22]/95 px-4 py-2.5 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-lg">
-            Drop source files, folders, or .zip archives to add to Code Workspace
+        <div className="pointer-events-none absolute inset-1.5 z-30 rounded-2xl p-[1.5px] prism-dropzone-rainbow-border shadow-[0_0_28px_-6px_rgba(99,102,241,0.45)]">
+          <div className="w-full h-full rounded-[14.5px] flex items-center justify-center bg-sky-50/85 dark:bg-[#0f1422]/86 backdrop-blur-[2px]">
+            <div className="rounded-xl border border-indigo-400/40 bg-white/95 dark:bg-[#171B22]/95 px-4 py-2.5 text-xs font-medium text-indigo-700 dark:text-sky-200 shadow-lg">
+              Drop source files, folders, or .zip archives to add to Code Workspace
+            </div>
           </div>
         </div>
       )}
