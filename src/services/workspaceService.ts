@@ -18,15 +18,21 @@ import type {
   CodeReviewReport,
   DashboardSummary,
   GitHubImportMetadata,
+  GitHubPrPublishCommentInput,
+  GitHubPrPublishResult,
   GroqModelId,
   GroqSettingsPublic,
   GroqTestResult,
+  ManagedAiProviderId,
+  ManagedProviderPublic,
+  ManagedProviderTestResult,
   MultiProviderResponse,
   PrismProject,
   ProviderExecutionMode,
   SavedItem,
   TeamAdminOverview,
   TeamApprovalStatus,
+  TeamAuditLogRecord,
   TeamDocOrigin,
   TeamDocType,
   TeamDocumentRecord,
@@ -93,10 +99,10 @@ export async function resolveAuthHeader(): Promise<string | null> {
 }
 
 const DEFAULT_API_TIMEOUT_MS = 25_000;
-const AI_CHAT_TIMEOUT_MS = 58_000;
-const STREAM_FIRST_EVENT_TIMEOUT_MS = 32_000;
-const STREAM_IDLE_CHUNK_TIMEOUT_MS = 25_000;
-const STREAM_TOTAL_TIMEOUT_MS = 60_000;
+const AI_CHAT_TIMEOUT_MS = 95_000;
+const STREAM_FIRST_EVENT_TIMEOUT_MS = 40_000;
+const STREAM_IDLE_CHUNK_TIMEOUT_MS = 32_000;
+const STREAM_TOTAL_TIMEOUT_MS = 95_000;
 
 async function requestWorkspaceApi<T extends Record<string, unknown>>(
   path: string,
@@ -248,7 +254,7 @@ export async function orchestrateAiProviders(
     assistantMessage: AiMessage;
   }>('/api/ai/providers/orchestrate', {
     method: 'POST',
-    timeoutMs: 60_000,
+    timeoutMs: 95_000,
     signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -259,6 +265,65 @@ export async function orchestrateAiProviders(
     userMessage: data.userMessage,
     assistantMessage: data.assistantMessage,
   };
+}
+
+export async function fetchDemoCodeFiles(): Promise<{
+  sourceLabel: string;
+  files: CodeProjectFile[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    sourceLabel: string;
+    files: CodeProjectFile[];
+  }>('/api/code/demo', { timeoutMs: 15_000 });
+  return { sourceLabel: data.sourceLabel, files: data.files };
+}
+
+export async function fetchAdminProviders(): Promise<ManagedProviderPublic[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; providers: ManagedProviderPublic[] }>(
+    '/api/admin/providers',
+    { timeoutMs: 15_000 },
+  );
+  return data.providers;
+}
+
+export async function updateAdminProvider(
+  providerId: ManagedAiProviderId,
+  patch: { enabled?: boolean; apiKey?: string; clearStoredKey?: boolean },
+): Promise<ManagedProviderPublic> {
+  const data = await requestWorkspaceApi<{ ok: boolean; provider: ManagedProviderPublic }>(
+    `/api/admin/providers/${encodeURIComponent(providerId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.provider;
+}
+
+export async function testAdminProvider(providerId: ManagedAiProviderId): Promise<{
+  result: ManagedProviderTestResult;
+  providers: ManagedProviderPublic[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    result: ManagedProviderTestResult;
+    providers: ManagedProviderPublic[];
+  }>(`/api/admin/providers/${encodeURIComponent(providerId)}/test`, {
+    method: 'POST',
+    timeoutMs: 35_000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({}),
+  });
+  return { result: data.result, providers: data.providers };
+}
+
+export async function fetchTeamAuditLogs(limit = 50): Promise<TeamAuditLogRecord[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; logs: TeamAuditLogRecord[] }>(
+    `/api/team/audit-logs?limit=${encodeURIComponent(String(limit))}`,
+  );
+  return data.logs;
 }
 
 // PRISM Code Studio endpoints
@@ -295,7 +360,7 @@ export async function parseCodeDiff(diffText: string): Promise<CodeProjectFile[]
 
 export async function runCodeAnalysis(
   payload: {
-    files: Array<{ path: string; content: string; changed?: boolean }>;
+    files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
     sourceLabel?: string;
     includeAiSummary?: boolean;
   },
@@ -305,7 +370,7 @@ export async function runCodeAnalysis(
     '/api/code/analyze',
     {
       method: 'POST',
-      timeoutMs: 45_000,
+      timeoutMs: 56_000,
       signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -314,11 +379,35 @@ export async function runCodeAnalysis(
   return data.report;
 }
 
+export async function publishGitHubPrReview(payload: {
+  repository: string;
+  pullNumber: number;
+  summaryBody: string;
+  comments: GitHubPrPublishCommentInput[];
+  humanApproved: boolean;
+  token?: string;
+}): Promise<GitHubPrPublishResult> {
+  return requestWorkspaceApi<GitHubPrPublishResult & Record<string, unknown>>(
+    '/api/code/github/pr/publish',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
 export async function requestCodeFix(
   payload: {
     filePath: string;
     fileContent: string;
     finding: CodeFinding;
+    regenerate?: boolean;
+    previousFixedSnippet?: string;
+    previousExplanation?: string;
+    instruction?: string;
+    attempt?: number;
   },
   signal?: AbortSignal,
 ): Promise<CodeFixSuggestion> {
@@ -360,6 +449,7 @@ export async function sendAiChatMessage(payload: {
   prompt: string;
   mode: AiWorkspaceMode;
   speed?: AiSpeedMode;
+  preferredProvider?: ProviderExecutionMode;
   conversationId?: string | null;
   conversationTitle?: string;
   replaceFromMessageId?: string | null;
@@ -393,9 +483,11 @@ export async function sendAiChatMessage(payload: {
 
 export interface StreamAiChatCallbacks {
   signal?: AbortSignal;
+  onStatus?: (event: { message: string; activeProvider?: string }) => void;
   onStep?: (step: AiProcessStep) => void;
   onThought?: (delta: string) => void;
   onDelta?: (delta: string) => void;
+  onReplace?: (text: string) => void;
 }
 
 export interface StreamAiChatResult {
@@ -411,6 +503,7 @@ export async function streamAiChatMessage(
     prompt: string;
     mode: AiWorkspaceMode;
     speed?: AiSpeedMode;
+    preferredProvider?: ProviderExecutionMode;
     voiceMode?: boolean;
     conversationId?: string | null;
     conversationTitle?: string;
@@ -577,7 +670,13 @@ export async function streamAiChatMessage(
     resetIdleWatchdog(STREAM_IDLE_CHUNK_TIMEOUT_MS);
 
     const type = parsed['type'];
-    if (type === 'step' && parsed['step'] && typeof parsed['step'] === 'object') {
+    if (type === 'status') {
+      callbacks.onStatus?.({
+        message: typeof parsed['message'] === 'string' ? parsed['message'] : '',
+        activeProvider:
+          typeof parsed['activeProvider'] === 'string' ? parsed['activeProvider'] : undefined,
+      });
+    } else if (type === 'step' && parsed['step'] && typeof parsed['step'] === 'object') {
       callbacks.onStep?.(parsed['step'] as AiProcessStep);
     } else if (type === 'thought' && typeof parsed['text'] === 'string') {
       callbacks.onThought?.(parsed['text']);
@@ -587,6 +686,12 @@ export async function streamAiChatMessage(
         accumulatedDelta += parsed['text'];
       }
       callbacks.onDelta?.(parsed['text']);
+    } else if (type === 'replace' && typeof parsed['text'] === 'string') {
+      if (parsed['text'].length > 0) {
+        receivedDelta = true;
+        accumulatedDelta = parsed['text'];
+      }
+      callbacks.onReplace?.(parsed['text']);
     } else if (type === 'done') {
       receivedDone = true;
       finalResult = {

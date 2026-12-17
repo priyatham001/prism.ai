@@ -103,20 +103,62 @@ export class AiServiceError extends Error {
 }
 
 export const PRISM_AI_MODEL = 'gemini-3.5-flash-lite';
+export const PRISM_GEMINI_REASONING_DEFAULT = 'gemini-3-flash-preview';
 
-// Safe context & timeout limits tuned for Vercel (maxDuration: 60s) and Node runtime
-const MAX_TOTAL_REQUEST_BUDGET_MS = 52_000;
-const FAST_ATTEMPT_TIMEOUT_MS = 22_000;
-const DEEP_ATTEMPT_TIMEOUT_MS = 32_000;
-const STREAM_CHUNK_IDLE_TIMEOUT_MS = 24_000;
-const HEALTH_CHECK_TIMEOUT_MS = 7_000;
+export interface AiTokenUsageSummary {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export function getGeminiFlashModel(): string {
+  const custom = (process.env['PRISM_GEMINI_FLASH_MODEL'] || '').trim();
+  return custom || PRISM_AI_MODEL;
+}
+
+export function getGeminiReasoningModel(): string {
+  const custom = (process.env['PRISM_GEMINI_REASONING_MODEL'] || '').trim();
+  return custom || PRISM_GEMINI_REASONING_DEFAULT;
+}
+
+function extractGeminiUsage(meta: unknown): AiTokenUsageSummary {
+  if (!meta || typeof meta !== 'object') {
+    return { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
+  }
+  const rec = meta as Record<string, unknown>;
+  const inputTokens =
+    typeof rec['promptTokenCount'] === 'number' && Number.isFinite(rec['promptTokenCount'])
+      ? Math.max(0, Math.round(rec['promptTokenCount']))
+      : 0;
+  const candidatesTokens =
+    typeof rec['candidatesTokenCount'] === 'number' && Number.isFinite(rec['candidatesTokenCount'])
+      ? Math.max(0, Math.round(rec['candidatesTokenCount']))
+      : 0;
+  const thoughtsTokens =
+    typeof rec['thoughtsTokenCount'] === 'number' && Number.isFinite(rec['thoughtsTokenCount'])
+      ? Math.max(0, Math.round(rec['thoughtsTokenCount']))
+      : 0;
+  const outputTokens = candidatesTokens + thoughtsTokens;
+  const totalTokens =
+    typeof rec['totalTokenCount'] === 'number' && Number.isFinite(rec['totalTokenCount'])
+      ? Math.max(0, Math.round(rec['totalTokenCount']))
+      : inputTokens + outputTokens;
+  return { inputTokens, outputTokens, totalTokens };
+}
+
+// Safe context & timeout limits bounded within 30s single-provider / 90s chain budget
+const MAX_TOTAL_REQUEST_BUDGET_MS = 28_000;
+const FAST_ATTEMPT_TIMEOUT_MS = 14_000;
+const DEEP_ATTEMPT_TIMEOUT_MS = 20_000;
+const STREAM_CHUNK_IDLE_TIMEOUT_MS = 14_000;
+const HEALTH_CHECK_TIMEOUT_MS = 6_000;
 const HEALTH_CACHE_TTL_MS = 60_000;
 const HEALTH_UNAVAILABLE_TTL_MS = 20_000;
 const HEALTH_FORCE_COOLDOWN_MS = 10_000;
 
-const MAX_RETRIES = 4; // Up to 5 attempts strictly bounded by MAX_TOTAL_REQUEST_BUDGET_MS (52s)
-const BASE_RETRY_DELAY_MS = 550;
-const MAX_RETRY_DELAY_MS = 4_500;
+const MAX_RETRIES = 1; // Fast fail-over within total 30s budget
+const BASE_RETRY_DELAY_MS = 350;
+const MAX_RETRY_DELAY_MS = 1_500;
 
 const MAX_HISTORY_TURNS = 24;
 const MAX_HISTORY_CHARS = 64_000;
@@ -191,11 +233,11 @@ export function getConfiguredApiKey(): string | null {
   return key;
 }
 
-export async function getGenAiClient(): Promise<{
+export async function getGenAiClient(apiKeyOverride?: string): Promise<{
   ai: GoogleGenAIClient;
   ThinkingLevel: typeof ThinkingLevelEnum;
 }> {
-  const apiKey = getConfiguredApiKey();
+  const apiKey = (apiKeyOverride && apiKeyOverride.trim()) || getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
       'AI configuration is missing.',
@@ -714,7 +756,7 @@ function extractUpstreamErrorInfo(err: unknown): ParsedUpstreamError {
   };
 }
 
-export function mapProviderError(err: unknown): AiServiceError {
+export function mapProviderError(err: unknown, modelName = PRISM_AI_MODEL): AiServiceError {
   if (err instanceof AiServiceError) return err;
 
   const info = extractUpstreamErrorInfo(err);
@@ -757,7 +799,7 @@ export function mapProviderError(err: unknown): AiServiceError {
     lower.includes('is not supported for generatecontent')
   ) {
     return new AiServiceError(
-      `Configured AI model (${PRISM_AI_MODEL}) is unavailable.`,
+      `Configured AI model (${modelName}) is unavailable.`,
       404,
       'MODEL_UNAVAILABLE',
       { category: 'MODEL_UNAVAILABLE', retryable: false },
@@ -947,6 +989,7 @@ export async function generatePrismReply(params: {
   durationMs: number;
   retryAttempts: number;
   requestId: string;
+  usage: AiTokenUsageSummary;
 }> {
   const requestId = params.requestId || createAiRequestId();
   const endpoint = params.endpoint || '/api/ai/chat';
@@ -1020,6 +1063,7 @@ export async function generatePrismReply(params: {
         }
 
         const durationMs = Date.now() - startedAt;
+        const usage = extractGeminiUsage(response.usageMetadata);
         recordRuntimeHealthHint('connected', `Connected to ${PRISM_AI_MODEL}`, undefined, durationMs);
         logAiDiagnostic({
           requestId,
@@ -1039,6 +1083,7 @@ export async function generatePrismReply(params: {
           durationMs,
           retryAttempts,
           requestId,
+          usage,
         };
       } catch (err) {
         attemptSignal.cleanup();
@@ -1119,6 +1164,197 @@ export async function generatePrismReply(params: {
   }
 }
 
+/**
+ * Executes a structured JSON Gemini call with model fallback (e.g. reasoning model -> flash-lite),
+ * bounded retries, schema enforcement, and real token usage extraction for multi-agent review.
+ */
+export async function generateStructuredGeminiCall(params: {
+  systemInstruction: string;
+  prompt: string;
+  responseJsonSchema?: Record<string, unknown>;
+  models?: string[];
+  temperature?: number;
+  maxOutputTokens?: number;
+  thinkingLevel?: 'low' | 'medium';
+  timeoutMs?: number;
+  apiKeyOverride?: string;
+  signal?: AbortSignal;
+  requestId?: string;
+  endpoint?: string;
+}): Promise<{
+  text: string;
+  model: string;
+  durationMs: number;
+  retryAttempts: number;
+  fallbackUsed: boolean;
+  usage: AiTokenUsageSummary;
+}> {
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || '/api/code/analyze';
+  const startedAt = Date.now();
+  const { ai, ThinkingLevel } = await getGenAiClient(params.apiKeyOverride);
+
+  const candidateModels = Array.from(
+    new Set(
+      (params.models && params.models.length > 0
+        ? params.models
+        : [getGeminiFlashModel(), PRISM_AI_MODEL]
+      ).filter((m) => typeof m === 'string' && m.trim().length > 0),
+    ),
+  );
+  const primaryModel = candidateModels[0] || PRISM_AI_MODEL;
+  const perAttemptBudget = Math.min(26_000, Math.max(4_000, params.timeoutMs ?? 18_000));
+  let retryAttempts = 0;
+  let lastErr: AiServiceError | null = null;
+
+  for (let mIdx = 0; mIdx < candidateModels.length; mIdx += 1) {
+    const candidateModel = candidateModels[mIdx];
+    const maxModelRetries = mIdx === candidateModels.length - 1 ? 2 : 1;
+
+    for (let attempt = 0; attempt <= maxModelRetries; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new DOMException('Aborted', 'AbortError');
+      }
+      const elapsed = Date.now() - startedAt;
+      const modelBudget =
+        mIdx + 1 < candidateModels.length ? Math.min(perAttemptBudget, 12_000) : perAttemptBudget;
+      const remaining = Math.min(modelBudget, MAX_TOTAL_REQUEST_BUDGET_MS - elapsed);
+      if (remaining < 2_000) {
+        throw lastErr || new AiServiceError('AI review step timed out.', 504, 'AI_TIMEOUT', {
+          category: 'TIMEOUT',
+          retryable: true,
+        });
+      }
+
+      const attemptSignal = createAttemptSignal(params.signal, remaining);
+      try {
+        const config: Record<string, unknown> = {
+          systemInstruction: params.systemInstruction,
+          abortSignal: attemptSignal.signal,
+          responseMimeType: 'application/json',
+          ...(params.responseJsonSchema ? { responseJsonSchema: params.responseJsonSchema } : {}),
+          ...(typeof params.temperature === 'number' ? { temperature: params.temperature } : {}),
+          ...(typeof params.maxOutputTokens === 'number'
+            ? { maxOutputTokens: params.maxOutputTokens }
+            : {}),
+          ...(params.thinkingLevel
+            ? {
+                thinkingConfig: {
+                  thinkingLevel:
+                    params.thinkingLevel === 'medium' ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW,
+                },
+              }
+            : {}),
+        };
+
+        const response = await ai.models.generateContent({
+          model: candidateModel,
+          contents: [{ role: 'user', parts: [{ text: params.prompt }] }],
+          config: config as never,
+        });
+        attemptSignal.cleanup();
+
+        const text = typeof response.text === 'string' ? response.text.trim() : '';
+        if (!text) {
+          const finishReason = response.candidates?.[0]?.finishReason;
+          if (isSafetyOrPolicyFinishReason(finishReason)) {
+            throw new AiServiceError(
+              'AI review response was blocked by safety policy.',
+              422,
+              'CONTENT_BLOCKED',
+              { category: 'CONTENT_BLOCKED', retryable: false },
+            );
+          }
+          throw new AiServiceError('AI returned an empty JSON response.', 502, 'INVALID_AI_RESPONSE', {
+            category: 'EMPTY_RESPONSE',
+            retryable: true,
+          });
+        }
+
+        const durationMs = Date.now() - startedAt;
+        const usage = extractGeminiUsage(response.usageMetadata);
+        logAiDiagnostic({
+          requestId,
+          timestamp: new Date().toISOString(),
+          endpoint,
+          model: candidateModel,
+          durationMs,
+          httpStatus: 200,
+          retryAttempts,
+          errorCategory: null,
+          responseReceived: true,
+        });
+
+        return {
+          text,
+          model: candidateModel,
+          durationMs,
+          retryAttempts,
+          fallbackUsed: candidateModel !== primaryModel,
+          usage,
+        };
+      } catch (err) {
+        attemptSignal.cleanup();
+        if (params.signal?.aborted) {
+          throw new DOMException('Aborted', 'AbortError');
+        }
+        const mapped = attemptSignal.didTimeout()
+          ? new AiServiceError('Request timed out. Please retry.', 504, 'AI_TIMEOUT', {
+              category: 'TIMEOUT',
+              retryable: true,
+            })
+          : mapProviderError(err, candidateModel);
+        lastErr = mapped;
+
+        if (
+          mapped.code === 'MISSING_API_KEY' ||
+          mapped.code === 'API_KEY_INVALID' ||
+          mapped.code === 'CONTEXT_TOO_LARGE'
+        ) {
+          throw mapped;
+        }
+
+        const hasNextModel = mIdx + 1 < candidateModels.length;
+        if (
+          hasNextModel &&
+          (mapped.code === 'MODEL_UNAVAILABLE' ||
+            mapped.code === 'PERMISSION_DENIED' ||
+            mapped.code === 'RATE_LIMITED' ||
+            mapped.status === 404 ||
+            mapped.status === 503 ||
+            mapped.category === 'TIMEOUT')
+        ) {
+          retryAttempts += 1;
+          break;
+        }
+
+        if (mapped.retryable && attempt < maxModelRetries) {
+          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          if (MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs >= 3_000) {
+            retryAttempts += 1;
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+        }
+
+        if (hasNextModel) {
+          retryAttempts += 1;
+          break;
+        }
+        throw mapped;
+      }
+    }
+  }
+
+  throw (
+    lastErr ||
+    new AiServiceError('AI service temporarily unavailable.', 503, 'AI_UPSTREAM_UNAVAILABLE', {
+      category: 'RETRY_EXHAUSTED',
+      retryable: true,
+    })
+  );
+}
+
 async function nextStreamChunkWithTimeout<T>(
   iterator: AsyncIterator<T>,
   timeoutMs: number,
@@ -1171,6 +1407,7 @@ export async function streamPrismReply(params: {
   signal?: AbortSignal;
   requestId?: string;
   endpoint?: string;
+  apiKeyOverride?: string;
   onEvent: (event: AiStreamEvent) => void;
 }): Promise<{
   text: string;
@@ -1181,6 +1418,7 @@ export async function streamPrismReply(params: {
   aborted: boolean;
   retryAttempts: number;
   requestId: string;
+  usage: AiTokenUsageSummary;
 }> {
   const requestId = params.requestId || createAiRequestId();
   const endpoint = params.endpoint || '/api/ai/chat/stream';
@@ -1200,7 +1438,7 @@ export async function streamPrismReply(params: {
   };
 
   try {
-    const { ai, ThinkingLevel } = await getGenAiClient();
+    const { ai, ThinkingLevel } = await getGenAiClient(params.apiKeyOverride);
 
     // Step 1: Context validation, role normalization & size budgeting
     const prepStart = Date.now();
@@ -1255,6 +1493,7 @@ export async function streamPrismReply(params: {
 
     let fullText = '';
     let fullThoughts = '';
+    let lastUsage: AiTokenUsageSummary = { inputTokens: 0, outputTokens: 0, totalTokens: 0 };
     let firstTextReceived = false;
     let emittedAnyOutput = false;
     let streamStart = 0;
@@ -1332,6 +1571,9 @@ export async function streamPrismReply(params: {
           if (step.done) break;
           const chunk = step.value;
 
+          if (chunk.usageMetadata) {
+            lastUsage = extractGeminiUsage(chunk.usageMetadata);
+          }
           const candidate = chunk.candidates?.[0];
           if (candidate?.finishReason) {
             lastFinishReason = candidate.finishReason;
@@ -1460,6 +1702,7 @@ export async function streamPrismReply(params: {
           aborted,
           retryAttempts,
           requestId,
+          usage: lastUsage,
         };
       } catch (err) {
         attemptSignal.cleanup();
@@ -1495,6 +1738,7 @@ export async function streamPrismReply(params: {
             aborted: true,
             retryAttempts,
             requestId,
+            usage: lastUsage,
           };
         }
 

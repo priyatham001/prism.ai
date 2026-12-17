@@ -63,6 +63,8 @@ interface StoredGroqSettings {
 
 export interface AskGroqOptions {
   model?: string | null;
+  fallbackOrder?: GroqModelId[];
+  responseFormatJson?: boolean;
   temperature?: number;
   maxTokens?: number;
   memberId?: string | null;
@@ -79,6 +81,8 @@ export interface AskGroqResult {
   modelUsed: GroqModelId;
   modelLabel: string;
   tokensUsed: number;
+  inputTokens: number;
+  outputTokens: number;
   durationMs: number;
   status: 'completed';
   switchedFromModel: GroqModelId | null;
@@ -123,11 +127,29 @@ function defaultStoredSettings(): StoredGroqSettings {
   };
 }
 
-function getCipherSecretKey(): Buffer {
+export function isGroqEncryptionSecretConfigured(): boolean {
+  const envSecret = (process.env['AUTH_SECRET'] || process.env['GROQ_SETTINGS_SECRET'] || '').trim();
+  return envSecret.length >= 16;
+}
+
+function getCipherSecretKey(requireForWrite = false): Buffer | null {
   const envSecret = (process.env['AUTH_SECRET'] || process.env['GROQ_SETTINGS_SECRET'] || '').trim();
   if (envSecret.length >= 16) {
     return crypto.createHash('sha256').update(`prism-groq:${envSecret}`).digest();
   }
+
+  const isProductionRuntime = isVercel || process.env['NODE_ENV'] === 'production';
+  if (isProductionRuntime) {
+    if (requireForWrite) {
+      throw new GroqServiceError(
+        'AUTH_SECRET or GROQ_SETTINGS_SECRET (16+ chars) must be configured in production before storing encrypted Groq keys.',
+        500,
+        'GROQ_CIPHER_SECRET_MISSING',
+      );
+    }
+    return null;
+  }
+
   try {
     if (!fs.existsSync(DATA_DIR)) {
       fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
@@ -138,16 +160,31 @@ function getCipherSecretKey(): Buffer {
         return crypto.createHash('sha256').update(existing).digest();
       }
     }
+    if (!requireForWrite) return null;
     const seed = crypto.randomBytes(32).toString('hex');
     fs.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 0o600 });
     return crypto.createHash('sha256').update(seed).digest();
   } catch {
-    return crypto.createHash('sha256').update('prism-groq-ephemeral-fallback').digest();
+    if (requireForWrite) {
+      throw new GroqServiceError(
+        'Unable to initialize secure local key storage. Set AUTH_SECRET or GROQ_SETTINGS_SECRET.',
+        500,
+        'GROQ_CIPHER_SECRET_MISSING',
+      );
+    }
+    return null;
   }
 }
 
 function encryptApiKey(plaintext: string): string {
-  const key = getCipherSecretKey();
+  const key = getCipherSecretKey(true);
+  if (!key) {
+    throw new GroqServiceError(
+      'AUTH_SECRET or GROQ_SETTINGS_SECRET is required to encrypt Groq API keys.',
+      500,
+      'GROQ_CIPHER_SECRET_MISSING',
+    );
+  }
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
@@ -160,7 +197,8 @@ function decryptApiKey(payload: string | null | undefined): string | null {
   const parts = payload.split('.');
   if (parts.length !== 3) return null;
   try {
-    const key = getCipherSecretKey();
+    const key = getCipherSecretKey(false);
+    if (!key) return null;
     const iv = Buffer.from(parts[0], 'base64url');
     const tag = Buffer.from(parts[1], 'base64url');
     const ciphertext = Buffer.from(parts[2], 'base64url');
@@ -565,7 +603,10 @@ export async function askGroq(prompt: string, options: AskGroqOptions = {}): Pro
       ? Math.min(8192, Math.max(64, Math.round(options.maxTokens)))
       : stored.maxTokens;
 
-  const fallbackOrder = buildGroqFallbackOrder(options.model || stored.defaultModel);
+  const fallbackOrder =
+    options.fallbackOrder && options.fallbackOrder.length > 0
+      ? options.fallbackOrder
+      : buildGroqFallbackOrder(options.model || stored.defaultModel);
   const initialModel = fallbackOrder[0];
   const client = createGroqClient(effectiveKey);
   const messages = buildGroqMessages(prompt, options);
@@ -578,31 +619,68 @@ export async function askGroq(prompt: string, options: AskGroqOptions = {}): Pro
     }
 
     try {
-      const completion = await client.chat.completions.create(
-        {
-          model: candidateModel,
-          messages,
-          temperature,
-          max_tokens: maxTokens,
-        },
-        options.signal ? { signal: options.signal } : undefined,
-      );
+      let completion;
+      try {
+        completion = await client.chat.completions.create(
+          {
+            model: candidateModel,
+            messages,
+            temperature,
+            max_tokens: maxTokens,
+            ...(options.responseFormatJson ? { response_format: { type: 'json_object' } } : {}),
+          },
+          options.signal ? { signal: options.signal } : undefined,
+        );
+      } catch (jsonModeErr) {
+        const jsonErrStatus =
+          typeof jsonModeErr === 'object' && jsonModeErr !== null && 'status' in jsonModeErr
+            ? Number((jsonModeErr as { status?: unknown }).status)
+            : 0;
+        const errMsg = jsonModeErr instanceof Error ? jsonModeErr.message.toLowerCase() : '';
+        if (
+          options.responseFormatJson &&
+          (jsonErrStatus === 400 ||
+            errMsg.includes('response_format') ||
+            errMsg.includes('json_object') ||
+            errMsg.includes('json_validate_failed'))
+        ) {
+          completion = await client.chat.completions.create(
+            {
+              model: candidateModel,
+              messages,
+              temperature,
+              max_tokens: Math.max(maxTokens, 512),
+            },
+            options.signal ? { signal: options.signal } : undefined,
+          );
+        } else {
+          throw jsonModeErr;
+        }
+      }
 
       const text = completion.choices?.[0]?.message?.content?.trim() || '';
       if (!text) {
         throw new Error('Empty response returned by Groq model');
       }
 
+      const inputTokens =
+        typeof completion.usage?.prompt_tokens === 'number' ? completion.usage.prompt_tokens : 0;
+      const outputTokens =
+        typeof completion.usage?.completion_tokens === 'number' ? completion.usage.completion_tokens : 0;
       const tokensUsed =
         typeof completion.usage?.total_tokens === 'number'
           ? completion.usage.total_tokens
-          : Math.max(1, Math.round((prompt.length + text.length) / 4));
+          : inputTokens + outputTokens > 0
+            ? inputTokens + outputTokens
+            : Math.max(1, Math.round((prompt.length + text.length) / 4));
 
       return {
         text,
         modelUsed: candidateModel,
         modelLabel: formatGroqModelLabel(candidateModel),
         tokensUsed,
+        inputTokens,
+        outputTokens,
         durationMs: Date.now() - startedAt,
         status: 'completed',
         switchedFromModel: candidateModel !== initialModel ? initialModel : null,
@@ -620,8 +698,10 @@ export async function askGroq(prompt: string, options: AskGroqOptions = {}): Pro
 
       const nextModel = fallbackOrder[i + 1];
       if (nextModel) {
-        const notice = 'Groq rate limit reached, switching to fallback model...';
-        console.warn(`${notice} (${candidateModel} -> ${nextModel}: ${classified.safeReason})`);
+        const notice = classified.isRateLimit
+          ? 'Groq rate limit reached, switching to fallback model...'
+          : `Groq fallback (${classified.safeReason}), switching model...`;
+        console.warn(`${notice} (${candidateModel} -> ${nextModel})`);
         fallbackEvents.push(`${notice} (${candidateModel} -> ${nextModel})`);
         options.onFallback?.({
           fromModel: candidateModel,

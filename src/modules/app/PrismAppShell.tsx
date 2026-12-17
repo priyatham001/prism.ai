@@ -1,20 +1,27 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
+  Archive,
   AudioLines,
+  BarChart3,
   Bookmark,
   Brain,
+  Bug,
   Check,
+  CheckSquare,
   ChevronDown,
   Code2,
+  Cpu,
   Download,
   FileCode2,
-  FolderGit2,
-  Archive,
-  BarChart3,
-  CheckSquare,
   FileText,
+  FolderGit2,
   FolderKanban,
+  FolderTree,
+  GitBranch,
+  GitPullRequest,
+  HelpCircle,
   History,
   LayoutGrid,
   Loader2,
@@ -23,11 +30,10 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
-  PanelRightClose,
-  PanelRightOpen,
   RefreshCw,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Sparkles,
@@ -46,6 +52,8 @@ import type {
   AiWorkspaceMode,
   AuthUser,
   CodeFinding,
+  CodeFindingAgent,
+  CodeFixItemState,
   CodeFixSuggestion,
   CodeProjectFile,
   CodeReviewHistoryEntry,
@@ -55,10 +63,15 @@ import type {
   GitHubConnectionStatus,
   GitHubImportMetadata,
   GroqSettingsPublic,
+  ManagedAiProviderId,
+  ManagedProviderPublic,
   MultiFilePatchItem,
   PrismProject,
+  ProviderExecutionMode,
+  RepairBatchProgress,
   ReviewReport,
   SavedItem,
+  TeamAuditLogRecord,
   TeamMemberIdentity,
   TeamTaskRecord,
 } from '../../types/contracts';
@@ -68,20 +81,26 @@ import {
   WorkspaceApiError,
   deleteCodeReview,
   deleteConversation,
+  fetchAdminProviders,
   fetchAiProviders,
   fetchCodeReviews,
   fetchConversations,
   fetchDashboardSummary,
+  fetchDemoCodeFiles,
   fetchGroqSettings,
   fetchProjects,
   fetchSavedItems,
   fetchSettings,
+  fetchTeamAuditLogs,
   fetchTeamMe,
   fetchTeamTasks,
   importGitHubRepository,
   parseCodeDiff,
+  publishGitHubPrReview,
   requestCodeFix,
   runCodeAnalysis,
+  testAdminProvider,
+  updateAdminProvider,
   updateSettings,
 } from '../../services/workspaceService';
 import {
@@ -101,12 +120,25 @@ import { TeamDocsView } from '../team/TeamDocsView';
 import { PromptArchiveView } from '../team/PromptArchiveView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
 import {
+  AnalysisHistoryView,
+  HelpModal,
+  RepositoryHubView,
+} from '../studio/WorkspaceSubViews';
+import {
   ImportDiffModal,
   ImportGitHubModal,
+  MAX_IMPORT_FILES,
+  MAX_TOTAL_IMPORT_BYTES,
   OpenProjectModal,
   PasteCodeModal,
-  extractFilesFromZip,
-  readUploadedSourceFiles,
+  type UploadNoticeState,
+  type UploadProgressState,
+  type UploadSkipReason,
+  type UploadedFileEntry,
+  downloadProjectArchiveZip,
+  downloadSingleCodeFile,
+  extractFilesFromZipDetailed,
+  readUploadedSourceFilesDetailed,
 } from '../studio/ImportModals';
 
 const CodeReviewDashboard = lazy(() =>
@@ -122,6 +154,10 @@ type ActiveTab =
   | 'review'
   | 'home'
   | 'projects'
+  | 'repository'
+  | 'analysis_history'
+  | 'pull_requests'
+  | 'github_integration'
   | 'history'
   | 'saved'
   | 'settings'
@@ -131,16 +167,18 @@ type ActiveTab =
   | 'team_reports'
   | 'admin_team_docs'
   | 'admin_prompt_archive';
-type MobileStudioPane = 'editor' | 'ai';
+type FloatingAssistantView = 'closed' | 'open' | 'minimized';
 
 interface PrismAppShellProps {
   user: AuthUser;
   signingOut: boolean;
+  autoRunDemo?: boolean;
   onUserUpdated: (user: AuthUser) => void;
   onSignOut: () => void;
   onSwitchToAccountAuth: () => void;
-  onRecoverGuestSession?: () => Promise<{ ok: boolean; error?: string }>;
   onReplayIntro?: () => void;
+  onDemoTriggered?: () => void;
+  onRecoverGuestSession?: () => Promise<{ ok: boolean; error?: string }>;
 }
 
 function groupConversationsByRecency(conversations: AiConversation[]): Array<{
@@ -178,37 +216,59 @@ const SECTION_TITLES: Record<ActiveTab, string> = {
   review: 'Multi-Agent Code Review',
   home: 'Overview',
   projects: 'Projects',
-  history: 'History',
-  saved: 'Saved Items',
+  repository: 'Repository',
+  analysis_history: 'Analysis History',
+  pull_requests: 'Pull Requests',
+  github_integration: 'GitHub Integration',
+  history: 'Prompt & Chat History',
+  saved: 'Saved Reports & Items',
   settings: 'Settings',
-  team_docs: 'My Documentation',
-  team_prompts: 'My Prompts',
-  team_tasks: 'My Tasks',
-  team_reports: 'My Progress Reports',
+  team_docs: 'Documentation',
+  team_prompts: 'Prompt History',
+  team_tasks: 'Tasks',
+  team_reports: 'Team Activity & Reports',
   admin_team_docs: 'Team Documentation',
-  admin_prompt_archive: 'Complete Prompt Archive',
+  admin_prompt_archive: 'Team Activity & Prompt Archive',
 };
+
+function inferPastedFileName(code: string): string {
+  const t = code.trim();
+  if (/^\s*#include\s*</m.test(t) && /std::|iostream|vector|class\s+\w+/.test(t)) return 'src/snippet.cpp';
+  if (/^\s*#include\s*</m.test(t)) return 'src/snippet.c';
+  if (/\bpublic\s+class\s+\w+|System\.out\.print/.test(t)) return 'src/Snippet.java';
+  if (/\bdef\s+\w+\(|\bimport\s+\w+|print\(/.test(t) && !/[;{}]/.test(t)) return 'src/snippet.py';
+  if (/\bSELECT\b.+\bFROM\b/i.test(t)) return 'src/query.sql';
+  if (/\bfn\s+\w+\(|\blet\s+mut\b/.test(t)) return 'src/main.rs';
+  if (/\bpackage\s+main\b|\bfunc\s+\w+\(/.test(t)) return 'src/main.go';
+  if (/<html|<div|<section/i.test(t)) return 'src/index.html';
+  return 'src/snippet.ts';
+}
 
 export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   user,
   signingOut,
+  autoRunDemo = false,
   onUserUpdated,
   onSignOut,
   onSwitchToAccountAuth,
-  onRecoverGuestSession,
   onReplayIntro,
+  onDemoTriggered,
+  onRecoverGuestSession,
 }) => {
   const { theme, setTheme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>('workspace');
   const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [aiPanelOpen, setAiPanelOpen] = useState(true);
+  const [sidebarWidth, setSidebarWidth] = useState(272);
+  const [assistantView, setAssistantView] = useState<FloatingAssistantView>('closed');
+  const [assistantStreaming, setAssistantStreaming] = useState(false);
+  const [preferredAgentFilter, setPreferredAgentFilter] = useState<'all' | CodeFindingAgent>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const [mobileStudioPane, setMobileStudioPane] = useState<MobileStudioPane>('editor');
   const [chatSearchOpen, setChatSearchOpen] = useState(false);
   const [chatSearchQuery, setChatSearchQuery] = useState('');
-  const [explorerQuery, setExplorerQuery] = useState('');
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [adminDrawerOpen, setAdminDrawerOpen] = useState(false);
+  const [helpModalOpen, setHelpModalOpen] = useState(false);
+  const [adminTab, setAdminTab] = useState<'providers' | 'audit'>('providers');
 
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [projects, setProjects] = useState<PrismProject[]>([]);
@@ -216,6 +276,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [reviewHistory, setReviewHistory] = useState<CodeReviewHistoryEntry[]>([]);
   const [adminProviders, setAdminProviders] = useState<AiProviderDescriptor[]>([]);
+  const [managedProviders, setManagedProviders] = useState<ManagedProviderPublic[]>([]);
+  const [providerKeyInputs, setProviderKeyInputs] = useState<Record<string, string>>({});
+  const [providerBusyId, setProviderBusyId] = useState<string | null>(null);
+  const [providerNotice, setProviderNotice] = useState<string | null>(null);
+  const [auditLogs, setAuditLogs] = useState<TeamAuditLogRecord[]>([]);
+  const [promptAuditDecisions, setPromptAuditDecisions] = useState<
+    Record<string, 'pending' | 'approved' | 'reverted'>
+  >({});
   const [teamIdentity, setTeamIdentity] = useState<TeamMemberIdentity | null>(null);
   const [teamTasks, setTeamTasks] = useState<TeamTaskRecord[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
@@ -234,6 +302,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [projectViewFocusId, setProjectViewFocusId] = useState<string | null>(null);
   const [speed, setSpeed] = useState<AiSpeedMode>('fast');
   const [mode, setMode] = useState<AiWorkspaceMode>('general');
+  const [providerMode, setProviderMode] = useState<ProviderExecutionMode>('auto');
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [pendingQuickPrompt, setPendingQuickPrompt] = useState<{
     prompt: string;
@@ -246,13 +315,16 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   // Central Code Studio State
   const [sourceLabel, setSourceLabel] = useState('Active Workspace');
   const [githubMeta, setGithubMeta] = useState<GitHubImportMetadata | null>(null);
+  const [originalCodeFiles, setOriginalCodeFiles] = useState<CodeProjectFile[]>([]);
   const [codeFiles, setCodeFiles] = useState<CodeProjectFile[]>([]);
+  const [workspaceViewMode, setWorkspaceViewMode] = useState<'repaired' | 'original'>('repaired');
   const [openTabs, setOpenTabs] = useState<string[]>([]);
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [highlightLine, setHighlightLine] = useState<number | null>(null);
   const [selectedFinding, setSelectedFinding] = useState<CodeFinding | null>(null);
   const [codeReport, setCodeReport] = useState<CodeReviewReport | null>(null);
   const [analyzingCode, setAnalyzingCode] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [fixPreview, setFixPreview] = useState<CodeFixSuggestion | null>(null);
   const [generatingFixId, setGeneratingFixId] = useState<string | null>(null);
@@ -264,6 +336,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
   const [gitSyncOpen, setGitSyncOpen] = useState(false);
   const [ghStatus, setGhStatus] = useState<GitHubConnectionStatus | null>(null);
+  const [fixLedger, setFixLedger] = useState<Record<string, CodeFixItemState>>({});
+  const [repairBatchProgress, setRepairBatchProgress] = useState<RepairBatchProgress | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
+  const [uploadNotice, setUploadNotice] = useState<UploadNoticeState | null>(null);
 
   // Import Modals & File Inputs
   const [githubModalOpen, setGithubModalOpen] = useState(false);
@@ -280,6 +356,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const guestRecoveryAttemptedRef = useRef(false);
+  const repairBatchAbortRef = useRef<AbortController | null>(null);
 
   const loadWorkspaceData = useCallback(async () => {
     setWorkspaceError(null);
@@ -403,7 +480,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setActiveFilePath(path);
     setHighlightLine(typeof line === 'number' ? line : null);
     setActiveTab('workspace');
-    setMobileStudioPane('editor');
   }, []);
 
   const closeFileTab = useCallback(
@@ -426,8 +502,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       label: string,
       ghMeta: GitHubImportMetadata | null,
       autoScan = true,
+      nextOriginals?: CodeProjectFile[],
     ) => {
+      const snapshotOriginals = (nextOriginals ?? nextFiles).map((f) => ({ ...f, changed: false }));
+      setOriginalCodeFiles(snapshotOriginals);
       setCodeFiles(nextFiles);
+      setWorkspaceViewMode('repaired');
       setSourceLabel(label);
       setGithubMeta(ghMeta);
       const initialTabs = nextFiles.slice(0, 4).map((f) => f.path);
@@ -437,10 +517,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setSelectedFinding(null);
       setFixPreview(null);
       setFixError(null);
+      if (!nextOriginals) {
+        setActiveConversationId(null);
+      }
+      setFixLedger({});
+      setRepairBatchProgress(null);
       setAnalysisError(null);
       setCodeReport(null);
       setActiveTab('workspace');
-      setMobileStudioPane('editor');
       setMobileNavOpen(false);
 
       if (autoScan && nextFiles.length > 0) {
@@ -451,6 +535,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               path: f.path,
               content: f.content,
               changed: f.changed,
+              ...(f.changedLines ? { changedLines: f.changedLines } : {}),
             })),
             sourceLabel: label,
             includeAiSummary: true,
@@ -520,6 +605,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             path: f.path,
             content: f.content,
             changed: f.changed,
+            ...(f.changedLines ? { changedLines: f.changedLines } : {}),
           })),
           sourceLabel,
           includeAiSummary: true,
@@ -537,6 +623,31 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     },
     [analyzingCode, codeFiles, refreshSummaryAndLists, sourceLabel],
   );
+
+  const handleRunDemoReview = useCallback(
+    async (focus: 'all' | 'security' = 'all') => {
+      if (demoLoading || analyzingCode) return;
+      setPreferredAgentFilter(focus);
+      setActiveTab('workspace');
+      setDemoLoading(true);
+      setAnalysisError(null);
+      try {
+        const demo = await fetchDemoCodeFiles();
+        await loadCodeSetIntoWorkspace(demo.files, demo.sourceLabel, null, true);
+      } catch (err) {
+        setAnalysisError(err instanceof Error ? err.message : 'Unable to load demo code sample.');
+      } finally {
+        setDemoLoading(false);
+      }
+    },
+    [analyzingCode, demoLoading, loadCodeSetIntoWorkspace],
+  );
+
+  useEffect(() => {
+    if (!autoRunDemo || loading) return;
+    onDemoTriggered?.();
+    void handleRunDemoReview('all');
+  }, [autoRunDemo, handleRunDemoReview, loading, onDemoTriggered]);
 
   const handleTriggerImport = useCallback((action: ImportMenuAction) => {
     setActiveTab('workspace');
@@ -559,41 +670,226 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   }, []);
 
+  const handleRemoveCodeFile = useCallback(
+    (targetPath: string) => {
+      const nextFiles = codeFiles.filter((f) => f.path !== targetPath);
+      if (nextFiles.length === codeFiles.length) return;
+      setOriginalCodeFiles((prev) => prev.filter((f) => f.path !== targetPath));
+      setCodeFiles(nextFiles);
+      setFixLedger((prev) => {
+        const next: Record<string, CodeFixItemState> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (v.filePath !== targetPath) next[k] = v;
+        }
+        return next;
+      });
+      setOpenTabs((prev) => {
+        const nextTabs = prev.filter((p) => p !== targetPath);
+        if (activeFilePath === targetPath) {
+          setActiveFilePath(nextTabs[nextTabs.length - 1] ?? nextFiles[0]?.path ?? null);
+          setHighlightLine(null);
+        }
+        return nextTabs;
+      });
+      if (selectedFinding?.filePath === targetPath) {
+        setSelectedFinding(null);
+      }
+      if (fixPreview?.filePath === targetPath) {
+        setFixPreview(null);
+      }
+      if (codeReport) {
+        const filteredFindings = codeReport.findings.filter((f) => f.filePath !== targetPath);
+        const summaryCounts = { critical: 0, high: 0, medium: 0, low: 0 };
+        const byAgent = { security: 0, performance: 0, quality: 0, dependencies: 0 };
+        for (const f of filteredFindings) {
+          summaryCounts[f.severity] += 1;
+          byAgent[f.agent] += 1;
+        }
+        setCodeReport(
+          nextFiles.length === 0
+            ? null
+            : {
+                ...codeReport,
+                filesScanned: nextFiles.length,
+                findings: filteredFindings,
+                summaryCounts,
+                byAgent,
+              },
+        );
+      }
+      const shortName = targetPath.split('/').pop() || targetPath;
+      if (nextFiles.length === 0) {
+        setSourceLabel('Active Workspace');
+        setGithubMeta(null);
+      }
+      setUploadNotice({
+        tone: 'success',
+        title: `Removed ${shortName}`,
+        detail: nextFiles.length > 0 ? `${nextFiles.length} file(s) remaining in workspace.` : 'Workspace is now empty.',
+      });
+    },
+    [activeFilePath, codeFiles, codeReport, fixPreview?.filePath, selectedFinding?.filePath],
+  );
+
+  const handleUploadFileList = useCallback(
+    async (inputFiles: FileList | File[] | UploadedFileEntry[]) => {
+      const rawEntries: UploadedFileEntry[] = Array.from(
+        inputFiles as ArrayLike<File | UploadedFileEntry>,
+      ).map((item) => (item instanceof File ? { file: item } : item));
+      if (rawEntries.length === 0) return;
+
+      setAnalysisError(null);
+      setUploadNotice(null);
+
+      const zipEntries = rawEntries.filter((e) => e.file.name.toLowerCase().endsWith('.zip'));
+      const sourceEntries = rawEntries.filter((e) => !e.file.name.toLowerCase().endsWith('.zip'));
+
+      const aggregatedFiles: CodeProjectFile[] = [];
+      const aggregatedSkipped: Array<{ path: string; reason: UploadSkipReason }> = [];
+      let totalInputFiles = 0;
+
+      try {
+        for (let z = 0; z < zipEntries.length; z += 1) {
+          const zFile = zipEntries[z].file;
+          const report = await extractFilesFromZipDetailed(zFile, (processed, total, curPath) => {
+            const pct = Math.round((processed / Math.max(1, total)) * 85);
+            setUploadProgress({
+              active: true,
+              phase: 'extracting',
+              label: `Extracting ${zFile.name}${curPath ? ` (${curPath.split('/').pop()})` : ''}...`,
+              processed,
+              total,
+              percent: pct,
+            });
+          });
+          totalInputFiles += report.totalInputCount;
+          aggregatedSkipped.push(...report.skipped);
+          for (const f of report.files) {
+            const idx = aggregatedFiles.findIndex((m) => m.path === f.path);
+            if (idx >= 0) aggregatedFiles[idx] = f;
+            else aggregatedFiles.push(f);
+          }
+        }
+
+        if (sourceEntries.length > 0) {
+          const report = await readUploadedSourceFilesDetailed(sourceEntries, (processed, total, curPath) => {
+            const pct = Math.round((processed / Math.max(1, total)) * 85);
+            setUploadProgress({
+              active: true,
+              phase: 'validating',
+              label: `Validating ${curPath ? curPath.split('/').pop() : `file ${processed}`} (${processed}/${total})...`,
+              processed,
+              total,
+              percent: pct,
+            });
+          });
+          totalInputFiles += report.totalInputCount;
+          aggregatedSkipped.push(...report.skipped);
+          for (const f of report.files) {
+            const idx = aggregatedFiles.findIndex((m) => m.path === f.path);
+            if (idx >= 0) aggregatedFiles[idx] = f;
+            else aggregatedFiles.push(f);
+          }
+        }
+
+        // Replace workspace on clean ZIP-only import into empty or new archive; merge when adding individual files
+        const baseList = zipEntries.length > 0 && sourceEntries.length === 0 ? [] : [...codeFiles];
+        let totalMergedBytes = baseList.reduce((sum, f) => sum + f.size, 0);
+        let addedCount = 0;
+
+        for (const f of aggregatedFiles) {
+          const idx = baseList.findIndex((m) => m.path === f.path);
+          if (idx >= 0) {
+            baseList[idx] = f;
+            addedCount += 1;
+          } else if (baseList.length < MAX_IMPORT_FILES && totalMergedBytes + f.size <= MAX_TOTAL_IMPORT_BYTES) {
+            baseList.push(f);
+            totalMergedBytes += f.size;
+            addedCount += 1;
+          } else {
+            aggregatedSkipped.push({ path: f.path, reason: 'limit_reached' });
+          }
+        }
+
+        const meaningfulSkips = aggregatedSkipped.filter((s) => s.reason !== 'ignored_folder');
+        const nextLabel =
+          zipEntries.length === 1 && sourceEntries.length === 0
+            ? zipEntries[0].file.name.replace(/\.zip$/i, '')
+            : codeFiles.length > 0 && !(zipEntries.length > 0 && sourceEntries.length === 0)
+              ? sourceLabel
+              : baseList.length === 1
+                ? baseList[0].name
+                : `${baseList.length} Uploaded Files`;
+
+        setUploadProgress({
+          active: true,
+          phase: 'analyzing',
+          label: `Uploaded ${addedCount} file(s). Running multi-agent code review...`,
+          processed: baseList.length,
+          total: baseList.length,
+          percent: 95,
+        });
+
+        setUploadNotice(
+          meaningfulSkips.length > 0
+            ? {
+                tone: 'warning',
+                title: `Loaded ${addedCount} file(s) · Skipped ${meaningfulSkips.length} file(s)`,
+                detail: `Skipped (${meaningfulSkips
+                  .slice(0, 3)
+                  .map((s) => `${s.path.split('/').pop()}: ${s.reason.replace('_', ' ')}`)
+                  .join(', ')}${meaningfulSkips.length > 3 ? ', ...' : ''}).`,
+              }
+            : {
+                tone: 'success',
+                title: `Loaded ${addedCount} file(s) into Code Workspace`,
+                detail:
+                  totalInputFiles > addedCount
+                    ? `Total workspace files: ${baseList.length} (ignored build/lock assets).`:
+                    `Ready in workspace (${baseList.length} total).`,
+              },
+        );
+
+        const replaceWorkspace = zipEntries.length > 0 && sourceEntries.length === 0;
+        const mergedOriginals = replaceWorkspace
+          ? baseList.map((f) => ({ ...f, changed: false }))
+          : (() => {
+              const origMap = new Map(originalCodeFiles.map((f) => [f.path, f]));
+              for (const f of aggregatedFiles) {
+                origMap.set(f.path, { ...f, changed: false });
+              }
+              return baseList.map((f) => origMap.get(f.path) || { ...f, changed: false });
+            })();
+        await loadCodeSetIntoWorkspace(baseList, nextLabel, null, true, mergedOriginals);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Unable to upload or extract selected files.';
+        setAnalysisError(msg);
+        setUploadNotice({
+          tone: 'error',
+          title: 'Upload failed',
+          detail: msg,
+        });
+      } finally {
+        setUploadProgress(null);
+      }
+    },
+    [codeFiles, loadCodeSetIntoWorkspace, originalCodeFiles, sourceLabel],
+  );
+
   const handleZipSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const copy = Array.from(files);
     e.target.value = '';
-    if (!file) return;
-    setAnalysisError(null);
-    try {
-      const extracted = await extractFilesFromZip(file);
-      await loadCodeSetIntoWorkspace(extracted, file.name.replace(/\.zip$/i, ''), null, true);
-    } catch (err) {
-      setAnalysisError(err instanceof Error ? err.message : 'Unable to extract ZIP archive.');
-    }
+    await handleUploadFileList(copy);
   };
 
   const handleIndividualFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const selected = Array.from(e.target.files || []);
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const copy = Array.from(files);
     e.target.value = '';
-    if (selected.length === 0) return;
-    setAnalysisError(null);
-    try {
-      const parsed = await readUploadedSourceFiles(selected);
-      const merged = [...codeFiles];
-      for (const f of parsed) {
-        const idx = merged.findIndex((m) => m.path === f.path);
-        if (idx >= 0) merged[idx] = f;
-        else merged.push(f);
-      }
-      await loadCodeSetIntoWorkspace(
-        merged,
-        codeFiles.length > 0 ? sourceLabel : parsed.length === 1 ? parsed[0].name : `${parsed.length} Uploaded Files`,
-        null,
-        true,
-      );
-    } catch (err) {
-      setAnalysisError(err instanceof Error ? err.message : 'Unable to read selected files.');
-    }
+    await handleUploadFileList(copy);
   };
 
   const handleGitHubImportSubmit = async (payload: {
@@ -604,17 +900,46 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   }) => {
     setGithubImporting(true);
     setGithubError(null);
+    setUploadNotice(null);
+    setUploadProgress({
+      active: true,
+      phase: 'importing',
+      label: `Importing ${payload.repository} from GitHub...`,
+      processed: 0,
+      total: 1,
+      percent: 45,
+    });
     try {
       const res = await importGitHubRepository(payload);
       setGithubModalOpen(false);
       const label = res.metadata.pullNumber
         ? `${res.metadata.owner}/${res.metadata.repo} #${res.metadata.pullNumber}`
         : `${res.metadata.owner}/${res.metadata.repo}`;
+      setUploadProgress({
+        active: true,
+        phase: 'analyzing',
+        label: `Imported ${res.files.length} files from ${label}. Running multi-agent review...`,
+        processed: res.files.length,
+        total: res.files.length,
+        percent: 90,
+      });
+      setUploadNotice({
+        tone: res.metadata.truncated ? 'warning' : 'success',
+        title: `Imported ${res.files.length} file(s) from ${label}`,
+        detail: res.metadata.pullNumber
+          ? `Pull Request #${res.metadata.pullNumber} (${res.metadata.changedFilesCount} changed file(s)) loaded.`
+          : res.metadata.truncated
+            ? `Workspace limit (${MAX_IMPORT_FILES} files) reached; highest-signal source files prioritized.`
+            : `Branch ${res.metadata.branch} loaded cleanly.`,
+      });
       await loadCodeSetIntoWorkspace(res.files, label, res.metadata, true);
     } catch (err) {
-      setGithubError(err instanceof Error ? err.message : 'GitHub import failed.');
+      const msg = err instanceof Error ? err.message : 'GitHub import failed.';
+      setGithubError(msg);
+      setUploadNotice({ tone: 'error', title: 'GitHub import failed', detail: msg });
     } finally {
       setGithubImporting(false);
+      setUploadProgress(null);
     }
   };
 
@@ -650,22 +975,68 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     );
   };
 
-  const handleRequestFix = async (finding: CodeFinding) => {
+  const handleRequestFix = async (
+    finding: CodeFinding,
+    options?: { regenerate?: boolean; instruction?: string },
+  ) => {
     const file = codeFiles.find((f) => f.path === finding.filePath);
     if (!file) return;
     openFileTab(finding.filePath, finding.startLine);
     setSelectedFinding(finding);
     setGeneratingFixId(finding.id);
     setFixError(null);
+    const priorEntry = fixLedger[finding.id];
+    const nextAttempt = options?.regenerate ? (priorEntry?.attempts || 1) + 1 : 1;
+
+    setFixLedger((prev) => ({
+      ...prev,
+      [finding.id]: {
+        findingId: finding.id,
+        filePath: finding.filePath,
+        status: 'generating',
+        fix: priorEntry?.fix || null,
+        error: null,
+        attempts: nextAttempt,
+      },
+    }));
+
     try {
       const fix = await requestCodeFix({
         filePath: file.path,
         fileContent: file.content,
         finding,
+        regenerate: Boolean(options?.regenerate),
+        previousFixedSnippet: options?.regenerate ? priorEntry?.fix?.fixedSnippet : undefined,
+        previousExplanation: options?.regenerate ? priorEntry?.fix?.explanation : undefined,
+        instruction: options?.instruction,
+        attempt: nextAttempt,
       });
+      setFixLedger((prev) => ({
+        ...prev,
+        [finding.id]: {
+          findingId: finding.id,
+          filePath: finding.filePath,
+          status: 'ready',
+          fix,
+          error: null,
+          attempts: fix.attempt || nextAttempt,
+        },
+      }));
       setFixPreview(fix);
     } catch (err) {
-      setFixError(err instanceof Error ? err.message : 'Unable to generate code fix.');
+      const msg = err instanceof Error ? err.message : 'Unable to generate code fix.';
+      setFixError(msg);
+      setFixLedger((prev) => ({
+        ...prev,
+        [finding.id]: {
+          findingId: finding.id,
+          filePath: finding.filePath,
+          status: 'error',
+          fix: priorEntry?.fix || null,
+          error: msg,
+          attempts: nextAttempt,
+        },
+      }));
     } finally {
       setGeneratingFixId(null);
     }
@@ -795,7 +1166,33 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [activeImport, codeFiles, openFileTab],
   );
 
+  const handleRejectFix = (target: CodeFinding | CodeFixSuggestion) => {
+    const findingId = 'findingId' in target ? target.findingId : target.id;
+    const filePath = target.filePath;
+    setFixLedger((prev) => ({
+      ...prev,
+      [findingId]: {
+        findingId,
+        filePath,
+        status: 'rejected',
+        fix: prev[findingId]?.fix || ('findingId' in target ? target : null),
+        error: null,
+        attempts: prev[findingId]?.attempts || 1,
+      },
+    }));
+    if (fixPreview?.findingId === findingId) {
+      setFixPreview(null);
+    }
+    setFixError(null);
+  };
+
   const handleConfirmApplyFix = async (fix: CodeFixSuggestion) => {
+    if (fix.validation && !fix.validation.valid) {
+      setFixError(
+        `Cannot apply invalid syntax patch (${fix.validation.errors.join('; ')}). Please regenerate the fix first.`,
+      );
+      return;
+    }
     const nextFiles = codeFiles.map((f) =>
       f.path === fix.filePath
         ? { ...f, content: fix.fixedFileContent, size: fix.fixedFileContent.length, changed: true }
@@ -803,16 +1200,296 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     );
     setCodeFiles(nextFiles);
     setUnsavedPaths((prev) => new Set(prev).add(fix.filePath));
+    setWorkspaceViewMode('repaired');
+    setFixLedger((prev) => ({
+      ...prev,
+      [fix.findingId]: {
+        findingId: fix.findingId,
+        filePath: fix.filePath,
+        status: 'applied',
+        fix,
+        error: null,
+        attempts: prev[fix.findingId]?.attempts || fix.attempt || 1,
+      },
+    }));
     setFixPreview(null);
     setFixError(null);
+    setUploadNotice({
+      tone: 'success',
+      title: `Applied verified repair to ${fix.filePath}`,
+      detail: 'Original imported file remains preserved. Re-scanning Repaired Workspace...',
+    });
     await handleRunCodeReview(nextFiles);
+  };
+
+  const handleRepairAllFindings = async () => {
+    if (!codeReport || codeReport.findings.length === 0) return;
+    const candidates = codeReport.findings.filter((f) => {
+      const st = fixLedger[f.id]?.status;
+      return st !== 'applied' && st !== 'ready' && st !== 'rejected';
+    });
+    if (candidates.length === 0) {
+      const firstReady = Object.values(fixLedger).find(
+        (entry) => entry.status === 'ready' && entry.fix,
+      )?.fix;
+      if (firstReady) {
+        setFixPreview(firstReady);
+        openFileTab(firstReady.filePath, firstReady.startLine);
+      }
+      return;
+    }
+
+    const controller = new AbortController();
+    repairBatchAbortRef.current = controller;
+    let completed = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let firstGeneratedFix: CodeFixSuggestion | null = null;
+
+    setFixError(null);
+    setRepairBatchProgress({
+      active: true,
+      total: candidates.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      currentFindingTitle: candidates[0]?.title || null,
+    });
+
+    try {
+      for (const finding of candidates) {
+        if (controller.signal.aborted) break;
+        const file = codeFiles.find((f) => f.path === finding.filePath);
+        if (!file) {
+          completed += 1;
+          failed += 1;
+          continue;
+        }
+        setRepairBatchProgress({
+          active: true,
+          total: candidates.length,
+          completed,
+          succeeded,
+          failed,
+          currentFindingTitle: finding.title,
+        });
+        setGeneratingFixId(finding.id);
+        setFixLedger((prev) => ({
+          ...prev,
+          [finding.id]: {
+            findingId: finding.id,
+            filePath: finding.filePath,
+            status: 'generating',
+            fix: prev[finding.id]?.fix || null,
+            error: null,
+            attempts: prev[finding.id]?.attempts || 1,
+          },
+        }));
+
+        try {
+          const fix = await requestCodeFix(
+            {
+              filePath: file.path,
+              fileContent: file.content,
+              finding,
+              attempt: (fixLedger[finding.id]?.attempts || 0) + 1,
+            },
+            controller.signal,
+          );
+          succeeded += 1;
+          if (!firstGeneratedFix) firstGeneratedFix = fix;
+          setFixLedger((prev) => ({
+            ...prev,
+            [finding.id]: {
+              findingId: finding.id,
+              filePath: finding.filePath,
+              status: 'ready',
+              fix,
+              error: null,
+              attempts: fix.attempt || 1,
+            },
+          }));
+        } catch (err) {
+          if (controller.signal.aborted) break;
+          failed += 1;
+          const msg = err instanceof Error ? err.message : 'Unable to generate fix.';
+          setFixLedger((prev) => ({
+            ...prev,
+            [finding.id]: {
+              findingId: finding.id,
+              filePath: finding.filePath,
+              status: 'error',
+              fix: prev[finding.id]?.fix || null,
+              error: msg,
+              attempts: prev[finding.id]?.attempts || 1,
+            },
+          }));
+        } finally {
+          completed += 1;
+          setGeneratingFixId(null);
+        }
+      }
+    } finally {
+      repairBatchAbortRef.current = null;
+      setRepairBatchProgress(null);
+      setGeneratingFixId(null);
+      if (firstGeneratedFix) {
+        setFixPreview(firstGeneratedFix);
+        openFileTab(firstGeneratedFix.filePath, firstGeneratedFix.startLine);
+      }
+      if (!controller.signal.aborted) {
+        setUploadNotice({
+          tone: failed > 0 && succeeded === 0 ? 'warning' : 'success',
+          title: `Batch repair prepared ${succeeded}/${candidates.length} fix(es)`,
+          detail:
+            'Review each Original vs Corrected diff card or click Apply Ready Fixes to update the Repaired Workspace.',
+        });
+      }
+    }
+  };
+
+  const handleCancelRepairBatch = () => {
+    repairBatchAbortRef.current?.abort();
+    repairBatchAbortRef.current = null;
+    setRepairBatchProgress(null);
+    setGeneratingFixId(null);
+  };
+
+  const handleApplyBatchFixes = async (fixesToApply: CodeFixSuggestion[]) => {
+    const validFixes = fixesToApply.filter((f) => f.validation?.valid !== false);
+    if (validFixes.length === 0) return;
+
+    const byFile = new Map<string, CodeFixSuggestion[]>();
+    for (const f of validFixes) {
+      const list = byFile.get(f.filePath) || [];
+      list.push(f);
+      byFile.set(f.filePath, list);
+    }
+
+    const appliedIds = new Set<string>();
+    const nextFiles = codeFiles.map((file) => {
+      const fileFixes = byFile.get(file.path);
+      if (!fileFixes || fileFixes.length === 0) return file;
+
+      // Apply non-overlapping fixes from bottom line range to top so earlier lines stay aligned
+      const sorted = [...fileFixes].sort((a, b) => b.startLine - a.startLine);
+      const lines = file.content.replace(/\r\n/g, '\n').split('\n');
+      let lastAppliedStart = Number.POSITIVE_INFINITY;
+
+      for (const patch of sorted) {
+        if (patch.endLine >= lastAppliedStart) {
+          continue;
+        }
+        const sIdx = Math.max(0, Math.min(lines.length, patch.startLine - 1));
+        const eIdx = Math.max(sIdx + 1, Math.min(lines.length, patch.endLine));
+        lines.splice(sIdx, eIdx - sIdx, ...patch.fixedSnippet.replace(/\r\n/g, '\n').split('\n'));
+        lastAppliedStart = patch.startLine;
+        appliedIds.add(patch.findingId);
+      }
+
+      const nextContent = lines.join('\n');
+      return {
+        ...file,
+        content: nextContent,
+        size: nextContent.length,
+        changed: nextContent !== file.content || file.changed,
+      };
+    });
+
+    setCodeFiles(nextFiles);
+    setWorkspaceViewMode('repaired');
+    setFixLedger((prev) => {
+      const next = { ...prev };
+      for (const id of appliedIds) {
+        if (next[id]) {
+          next[id] = { ...next[id], status: 'applied', error: null };
+        }
+      }
+      return next;
+    });
+    if (fixPreview && appliedIds.has(fixPreview.findingId)) {
+      setFixPreview(null);
+    }
+    setUploadNotice({
+      tone: 'success',
+      title: `Applied ${appliedIds.size} validated repair(s) to Repaired Workspace`,
+      detail: 'Original files remain preserved. Re-scanning Repaired Workspace to verify fixes...',
+    });
+    await handleRunCodeReview(nextFiles);
+  };
+
+  const handleRevertFileToOriginal = (targetPath: string) => {
+    const orig = originalCodeFiles.find((f) => f.path === targetPath);
+    if (!orig) return;
+    const nextFiles = codeFiles.map((f) =>
+      f.path === targetPath ? { ...orig, changed: false } : f,
+    );
+    setCodeFiles(nextFiles);
+    setFixLedger((prev) => {
+      const next = { ...prev };
+      for (const [k, v] of Object.entries(next)) {
+        if (v.filePath === targetPath && v.status === 'applied') {
+          next[k] = { ...v, status: 'ready' };
+        }
+      }
+      return next;
+    });
+    setUploadNotice({
+      tone: 'success',
+      title: `Reverted ${targetPath} to Original Snapshot`,
+    });
+    void handleRunCodeReview(nextFiles);
+  };
+
+  const handleResetRepairWorkspace = () => {
+    if (originalCodeFiles.length === 0) return;
+    const restored = originalCodeFiles.map((f) => ({ ...f, changed: false }));
+    setCodeFiles(restored);
+    setWorkspaceViewMode('repaired');
+    setFixPreview(null);
+    setFixLedger((prev) => {
+      const next: Record<string, CodeFixItemState> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        next[k] = v.status === 'applied' ? { ...v, status: 'ready' } : v;
+      }
+      return next;
+    });
+    setUploadNotice({
+      tone: 'success',
+      title: 'Reset Repaired Workspace to Original Snapshot',
+    });
+    void handleRunCodeReview(restored);
+  };
+
+  const handleDownloadSingleFile = (targetPath?: string) => {
+    const pathToSave = targetPath || activeFilePath;
+    const file = codeFiles.find((f) => f.path === pathToSave);
+    if (!file) return;
+    downloadSingleCodeFile(file);
+    setUploadNotice({
+      tone: 'success',
+      title: `Downloaded ${file.name}`,
+      detail: 'Exported from Repaired Workspace.',
+    });
+  };
+
+  const handleDownloadRepairedZip = () => {
+    if (codeFiles.length === 0) return;
+    const name = downloadProjectArchiveZip(
+      codeFiles,
+      `${sourceLabel || 'prism'}-repaired`,
+    );
+    setUploadNotice({
+      tone: 'success',
+      title: `Downloaded ${name}`,
+      detail: `Packaged ${codeFiles.length} Repaired Workspace file(s).`,
+    });
   };
 
   const handleAskAiAboutFinding = (finding: CodeFinding) => {
     openFileTab(finding.filePath, finding.startLine);
     setSelectedFinding(finding);
-    setAiPanelOpen(true);
-    setMobileStudioPane('ai');
+    setAssistantView('open');
     setPendingQuickPrompt({
       id: Date.now(),
       mode: 'code',
@@ -823,7 +1500,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   // Workspace / Conversation Navigation
   const handleStartNewWorkspace = () => {
     setActiveConversationId(null);
+    repairBatchAbortRef.current?.abort();
+    repairBatchAbortRef.current = null;
+    setOriginalCodeFiles([]);
     setCodeFiles([]);
+    setWorkspaceViewMode('repaired');
+    setFixLedger({});
+    setRepairBatchProgress(null);
     setOpenTabs([]);
     setActiveFilePath(null);
     setHighlightLine(null);
@@ -832,14 +1515,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setFixPreview(null);
     setGithubMeta(null);
     setSourceLabel('Active Workspace');
+    setAnalysisError(null);
+    setUploadNotice(null);
+    setUploadProgress(null);
     setActiveTab('workspace');
     setMobileNavOpen(false);
   };
 
   const handleOpenVoiceMode = () => {
-    setActiveTab('workspace');
-    setAiPanelOpen(true);
-    setMobileStudioPane('ai');
     setMobileNavOpen(false);
     setVoiceModalOpen(true);
   };
@@ -847,9 +1530,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const handleQuickPrompt = (prompt: string, nextMode: AiWorkspaceMode) => {
     setActiveConversationId(null);
     setPendingQuickPrompt({ prompt, mode: nextMode, id: Date.now() });
-    setActiveTab('workspace');
-    setAiPanelOpen(true);
-    setMobileStudioPane('ai');
+    setAssistantView('open');
   };
 
   const handleOpenConversation = (conversationId: string) => {
@@ -858,9 +1539,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     if (target?.projectId) {
       setSelectedProjectId(target.projectId);
     }
-    setActiveTab('workspace');
-    setAiPanelOpen(true);
-    setMobileStudioPane('ai');
+    setAssistantView('open');
     setMobileNavOpen(false);
   };
 
@@ -969,11 +1648,55 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     URL.revokeObjectURL(url);
   };
 
-  const filteredCodeFiles = useMemo(() => {
-    const q = explorerQuery.trim().toLowerCase();
-    if (!q) return codeFiles;
-    return codeFiles.filter((f) => f.path.toLowerCase().includes(q));
-  }, [codeFiles, explorerQuery]);
+  const handleSubmitInitialPrompt = useCallback(
+    async (text: string, promptMode: 'ask' | 'review_code') => {
+      if (promptMode === 'review_code') {
+        const cleanPath = inferPastedFileName(text);
+        const file: CodeProjectFile = {
+          path: cleanPath,
+          name: cleanPath.split('/').pop() || cleanPath,
+          content: text,
+          language: cleanPath.split('.').pop() || 'typescript',
+          size: text.length,
+          changed: true,
+        };
+        await loadCodeSetIntoWorkspace([file], 'Pasted Snippet', null, true);
+        return;
+      }
+      setPendingQuickPrompt({ id: Date.now(), mode: 'code', prompt: text });
+      setAssistantView('open');
+    },
+    [loadCodeSetIntoWorkspace],
+  );
+
+  const handleSelectAgentFocus = useCallback(
+    (focus: 'all' | CodeFindingAgent) => {
+      setPreferredAgentFilter(focus);
+      setActiveTab('workspace');
+      setMobileNavOpen(false);
+      if (codeFiles.length > 0 && !codeReport && !analyzingCode) {
+        void handleRunCodeReview();
+      }
+    },
+    [analyzingCode, codeFiles.length, codeReport, handleRunCodeReview],
+  );
+
+  const startSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = sidebarWidth;
+    const onMove = (mv: PointerEvent) => {
+      setSidebarWidth(Math.min(380, Math.max(220, startW + (mv.clientX - startX))));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+
 
   const filteredConversations = useMemo(() => {
     const q = chatSearchQuery.trim().toLowerCase();
@@ -993,17 +1716,97 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     .map((p) => p[0]?.toUpperCase() || '')
     .join('');
 
+  const loadAdminDrawerData = useCallback(async () => {
+    setProviderNotice(null);
+    try {
+      const [list, gSettings] = await Promise.all([
+        fetchAiProviders(false),
+        fetchGroqSettings().catch(() => null),
+      ]);
+      setAdminProviders(list);
+      if (gSettings) setGroqSettings(gSettings);
+      if (teamIdentity?.isSuperAdmin) {
+        const [managed, logs] = await Promise.all([
+          fetchAdminProviders().catch(() => []),
+          fetchTeamAuditLogs(40).catch(() => []),
+        ]);
+        if (managed.length > 0) setManagedProviders(managed);
+        setAuditLogs(logs);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }, [teamIdentity?.isSuperAdmin]);
+
+  const handleToggleManagedProvider = async (prov: ManagedProviderPublic) => {
+    if (providerBusyId) return;
+    setProviderBusyId(prov.id);
+    setProviderNotice(null);
+    try {
+      const updated = await updateAdminProvider(prov.id, { enabled: !prov.enabled });
+      setManagedProviders((prev) => prev.map((p) => (p.id === prov.id ? updated : p)));
+      setProviderNotice(`${updated.name} ${updated.enabled ? 'enabled' : 'disabled'}.`);
+    } catch (err) {
+      setProviderNotice(err instanceof Error ? err.message : 'Unable to update provider.');
+    } finally {
+      setProviderBusyId(null);
+    }
+  };
+
+  const handleSaveProviderKey = async (provId: ManagedAiProviderId) => {
+    const key = (providerKeyInputs[provId] || '').trim();
+    if (!key || providerBusyId) return;
+    setProviderBusyId(provId);
+    setProviderNotice(null);
+    try {
+      const updated = await updateAdminProvider(provId, { apiKey: key });
+      setManagedProviders((prev) => prev.map((p) => (p.id === provId ? updated : p)));
+      setProviderKeyInputs((prev) => ({ ...prev, [provId]: '' }));
+      setProviderNotice(`${updated.name} key saved securely on server.`);
+    } catch (err) {
+      setProviderNotice(err instanceof Error ? err.message : 'Unable to update provider key.');
+    } finally {
+      setProviderBusyId(null);
+    }
+  };
+
+  const handleTestManagedProvider = async (provId: ManagedAiProviderId) => {
+    if (providerBusyId) return;
+    setProviderBusyId(provId);
+    setProviderNotice(null);
+    try {
+      const res = await testAdminProvider(provId);
+      setManagedProviders(res.providers);
+      setProviderNotice(
+        res.result.ok
+          ? `${res.result.name} connected (${res.result.latencyMs}ms).`
+          : `${res.result.name} failed: ${res.result.error || 'Connection error'}`,
+      );
+    } catch (err) {
+      setProviderNotice(err instanceof Error ? err.message : 'Provider connection test failed.');
+    } finally {
+      setProviderBusyId(null);
+    }
+  };
+
+  const navButtonClass = (active: boolean) =>
+    `w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
+      active
+        ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] border border-zinc-300/70 dark:border-[#272D36]'
+        : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/55 dark:hover:bg-[#171B22]/70 hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
+    }`;
+
   const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#f7f7f8] dark:bg-[#17171a] border-r border-zinc-200/80 dark:border-white/[0.06] select-none">
-      {/* Top Row: PRISM AI Logo & Branding */}
-      <div className="h-14 px-3 flex items-center justify-between shrink-0">
+    <div className="flex flex-col h-full bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36] select-none">
+      {/* Top Row: PRISM AI Logo & Collapse */}
+      <div className="h-14 px-3 flex items-center justify-between shrink-0 border-b border-zinc-200/70 dark:border-[#272D36]">
         <button
           type="button"
           onClick={() => setActiveTab('workspace')}
-          className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-zinc-200/60 dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
+          className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
         >
           <PrismLogoMark className="w-5 h-5 shrink-0" />
-          <span className="font-display text-[13px] font-semibold tracking-[0.14em] text-zinc-950 dark:text-white">
+          <span className="font-display text-[13px] font-semibold tracking-[0.14em] text-zinc-950 dark:text-[#F4F6F8]">
             PRISM AI
           </span>
         </button>
@@ -1012,9 +1815,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           <button
             type="button"
             onClick={handleStartNewWorkspace}
-            title="New workspace"
+            title="New workspace / reset studio"
             aria-label="New workspace"
-            className="p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            className="p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
           >
             <SquarePen className="w-4 h-4" />
           </button>
@@ -1022,9 +1825,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           <button
             type="button"
             onClick={() => setSidebarOpen(false)}
-            title="Close sidebar"
-            aria-label="Close sidebar"
-            className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/[0.08] transition-colors cursor-pointer"
+            title="Collapse sidebar to icon rail"
+            aria-label="Collapse sidebar"
+            className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
           >
             <PanelLeftClose className="w-4 h-4" />
           </button>
@@ -1033,205 +1836,423 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             type="button"
             onClick={() => setMobileNavOpen(false)}
             aria-label="Close navigation"
-            className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-white/[0.08] cursor-pointer"
+            className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
         </div>
       </div>
 
-      {/* Required Workspace Actions: New workspace, GitHub import, Upload project */}
-      <div className="px-2 pb-2 space-y-0.5 shrink-0">
-        <button
-          type="button"
-          onClick={handleStartNewWorkspace}
-          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-medium text-zinc-800 dark:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
-        >
-          <SquarePen className="w-4 h-4 shrink-0" />
-          <span>New workspace</span>
-        </button>
+      {/* Workspace Selector + New Project CTA */}
+      <div className="px-2.5 py-2.5 space-y-2 border-b border-zinc-200/70 dark:border-[#272D36] shrink-0">
+        <div className="flex items-center gap-1.5">
+          <select
+            value={selectedProjectId || ''}
+            onChange={(e) => {
+              const val = e.target.value;
+              if (!val) {
+                setSelectedProjectId(null);
+              } else {
+                handleOpenProjectInWorkspace(val);
+              }
+            }}
+            aria-label="Select workspace project"
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] focus:outline-none truncate"
+          >
+            <option value="">Active Studio Workspace</option>
+            {projects.map((p) => (
+              <option key={p.id} value={p.id}>
+                {p.name}
+              </option>
+            ))}
+          </select>
 
-        <button
-          type="button"
-          onClick={() => handleTriggerImport('github')}
-          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
-        >
-          <FolderGit2 className="w-4 h-4 shrink-0 text-sky-600 dark:text-sky-400" />
-          <span>GitHub import</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('projects');
+              setMobileNavOpen(false);
+            }}
+            title="Create or manage projects"
+            aria-label="New project"
+            className="px-2.5 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer shrink-0"
+          >
+            + New
+          </button>
+        </div>
+      </div>
 
-        <button
-          type="button"
-          onClick={() => handleTriggerImport('zip')}
-          className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-xl text-[13px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
-        >
-          <Upload className="w-4 h-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-          <span>Upload project</span>
-        </button>
+      {/* Scrollable Navigation + Explorers */}
+      <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-4">
+        {/* Section 1: Workspace */}
+        <div className="space-y-0.5">
+          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            Workspace
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('home');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'home')}
+          >
+            <LayoutGrid className="w-4 h-4 shrink-0" />
+            <span>Overview</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPreferredAgentFilter('all');
+              setActiveTab('workspace');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'workspace')}
+          >
+            <Code2 className="w-4 h-4 shrink-0" />
+            <span>Code Workspace</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('projects');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'projects')}
+          >
+            <FolderKanban className="w-4 h-4 shrink-0" />
+            <span>Projects</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('repository');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'repository')}
+          >
+            <GitBranch className="w-4 h-4 shrink-0" />
+            <span>Repository</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('workspace');
+              setSidebarOpen(true);
+              setMobileNavOpen(false);
+              if (codeFiles.length === 0) handleTriggerImport('files');
+            }}
+            className={navButtonClass(false)}
+          >
+            <FolderTree className="w-4 h-4 shrink-0" />
+            <span>File Explorer</span>
+          </button>
+        </div>
 
-        <div className="pt-1.5 mt-1.5 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
-          {(
-            [
-              { id: 'workspace', label: 'Studio Workspace', Icon: Code2 },
-              { id: 'review', label: 'Multi-Agent Review', Icon: ShieldCheck },
-              { id: 'projects', label: 'Projects', Icon: FolderKanban },
-              { id: 'home', label: 'Overview', Icon: LayoutGrid },
-              { id: 'saved', label: 'Saved', Icon: Bookmark },
-              { id: 'history', label: 'History', Icon: History },
-              { id: 'settings', label: 'Settings', Icon: Settings },
-            ] as Array<{ id: ActiveTab; label: string; Icon: React.FC<{ className?: string }> }>
-          ).map(({ id, label, Icon }) => {
-            const active = activeTab === id;
-            return (
-              <button
-                key={id}
-                type="button"
-                onClick={() => {
-                  setActiveTab(id);
-                  setMobileNavOpen(false);
-                }}
-                aria-current={active ? 'page' : undefined}
-                className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
-                  active
-                    ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-950 dark:text-white'
-                    : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/55 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-white'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{label}</span>
-              </button>
-            );
-          })}
+        {/* Section 2: AI Analysis & Reviews */}
+        <div className="space-y-0.5">
+          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            AI Analysis
+          </p>
+          <button
+            type="button"
+            onClick={() => handleSelectAgentFocus('all')}
+            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport))}
+          >
+            <Sparkles className="w-4 h-4 shrink-0 text-sky-400" />
+            <span>AI Code Review</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('review');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'review')}
+          >
+            <ShieldCheck className="w-4 h-4 shrink-0 text-indigo-400" />
+            <span>Multi-Agent Review</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectAgentFocus('security')}
+            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'security')}
+          >
+            <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400" />
+            <span>Security Analysis</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectAgentFocus('performance')}
+            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'performance')}
+          >
+            <Cpu className="w-4 h-4 shrink-0 text-amber-400" />
+            <span>Performance Analysis</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectAgentFocus('quality')}
+            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'quality')}
+          >
+            <Bug className="w-4 h-4 shrink-0 text-emerald-400" />
+            <span>Code Quality</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('analysis_history');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'analysis_history')}
+          >
+            <Activity className="w-4 h-4 shrink-0" />
+            <span>Analysis History</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('projects');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'projects')}
+          >
+            <FolderKanban className="w-4 h-4 shrink-0" />
+            <span>Projects</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('home');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'home')}
+          >
+            <LayoutGrid className="w-4 h-4 shrink-0" />
+            <span>Overview</span>
+          </button>
+        </div>
 
+        {/* Section 3: Development */}
+        <div className="space-y-0.5">
+          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            Development
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('pull_requests');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'pull_requests')}
+          >
+            <GitPullRequest className="w-4 h-4 shrink-0" />
+            <span>Pull Requests</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('github_integration');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'github_integration')}
+          >
+            <FolderGit2 className="w-4 h-4 shrink-0 text-sky-400" />
+            <span>GitHub Integration</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab(teamIdentity?.isTeamMember ? 'team_tasks' : 'projects');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'team_tasks')}
+          >
+            <CheckSquare className="w-4 h-4 shrink-0" />
+            <span>Tasks</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (teamIdentity?.isSuperAdmin) {
+                setAdminTab('audit');
+                setAdminDrawerOpen(true);
+                void loadAdminDrawerData();
+              } else if (teamIdentity?.isTeamMember) {
+                setActiveTab('team_reports');
+              } else {
+                setActiveTab('analysis_history');
+              }
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'team_reports' || activeTab === 'admin_prompt_archive')}
+          >
+            <BarChart3 className="w-4 h-4 shrink-0" />
+            <span>Team Activity</span>
+          </button>
+        </div>
+
+        {/* Section 4: Personal */}
+        <div className="space-y-0.5">
+          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            Personal
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('saved');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'saved')}
+          >
+            <Bookmark className="w-4 h-4 shrink-0" />
+            <span>Saved Reports</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (teamIdentity?.isTeamMember) {
+                setActiveTab('team_docs');
+              } else {
+                setHelpModalOpen(true);
+              }
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'team_docs' || activeTab === 'admin_team_docs')}
+          >
+            <FileText className="w-4 h-4 shrink-0" />
+            <span>Documentation</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab(teamIdentity?.isTeamMember ? 'team_prompts' : 'history');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'history' || activeTab === 'team_prompts')}
+          >
+            <History className="w-4 h-4 shrink-0" />
+            <span>Prompt History</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('settings');
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(activeTab === 'settings')}
+          >
+            <Settings className="w-4 h-4 shrink-0" />
+            <span>Settings</span>
+          </button>
           <button
             type="button"
             onClick={() => {
               setAdminDrawerOpen(true);
               setMobileNavOpen(false);
-              void Promise.all([
-                fetchAiProviders(false).then((list) => setAdminProviders(list)),
-                fetchGroqSettings().then((s) => setGroqSettings(s)),
-              ]).catch(() => {});
+              void loadAdminDrawerData();
             }}
-            className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/55 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
+            className={navButtonClass(false)}
           >
             <SlidersHorizontal className="w-4 h-4 shrink-0" />
-            <span>Admin controls</span>
+            <span>Admin Controls</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setHelpModalOpen(true);
+              setMobileNavOpen(false);
+            }}
+            className={navButtonClass(false)}
+          >
+            <HelpCircle className="w-4 h-4 shrink-0" />
+            <span>Help</span>
           </button>
         </div>
 
-        {/* Team Member Documentation & Prompt Archive Navigation */}
-        {teamIdentity?.isTeamMember && (
-          <div className="pt-1.5 mt-1.5 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
-            <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-              Documentation
+        {/* Team Super Admin Extended Navigation */}
+        {teamIdentity?.isSuperAdmin && (
+          <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36] space-y-0.5">
+            <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              Team Admin
             </p>
-            {(
-              [
-                { id: 'team_docs', label: 'My Documentation', Icon: FileText },
-                { id: 'team_prompts', label: 'My Prompts', Icon: Archive },
-                { id: 'team_tasks', label: 'My Tasks', Icon: CheckSquare },
-                { id: 'team_reports', label: 'My Progress Reports', Icon: BarChart3 },
-                ...(teamIdentity.isSuperAdmin
-                  ? ([
-                      {
-                        id: 'admin_team_docs',
-                        label: 'Team Documentation',
-                        Icon: Users,
-                      },
-                      {
-                        id: 'admin_prompt_archive',
-                        label: 'Complete Prompt Archive',
-                        Icon: ShieldCheck,
-                      },
-                    ] as const)
-                  : []),
-              ] as Array<{ id: ActiveTab; label: string; Icon: React.FC<{ className?: string }> }>
-            ).map(({ id, label, Icon }) => {
-              const active = activeTab === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => {
-                    setActiveTab(id);
-                    setMobileNavOpen(false);
-                  }}
-                  aria-current={active ? 'page' : undefined}
-                  className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
-                    active
-                      ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-950 dark:text-white'
-                      : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/55 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-white'
-                  }`}
-                >
-                  <Icon className="w-4 h-4 shrink-0" />
-                  <span className="truncate">{label}</span>
-                </button>
-              );
-            })}
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('admin_team_docs');
+                setMobileNavOpen(false);
+              }}
+              className={navButtonClass(activeTab === 'admin_team_docs')}
+            >
+              <Users className="w-4 h-4 shrink-0" />
+              <span>Team Documentation</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('admin_prompt_archive');
+                setMobileNavOpen(false);
+              }}
+              className={navButtonClass(activeTab === 'admin_prompt_archive')}
+            >
+              <ShieldCheck className="w-4 h-4 shrink-0" />
+              <span>Complete Prompt Archive</span>
+            </button>
           </div>
         )}
-      </div>
 
-      {/* Scrollable Sections: Project Explorer + Previous Conversations + Review History */}
-      <div className="flex-1 overflow-y-auto px-2 py-2 space-y-4 border-t border-zinc-200/60 dark:border-white/[0.05]">
-        {/* Project Explorer */}
-        <div>
-          <div className="px-2 pb-1 flex items-center justify-between gap-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
-              Project explorer
+        {/* Hierarchical Project File Explorer */}
+        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
+          <div className="px-2 pb-1.5 flex items-center justify-between gap-2">
+            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              Project Explorer
             </p>
-            {codeFiles.length > 0 && (
-              <span className="text-[10.5px] font-mono-dev text-zinc-400 tabular-nums">
-                {codeFiles.length}
-              </span>
-            )}
+            <div className="flex items-center gap-1.5">
+              {codeFiles.length > 0 && (
+                <>
+                  <span className="text-[10.5px] font-mono-dev text-zinc-400 dark:text-[#9BA4B0] tabular-nums">
+                    {codeFiles.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleStartNewWorkspace}
+                    title="Clear all workspace files"
+                    aria-label="Clear workspace files"
+                    className="p-0.5 rounded text-zinc-400 hover:text-rose-500 dark:hover:text-rose-400 cursor-pointer"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </>
+              )}
+            </div>
           </div>
-          {codeFiles.length > 6 && (
-            <div className="px-1 pb-1.5">
-              <input
-                type="text"
-                value={explorerQuery}
-                onChange={(e) => setExplorerQuery(e.target.value)}
-                placeholder="Filter files..."
-                className="w-full rounded-lg border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#222226] px-2.5 py-1 text-[11px] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
-              />
-            </div>
-          )}
-          {codeFiles.length === 0 ? (
-            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-zinc-500">
-              No repository loaded yet
-            </p>
-          ) : (
-            <div className="max-h-56 overflow-y-auto pr-0.5">
-              <FileExplorerTree
-                files={codeFiles}
-                activeFilePath={activeTab === 'workspace' ? activeFilePath : null}
-                report={codeReport}
-                query={explorerQuery}
-                dirtyPaths={unsavedPaths}
-                onSelectFile={(path) => openFileTab(path)}
-                onCreateFile={(path) => void handleCreateWorkspaceFile(path)}
-                onDeleteFile={(path) => void handleDeleteWorkspaceFile(path)}
-                onResetFile={
-                  activeImport ? (path) => void handleResetWorkspaceFile(path) : undefined
-                }
-              />
-            </div>
-          )}
+          <FileExplorerTree
+            files={codeFiles}
+            activeFilePath={activeTab === 'workspace' ? activeFilePath : null}
+            findings={codeReport?.findings || []}
+            report={codeReport}
+            dirtyPaths={unsavedPaths}
+            onSelectFile={(fp) => openFileTab(fp)}
+            onCreateFile={(path) => void handleCreateWorkspaceFile(path)}
+            onDeleteFile={(path) => void handleDeleteWorkspaceFile(path)}
+            onRemoveFile={handleRemoveCodeFile}
+            onResetFile={
+              activeImport ? (path) => void handleResetWorkspaceFile(path) : undefined
+            }
+          />
         </div>
 
         {/* Previous Conversations */}
-        <div>
+        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
           <div className="px-2 pb-1 flex items-center justify-between gap-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
               Previous conversations
             </p>
             <button
               type="button"
               onClick={() => setChatSearchOpen((prev) => !prev)}
+              title="Search conversations"
               aria-label="Search conversations"
-              className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+              className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
             >
               <Search className="w-3 h-3" />
             </button>
@@ -1239,21 +2260,21 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
           {chatSearchOpen && (
             <div className="px-1 pb-1.5">
-              <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-[#222226] border border-zinc-200 dark:border-white/[0.1]">
+              <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-[#0B0D10] border border-zinc-200 dark:border-[#272D36]">
                 <input
                   type="text"
                   value={chatSearchQuery}
                   onChange={(e) => setChatSearchQuery(e.target.value)}
                   placeholder="Filter chats..."
                   autoFocus
-                  className="w-full bg-transparent text-[11px] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
+                  className="w-full bg-transparent text-[11px] text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 focus:outline-none"
                 />
                 {chatSearchQuery && (
                   <button
                     type="button"
                     onClick={() => setChatSearchQuery('')}
                     aria-label="Clear filter"
-                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 cursor-pointer"
+                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
                   >
                     <X className="w-3 h-3" />
                   </button>
@@ -1263,14 +2284,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           )}
 
           {groupedConversations.length === 0 ? (
-            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-zinc-500">
+            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
               {chatSearchQuery.trim() ? 'No matching chats' : 'Your chats will appear here'}
             </p>
           ) : (
             <div className="space-y-3">
               {groupedConversations.map((group) => (
                 <div key={group.label}>
-                  <p className="px-2.5 pb-0.5 text-[10.5px] font-medium text-zinc-400 dark:text-zinc-500">
+                  <p className="px-2.5 pb-0.5 text-[10.5px] font-medium text-zinc-400 dark:text-[#9BA4B0]/70">
                     {group.label}
                   </p>
                   <div className="space-y-0.5">
@@ -1289,10 +2310,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                               handleOpenConversation(conv.id);
                             }
                           }}
-                          className={`group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-[12.5px] transition-colors cursor-pointer ${
+                          className={`group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] transition-colors cursor-pointer ${
                             selected
-                              ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-950 dark:text-white font-medium'
-                              : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/50 dark:hover:bg-white/[0.05]'
+                              ? 'bg-zinc-200/80 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] font-medium'
+                              : 'text-zinc-700 dark:text-[#9BA4B0] hover:bg-zinc-200/50 dark:hover:bg-[#171B22]/60'
                           }`}
                         >
                           <span className="truncate flex-1">{conv.title}</span>
@@ -1315,17 +2336,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </div>
 
         {/* Review History */}
-        <div>
-          <p className="px-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
+          <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
             Review history
           </p>
           {reviewHistory.length === 0 ? (
-            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-zinc-500">
+            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
               No code scans saved yet
             </p>
           ) : (
             <div className="space-y-1">
-              {reviewHistory.slice(0, 8).map((rev) => {
+              {reviewHistory.slice(0, 6).map((rev) => {
                 const totalIssues =
                   rev.summaryCounts.critical +
                   rev.summaryCounts.high +
@@ -1334,13 +2355,25 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 return (
                   <div
                     key={rev.scanId}
-                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/60 dark:bg-white/[0.03] border border-zinc-200/60 dark:border-white/[0.05] text-[11.5px]"
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      setActiveTab('analysis_history');
+                      setMobileNavOpen(false);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        setActiveTab('analysis_history');
+                        setMobileNavOpen(false);
+                      }
+                    }}
+                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/60 dark:bg-[#171B22]/70 border border-zinc-200/60 dark:border-[#272D36] text-[11.5px] cursor-pointer hover:border-zinc-400 dark:hover:border-zinc-600"
                   >
                     <div className="min-w-0">
-                      <p className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                      <p className="font-medium text-zinc-800 dark:text-[#F4F6F8] truncate">
                         {rev.sourceLabel}
                       </p>
-                      <p className="text-[10.5px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                      <p className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
                         {rev.filesScanned} files · {totalIssues} findings
                       </p>
                     </div>
@@ -1361,28 +2394,34 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       </div>
 
       {/* Bottom Profile Footer */}
-      <div className="p-2.5 border-t border-zinc-200/75 dark:border-white/[0.06] space-y-2 shrink-0">
+      <div className="p-2.5 border-t border-zinc-200/75 dark:border-[#272D36] space-y-2 shrink-0">
         {user.isGuest && (
           <button
             type="button"
             onClick={onSwitchToAccountAuth}
-            className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-white/[0.04] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer text-center"
+            className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] transition-colors cursor-pointer text-center"
           >
             Sign in to save account
           </button>
         )}
 
-        <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-200/50 dark:hover:bg-white/[0.05] transition-colors">
+        <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-200/50 dark:hover:bg-[#171B22] transition-colors">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-7 h-7 rounded-full bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950 text-[11px] font-semibold flex items-center justify-center shrink-0">
+            <div className="w-7 h-7 rounded-full bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold flex items-center justify-center shrink-0">
               {initials || 'G'}
             </div>
             <div className="min-w-0">
-              <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              <p className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] truncate">
                 {user.name}
               </p>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                {user.isGuest ? 'Guest session' : user.email}
+              <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
+                {teamIdentity?.isSuperAdmin
+                  ? `${teamIdentity.displayName} · Super Admin`
+                  : teamIdentity?.isTeamMember
+                    ? `${teamIdentity.displayName} · Team`
+                    : user.isGuest
+                      ? 'Guest session'
+                      : user.email}
               </p>
             </div>
           </div>
@@ -1393,22 +2432,27 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             disabled={signingOut}
             title="Sign Out"
             aria-label="Sign Out"
-            className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-white/[0.09] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+            className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-[#9BA4B0] dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
           >
             <LogOut className="w-4 h-4" />
           </button>
         </div>
+
+        <p className="px-2 text-[10px] text-zinc-400 dark:text-[#9BA4B0]/70 truncate">
+          Built by students, for students · CodeCatalysts
+        </p>
       </div>
     </div>
   );
 
   return (
-    <div className="h-[100dvh] w-full bg-white dark:bg-[#161618] text-zinc-900 dark:text-zinc-100 flex overflow-hidden">
+    <div className="h-[100dvh] w-full bg-white dark:bg-[#0B0D10] text-zinc-900 dark:text-[#F4F6F8] flex overflow-hidden">
       {/* Hidden File Inputs for ZIP & Individual File Uploads */}
       <input
         ref={zipInputRef}
         type="file"
-        accept=".zip"
+        multiple
+        accept=".zip,application/zip,application/x-zip-compressed"
         onChange={handleZipSelected}
         className="hidden"
       />
@@ -1420,10 +2464,132 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         className="hidden"
       />
 
-      {/* Desktop Collapsible Left Sidebar */}
-      {sidebarOpen && (
-        <aside className="hidden lg:block w-[268px] shrink-0 h-full">
-          {sidebarContent}
+      {/* Desktop Left Sidebar OR Compact Icon Rail with Tooltips */}
+      {sidebarOpen ? (
+        <>
+          <aside
+            style={{ width: `${sidebarWidth}px` }}
+            className="hidden lg:block shrink-0 h-full"
+          >
+            {sidebarContent}
+          </aside>
+          <div
+            onPointerDown={startSidebarResize}
+            title="Drag to resize navigation sidebar"
+            className="hidden lg:block w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-sky-500/40 transition-colors"
+          />
+        </>
+      ) : (
+        <aside
+          aria-label="Collapsed Navigation Rail"
+          className="hidden lg:flex w-16 shrink-0 h-full flex-col items-center justify-between py-3 bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36]"
+        >
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              title="Expand sidebar"
+              aria-label="Expand sidebar"
+              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+            >
+              <PanelLeftOpen className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={handleStartNewWorkspace}
+              title="New workspace"
+              aria-label="New workspace"
+              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+            >
+              <SquarePen className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('home')}
+              title="Overview"
+              aria-label="Overview"
+              className={`p-2.5 rounded-xl cursor-pointer ${
+                activeTab === 'home'
+                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
+                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
+              }`}
+            >
+              <LayoutGrid className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('workspace')}
+              title="Code Workspace"
+              aria-label="Code Workspace"
+              className={`p-2.5 rounded-xl cursor-pointer ${
+                activeTab === 'workspace'
+                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
+                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
+              }`}
+            >
+              <Code2 className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectAgentFocus('security')}
+              title="Security Analysis"
+              aria-label="Security Analysis"
+              className="p-2.5 rounded-xl text-rose-400 hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+            >
+              <ShieldAlert className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('analysis_history')}
+              title="Analysis History"
+              aria-label="Analysis History"
+              className={`p-2.5 rounded-xl cursor-pointer ${
+                activeTab === 'analysis_history'
+                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
+                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
+              }`}
+            >
+              <Activity className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('repository')}
+              title="Repository"
+              aria-label="Repository"
+              className={`p-2.5 rounded-xl cursor-pointer ${
+                activeTab === 'repository'
+                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
+                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
+              }`}
+            >
+              <GitBranch className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="flex flex-col items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              title="Settings"
+              aria-label="Settings"
+              className={`p-2.5 rounded-xl cursor-pointer ${
+                activeTab === 'settings'
+                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
+                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
+              }`}
+            >
+              <Settings className="w-4 h-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setHelpModalOpen(true)}
+              title="Help & Documentation"
+              aria-label="Help"
+              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
+            >
+              <HelpCircle className="w-4 h-4" />
+            </button>
+          </div>
         </aside>
       )}
 
@@ -1435,35 +2601,24 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[280px] max-w-[85vw] h-full">{sidebarContent}</div>
+          <div className="relative z-10 w-[285px] max-w-[85vw] h-full">{sidebarContent}</div>
         </div>
       )}
 
       {/* Main Content Area (Header + Central Studio + Right-Side Embedded AI Panel) */}
       <div className="flex-1 min-w-0 flex flex-col h-full">
         {/* Compact AI Studio Top Bar */}
-        <header className="h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-white/[0.06] bg-white/95 dark:bg-[#1b1b1e]/95 backdrop-blur-md flex items-center justify-between gap-2">
+        <header className="h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-[#272D36] bg-white/95 dark:bg-[#111419]/95 backdrop-blur-md flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open navigation"
-              className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.07] cursor-pointer"
+              title="Open navigation"
+              className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
-
-            {!sidebarOpen && (
-              <button
-                type="button"
-                onClick={() => setSidebarOpen(true)}
-                title="Open sidebar"
-                aria-label="Open sidebar"
-                className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-white/[0.07] transition-colors cursor-pointer"
-              >
-                <PanelLeftOpen className="w-4 h-4" />
-              </button>
-            )}
 
             {activeTab === 'workspace' ? (
               <div className="relative" ref={modelMenuRef}>
@@ -1538,34 +2693,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             )}
           </div>
 
-          {/* Mobile/Tablet Switcher between Editor & Right-Side AI Panel */}
-          {activeTab === 'workspace' && (
-            <div className="flex lg:hidden items-center rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-100 dark:bg-[#141416] p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setMobileStudioPane('editor')}
-                className={`px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
-                  mobileStudioPane === 'editor'
-                    ? 'bg-white dark:bg-[#2a2a30] text-zinc-950 dark:text-white shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                Editor
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileStudioPane('ai')}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
-                  mobileStudioPane === 'ai'
-                    ? 'bg-white dark:bg-[#2a2a30] text-zinc-950 dark:text-white shadow-sm'
-                    : 'text-zinc-500 dark:text-zinc-400'
-                }`}
-              >
-                <Sparkles className="w-3 h-3" />
-                <span>AI</span>
-              </button>
-            </div>
-          )}
+
 
           <div className="flex items-center gap-1.5">
             {activeTab === 'workspace' && activeConversation && (
@@ -1600,21 +2728,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               {theme === 'dark' ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
 
-            {activeTab === 'workspace' && (
-              <button
-                type="button"
-                onClick={() => setAiPanelOpen((prev) => !prev)}
-                title={aiPanelOpen ? 'Collapse AI assistant panel' : 'Open AI assistant panel'}
-                aria-label={aiPanelOpen ? 'Collapse AI assistant panel' : 'Open AI assistant panel'}
-                className="hidden lg:flex p-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer"
-              >
-                {aiPanelOpen ? (
-                  <PanelRightClose className="w-4 h-4" />
-                ) : (
-                  <PanelRightOpen className="w-4 h-4" />
-                )}
-              </button>
-            )}
+
           </div>
         </header>
 
@@ -1663,23 +2777,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         {/* Active View Area */}
         <main className="flex-1 min-h-0 flex overflow-hidden">
           {activeTab === 'workspace' ? (
-            /* ONE Unified Google AI Studio Split Layout: Central Code Workspace + Right-Side Embedded AI Panel */
+            /* Full-Width Code Workspace (Assistant floats cleanly in bottom-right) */
             <div className="flex-1 min-w-0 min-h-0 flex">
-              <div
-                className={`${
-                  mobileStudioPane === 'editor' ? 'flex' : 'hidden lg:flex'
-                } flex-1 min-w-0 min-h-0 flex-col`}
-              >
+              <div className="flex flex-1 min-w-0 min-h-0 flex-col">
                 <CodeEditorPane
                   sourceLabel={sourceLabel}
                   githubMeta={githubMeta}
                   files={codeFiles}
+                  originalFiles={originalCodeFiles}
+                  workspaceViewMode={workspaceViewMode}
+                  onChangeWorkspaceViewMode={setWorkspaceViewMode}
                   openTabs={openTabs}
                   activeFilePath={activeFilePath}
                   highlightLine={highlightLine}
                   selectedFinding={selectedFinding}
                   report={codeReport}
                   analyzing={analyzingCode}
+                  demoLoading={demoLoading}
                   analysisError={analysisError}
                   fixPreview={fixPreview}
                   generatingFixId={generatingFixId}
@@ -1695,6 +2809,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                     void getGitHubStatus().then((s) => setGhStatus(s)).catch(() => {});
                     setGitSyncOpen(true);
                   }}
+                  fixLedger={fixLedger}
+                  repairBatchProgress={repairBatchProgress}
+                  preferredAgentFilter={preferredAgentFilter}
                   onSelectTab={(path) => openFileTab(path)}
                   onCloseTab={closeFileTab}
                   onUpdateFileContent={(path, nextContent) => {
@@ -1708,82 +2825,42 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                     setUnsavedPaths((prev) => new Set(prev).add(path));
                   }}
                   onTriggerImport={handleTriggerImport}
+                  onUploadFiles={(fl) => void handleUploadFileList(fl)}
+                  uploadProgress={uploadProgress}
+                  uploadNotice={uploadNotice}
+                  onDismissUploadNotice={() => setUploadNotice(null)}
                   onRunCodeReview={() => void handleRunCodeReview()}
+                  onRunDemoReview={(focus) => void handleRunDemoReview(focus)}
+                  onResetWorkspace={handleStartNewWorkspace}
                   onSelectFinding={(finding) => {
                     setSelectedFinding(finding);
                     openFileTab(finding.filePath, finding.startLine);
                   }}
-                  onRequestFix={(finding) => void handleRequestFix(finding)}
+                  onRequestFix={(finding, opts) => void handleRequestFix(finding, opts)}
                   onConfirmApplyFix={(fix) => void handleConfirmApplyFix(fix)}
+                  onRejectFix={handleRejectFix}
                   onDiscardFix={() => {
                     setFixPreview(null);
                     setFixError(null);
                   }}
+                  onPreviewStoredFix={(fix) => {
+                    setFixPreview(fix);
+                    openFileTab(fix.filePath, fix.startLine);
+                  }}
+                  onRepairAllFindings={() => void handleRepairAllFindings()}
+                  onCancelRepairBatch={handleCancelRepairBatch}
+                  onApplyBatchFixes={(fixes) => void handleApplyBatchFixes(fixes)}
+                  onRevertFileToOriginal={handleRevertFileToOriginal}
+                  onResetRepairWorkspace={handleResetRepairWorkspace}
+                  onDownloadSingleFile={handleDownloadSingleFile}
+                  onDownloadRepairedZip={handleDownloadRepairedZip}
                   onAskAiAboutFinding={handleAskAiAboutFinding}
+                  onOpenVoiceMode={handleOpenVoiceMode}
+                  onOpenVoiceSettings={() => setActiveTab('settings')}
+                  onSubmitInitialPrompt={(txt, pm) => void handleSubmitInitialPrompt(txt, pm)}
+                  onPublishPrReview={publishGitHubPrReview}
                 />
               </div>
-
-              {/* Right-Side Embedded AI Panel (Side-by-Side on Desktop, Toggleable on Mobile) */}
-              <aside
-                aria-label="PRISM AI Assistant Panel"
-                className={`${
-                  mobileStudioPane === 'ai'
-                    ? 'flex w-full lg:w-[430px] xl:w-[460px]'
-                    : aiPanelOpen
-                      ? 'hidden lg:flex lg:w-[420px] xl:w-[450px]'
-                      : 'hidden'
-                } shrink-0 min-h-0 flex-col border-l border-zinc-200/80 dark:border-white/[0.07]`}
-              >
-                <AiWorkspaceView
-                  user={user}
-                  conversations={conversations}
-                  projects={projects}
-                  activeConversationId={activeConversationId}
-                  selectedProjectId={selectedProjectId}
-                  speed={speed}
-                  mode={mode}
-                  voiceModalOpen={voiceModalOpen}
-                  embedded={true}
-                  studioContext={studioContext}
-                  studioFiles={codeFiles}
-                  onApplyMultiFilePatches={handleApplyPatchPlan}
-                  teamTasks={teamTasks}
-                  selectedTaskId={selectedTaskId}
-                  pendingQuickPrompt={pendingQuickPrompt}
-                  onModeChange={setMode}
-                  onSpeedChange={setSpeed}
-                  onVoiceModalChange={setVoiceModalOpen}
-                  onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
-                  onSelectConversation={setActiveConversationId}
-                  onSelectProject={setSelectedProjectId}
-                  onSelectTask={setSelectedTaskId}
-                  onWorkspaceMutated={refreshSummaryAndLists}
-                  onConversationUpdated={handleConversationUpdated}
-                  activeImport={activeImport}
-                  selectedImportPaths={selectedImportPaths}
-                  onSetImportContext={(detail, paths) => {
-                    setActiveImport(detail);
-                    setSelectedImportPaths(paths);
-                    if (detail) {
-                      syncImportToStudioWorkspace(detail, paths);
-                    }
-                  }}
-                  onRunCodeReviewForImport={async (detail, paths) => {
-                    setActiveImport(detail);
-                    setSelectedImportPaths(paths);
-                    setActiveTab('review');
-                    try {
-                      const res = await runMultiAgentReview({
-                        importId: detail.id,
-                        selectedPaths: paths.length ? paths : undefined,
-                      });
-                      setActiveReviewReport(res.report);
-                    } catch {
-                      // CodeReviewDashboard will display any error or allow manual re-run
-                    }
-                  }}
-                />
-              </aside>
             </div>
           ) : (
             <div className="flex-1 min-w-0 overflow-y-auto">
@@ -1832,6 +2909,39 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onProjectsChange={setProjects}
                   onOpenInWorkspace={handleOpenProjectInWorkspace}
                   onWorkspaceMutated={refreshSummaryAndLists}
+                />
+              )}
+
+              {(activeTab === 'repository' ||
+                activeTab === 'pull_requests' ||
+                activeTab === 'github_integration') && (
+                <RepositoryHubView
+                  mode={activeTab}
+                  githubMeta={githubMeta}
+                  files={codeFiles}
+                  onImportGitHub={(prMode) => {
+                    setGithubError(null);
+                    setGithubModalPrMode(Boolean(prMode));
+                    setGithubModalOpen(true);
+                  }}
+                  onImportDiff={() => handleTriggerImport('diff')}
+                  onOpenWorkspace={() => setActiveTab('workspace')}
+                />
+              )}
+
+              {activeTab === 'analysis_history' && (
+                <AnalysisHistoryView
+                  reviews={reviewHistory}
+                  onLoadReview={(entry) => {
+                    setSourceLabel(entry.sourceLabel);
+                    setActiveTab('workspace');
+                  }}
+                  onDeleteReview={(scanId) => {
+                    void deleteCodeReview(scanId).then(() =>
+                      setReviewHistory((prev) => prev.filter((r) => r.scanId !== scanId)),
+                    );
+                  }}
+                  onRunNewScan={() => setActiveTab('workspace')}
                 />
               )}
 
@@ -1919,6 +3029,58 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             </div>
           )}
         </main>
+
+        {/* Mobile Bottom Navigation Bar (>= 44px touch targets) */}
+        <nav
+          aria-label="Mobile workspace bar"
+          className="lg:hidden shrink-0 border-t border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] grid grid-cols-4"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveTab('workspace')}
+            className={`min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+              activeTab === 'workspace'
+                ? 'text-sky-500'
+                : 'text-zinc-500 dark:text-[#9BA4B0]'
+            }`}
+          >
+            <Code2 className="w-4 h-4" />
+            <span>Code</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setActiveTab('workspace');
+              setPreferredAgentFilter('all');
+            }}
+            className="min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-zinc-500 dark:text-[#9BA4B0] cursor-pointer"
+          >
+            <ShieldAlert className="w-4 h-4" />
+            <span>Findings</span>
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              setAssistantView((prev) => (prev === 'open' ? 'minimized' : 'open'))
+            }
+            className={`min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
+              assistantView === 'open'
+                ? 'text-sky-500'
+                : 'text-zinc-500 dark:text-[#9BA4B0]'
+            }`}
+          >
+            <Sparkles className="w-4 h-4" />
+            <span>AI Chat</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileNavOpen(true)}
+            className="min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium text-zinc-500 dark:text-[#9BA4B0] cursor-pointer"
+          >
+            <FolderTree className="w-4 h-4" />
+            <span>Explorer</span>
+          </button>
+        </nav>
       </div>
       {reviewImportModalOpen && (
         <Suspense
@@ -1956,6 +3118,107 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           />
         </Suspense>
       )}
+
+      {/* Persistent Floating PRISM AI Chat Window & Circular Trigger (Available Across All Pages) */}
+      <div
+        data-testid="floating-assistant-window"
+        aria-hidden={assistantView !== 'open'}
+        className={
+          assistantView === 'open'
+            ? 'fixed z-40 bottom-[60px] left-3 right-3 sm:left-auto sm:right-5 lg:bottom-5 h-[min(520px,calc(100dvh-7.5rem))] sm:w-[384px] rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] shadow-[0_20px_50px_rgba(0,0,0,0.2)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-all duration-150'
+            : 'hidden pointer-events-none'
+        }
+      >
+        <AiWorkspaceView
+          user={user}
+          conversations={conversations}
+          projects={projects}
+          activeConversationId={activeConversationId}
+          selectedProjectId={selectedProjectId}
+          speed={speed}
+          mode={mode}
+          providerMode={providerMode}
+          voiceModalOpen={voiceModalOpen}
+          embedded={true}
+          floating={true}
+          studioContext={studioContext}
+          studioFiles={codeFiles}
+          onApplyMultiFilePatches={handleApplyPatchPlan}
+          activeImport={activeImport}
+          selectedImportPaths={selectedImportPaths}
+          onSetImportContext={(detail, paths) => {
+            setActiveImport(detail);
+            setSelectedImportPaths(paths);
+            if (detail) {
+              syncImportToStudioWorkspace(detail, paths);
+            }
+          }}
+          onRunCodeReviewForImport={async (detail, paths) => {
+            setActiveImport(detail);
+            setSelectedImportPaths(paths);
+            setActiveTab('review');
+            try {
+              const res = await runMultiAgentReview({
+                importId: detail.id,
+                selectedPaths: paths.length ? paths : undefined,
+              });
+              setActiveReviewReport(res.report);
+            } catch {
+              // CodeReviewDashboard displays error cleanly
+            }
+          }}
+          teamTasks={teamTasks}
+          selectedTaskId={selectedTaskId}
+          pendingQuickPrompt={pendingQuickPrompt}
+          onModeChange={setMode}
+          onSpeedChange={setSpeed}
+          onProviderModeChange={setProviderMode}
+          onVoiceModalChange={setVoiceModalOpen}
+          onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
+          onSelectConversation={setActiveConversationId}
+          onSelectProject={setSelectedProjectId}
+          onSelectTask={setSelectedTaskId}
+          onOpenVoiceSettings={() => {
+            setAssistantView('minimized');
+            setActiveTab('settings');
+          }}
+          onMinimize={() => setAssistantView('minimized')}
+          onClose={() => setAssistantView('closed')}
+          onStreamingStateChange={setAssistantStreaming}
+          onWorkspaceMutated={refreshSummaryAndLists}
+          onConversationUpdated={handleConversationUpdated}
+        />
+      </div>
+
+      {assistantView !== 'open' && (
+        <div className="fixed z-40 bottom-[60px] right-4 lg:bottom-5 lg:right-5 group">
+          <button
+            type="button"
+            data-testid="floating-assistant-trigger"
+            onClick={() => setAssistantView('open')}
+            title={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+            aria-label={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+            className="relative w-12 h-12 rounded-full border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-[0_8px_24px_rgba(0,0,0,0.16)] dark:shadow-[0_10px_28px_rgba(0,0,0,0.55)] hover:scale-105 hover:border-sky-500/50 active:scale-95 transition-all flex items-center justify-center cursor-pointer"
+          >
+            <PrismLogoMark className="w-6 h-6" />
+            {(assistantView === 'minimized' || assistantStreaming) && (
+              <span
+                className={`absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-[#171B22] ${
+                  assistantStreaming ? 'bg-sky-500 animate-pulse' : 'bg-emerald-500'
+                }`}
+              />
+            )}
+          </button>
+          <span
+            role="tooltip"
+            className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 hidden sm:block absolute right-14 top-1/2 -translate-y-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium shadow-lg"
+          >
+            {assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+          </span>
+        </div>
+      )}
+
+      <HelpModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />
 
       {/* Studio Import Modals */}
       <ImportGitHubModal
@@ -2007,14 +3270,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
       {/* Embedded Admin Controls Drawer (preserves active workspace state) */}
       {adminDrawerOpen && (
-        <div className="fixed inset-0 z-50 flex justify-end bg-black/55 backdrop-blur-[1px]">
-          <div className="w-full max-w-md h-full bg-white dark:bg-[#1b1b1f] border-l border-zinc-200 dark:border-white/[0.1] shadow-2xl p-5 flex flex-col justify-between overflow-y-auto">
-            <div className="space-y-5">
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[1px]">
+          <div className="w-full max-w-lg h-full bg-white dark:bg-[#111318] border-l border-zinc-200 dark:border-[#2A2E37] shadow-2xl p-5 flex flex-col justify-between overflow-y-auto">
+            <div className="space-y-4">
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-emerald-500" />
                   <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                    Admin Controls & Diagnostics
+                    Admin Controls &amp; 7-Provider Pipeline
                   </h2>
                 </div>
                 <button
@@ -2027,15 +3290,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 </button>
               </div>
 
-              <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-2 text-xs">
-                <p className="font-semibold text-zinc-900 dark:text-white">Session & Identity</p>
+              <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-1.5 text-xs">
+                <p className="font-semibold text-zinc-900 dark:text-white">Session &amp; Identity</p>
                 <p className="text-zinc-600 dark:text-zinc-300">
                   Account: {user.name} ({user.isGuest ? 'Guest mode' : user.email})
                 </p>
                 {teamIdentity?.isTeamMember && (
                   <p className="text-emerald-600 dark:text-emerald-400 font-medium">
                     Team Role: {teamIdentity.displayName} ({teamIdentity.code}) ·{' '}
-                    {teamIdentity.isSuperAdmin ? 'Super Admin' : 'Team Member'}
+                    {teamIdentity.isSuperAdmin ? 'Super Admin (Full Control)' : 'Team Member'}
                   </p>
                 )}
                 <p className="text-zinc-500 dark:text-zinc-400">
@@ -2043,85 +3306,329 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 </p>
               </div>
 
-              {groqSettings && (
-                <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-1.5 text-xs">
-                  <div className="flex items-center justify-between">
-                    <p className="font-semibold text-zinc-900 dark:text-white">Groq Fast Tier</p>
-                    <span
-                      className={`text-[11px] font-medium ${
-                        groqSettings.enabled && groqSettings.configured
-                          ? 'text-emerald-600 dark:text-emerald-400'
-                          : 'text-zinc-500'
-                      }`}
-                    >
-                      {groqSettings.enabled
-                        ? groqSettings.configured
-                          ? 'Ready'
-                          : 'Key needed'
-                        : 'Disabled'}
-                    </span>
-                  </div>
-                  <p className="text-[11px] font-mono-dev text-zinc-500">
-                    Model: {groqSettings.defaultModel} · Temp {groqSettings.temperature} · Max{' '}
-                    {groqSettings.maxTokens} tok
-                  </p>
+              {teamIdentity?.isSuperAdmin && (
+                <div className="flex items-center gap-1 p-1 rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-100 dark:bg-[#0B0D10] text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setAdminTab('providers')}
+                    className={`flex-1 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                      adminTab === 'providers'
+                        ? 'bg-white dark:bg-[#1A1D23] text-zinc-950 dark:text-white shadow-sm'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    7 AI Providers
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdminTab('audit')}
+                    className={`flex-1 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
+                      adminTab === 'audit'
+                        ? 'bg-white dark:bg-[#1A1D23] text-zinc-950 dark:text-white shadow-sm'
+                        : 'text-zinc-500 dark:text-zinc-400'
+                    }`}
+                  >
+                    Prompt Audit Logs
+                  </button>
                 </div>
               )}
 
-              <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-2.5 text-xs">
-                <div className="flex items-center justify-between">
-                  <p className="font-semibold text-zinc-900 dark:text-white">
-                    Provider Execution Health
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      void fetchAiProviders(true).then((list) => setAdminProviders(list))
-                    }
-                    className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-                  >
-                    Refresh
-                  </button>
+              {providerNotice && (
+                <div className="px-3 py-2 rounded-xl border border-sky-500/30 bg-sky-500/10 text-xs text-sky-700 dark:text-sky-300">
+                  {providerNotice}
                 </div>
-                <div className="space-y-1.5">
-                  {adminProviders.map((prov) => (
-                    <div
-                      key={prov.id}
-                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
-                    >
-                      <div>
-                        <p className="font-medium text-zinc-800 dark:text-zinc-200">
-                          {prov.label}
-                        </p>
-                        <p className="text-[10.5px] font-mono-dev text-zinc-400">{prov.model}</p>
-                      </div>
-                      <span
-                        className={`text-[11px] font-medium ${
-                          prov.configured
-                            ? 'text-emerald-600 dark:text-emerald-400'
-                            : 'text-zinc-400'
-                        }`}
-                      >
-                        {prov.status === 'connected'
-                          ? 'Connected'
-                          : prov.status === 'ready'
-                            ? 'Ready'
-                            : 'Not configured'}
+              )}
+
+              {adminTab === 'audit' && teamIdentity?.isSuperAdmin ? (
+                <div className="space-y-3 text-xs">
+                  <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <p className="font-semibold text-zinc-900 dark:text-white">
+                        Admin Prompt Audit Rule (V2 Rebuild)
+                      </p>
+                      <span className="text-[10.5px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                        IST Recorded
                       </span>
                     </div>
-                  ))}
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                      Every code edit records Prompt ID, Member, Module, File path, and awaits Admin approval or revert.
+                    </p>
+                  </div>
+
+                  {[
+                    {
+                      id: 'PRISM-PROMPT-RESTORE-OLD-INTRO-001',
+                      who: 'Priyatham (Admin)',
+                      when: '16 Dec 2026 · 20:40 PST',
+                      module: 'Intro Restoration (Frozen)',
+                      prompt:
+                        'RESTORE OLD FIRST INTRO ONLY — Reverted src/components/PrismIntroPage.tsx, src/App.tsx, and src/index.css intro animations to priyatham001/prism.ai commit d16f03455af19ea0f11465c2d6b7618c4ffcdf1d (intro source commit 38e21e5224c7912836dd7e0339efe060b998bf80) and froze PrismIntroPage.tsx.',
+                      filesCount: 3,
+                      linesDelta: 'Restored 100% original intro',
+                    },
+                    {
+                      id: 'PRISM-PROMPT-001',
+                      who: 'Priyatham (Super Admin)',
+                      when: '16 Dec 2026 · 20:35 IST',
+                      module: 'AI Fallback Pipeline & Demo Studio',
+                      prompt:
+                        'PRISM AI — COMPLETE FIX + REBUILD FOR HACKOVERFLOW 2K26 (ADMIN: PRIYATHAM) - UPDATED V2: 7 provider fallback order (Gemini -> Groq -> SambaNova -> OpenRouter -> Mistral -> Cloudflare -> NVIDIA), Google AI Studio dark UI, Accept/Reject human controls.',
+                      filesCount: 19,
+                      linesDelta: '+1,420 / -310',
+                    },
+                    ...auditLogs.slice(0, 8).map((log, i) => ({
+                      id: `PRISM-AUDIT-${String(i + 2).padStart(3, '0')}`,
+                      who: log.actorName || 'Priyatham',
+                      when: new Date(log.createdAt).toLocaleString(),
+                      module: log.targetType,
+                      prompt: log.summary,
+                      filesCount: 1,
+                      linesDelta: log.action,
+                    })),
+                  ].map((entry) => {
+                    const status = promptAuditDecisions[entry.id] || 'pending';
+                    return (
+                      <div
+                        key={entry.id}
+                        className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-white dark:bg-[#1A1D23] p-3 space-y-2"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-mono-dev text-[11px] font-semibold text-sky-600 dark:text-sky-400">
+                            {entry.id}
+                          </span>
+                          <span className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                            {entry.when}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-medium text-zinc-900 dark:text-white">
+                          {entry.who} · {entry.module}
+                        </p>
+                        <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed line-clamp-3">
+                          {entry.prompt}
+                        </p>
+                        <div className="flex items-center justify-between gap-2 pt-1">
+                          <span className="text-[10.5px] font-mono-dev text-zinc-400">
+                            {entry.filesCount} files · {entry.linesDelta}
+                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPromptAuditDecisions((prev) => ({
+                                  ...prev,
+                                  [entry.id]: 'approved',
+                                }))
+                              }
+                              className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border cursor-pointer ${
+                                status === 'approved'
+                                  ? 'border-emerald-500 bg-emerald-600 text-white'
+                                  : 'border-zinc-200 dark:border-[#2A2E37] text-zinc-700 dark:text-zinc-200 hover:border-emerald-500/40'
+                              }`}
+                            >
+                              {status === 'approved' ? 'Approved' : 'Approve Change'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setPromptAuditDecisions((prev) => ({
+                                  ...prev,
+                                  [entry.id]: 'reverted',
+                                }))
+                              }
+                              className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border cursor-pointer ${
+                                status === 'reverted'
+                                  ? 'border-rose-500 bg-rose-600 text-white'
+                                  : 'border-zinc-200 dark:border-[#2A2E37] text-zinc-700 dark:text-zinc-200 hover:border-rose-500/40'
+                              }`}
+                            >
+                              {status === 'reverted' ? 'Reverted' : 'Revert Change'}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
                 </div>
-              </div>
+              ) : (
+                <>
+                  {groqSettings && (
+                    <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-1 text-xs">
+                      <div className="flex items-center justify-between">
+                        <p className="font-semibold text-zinc-900 dark:text-white">
+                          Silent Fallback Order
+                        </p>
+                        <span className="text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
+                          30s / provider · 90s cap
+                        </span>
+                      </div>
+                      <p className="text-[11px] font-mono-dev text-zinc-500 dark:text-zinc-400">
+                        Gemini → Groq → SambaNova → OpenRouter → Mistral → Cloudflare → NVIDIA
+                      </p>
+                    </div>
+                  )}
+
+                  {teamIdentity?.isSuperAdmin && managedProviders.length > 0 ? (
+                    <div className="space-y-2.5 text-xs">
+                      {managedProviders.map((prov) => {
+                        const isBusy = providerBusyId === prov.id;
+                        return (
+                          <div
+                            key={prov.id}
+                            className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-white dark:bg-[#1A1D23] p-3 space-y-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="min-w-0">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="font-semibold text-zinc-900 dark:text-white truncate">
+                                    {prov.name}
+                                  </span>
+                                  <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-[#0B0D10] border border-zinc-200 dark:border-[#2A2E37] text-[10px] text-zinc-600 dark:text-zinc-300">
+                                    {prov.roleLabel}
+                                  </span>
+                                </div>
+                                <p className="text-[10.5px] font-mono-dev text-zinc-400 truncate mt-0.5">
+                                  {prov.model} {prov.maskedKey ? `· ${prov.maskedKey}` : ''}
+                                </p>
+                              </div>
+
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={prov.enabled}
+                                disabled={isBusy}
+                                onClick={() => void handleToggleManagedProvider(prov)}
+                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
+                                  prov.enabled ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                                }`}
+                              >
+                                <span
+                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
+                                    prov.enabled ? 'translate-x-4.5' : 'translate-x-1'
+                                  }`}
+                                />
+                              </button>
+                            </div>
+
+                            <div className="flex items-center gap-1.5">
+                              <input
+                                type="password"
+                                autoComplete="off"
+                                value={providerKeyInputs[prov.id] || ''}
+                                onChange={(e) =>
+                                  setProviderKeyInputs((prev) => ({
+                                    ...prev,
+                                    [prov.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder={`Optional ${prov.envVar} override...`}
+                                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#0B0D10] text-[11px] font-mono-dev text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                              />
+                              {(providerKeyInputs[prov.id] || '').trim() && (
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void handleSaveProviderKey(prov.id)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                                >
+                                  Save
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleTestManagedProvider(prov.id)}
+                                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#2A2E37] text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#22262E] cursor-pointer disabled:opacity-50 shrink-0"
+                              >
+                                {isBusy ? 'Testing...' : 'Test'}
+                              </button>
+                            </div>
+
+                            <div className="flex items-center justify-between text-[10.5px]">
+                              <span
+                                className={`font-medium ${
+                                  prov.status === 'connected' || prov.status === 'ready'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : prov.status === 'failed'
+                                      ? 'text-rose-500'
+                                      : 'text-zinc-400'
+                                }`}
+                              >
+                                {prov.status === 'connected'
+                                  ? `Connected${prov.lastLatencyMs ? ` (${prov.lastLatencyMs}ms)` : ''}`
+                                  : prov.status === 'ready'
+                                    ? 'Ready (.env)'
+                                    : prov.status === 'disabled'
+                                      ? 'Disabled'
+                                      : prov.status === 'failed'
+                                        ? `Failed: ${prov.lastError || 'Check key'}`
+                                        : 'Key not configured'}
+                              </span>
+                              <span className="text-zinc-400">{prov.keySource}</span>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] p-3.5 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between">
+                        <p className="font-semibold text-zinc-900 dark:text-white">
+                          Provider Execution Health
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void fetchAiProviders(true).then((list) => setAdminProviders(list))
+                          }
+                          className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                        >
+                          Refresh
+                        </button>
+                      </div>
+                      <div className="space-y-1.5">
+                        {adminProviders.map((prov) => (
+                          <div
+                            key={prov.id}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
+                          >
+                            <div>
+                              <p className="font-medium text-zinc-800 dark:text-zinc-200">
+                                {prov.label}
+                              </p>
+                              <p className="text-[10.5px] font-mono-dev text-zinc-400">
+                                {prov.model}
+                              </p>
+                            </div>
+                            <span
+                              className={`text-[11px] font-medium ${
+                                prov.configured
+                                  ? 'text-emerald-600 dark:text-emerald-400'
+                                  : 'text-zinc-400'
+                              }`}
+                            >
+                              {prov.status === 'connected'
+                                ? 'Connected'
+                                : prov.status === 'ready'
+                                  ? 'Ready'
+                                  : 'Not configured'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
             </div>
 
-            <div className="pt-4 border-t border-zinc-200 dark:border-white/[0.08] flex items-center justify-between gap-2">
+            <div className="pt-4 mt-4 border-t border-zinc-200 dark:border-[#2A2E37] flex items-center justify-between gap-2">
               <button
                 type="button"
                 onClick={() => {
                   setAdminDrawerOpen(false);
                   setActiveTab('settings');
                 }}
-                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.12] text-xs font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer"
+                className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-[#2A2E37] text-xs font-medium hover:bg-zinc-100 dark:hover:bg-[#1A1D23] cursor-pointer"
               >
                 Open Full Settings
               </button>

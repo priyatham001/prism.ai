@@ -10,7 +10,7 @@ export const IMPORT_LIMITS = {
   MAX_ZIP_BYTES: 15 * 1024 * 1024, // 15 MB encoded archive
   MAX_UNCOMPRESSED_BYTES: 6 * 1024 * 1024, // 6 MB extracted source total
   MAX_ZIP_ENTRIES: 2000,
-  MAX_FILES_PER_IMPORT: 120,
+  MAX_FILES_PER_IMPORT: 250,
   MAX_FILE_BYTES: 220 * 1024, // 220 KB per source file
   MAX_DIFF_BYTES: 1500 * 1024, // 1.5 MB unified diff
 };

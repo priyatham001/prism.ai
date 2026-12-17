@@ -173,6 +173,8 @@ export class PrismSceneEngine {
   private smoothLookY = 1.6;
   private smoothFov = 42;
   private cameraInitialized = false;
+  private lastWhiteWave = -0.25;
+  private lastPrismPulse = 0;
 
   private beamTracks: BeamScreenTrack[] = SPECTRAL_LETTERS.map(() => ({
     startX: 0,
@@ -199,8 +201,9 @@ export class PrismSceneEngine {
     this.viewportW = Math.max(1, this.container.clientWidth || window.innerWidth);
     this.viewportH = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.isMobile = this.viewportW < 768;
-    this.qualityMode =
-      options.quality ?? (this.isMobile || this.isSoftwareGl ? 'optimized' : 'high');
+    this.qualityMode = this.isSoftwareGl
+      ? 'optimized'
+      : (options.quality ?? (this.isMobile ? 'optimized' : 'high'));
 
     // 1. WebGL renderer tuned per quality tier (mobile caps DPR & disables MSAA)
     this.renderer = new THREE.WebGLRenderer({
@@ -346,7 +349,7 @@ export class PrismSceneEngine {
   }
 
   private getTargetPixelRatio(): number {
-    if (this.isSoftwareGl) return 1;
+    if (this.isSoftwareGl) return 0.7;
     const raw = window.devicePixelRatio || 1;
     return this.qualityMode === 'optimized' ? Math.min(raw, 1.25) : Math.min(raw, 2);
   }
@@ -713,9 +716,10 @@ export class PrismSceneEngine {
     const dropFallY = THREE.MathUtils.lerp(2.45, 0.58, fallProgress);
 
     const repositionBlend = smootherstep(4.55, 5.75, animT);
+    const aliveBlend = smootherstep(TIMELINE.SCENE5_END, TIMELINE.SCENE5_END + 1.4, animT);
     const idleFloatY =
-      !this.reducedMotion && animT >= TIMELINE.BRAND_READY
-        ? Math.sin((liveT - TIMELINE.BRAND_READY) * 0.9) * 0.032
+      !this.reducedMotion && aliveBlend > 0.001
+        ? Math.sin((liveT - TIMELINE.SCENE5_END) * 0.85) * 0.032 * aliveBlend
         : 0;
 
     const finalHeroY = THREE.MathUtils.lerp(dropFallY, anchors.prismY, repositionBlend) + idleFloatY;
@@ -726,7 +730,7 @@ export class PrismSceneEngine {
     );
     this.heroGroup.position.set(finalHeroX, finalHeroY, 0);
 
-    // Continuous C2-smooth hero scale using blended bell curves (zero sharp velocity kinks!)
+    // Continuous C2-smooth hero scale using blended bell curves
     const approachGrow = smootherstep(0.95, 2.85, animT);
     const macroBloom = smootherstep(2.65, 3.32, animT) * (1.0 - smootherstep(3.58, 4.55, animT));
     const showcaseSettle = smootherstep(4.55, 5.75, animT);
@@ -738,10 +742,9 @@ export class PrismSceneEngine {
     const heroScale = baseScale + macroBloom * 1.82;
     this.heroGroup.scale.setScalar(heroScale);
 
-    // Scene 4: Continuous transformation of the SAME water droplet into a triangular glass prism
+    // Continuous transformation of the SAME water droplet into a triangular glass prism
     const morphProgress = smootherstep(3.65, 5.55, animT);
 
-    // Identical teardrop at start, rounds gently into liquid sphere before crystal facets lock in
     const teardropFactor =
       THREE.MathUtils.lerp(0.95, 0.04, smootherstep(2.2, 3.15, animT)) * (1.0 - morphProgress);
 
@@ -754,6 +757,13 @@ export class PrismSceneEngine {
     const beamCharge = smootherstep(TIMELINE.WHITE_BEAM_HIT - 0.05, 6.45, animT);
     const dispersion = smootherstep(TIMELINE.WHITE_BEAM_HIT + 0.06, 6.75, animT);
 
+    // Subtle internal prism pulse during Stage 3-4 light writing that settles smoothly in Stage 5
+    const pulseRise = smootherstep(TIMELINE.LETTERS_FORM_START, TIMELINE.LIGHT_WRITE_START + 0.35, animT);
+    const pulseDecay = 1.0 - smootherstep(TIMELINE.LIGHT_WRITE_END, TIMELINE.LOGO_STABILIZE_END, animT) * 0.85;
+    const prismPulse = clamp01(pulseRise * pulseDecay) * 0.65;
+    this.lastPrismPulse = prismPulse;
+    this.lastWhiteWave = -0.25;
+
     const u = this.dropletPrismMat.uniforms;
     u.uTime.value = liveT;
     u.uMorph.value = morphProgress;
@@ -764,17 +774,22 @@ export class PrismSceneEngine {
     u.uInsideFactor.value = insideFactor;
     u.uBeamCharge.value = beamCharge;
     u.uDispersion.value = dispersion;
+    u.uPulseGlow.value = prismPulse;
     u.uLightning.value = lightning;
     u.uAlpha.value = 1.0;
 
-    const transformSpin =
-      Math.sin(smootherstep(3.65, 5.65, animT) * Math.PI) * 0.42;
+    // Alive subtle prism rotation & tilt so glass facets catch light continuously
+    const transformSpin = Math.sin(smootherstep(3.65, 5.65, animT) * Math.PI) * 0.42;
     const idleSpinY =
-      !this.reducedMotion && animT >= TIMELINE.BRAND_READY
-        ? Math.sin((liveT - TIMELINE.BRAND_READY) * 0.55) * 0.028
+      !this.reducedMotion && aliveBlend > 0.001
+        ? Math.sin((liveT - TIMELINE.SCENE5_END) * 0.55) * 0.048 * aliveBlend
+        : 0;
+    const idleTiltX =
+      !this.reducedMotion && aliveBlend > 0.001
+        ? Math.cos((liveT - TIMELINE.SCENE5_END) * 0.42) * 0.02 * aliveBlend
         : 0;
     const targetRotY = (this.isMobile ? 0.16 : 0.2) + idleSpinY;
-    const targetRotX = -0.04;
+    const targetRotX = -0.04 + idleTiltX;
     const rotSettle = smootherstep(4.8, 5.7, animT);
     this.heroGroup.rotation.y = THREE.MathUtils.lerp(
       Math.sin(animT * 0.55) * 0.035 + transformSpin,
@@ -792,19 +807,18 @@ export class PrismSceneEngine {
     if (coreVis) {
       const coreP = smootherstep(0.32, 1.0, morphProgress);
       this.innerGlassMesh.scale.setScalar(THREE.MathUtils.lerp(0.32, 0.72, coreP));
-      this.innerGlassMat.opacity = coreP * 0.2;
+      this.innerGlassMat.opacity = coreP * (0.2 + prismPulse * 0.08);
     }
 
     const internalRayProgress = easeOutCubic(clamp01((animT - TIMELINE.WHITE_BEAM_HIT) / 0.36));
     this.internalRayMesh.visible = internalRayProgress > 0.005;
     this.internalRayMat.uniforms.uProgress.value = internalRayProgress;
-    this.internalRayMat.uniforms.uIntensity.value = 0.88;
+    this.internalRayMat.uniforms.uIntensity.value = 0.88 + prismPulse * 0.32;
     this.internalRayMat.uniforms.uTime.value = liveT;
 
     // -------------------------------------------------------------------------
-    // 4. CONTINUOUS ONE-TAKE CINEMATIC CAMERA (C2-SMOOTH + EXPONENTIAL DAMPING)
+    // 4. CONTINUOUS ONE-TAKE CINEMATIC CAMERA (PRESERVED FRAMING, NO EXTRA ZOOM)
     // -------------------------------------------------------------------------
-    // Blend 3 continuous camera phases smoothly instead of hard if/else segments!
     const pushInP = smootherstep(0.0, 3.28, animT);
     const pullBackP = smootherstep(3.62, 5.75, animT);
     const wideToMacroDist = THREE.MathUtils.lerp(anchors.camZWide, 0.62, easeInOutCubic(pushInP));
@@ -818,12 +832,19 @@ export class PrismSceneEngine {
       Math.sin(smootherstep(3.55, 5.75, animT) * Math.PI) * 0.26;
 
     const framingBlend = smootherstep(4.55, 5.9, animT);
-    const targetLookX = THREE.MathUtils.lerp(finalHeroX, this.isMobile ? 0.0 : 0.2, framingBlend);
-    const targetLookY = THREE.MathUtils.lerp(finalHeroY, anchors.camYFinal, framingBlend);
+    const targetLookX = THREE.MathUtils.lerp(
+      finalHeroX,
+      this.isMobile ? 0.0 : 0.2,
+      framingBlend,
+    );
+    const targetLookY = THREE.MathUtils.lerp(
+      finalHeroY,
+      anchors.camYFinal,
+      framingBlend,
+    );
 
-    // Subtle organic handheld drift during opening storm + calm studio breathing once settled
     const stormDrift = (1.0 - framingBlend) * 0.045;
-    const settledBreath = framingBlend * 0.025;
+    const settledBreath = framingBlend * 0.02;
     const microX = Math.sin(liveT * 0.72) * (stormDrift + settledBreath);
     const microY = Math.cos(liveT * 0.58) * (stormDrift * 0.7 + settledBreath * 0.6);
 
@@ -831,9 +852,9 @@ export class PrismSceneEngine {
     const targetCamY = targetLookY + elevArc + microY;
     const targetCamZ = Math.cos(orbitArc) * targetCamDist;
 
-    // Subtle cinema dolly-zoom FOV breath as the lens enters the raindrop
     const baseFov = this.isMobile ? 54 : 42;
-    const targetFov = baseFov + insideFactor * 6.5 - Math.sin(pullBackP * Math.PI) * 2.5;
+    const targetFov =
+      baseFov + insideFactor * 6.5 - Math.sin(pullBackP * Math.PI) * 2.5;
 
     if (snapCamera || !this.cameraInitialized || dt <= 0) {
       this.smoothCamX = targetCamX;
@@ -884,15 +905,19 @@ export class PrismSceneEngine {
       this.whiteBeamMesh.scale.set(len, this.isMobile ? 0.78 : 1.0, 1);
 
       this.whiteBeamMat.uniforms.uProgress.value = whiteProgress;
-      this.whiteBeamMat.uniforms.uIntensity.value = 1.08;
+      this.whiteBeamMat.uniforms.uIntensity.value = 1.08 + prismPulse * 0.18;
+      this.whiteBeamMat.uniforms.uPulseBoost.value = prismPulse;
       this.whiteBeamMat.uniforms.uTime.value = liveT;
     }
 
     // -------------------------------------------------------------------------
-    // 6. Scene 5 - 8: Seven Distinct Volumetric Optical Spectrum Beams + Dust
+    // 6. Seven Spectral Beams: Connected to Prism & Gently Energized During Writing
     // -------------------------------------------------------------------------
-    const scene7Balance =
-      1.0 - smoothstep(TIMELINE.SCENE7_START, TIMELINE.SCENE7_START + 1.0, animT) * 0.22;
+    const beamWriteEnergize =
+      smootherstep(TIMELINE.PARTICLES_EMERGE_START, TIMELINE.LIGHT_WRITE_START + 0.25, animT) *
+      (1.0 - smootherstep(TIMELINE.LIGHT_WRITE_END, TIMELINE.LOGO_STABILIZE_END, animT));
+    const beamSettleSoften = smootherstep(TIMELINE.LOGO_STABILIZE_START, TIMELINE.COMPLETE, animT) * 0.22;
+    const beamGlobalIntensity = 0.96 + beamWriteEnergize * 0.28 - beamSettleSoften;
 
     for (let i = 0; i < this.spectralBeams.length; i++) {
       const entry = this.spectralBeams[i];
@@ -912,8 +937,15 @@ export class PrismSceneEngine {
       entry.mesh.rotation.set(0, 0, angleRad);
       entry.mesh.scale.set(anchors.rainbowLength, this.isMobile ? 0.68 : 1.0, 1);
 
+      const perBeamPulse =
+        smootherstep(spec.writeStart - 0.15, spec.writeStart + 0.2, animT) *
+        (1.0 - smootherstep(spec.writeEnd, spec.writeEnd + 0.45, animT));
+
       entry.material.uniforms.uProgress.value = beamProg;
-      entry.material.uniforms.uIntensity.value = 0.98 * scene7Balance;
+      entry.material.uniforms.uIntensity.value = beamGlobalIntensity + perBeamPulse * 0.18;
+      entry.material.uniforms.uWhiteWave.value = -0.25;
+      entry.material.uniforms.uPulseBoost.value = beamWriteEnergize * 0.45 + perBeamPulse * 0.55;
+      entry.material.uniforms.uCodeLine.value = 0.0;
       entry.material.uniforms.uTime.value = liveT;
 
       _vDir.set(Math.cos(angleRad), Math.sin(angleRad), 0);
@@ -941,7 +973,7 @@ export class PrismSceneEngine {
     const dustFade = smootherstep(TIMELINE.RAINBOW_START + 0.4, TIMELINE.RAINBOW_START + 1.8, animT);
     this.dustPoints.visible = dustFade > 0.01;
     this.dustMat.uniforms.uTime.value = liveT;
-    this.dustMat.uniforms.uOpacity.value = dustFade * 0.42 * scene7Balance;
+    this.dustMat.uniforms.uOpacity.value = dustFade * (0.42 + beamWriteEnergize * 0.14 - beamSettleSoften * 0.4);
 
     // -------------------------------------------------------------------------
     // 7. Identical Liquid-Glass Raindrops & Feathered Rain Streaks
@@ -1004,11 +1036,14 @@ export class PrismSceneEngine {
     _vPrismProj.set(anchors.prismX, anchors.prismY, 0).project(this.camera);
     this.onFrame({
       time: this.timelineTime,
+      ambientTime: this.reducedMotion ? this.timelineTime : this.ambientTime,
       isComplete: this.timelineTime >= TIMELINE.COMPLETE,
       isMobile: this.isMobile,
       beamTracks: this.beamTracks,
       prismScreenX: (_vPrismProj.x * 0.5 + 0.5) * this.viewportW,
       prismScreenY: (-_vPrismProj.y * 0.5 + 0.5) * this.viewportH,
+      whiteWaveProgress: this.lastWhiteWave,
+      prismPulse: this.lastPrismPulse,
     });
   }
 
@@ -1027,12 +1062,12 @@ export class PrismSceneEngine {
           this.frameId = window.setTimeout(poll, 5);
         } else {
           if (sync) gl.deleteSync(sync);
-          this.frameId = window.setTimeout(cb, 80);
+          this.frameId = window.setTimeout(cb, 16);
         }
       };
       this.frameId = window.setTimeout(poll, 5);
     } else {
-      this.frameId = window.setTimeout(cb, 80);
+      this.frameId = window.setTimeout(cb, 16);
     }
   }
 
@@ -1041,7 +1076,8 @@ export class PrismSceneEngine {
 
     const now = performance.now();
     const rawDeltaMs = this.lastTimestamp > 0 ? now - this.lastTimestamp : 16.7;
-    const dt = this.lastTimestamp > 0 ? Math.min(rawDeltaMs / 1000, 0.1) : 0.016;
+    const maxDt = this.isSoftwareGl ? 0.65 : 0.1;
+    const dt = this.lastTimestamp > 0 ? Math.min(rawDeltaMs / 1000, maxDt) : 0.016;
     this.lastTimestamp = now;
 
     // Runtime slow-frame watchdog: automatically downgrade mobile/laggy GPUs to lightweight fallback
@@ -1065,7 +1101,6 @@ export class PrismSceneEngine {
       }
     }
 
-    const wasComplete = this.timelineTime >= TIMELINE.COMPLETE;
     this.timelineTime = Math.min(TIMELINE.COMPLETE, this.timelineTime + dt);
     this.ambientTime += dt;
 
@@ -1075,16 +1110,13 @@ export class PrismSceneEngine {
 
     this.updateScene(this.timelineTime, dt, false);
     this.renderer.render(this.scene, this.camera);
+    this.emitHUDFrame();
 
-    // Emit HUD updates during intro & once on completion (no needless React work during ambient idle)
-    if (!wasComplete) {
-      this.emitHUDFrame();
-    }
-
-    // Stop animations cleanly after the intro finishes & settles (0% ongoing battery/GPU drain)
+    // Stop software-GL loop cleanly after completion settle; hardware GPUs keep subtle living prism breathing while visible
     if (
       this.timelineTime >= TIMELINE.COMPLETE &&
-      (this.isSoftwareGl || this.postCompleteElapsed >= 0.45)
+      this.isSoftwareGl &&
+      this.postCompleteElapsed >= 0.45
     ) {
       this.stopLoop();
       return;
@@ -1104,7 +1136,7 @@ export class PrismSceneEngine {
     } else if (
       !this.reducedMotion &&
       !this.performanceDegraded &&
-      !(this.timelineTime >= TIMELINE.COMPLETE && this.postCompleteElapsed >= 0.45)
+      !(this.isSoftwareGl && this.timelineTime >= TIMELINE.COMPLETE && this.postCompleteElapsed >= 0.45)
     ) {
       this.startLoop();
     }

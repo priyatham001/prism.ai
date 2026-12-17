@@ -47,3 +47,19 @@ Create files ONLY in that folder:
 - Implementation_Reports/VOICE_BOT_REPORT.md
 - Implementation_Reports/ANTIGRAVITY_PARALLEL_REPORT.md
 - Audit_Logs/PROMPT_AUDIT_LOG.md
+
+---
+
+PROMPT_ID: PRISM-PROMPT-001
+AUTHOR: Priyatham (Admin / Super Admin)
+TEAM: CodeCatalysts (Sujith, Avinash, Vikas, Priyatham)
+PROJECT: PS-004 - Multi-Agent Automated Code Review Pipeline (PRISM AI)
+HACKATHON: Hackoverflow 2K26 (18-19 Dec 2026, SRKR Coding Club, Bhimavaram)
+
+EXACT OBJECTIVES FROM PROMPT:
+0. Admin Prompt Audit Rule: Record Prompt ID, Author, Prompt Reference, Timestamp (IST), Module, File Path, Reason, and Admin Approval status ([Approve Change] / [Revert Change]); save Priyatham docs/reports/prompts/audit logs strictly under PRISM_AI_TEAM_DOCUMENTATION/Priyatham/ without modifying other members' folders.
+1. Core Identity: Multi-Agent Automated Code Review Platform (Coordinator, Security, Performance, Code Quality) with human-in-the-loop Accept/Reject control (never auto-approve/auto-merge) and complete finding evidence (File, Line, Code Snippet, Explanation, Severity, Confidence, Suggested Fix).
+2. Gemini Primary + 7-Provider Silent Fallback Order: Gemini (gemini-2.0-flash) -> Groq (llama-3.3-70b-versatile) -> SambaNova (Meta-Llama-3.1-70B-Instruct) -> OpenRouter (meta-llama/llama-3.1-8b-instruct:free) -> Mistral (mistral-small-latest) -> Cloudflare Workers AI (@cf/meta/llama-3.1-8b-instruct) -> NVIDIA NIM (meta/llama/llama-3.1-70b-instruct), 30s per provider / 90s total timeout, backend .env keys only.
+3. Google AI Studio Dark UI (#0B0D10, #111318, #1A1D23, #2A2E37, Inter + JetBrains Mono), interactive Run Demo Review, 5 Severity Summary Cards, Agent/Severity/Decision filters, Finding cards with Accept/Reject, Report export (.md / Print PDF), and human-confirmed Publish to PR preview.
+4. Fast 2.2s Pure CSS Intro with immediate Get Started & Skip Intro controls, StartPage with Hero / 3 Agent Cards / Coordinator badge / View Demo Review / Experience the intro again, and Firebase Google + GitHub Auth fixes.
+5. Priyatham Super Admin Controls: 7-Provider interactive cards (Toggle, Masked Key, Optional Key Update, Test Connection) + Prompt Audit Logs with Approve/Revert actions.
