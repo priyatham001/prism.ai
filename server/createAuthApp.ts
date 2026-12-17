@@ -95,6 +95,9 @@ import { isFirebaseAdminConfigured, verifyFirebaseIdToken } from '../src/lib/fir
 import { verifyFirebaseBearerToken } from '../src/middleware/auth.ts';
 import { isCloudSqlConfigured } from '../src/db/index.ts';
 import type * as WorkspaceRepoModule from '../src/db/workspaceRepository.ts';
+import { registerGroqRoutes } from './groqRoutes.ts';
+import { registerTeamRoutes } from './teamRoutes.ts';
+import { archiveSubmittedAiPrompt, finalizeArchivedAiPrompt } from './teamService.ts';
 
 let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
 function getSqlRepo(): Promise<typeof WorkspaceRepoModule> {
@@ -155,8 +158,11 @@ export function createAuthApp(): Express {
   const smallJsonParser = express.json({ limit: '16kb' });
   const workspaceJsonParser = express.json({ limit: '512kb' });
   const codeStudioJsonParser = express.json({ limit: '2mb' });
+  const teamUploadJsonParser = express.json({ limit: '6mb' });
   app.use((req, res, next) => {
-    if (
+    if (req.path === '/api/team/docs/upload') {
+      teamUploadJsonParser(req, res, next);
+    } else if (
       req.path.startsWith('/api/code/') ||
       req.path === '/api/ai/providers/orchestrate'
     ) {
@@ -164,6 +170,8 @@ export function createAuthApp(): Express {
     } else if (
       req.path === '/api/ai/chat' ||
       req.path === '/api/ai/chat/stream' ||
+      req.path.startsWith('/api/groq/') ||
+      req.path.startsWith('/api/team/') ||
       req.path === '/api/saved' ||
       req.path.startsWith('/api/projects')
     ) {
@@ -1016,10 +1024,23 @@ export function createAuthApp(): Express {
       typeof req.body?.projectId === 'string' && req.body.projectId.trim()
         ? req.body.projectId.trim()
         : null;
+    const taskId =
+      typeof req.body?.taskId === 'string' && req.body.taskId.trim()
+        ? req.body.taskId.trim().slice(0, 80)
+        : null;
 
     const abortController = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) abortController.abort();
+    });
+
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: providerMode,
+      model: providerMode === 'gemini' ? getAiEngineStatus().model : providerMode,
+      projectId,
+      taskId,
     });
 
     try {
@@ -1059,6 +1080,16 @@ export function createAuthApp(): Express {
             durationMs: result.durationMs,
           });
 
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: 'Completed',
+        provider: providerMode,
+        model: modelLabel,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: result.consolidatedText,
+        durationMs: result.durationMs,
+      });
+
       res.json({
         ok: true,
         result,
@@ -1068,9 +1099,18 @@ export function createAuthApp(): Express {
       });
     } catch (err) {
       if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: 'Cancelled',
+          errorMessage: 'Cancelled by user.',
+        });
         if (!res.writableEnded) res.end();
         return;
       }
+      const errMsg = err instanceof Error ? err.message : 'Unable to execute AI provider request.';
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: 'Failed',
+        errorMessage: errMsg,
+      });
       if (err instanceof AiServiceError) {
         res.status(err.status).json({
           error: err.message,
@@ -1327,6 +1367,10 @@ export function createAuthApp(): Express {
       typeof req.body?.projectId === 'string' && req.body.projectId.trim()
         ? req.body.projectId.trim()
         : null;
+    const taskId =
+      typeof req.body?.taskId === 'string' && req.body.taskId.trim()
+        ? req.body.taskId.trim().slice(0, 80)
+        : null;
 
     const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
     const clientHistory: Array<{ role: 'user' | 'assistant'; content: string }> = [];
@@ -1429,6 +1473,15 @@ export function createAuthApp(): Express {
       }
     });
 
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: 'gemini',
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId,
+    });
+
     try {
       const reply = await generatePrismReply({
         prompt,
@@ -1470,6 +1523,16 @@ export function createAuthApp(): Express {
             durationMs: reply.durationMs,
           });
 
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: 'Completed',
+        provider: 'gemini',
+        model: reply.model,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: reply.text,
+        durationMs: reply.durationMs,
+      });
+
       res.json({
         ok: true,
         requestId: reply.requestId,
@@ -1479,9 +1542,18 @@ export function createAuthApp(): Express {
       });
     } catch (err) {
       if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: 'Cancelled',
+          errorMessage: 'Cancelled by user.',
+        });
         if (!res.writableEnded) res.end();
         return;
       }
+      const errMsg = err instanceof Error ? err.message : 'PRISM AI request failed.';
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: 'Failed',
+        errorMessage: errMsg,
+      });
       if (err instanceof AiServiceError) {
         res.status(err.status).json({
           error: err.message,
@@ -1537,6 +1609,10 @@ export function createAuthApp(): Express {
     const projectId =
       typeof req.body?.projectId === 'string' && req.body.projectId.trim()
         ? req.body.projectId.trim()
+        : null;
+    const taskId =
+      typeof req.body?.taskId === 'string' && req.body.taskId.trim()
+        ? req.body.taskId.trim().slice(0, 80)
         : null;
 
     if (!getAiEngineStatus().configured) {
@@ -1678,6 +1754,15 @@ export function createAuthApp(): Express {
       }
     });
 
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: voiceMode ? 'gemini-voice' : 'gemini',
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId,
+    });
+
     try {
       const result = await streamPrismReply({
         prompt,
@@ -1726,6 +1811,16 @@ export function createAuthApp(): Express {
               durationMs: result.durationMs,
             });
 
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: result.aborted ? 'Cancelled' : 'Completed',
+          provider: voiceMode ? 'gemini-voice' : 'gemini',
+          model: result.model,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs,
+        });
+
         sendSse({
           type: 'done',
           requestId: result.requestId,
@@ -1736,6 +1831,10 @@ export function createAuthApp(): Express {
           assistantMessage: saved.assistantMessage,
         });
       } else if (!result.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: 'Failed',
+          errorMessage: 'AI returned an invalid response.',
+        });
         sendSse({
           type: 'error',
           error: 'AI returned an invalid response. Please retry.',
@@ -1745,6 +1844,11 @@ export function createAuthApp(): Express {
           requestId,
         });
       } else {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: 'Cancelled',
+          durationMs: result.durationMs,
+          errorMessage: 'Generation stopped by user.',
+        });
         sendSse({
           type: 'done',
           requestId: result.requestId,
@@ -1753,6 +1857,11 @@ export function createAuthApp(): Express {
         });
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : 'AI service temporarily unavailable.';
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: 'Failed',
+        errorMessage: errMsg,
+      });
       if (err instanceof AiServiceError) {
         sendSse({
           type: 'error',
@@ -2117,6 +2226,10 @@ export function createAuthApp(): Express {
       res.status(500).json({ error: 'Unable to update settings.' });
     }
   });
+
+  // Groq API Integration & Team Documentation / Prompt Archive Routes
+  registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
+  registerTeamRoutes(app, { requireAuth, requireSameOrigin });
 
   // Guarantee JSON responses for unknown /api/* routes (never HTML or text/plain)
   app.use('/api', (_req, res) => {

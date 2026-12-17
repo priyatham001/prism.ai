@@ -25,6 +25,7 @@ export interface AiMessage {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }
 
 export interface AiConversation {
@@ -434,6 +435,7 @@ export async function appendConversationExchange(params: {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }): Promise<{
   conversation: AiConversation;
   userMessage: AiMessage;
@@ -520,6 +522,7 @@ export async function appendConversationExchange(params: {
       : {}),
     ...(params.thoughts ? { thoughts: params.thoughts } : {}),
     ...(typeof params.durationMs === 'number' ? { durationMs: params.durationMs } : {}),
+    ...(typeof params.tokensUsed === 'number' ? { tokensUsed: params.tokensUsed } : {}),
   };
 
   conversation.messages.push(userMessage, assistantMessage);

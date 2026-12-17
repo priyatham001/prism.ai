@@ -2691,7 +2691,8 @@ async function appendConversationExchange(params) {
     model: params.model,
     ...params.processSteps && params.processSteps.length > 0 ? { processSteps: params.processSteps } : {},
     ...params.thoughts ? { thoughts: params.thoughts } : {},
-    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {}
+    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {},
+    ...typeof params.tokensUsed === "number" ? { tokensUsed: params.tokensUsed } : {}
   };
   conversation.messages.push(userMessage, assistantMessage);
   if (conversation.messages.length > MAX_MESSAGES_PER_CONVERSATION) {
@@ -2866,6 +2867,985 @@ var init_workspaceStore = __esm({
   }
 });
 
+// src/db/schema.ts
+var schema_exports = {};
+__export(schema_exports, {
+  conversations: () => conversations,
+  conversationsRelations: () => conversationsRelations,
+  groqSettings: () => groqSettings,
+  messages: () => messages,
+  messagesRelations: () => messagesRelations,
+  projects: () => projects,
+  projectsRelations: () => projectsRelations,
+  savedItems: () => savedItems,
+  savedItemsRelations: () => savedItemsRelations,
+  teamAuditLogs: () => teamAuditLogs,
+  teamDocumentBlobs: () => teamDocumentBlobs,
+  teamDocumentVersions: () => teamDocumentVersions,
+  teamDocumentVersionsRelations: () => teamDocumentVersionsRelations,
+  teamDocuments: () => teamDocuments,
+  teamDocumentsRelations: () => teamDocumentsRelations,
+  teamMemberBindings: () => teamMemberBindings,
+  teamPromptArchives: () => teamPromptArchives,
+  teamTasks: () => teamTasks,
+  users: () => users,
+  usersRelations: () => usersRelations
+});
+import { relations } from "drizzle-orm";
+import { boolean, integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+var users, projects, conversations, messages, savedItems, teamMemberBindings, teamDocuments, teamDocumentVersions, teamDocumentBlobs, teamTasks, teamPromptArchives, teamAuditLogs, groqSettings, usersRelations, projectsRelations, conversationsRelations, messagesRelations, savedItemsRelations, teamDocumentsRelations, teamDocumentVersionsRelations;
+var init_schema = __esm({
+  "src/db/schema.ts"() {
+    users = pgTable("users", {
+      id: serial("id").primaryKey(),
+      uid: text("uid").notNull().unique(),
+      email: text("email").notNull(),
+      name: text("name").notNull(),
+      theme: text("theme").notNull().default("dark"),
+      defaultProjectId: text("default_project_id"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    projects = pgTable("projects", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      name: text("name").notNull(),
+      description: text("description").notNull().default(""),
+      notes: text("notes").notNull().default(""),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    conversations = pgTable("conversations", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      mode: text("mode").notNull().default("general"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    messages = pgTable("messages", {
+      id: text("id").primaryKey(),
+      conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      role: text("role").notNull(),
+      content: text("content").notNull(),
+      model: text("model"),
+      thoughts: text("thoughts"),
+      durationMs: integer("duration_ms"),
+      tokensUsed: integer("tokens_used"),
+      attachmentNamesJson: text("attachment_names_json"),
+      processStepsJson: text("process_steps_json"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    savedItems = pgTable("saved_items", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      conversationId: text("conversation_id").references(() => conversations.id, {
+        onDelete: "set null"
+      }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      content: text("content").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamMemberBindings = pgTable("team_member_bindings", {
+      memberKey: text("member_key").primaryKey(),
+      displayName: text("display_name").notNull(),
+      code: text("code").notNull(),
+      role: text("role").notNull(),
+      emailsJson: text("emails_json").notNull().default("[]"),
+      userIdsJson: text("user_ids_json").notNull().default("[]"),
+      updatedBy: text("updated_by"),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamDocuments = pgTable("team_documents", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      subfolder: text("subfolder").notNull(),
+      title: text("title").notNull(),
+      fileName: text("file_name").notNull(),
+      docType: text("doc_type").notNull().default("markdown"),
+      mimeType: text("mime_type").notNull().default("text/markdown"),
+      content: text("content").notNull().default(""),
+      fileSize: integer("file_size").notNull().default(0),
+      storageKey: text("storage_key"),
+      origin: text("origin").notNull().default("new"),
+      sharedWithTeam: boolean("shared_with_team").notNull().default(false),
+      approvalStatus: text("approval_status").notNull().default("draft"),
+      linkedProjectId: text("linked_project_id"),
+      linkedTaskId: text("linked_task_id"),
+      linkedPrUrl: text("linked_pr_url"),
+      aiGeneratedLabel: text("ai_generated_label"),
+      createdByUserId: text("created_by_user_id").notNull(),
+      createdByName: text("created_by_name").notNull(),
+      updatedByUserId: text("updated_by_user_id").notNull(),
+      updatedByName: text("updated_by_name").notNull(),
+      reviewedByName: text("reviewed_by_name"),
+      reviewComment: text("review_comment"),
+      reviewedAt: timestamp("reviewed_at"),
+      versionCount: integer("version_count").notNull().default(1),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamDocumentVersions = pgTable("team_document_versions", {
+      id: text("id").primaryKey(),
+      documentId: text("document_id").notNull().references(() => teamDocuments.id, { onDelete: "cascade" }),
+      versionNumber: integer("version_number").notNull(),
+      title: text("title").notNull(),
+      content: text("content").notNull().default(""),
+      editedByUserId: text("edited_by_user_id").notNull(),
+      editedByName: text("edited_by_name").notNull(),
+      changeSummary: text("change_summary").notNull().default("Updated document"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamDocumentBlobs = pgTable("team_document_blobs", {
+      storageKey: text("storage_key").primaryKey(),
+      mimeType: text("mime_type").notNull(),
+      dataBase64: text("data_base64").notNull(),
+      size: integer("size").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamTasks = pgTable("team_tasks", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      title: text("title").notNull(),
+      description: text("description").notNull().default(""),
+      status: text("status").notNull().default("todo"),
+      priority: text("priority").notNull().default("medium"),
+      projectId: text("project_id"),
+      linkedDocIdsJson: text("linked_doc_ids_json").notNull().default("[]"),
+      linkedPrUrl: text("linked_pr_url"),
+      implementationReportDocId: text("implementation_report_doc_id"),
+      createdByUserId: text("created_by_user_id").notNull(),
+      createdByName: text("created_by_name").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull(),
+      completedAt: timestamp("completed_at")
+    });
+    teamPromptArchives = pgTable("team_prompt_archives", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      userId: text("user_id").notNull(),
+      userName: text("user_name").notNull(),
+      folderPath: text("folder_path").notNull(),
+      promptText: text("prompt_text").notNull(),
+      secretsRedactedCount: integer("secrets_redacted_count").notNull().default(0),
+      projectId: text("project_id"),
+      taskId: text("task_id"),
+      provider: text("provider").notNull().default("gemini"),
+      model: text("model").notNull().default("gemini-3.5-flash-lite"),
+      executionStatus: text("execution_status").notNull().default("Submitted"),
+      origin: text("origin").notNull().default("new"),
+      conversationId: text("conversation_id"),
+      assistantMessageId: text("assistant_message_id"),
+      responseExcerpt: text("response_excerpt"),
+      errorMessage: text("error_message"),
+      durationMs: integer("duration_ms"),
+      tokensUsed: integer("tokens_used"),
+      switchedFromModel: text("switched_from_model"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamAuditLogs = pgTable("team_audit_logs", {
+      id: text("id").primaryKey(),
+      actorUserId: text("actor_user_id").notNull(),
+      actorName: text("actor_name").notNull(),
+      actorMemberKey: text("actor_member_key"),
+      action: text("action").notNull(),
+      targetType: text("target_type").notNull(),
+      targetId: text("target_id").notNull(),
+      targetMemberKey: text("target_member_key"),
+      summary: text("summary").notNull(),
+      metadataJson: text("metadata_json"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    groqSettings = pgTable("groq_settings", {
+      id: text("id").primaryKey(),
+      enabled: boolean("enabled").notNull().default(true),
+      defaultModel: text("default_model").notNull().default("llama-3.3-70b-versatile"),
+      temperatureMilli: integer("temperature_milli").notNull().default(300),
+      maxTokens: integer("max_tokens").notNull().default(2048),
+      encryptedApiKey: text("encrypted_api_key"),
+      maskedKeyHint: text("masked_key_hint"),
+      updatedBy: text("updated_by"),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    usersRelations = relations(users, ({ many }) => ({
+      projects: many(projects),
+      conversations: many(conversations),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    projectsRelations = relations(projects, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [projects.userId],
+        references: [users.id]
+      }),
+      conversations: many(conversations),
+      savedItems: many(savedItems)
+    }));
+    conversationsRelations = relations(conversations, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [conversations.userId],
+        references: [users.id]
+      }),
+      project: one(projects, {
+        fields: [conversations.projectId],
+        references: [projects.id]
+      }),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    messagesRelations = relations(messages, ({ one }) => ({
+      conversation: one(conversations, {
+        fields: [messages.conversationId],
+        references: [conversations.id]
+      }),
+      owner: one(users, {
+        fields: [messages.userId],
+        references: [users.id]
+      })
+    }));
+    savedItemsRelations = relations(savedItems, ({ one }) => ({
+      owner: one(users, {
+        fields: [savedItems.userId],
+        references: [users.id]
+      }),
+      conversation: one(conversations, {
+        fields: [savedItems.conversationId],
+        references: [conversations.id]
+      }),
+      project: one(projects, {
+        fields: [savedItems.projectId],
+        references: [projects.id]
+      })
+    }));
+    teamDocumentsRelations = relations(teamDocuments, ({ many }) => ({
+      versions: many(teamDocumentVersions)
+    }));
+    teamDocumentVersionsRelations = relations(teamDocumentVersions, ({ one }) => ({
+      document: one(teamDocuments, {
+        fields: [teamDocumentVersions.documentId],
+        references: [teamDocuments.id]
+      })
+    }));
+  }
+});
+
+// src/db/index.ts
+function isCloudSqlConfigured() {
+  return Boolean(
+    process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_PASSWORD"] && process.env["SQL_DB_NAME"]
+  );
+}
+async function createPool() {
+  if (!global._postgresPool) {
+    const pgModule = await import("pg");
+    const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+    if (!PoolCtor) {
+      throw new Error("PostgreSQL Pool constructor is unavailable.");
+    }
+    global._postgresPool = new PoolCtor({
+      host: process.env["SQL_HOST"],
+      user: process.env["SQL_USER"],
+      password: process.env["SQL_PASSWORD"],
+      database: process.env["SQL_DB_NAME"],
+      max: 10,
+      connectionTimeoutMillis: 15e3
+    });
+    global._postgresPool.on("error", (err) => {
+      console.error("Unexpected error on idle SQL pool client:", err);
+    });
+  }
+  return global._postgresPool;
+}
+async function getDb() {
+  if (!global._postgresDb) {
+    const [{ drizzle }, pool] = await Promise.all([
+      import("drizzle-orm/node-postgres"),
+      createPool()
+    ]);
+    global._postgresDb = drizzle(pool, { schema: schema_exports });
+  }
+  return global._postgresDb;
+}
+var init_db = __esm({
+  "src/db/index.ts"() {
+    init_schema();
+  }
+});
+
+// server/config/groq.ts
+import Groq from "groq-sdk";
+function isValidGroqModel(value) {
+  return value === "llama-3.3-70b-versatile" || value === "llama-3.1-8b-instant" || value === "mixtral-8x7b-32768" || value === "gemma2-9b-it";
+}
+function formatGroqModelLabel(model) {
+  return isValidGroqModel(model) ? GROQ_MODEL_LABELS[model] : model;
+}
+function buildGroqFallbackOrder(preferredModel) {
+  const orderedIds = GROQ_MODELS.map((m) => m.id);
+  if (isValidGroqModel(preferredModel)) {
+    return [preferredModel, ...orderedIds.filter((id) => id !== preferredModel)];
+  }
+  return orderedIds;
+}
+function isPlaceholderOrEmptyGroqKey(raw) {
+  if (typeof raw !== "string") return true;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 12) return true;
+  const lower = trimmed.toLowerCase();
+  return lower === "your_groq_api_key_here" || lower === "my_groq_api_key" || lower.startsWith("your_") || lower.includes("placeholder");
+}
+function maskGroqKeyHint(key) {
+  if (!key || isPlaceholderOrEmptyGroqKey(key)) return null;
+  const trimmed = key.trim();
+  if (trimmed.length <= 10) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+function createGroqClient(apiKey) {
+  return new Groq({
+    apiKey,
+    timeout: GROQ_TIMEOUT_MS,
+    // Retries disabled here so the PRISM fallback chain immediately switches models on 429/error
+    maxRetries: 0
+  });
+}
+var GROQ_MODELS, GROQ_DEFAULT_MODEL, GROQ_DEFAULT_TEMPERATURE, GROQ_DEFAULT_MAX_TOKENS, GROQ_RATE_LIMIT_PER_MIN, GROQ_TIMEOUT_MS, GROQ_MODEL_LABELS;
+var init_groq = __esm({
+  "server/config/groq.ts"() {
+    GROQ_MODELS = [
+      {
+        id: "llama-3.3-70b-versatile",
+        label: "Llama 3.3 70B",
+        tier: "primary",
+        note: "Primary \xB7 Balanced intelligence & speed"
+      },
+      {
+        id: "llama-3.1-8b-instant",
+        label: "Llama 3.1 8B Instant",
+        tier: "fallback",
+        note: "Fallback 1 \xB7 Fastest ultra-low latency"
+      },
+      {
+        id: "mixtral-8x7b-32768",
+        label: "Mixtral 8x7B",
+        tier: "fallback",
+        note: "Fallback 2 \xB7 32K context mixture-of-experts"
+      },
+      {
+        id: "gemma2-9b-it",
+        label: "Gemma 2 9B",
+        tier: "fallback",
+        note: "Fallback 3 \xB7 Compact reasoning fallback"
+      }
+    ];
+    GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile";
+    GROQ_DEFAULT_TEMPERATURE = 0.3;
+    GROQ_DEFAULT_MAX_TOKENS = 2048;
+    GROQ_RATE_LIMIT_PER_MIN = 30;
+    GROQ_TIMEOUT_MS = 32e3;
+    GROQ_MODEL_LABELS = {
+      "llama-3.3-70b-versatile": "Llama 3.3 70B",
+      "llama-3.1-8b-instant": "Llama 3.1 8B Instant",
+      "mixtral-8x7b-32768": "Mixtral 8x7B",
+      "gemma2-9b-it": "Gemma 2 9B"
+    };
+  }
+});
+
+// server/groqService.ts
+import crypto4 from "node:crypto";
+import fs3 from "node:fs";
+import path3 from "node:path";
+import { eq } from "drizzle-orm";
+function defaultStoredSettings() {
+  return {
+    enabled: true,
+    defaultModel: GROQ_DEFAULT_MODEL,
+    temperatureMilli: Math.round(GROQ_DEFAULT_TEMPERATURE * 1e3),
+    maxTokens: GROQ_DEFAULT_MAX_TOKENS,
+    encryptedApiKey: null,
+    maskedKeyHint: null,
+    updatedBy: null,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function getCipherSecretKey() {
+  const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
+  if (envSecret.length >= 16) {
+    return crypto4.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
+  }
+  try {
+    if (!fs3.existsSync(DATA_DIR3)) {
+      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    if (fs3.existsSync(CIPHER_SEED_FILE)) {
+      const existing = fs3.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
+      if (existing.length >= 32) {
+        return crypto4.createHash("sha256").update(existing).digest();
+      }
+    }
+    const seed = crypto4.randomBytes(32).toString("hex");
+    fs3.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
+    return crypto4.createHash("sha256").update(seed).digest();
+  } catch {
+    return crypto4.createHash("sha256").update("prism-groq-ephemeral-fallback").digest();
+  }
+}
+function encryptApiKey(plaintext) {
+  const key = getCipherSecretKey();
+  const iv = crypto4.randomBytes(12);
+  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptApiKey(payload) {
+  if (!payload || typeof payload !== "string") return null;
+  const parts = payload.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const key = getCipherSecretKey();
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const ciphertext = Buffer.from(parts[2], "base64url");
+    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return isPlaceholderOrEmptyGroqKey(decrypted) ? null : decrypted.trim();
+  } catch {
+    return null;
+  }
+}
+function getKvConfig3() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function loadSettingsFromDisk() {
+  if (globalRef3.__prismGroqSettingsCache) return globalRef3.__prismGroqSettingsCache;
+  try {
+    if (fs3.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs3.readFileSync(SETTINGS_FILE, "utf8"));
+      const merged = {
+        ...defaultStoredSettings(),
+        ...parsed,
+        defaultModel: isValidGroqModel(parsed.defaultModel) ? parsed.defaultModel : GROQ_DEFAULT_MODEL,
+        temperatureMilli: typeof parsed.temperatureMilli === "number" ? Math.min(1e3, Math.max(0, Math.round(parsed.temperatureMilli))) : Math.round(GROQ_DEFAULT_TEMPERATURE * 1e3),
+        maxTokens: typeof parsed.maxTokens === "number" ? Math.min(8192, Math.max(64, Math.round(parsed.maxTokens))) : GROQ_DEFAULT_MAX_TOKENS
+      };
+      globalRef3.__prismGroqSettingsCache = merged;
+      return merged;
+    }
+  } catch {
+  }
+  const fresh = defaultStoredSettings();
+  globalRef3.__prismGroqSettingsCache = fresh;
+  return fresh;
+}
+function persistSettingsToDisk(next) {
+  globalRef3.__prismGroqSettingsCache = next;
+  try {
+    if (!fs3.existsSync(DATA_DIR3)) {
+      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    const tmp = `${SETTINGS_FILE}.${crypto4.randomBytes(4).toString("hex")}.tmp`;
+    fs3.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
+    fs3.renameSync(tmp, SETTINGS_FILE);
+  } catch {
+  }
+}
+async function loadStoredGroqSettings() {
+  if (isCloudSqlConfigured()) {
+    try {
+      const db = await getDb();
+      const rows = await db.select().from(groqSettings).where(eq(groqSettings.id, "default")).limit(1);
+      if (rows[0]) {
+        const r = rows[0];
+        return {
+          enabled: Boolean(r.enabled),
+          defaultModel: isValidGroqModel(r.defaultModel) ? r.defaultModel : GROQ_DEFAULT_MODEL,
+          temperatureMilli: Math.min(1e3, Math.max(0, r.temperatureMilli)),
+          maxTokens: Math.min(8192, Math.max(64, r.maxTokens)),
+          encryptedApiKey: r.encryptedApiKey ?? null,
+          maskedKeyHint: r.maskedKeyHint ?? null,
+          updatedBy: r.updatedBy ?? null,
+          updatedAt: r.updatedAt instanceof Date ? r.updatedAt.toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      const seeded = defaultStoredSettings();
+      await db.insert(groqSettings).values({
+        id: "default",
+        enabled: seeded.enabled,
+        defaultModel: seeded.defaultModel,
+        temperatureMilli: seeded.temperatureMilli,
+        maxTokens: seeded.maxTokens,
+        updatedBy: "system",
+        updatedAt: /* @__PURE__ */ new Date()
+      }).onConflictDoNothing();
+      return seeded;
+    } catch {
+    }
+  }
+  const kv = getKvConfig3();
+  if (kv) {
+    try {
+      const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_GROQ_KEY)}`, {
+        headers: { Authorization: `Bearer ${kv.token}` }
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (typeof data.result === "string" && data.result.length > 0) {
+          const parsed = JSON.parse(data.result);
+          globalRef3.__prismGroqSettingsCache = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+    }
+  }
+  return loadSettingsFromDisk();
+}
+async function saveStoredGroqSettings(next) {
+  persistSettingsToDisk(next);
+  if (isCloudSqlConfigured()) {
+    const db = await getDb();
+    await db.insert(groqSettings).values({
+      id: "default",
+      enabled: next.enabled,
+      defaultModel: next.defaultModel,
+      temperatureMilli: next.temperatureMilli,
+      maxTokens: next.maxTokens,
+      encryptedApiKey: next.encryptedApiKey,
+      maskedKeyHint: next.maskedKeyHint,
+      updatedBy: next.updatedBy,
+      updatedAt: /* @__PURE__ */ new Date()
+    }).onConflictDoUpdate({
+      target: groqSettings.id,
+      set: {
+        enabled: next.enabled,
+        defaultModel: next.defaultModel,
+        temperatureMilli: next.temperatureMilli,
+        maxTokens: next.maxTokens,
+        encryptedApiKey: next.encryptedApiKey,
+        maskedKeyHint: next.maskedKeyHint,
+        updatedBy: next.updatedBy,
+        updatedAt: /* @__PURE__ */ new Date()
+      }
+    });
+  }
+  const kv = getKvConfig3();
+  if (kv) {
+    try {
+      await fetch(`${kv.url}/set/${encodeURIComponent(KV_GROQ_KEY)}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${kv.token}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(next)
+      });
+    } catch {
+    }
+  }
+  return next;
+}
+async function resolveEffectiveGroqConfig() {
+  const stored = await loadStoredGroqSettings();
+  const decryptedSavedKey = decryptApiKey(stored.encryptedApiKey);
+  const envKeyRaw = (process.env["GROQ_API_KEY"] || "").trim();
+  const hasStoredKey = Boolean(decryptedSavedKey);
+  const hasEnvKey = !isPlaceholderOrEmptyGroqKey(envKeyRaw);
+  if (decryptedSavedKey) {
+    return {
+      stored,
+      apiKey: decryptedSavedKey,
+      keySource: "admin_settings",
+      maskedKeyHint: stored.maskedKeyHint || maskGroqKeyHint(decryptedSavedKey),
+      hasStoredKey,
+      hasEnvKey
+    };
+  }
+  if (hasEnvKey) {
+    return {
+      stored,
+      apiKey: envKeyRaw,
+      keySource: "env",
+      maskedKeyHint: maskGroqKeyHint(envKeyRaw),
+      hasStoredKey,
+      hasEnvKey
+    };
+  }
+  return {
+    stored,
+    apiKey: null,
+    keySource: "none",
+    maskedKeyHint: null,
+    hasStoredKey,
+    hasEnvKey
+  };
+}
+async function getSanitizedGroqSettings(canEdit) {
+  const { stored, apiKey, keySource, maskedKeyHint, hasStoredKey, hasEnvKey } = await resolveEffectiveGroqConfig();
+  return {
+    enabled: stored.enabled,
+    defaultModel: stored.defaultModel,
+    temperature: Number((stored.temperatureMilli / 1e3).toFixed(2)),
+    maxTokens: stored.maxTokens,
+    hasStoredKey,
+    hasEnvKey,
+    configured: Boolean(apiKey),
+    keySource,
+    maskedKey: maskedKeyHint,
+    rateLimitPerMin: GROQ_RATE_LIMIT_PER_MIN,
+    updatedBy: stored.updatedBy,
+    updatedAt: stored.updatedAt,
+    availableModels: GROQ_MODELS,
+    canEdit
+  };
+}
+async function updateGroqAdminSettings(params) {
+  const current = await loadStoredGroqSettings();
+  const nextEnabled = typeof params.enabled === "boolean" ? params.enabled : current.enabled;
+  const nextModel = isValidGroqModel(params.defaultModel) ? params.defaultModel : current.defaultModel;
+  const nextTempMilli = typeof params.temperature === "number" && Number.isFinite(params.temperature) ? Math.min(1e3, Math.max(0, Math.round(params.temperature * 1e3))) : current.temperatureMilli;
+  const nextMaxTokens = typeof params.maxTokens === "number" && Number.isFinite(params.maxTokens) ? Math.min(8192, Math.max(64, Math.round(params.maxTokens))) : current.maxTokens;
+  let nextEncryptedKey = current.encryptedApiKey;
+  let nextMask = current.maskedKeyHint;
+  if (params.clearApiKey) {
+    nextEncryptedKey = null;
+    nextMask = null;
+  } else if (typeof params.apiKey === "string" && params.apiKey.trim()) {
+    const cleaned = params.apiKey.trim();
+    if (isPlaceholderOrEmptyGroqKey(cleaned)) {
+      throw new GroqServiceError(
+        "Please enter a valid Groq API key (not a placeholder).",
+        400,
+        "INVALID_GROQ_KEY_FORMAT"
+      );
+    }
+    nextEncryptedKey = encryptApiKey(cleaned);
+    nextMask = maskGroqKeyHint(cleaned);
+  }
+  await saveStoredGroqSettings({
+    enabled: nextEnabled,
+    defaultModel: nextModel,
+    temperatureMilli: nextTempMilli,
+    maxTokens: nextMaxTokens,
+    encryptedApiKey: nextEncryptedKey,
+    maskedKeyHint: nextMask,
+    updatedBy: params.actorName,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  return getSanitizedGroqSettings(true);
+}
+function classifyGroqError(err) {
+  const status = typeof err === "object" && err !== null && "status" in err ? Number(err.status) : void 0;
+  const rawMsg = err instanceof Error ? err.message : String(err || "");
+  if (status === 401 || status === 403 || /invalid api key|unauthorized/i.test(rawMsg)) {
+    return {
+      isAuthError: true,
+      isRateLimit: false,
+      safeReason: "Groq API key is invalid or unauthorized. Ask Priyatham to update it in Settings."
+    };
+  }
+  if (status === 429 || /rate[_\s-]*limit|too many requests|429/i.test(rawMsg)) {
+    return {
+      isAuthError: false,
+      isRateLimit: true,
+      safeReason: "Groq rate limit reached"
+    };
+  }
+  if (/timeout|timed out|abort/i.test(rawMsg)) {
+    return {
+      isAuthError: false,
+      isRateLimit: false,
+      safeReason: "Model timed out"
+    };
+  }
+  return {
+    isAuthError: false,
+    isRateLimit: false,
+    safeReason: status ? `Model error (HTTP ${status})` : "Temporary Groq model error"
+  };
+}
+function buildGroqMessages(prompt, options) {
+  const msgs = [
+    {
+      role: "system",
+      content: options.systemPrompt?.trim() || "You are PRISM AI running on Groq high-speed inference. Provide clear, accurate, grounded answers in clean Markdown."
+    }
+  ];
+  if (Array.isArray(options.history)) {
+    for (const h of options.history.slice(-14)) {
+      if ((h.role === "user" || h.role === "assistant") && h.content.trim()) {
+        msgs.push({ role: h.role, content: h.content.slice(0, 1e4) });
+      }
+    }
+  }
+  msgs.push({ role: "user", content: prompt });
+  return msgs;
+}
+async function askGroq(prompt, options = {}) {
+  const startedAt = Date.now();
+  const { stored, apiKey } = await resolveEffectiveGroqConfig();
+  if (!stored.enabled && !options.apiKeyOverride) {
+    throw new GroqServiceError(
+      "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+      403,
+      "GROQ_DISABLED"
+    );
+  }
+  const effectiveKey = options.apiKeyOverride && !isPlaceholderOrEmptyGroqKey(options.apiKeyOverride) ? options.apiKeyOverride.trim() : apiKey;
+  if (!effectiveKey) {
+    throw new GroqServiceError(
+      "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+      422,
+      "GROQ_NOT_CONFIGURED"
+    );
+  }
+  const temperature = typeof options.temperature === "number" && Number.isFinite(options.temperature) ? Math.min(1, Math.max(0, options.temperature)) : stored.temperatureMilli / 1e3;
+  const maxTokens = typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens) ? Math.min(8192, Math.max(64, Math.round(options.maxTokens))) : stored.maxTokens;
+  const fallbackOrder = buildGroqFallbackOrder(options.model || stored.defaultModel);
+  const initialModel = fallbackOrder[0];
+  const client = createGroqClient(effectiveKey);
+  const messages2 = buildGroqMessages(prompt, options);
+  const fallbackEvents = [];
+  for (let i = 0; i < fallbackOrder.length; i += 1) {
+    const candidateModel = fallbackOrder[i];
+    if (options.signal?.aborted) {
+      throw new GroqServiceError("Request cancelled.", 499, "ABORTED");
+    }
+    try {
+      const completion = await client.chat.completions.create(
+        {
+          model: candidateModel,
+          messages: messages2,
+          temperature,
+          max_tokens: maxTokens
+        },
+        options.signal ? { signal: options.signal } : void 0
+      );
+      const text2 = completion.choices?.[0]?.message?.content?.trim() || "";
+      if (!text2) {
+        throw new Error("Empty response returned by Groq model");
+      }
+      const tokensUsed = typeof completion.usage?.total_tokens === "number" ? completion.usage.total_tokens : Math.max(1, Math.round((prompt.length + text2.length) / 4));
+      return {
+        text: text2,
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed,
+        durationMs: Date.now() - startedAt,
+        status: "completed",
+        switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+        fallbackEvents
+      };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw new GroqServiceError("Request cancelled.", 499, "ABORTED");
+      }
+      const classified = classifyGroqError(err);
+      if (classified.isAuthError) {
+        throw new GroqServiceError(classified.safeReason, 401, "GROQ_AUTH_ERROR");
+      }
+      const nextModel = fallbackOrder[i + 1];
+      if (nextModel) {
+        const notice = "Groq rate limit reached, switching to fallback model...";
+        console.warn(`${notice} (${candidateModel} -> ${nextModel}: ${classified.safeReason})`);
+        fallbackEvents.push(`${notice} (${candidateModel} -> ${nextModel})`);
+        options.onFallback?.({
+          fromModel: candidateModel,
+          toModel: nextModel,
+          reason: classified.safeReason
+        });
+        continue;
+      }
+      throw new GroqServiceError(
+        classified.isRateLimit ? "All Groq fallback models are currently rate limited. Please try again in a moment." : "Groq AI service is temporarily unavailable. Please retry or switch provider.",
+        503,
+        classified.isRateLimit ? "GROQ_RATE_LIMITED" : "GROQ_UNAVAILABLE",
+        true
+      );
+    }
+  }
+  throw new GroqServiceError("Groq AI could not complete the request.", 503, "GROQ_UNAVAILABLE", true);
+}
+async function streamGroq(prompt, options = {}, onEvent) {
+  const startedAt = Date.now();
+  const { stored, apiKey } = await resolveEffectiveGroqConfig();
+  if (!stored.enabled && !options.apiKeyOverride) {
+    throw new GroqServiceError(
+      "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+      403,
+      "GROQ_DISABLED"
+    );
+  }
+  const effectiveKey = options.apiKeyOverride && !isPlaceholderOrEmptyGroqKey(options.apiKeyOverride) ? options.apiKeyOverride.trim() : apiKey;
+  if (!effectiveKey) {
+    throw new GroqServiceError(
+      "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+      422,
+      "GROQ_NOT_CONFIGURED"
+    );
+  }
+  const temperature = typeof options.temperature === "number" && Number.isFinite(options.temperature) ? Math.min(1, Math.max(0, options.temperature)) : stored.temperatureMilli / 1e3;
+  const maxTokens = typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens) ? Math.min(8192, Math.max(64, Math.round(options.maxTokens))) : stored.maxTokens;
+  const fallbackOrder = buildGroqFallbackOrder(options.model || stored.defaultModel);
+  const initialModel = fallbackOrder[0];
+  const client = createGroqClient(effectiveKey);
+  const messages2 = buildGroqMessages(prompt, options);
+  const fallbackEvents = [];
+  for (let i = 0; i < fallbackOrder.length; i += 1) {
+    const candidateModel = fallbackOrder[i];
+    if (options.signal?.aborted) {
+      return {
+        text: "",
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed: 0,
+        durationMs: Date.now() - startedAt,
+        switchedFromModel: null,
+        fallbackEvents,
+        aborted: true
+      };
+    }
+    let fullText = "";
+    let exactTokens = 0;
+    try {
+      const stream = await client.chat.completions.create(
+        {
+          model: candidateModel,
+          messages: messages2,
+          temperature,
+          max_tokens: maxTokens,
+          stream: true
+        },
+        options.signal ? { signal: options.signal } : void 0
+      );
+      for await (const chunk of stream) {
+        if (options.signal?.aborted) {
+          return {
+            text: fullText,
+            modelUsed: candidateModel,
+            modelLabel: formatGroqModelLabel(candidateModel),
+            tokensUsed: exactTokens || Math.round((prompt.length + fullText.length) / 4),
+            durationMs: Date.now() - startedAt,
+            switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+            fallbackEvents,
+            aborted: true
+          };
+        }
+        const delta = chunk.choices?.[0]?.delta?.content || "";
+        if (delta) {
+          fullText += delta;
+          onEvent?.({ type: "delta", text: delta });
+        }
+        const usageCarrier = chunk;
+        const chunkTokens = usageCarrier.x_groq?.usage?.total_tokens ?? usageCarrier.usage?.total_tokens;
+        if (typeof chunkTokens === "number" && chunkTokens > 0) {
+          exactTokens = chunkTokens;
+        }
+      }
+      if (!fullText.trim()) {
+        throw new Error("Empty stream returned by Groq model");
+      }
+      const tokensUsed = exactTokens > 0 ? exactTokens : Math.max(1, Math.round((prompt.length + fullText.length) / 4));
+      return {
+        text: fullText,
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed,
+        durationMs: Date.now() - startedAt,
+        switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+        fallbackEvents,
+        aborted: false
+      };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        return {
+          text: fullText,
+          modelUsed: candidateModel,
+          modelLabel: formatGroqModelLabel(candidateModel),
+          tokensUsed: exactTokens || Math.round((prompt.length + fullText.length) / 4),
+          durationMs: Date.now() - startedAt,
+          switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+          fallbackEvents,
+          aborted: true
+        };
+      }
+      if (fullText.length > 0) {
+        throw new GroqServiceError(
+          "Groq stream was interrupted mid-response. Please retry.",
+          503,
+          "GROQ_STREAM_INTERRUPTED",
+          true
+        );
+      }
+      const classified = classifyGroqError(err);
+      if (classified.isAuthError) {
+        throw new GroqServiceError(classified.safeReason, 401, "GROQ_AUTH_ERROR");
+      }
+      const nextModel = fallbackOrder[i + 1];
+      if (nextModel) {
+        const notice = "Groq rate limit reached, switching to fallback model...";
+        console.warn(`${notice} (${candidateModel} -> ${nextModel}: ${classified.safeReason})`);
+        fallbackEvents.push(`${notice} (${candidateModel} -> ${nextModel})`);
+        onEvent?.({ type: "status", message: notice, model: nextModel });
+        continue;
+      }
+      throw new GroqServiceError(
+        classified.isRateLimit ? "All Groq fallback models are currently rate limited. Please try again in a moment." : "Groq AI service is temporarily unavailable. Please retry.",
+        503,
+        classified.isRateLimit ? "GROQ_RATE_LIMITED" : "GROQ_UNAVAILABLE",
+        true
+      );
+    }
+  }
+  throw new GroqServiceError("Groq AI could not complete the request.", 503, "GROQ_UNAVAILABLE", true);
+}
+async function testGroqConnection(apiKeyOverride) {
+  const res = await askGroq("Hello", {
+    maxTokens: 32,
+    temperature: 0.1,
+    apiKeyOverride
+  });
+  return {
+    ok: true,
+    model: res.modelUsed,
+    modelLabel: res.modelLabel,
+    reply: res.text.slice(0, 120),
+    latencyMs: res.durationMs,
+    tokensUsed: res.tokensUsed
+  };
+}
+var GroqServiceError, isVercel3, DATA_DIR3, SETTINGS_FILE, CIPHER_SEED_FILE, KV_GROQ_KEY, globalRef3;
+var init_groqService = __esm({
+  "server/groqService.ts"() {
+    init_db();
+    init_schema();
+    init_groq();
+    GroqServiceError = class extends Error {
+      constructor(message, status, code, retryable = false) {
+        super(message);
+        this.name = "GroqServiceError";
+        this.status = status;
+        this.code = code;
+        this.retryable = retryable;
+      }
+    };
+    isVercel3 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR3 = isVercel3 ? "/tmp/prism-ai-data" : path3.resolve(process.cwd(), ".data");
+    SETTINGS_FILE = path3.join(DATA_DIR3, "prism-groq-settings.json");
+    CIPHER_SEED_FILE = path3.join(DATA_DIR3, "prism-groq-cipher.key");
+    KV_GROQ_KEY = "prism_ai:groq_settings:v1";
+    globalRef3 = globalThis;
+  }
+});
+
 // server/aiProviders.ts
 function hasValidEnvToken(name) {
   const val = process.env[name];
@@ -2875,11 +3855,15 @@ function hasValidEnvToken(name) {
   return trimmed;
 }
 async function getAllAiProviderStatuses(forceGeminiCheck = false) {
-  const geminiHealth = await checkAiHealth({ force: forceGeminiCheck });
-  const groqKey = hasValidEnvToken("GROQ_API_KEY");
+  const [geminiHealth, groqInfo] = await Promise.all([
+    checkAiHealth({ force: forceGeminiCheck }),
+    getSanitizedGroqSettings(false).catch(() => null)
+  ]);
   const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
   const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
   const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  const groqConfigured = Boolean(groqInfo?.configured && groqInfo?.enabled);
+  const groqModel = groqInfo?.defaultModel || GROQ_MODEL;
   return [
     {
       id: "gemini",
@@ -2893,10 +3877,10 @@ async function getAllAiProviderStatuses(forceGeminiCheck = false) {
     {
       id: "groq",
       label: "Groq",
-      model: GROQ_MODEL,
-      configured: Boolean(groqKey),
-      status: groqKey ? "ready" : "not_configured",
-      message: groqKey ? `Ready (${GROQ_MODEL})` : "Add GROQ_API_KEY on server to enable Groq."
+      model: groqModel,
+      configured: groqConfigured,
+      status: groqConfigured ? "ready" : "not_configured",
+      message: !groqInfo?.enabled ? "Groq is disabled by Super Admin in Settings." : groqConfigured ? `Ready (${groqModel})` : "Groq API Key not configured. Ask Priyatham to add key in Settings."
     },
     {
       id: "openrouter",
@@ -3079,7 +4063,7 @@ async function orchestrateAiProviders(params) {
   const startedAt = Date.now();
   const requestId = createAiRequestId();
   const geminiKey = getConfiguredApiKey();
-  const groqKey = hasValidEnvToken("GROQ_API_KEY");
+  const groqInfo = await getSanitizedGroqSettings(false).catch(() => null);
   const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
   const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
   const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
@@ -3132,28 +4116,43 @@ ${params.prompt}`,
     }
   };
   const runGroq = async () => {
-    if (!groqKey) {
+    if (!groqInfo?.configured || !groqInfo?.enabled) {
       return {
         providerId: "groq",
         label: "Groq",
-        model: GROQ_MODEL,
+        model: groqInfo?.defaultModel || GROQ_MODEL,
         configured: false,
         status: "not_configured",
-        error: "Add GROQ_API_KEY on server to enable Groq.",
+        error: !groqInfo?.enabled ? "Groq is disabled in Settings." : "Groq API Key not configured. Ask Priyatham to add key in Settings.",
         durationMs: 0
       };
     }
-    return callOpenAiCompatibleProvider({
-      providerId: "groq",
-      label: "Groq",
-      endpoint: "https://api.groq.com/openai/v1/chat/completions",
-      apiKey: groqKey,
-      model: GROQ_MODEL,
-      systemPrompt: params.systemPrompt,
-      userPrompt: params.prompt,
-      history: params.history,
-      signal: params.signal
-    });
+    try {
+      const res = await askGroq(params.prompt, {
+        systemPrompt: params.systemPrompt,
+        history: params.history,
+        signal: params.signal
+      });
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: res.modelUsed,
+        configured: true,
+        status: "completed",
+        text: res.text,
+        durationMs: res.durationMs
+      };
+    } catch (err) {
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: groqInfo.defaultModel,
+        configured: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? false : true,
+        status: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? "not_configured" : "failed",
+        error: err instanceof Error ? err.message : "Groq execution failed.",
+        durationMs: 0
+      };
+    }
   };
   const runOpenRouter = async () => {
     if (!openRouterKey) {
@@ -3276,6 +4275,7 @@ var PROVIDER_TIMEOUT_MS, GROQ_MODEL, OPENROUTER_MODEL, CLOUDFLARE_MODEL;
 var init_aiProviders = __esm({
   "server/aiProviders.ts"() {
     init_aiService();
+    init_groqService();
     PROVIDER_TIMEOUT_MS = 22e3;
     GROQ_MODEL = "llama-3.3-70b-versatile";
     OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
@@ -3284,7 +4284,7 @@ var init_aiProviders = __esm({
 });
 
 // server/codeAnalysisEngine.ts
-import crypto4 from "node:crypto";
+import crypto5 from "node:crypto";
 function setCacheEntry(cacheKey, findings) {
   if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = fileAnalysisCache.keys().next().value;
@@ -3293,7 +4293,7 @@ function setCacheEntry(cacheKey, findings) {
   fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
 }
 function sha256Text(text2) {
-  return crypto4.createHash("sha256").update(text2).digest("hex");
+  return crypto5.createHash("sha256").update(text2).digest("hex");
 }
 function inferLanguageFromPath(filePath) {
   const lower = filePath.toLowerCase();
@@ -3356,7 +4356,7 @@ function isLikelyCommentLine(trimmed, lang) {
   return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ") || trimmed === "*" || trimmed === "*/";
 }
 function makeFinding(params) {
-  const hash = crypto4.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  const hash = crypto5.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
   return {
     id: `fnd_${hash}`,
     ...params
@@ -3730,7 +4730,7 @@ async function scanDependenciesWithOsv(files) {
 }
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
-  const scanId = `scan_${Date.now().toString(36)}_${crypto4.randomBytes(3).toString("hex")}`;
+  const scanId = `scan_${Date.now().toString(36)}_${crypto5.randomBytes(3).toString("hex")}`;
   const normalizedFiles = [];
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
@@ -4572,7 +5572,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -4640,7 +5640,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto5.createVerify("RSA-SHA256");
+  const verifier = crypto6.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -4710,170 +5710,3276 @@ var init_auth = __esm({
   }
 });
 
-// src/db/schema.ts
-var schema_exports = {};
-__export(schema_exports, {
-  conversations: () => conversations,
-  conversationsRelations: () => conversationsRelations,
-  messages: () => messages,
-  messagesRelations: () => messagesRelations,
-  projects: () => projects,
-  projectsRelations: () => projectsRelations,
-  savedItems: () => savedItems,
-  savedItemsRelations: () => savedItemsRelations,
-  users: () => users,
-  usersRelations: () => usersRelations
-});
-import { relations } from "drizzle-orm";
-import { integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
-var users, projects, conversations, messages, savedItems, usersRelations, projectsRelations, conversationsRelations, messagesRelations, savedItemsRelations;
-var init_schema = __esm({
-  "src/db/schema.ts"() {
-    users = pgTable("users", {
-      id: serial("id").primaryKey(),
-      uid: text("uid").notNull().unique(),
-      email: text("email").notNull(),
-      name: text("name").notNull(),
-      theme: text("theme").notNull().default("dark"),
-      defaultProjectId: text("default_project_id"),
-      createdAt: timestamp("created_at").defaultNow().notNull(),
-      updatedAt: timestamp("updated_at").defaultNow().notNull()
+// server/teamUtils.ts
+import crypto7 from "node:crypto";
+import fs4 from "node:fs";
+import path4 from "node:path";
+import { unzipSync } from "fflate";
+function isValidTeamMemberKey(value) {
+  return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
+}
+function isValidTeamSubfolder(value) {
+  return typeof value === "string" && TEAM_SUBFOLDERS.includes(value);
+}
+function getMemberMeta(key) {
+  return TEAM_MEMBERS.find((m) => m.key === key) || TEAM_MEMBERS[0];
+}
+function buildMemberFolderPath(memberKey, subfolder) {
+  const meta = getMemberMeta(memberKey);
+  return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
+}
+function makeTeamId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto7.randomBytes(6).toString("hex")}`;
+}
+function sanitizeFileName(rawName, fallback = "document.md") {
+  const base = path4.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
+  return trimmed || fallback;
+}
+function sanitizePrUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (!parsed.hostname.includes(".")) return null;
+    return parsed.toString().slice(0, 400);
+  } catch {
+    return null;
+  }
+}
+function redactSecretsInText(input) {
+  let redactedCount = 0;
+  let text2 = input;
+  const applyReplace = (regex, replacement) => {
+    text2 = text2.replace(regex, (...args) => {
+      redactedCount += 1;
+      if (typeof replacement === "function") {
+        return replacement(...args);
+      }
+      return replacement;
     });
-    projects = pgTable("projects", {
-      id: text("id").primaryKey(),
-      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-      name: text("name").notNull(),
-      description: text("description").notNull().default(""),
-      notes: text("notes").notNull().default(""),
-      createdAt: timestamp("created_at").defaultNow().notNull(),
-      updatedAt: timestamp("updated_at").defaultNow().notNull()
-    });
-    conversations = pgTable("conversations", {
-      id: text("id").primaryKey(),
-      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-      title: text("title").notNull(),
-      mode: text("mode").notNull().default("general"),
-      createdAt: timestamp("created_at").defaultNow().notNull(),
-      updatedAt: timestamp("updated_at").defaultNow().notNull()
-    });
-    messages = pgTable("messages", {
-      id: text("id").primaryKey(),
-      conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
-      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-      role: text("role").notNull(),
-      content: text("content").notNull(),
-      model: text("model"),
-      thoughts: text("thoughts"),
-      durationMs: integer("duration_ms"),
-      attachmentNamesJson: text("attachment_names_json"),
-      processStepsJson: text("process_steps_json"),
-      createdAt: timestamp("created_at").defaultNow().notNull()
-    });
-    savedItems = pgTable("saved_items", {
-      id: text("id").primaryKey(),
-      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-      conversationId: text("conversation_id").references(() => conversations.id, {
-        onDelete: "set null"
-      }),
-      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-      title: text("title").notNull(),
-      content: text("content").notNull(),
-      createdAt: timestamp("created_at").defaultNow().notNull()
-    });
-    usersRelations = relations(users, ({ many }) => ({
-      projects: many(projects),
-      conversations: many(conversations),
-      messages: many(messages),
-      savedItems: many(savedItems)
-    }));
-    projectsRelations = relations(projects, ({ one, many }) => ({
-      owner: one(users, {
-        fields: [projects.userId],
-        references: [users.id]
-      }),
-      conversations: many(conversations),
-      savedItems: many(savedItems)
-    }));
-    conversationsRelations = relations(conversations, ({ one, many }) => ({
-      owner: one(users, {
-        fields: [conversations.userId],
-        references: [users.id]
-      }),
-      project: one(projects, {
-        fields: [conversations.projectId],
-        references: [projects.id]
-      }),
-      messages: many(messages),
-      savedItems: many(savedItems)
-    }));
-    messagesRelations = relations(messages, ({ one }) => ({
-      conversation: one(conversations, {
-        fields: [messages.conversationId],
-        references: [conversations.id]
-      }),
-      owner: one(users, {
-        fields: [messages.userId],
-        references: [users.id]
-      })
-    }));
-    savedItemsRelations = relations(savedItems, ({ one }) => ({
-      owner: one(users, {
-        fields: [savedItems.userId],
-        references: [users.id]
-      }),
-      conversation: one(conversations, {
-        fields: [savedItems.conversationId],
-        references: [conversations.id]
-      }),
-      project: one(projects, {
-        fields: [savedItems.projectId],
-        references: [projects.id]
-      })
-    }));
+  };
+  applyReplace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  );
+  applyReplace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED_GOOGLE_API_KEY]");
+  applyReplace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
+  applyReplace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
+  applyReplace(
+    /\b(?:sk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9\-_]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
+    "[REDACTED_API_KEY]"
+  );
+  applyReplace(/\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*/gi, "Bearer [REDACTED_TOKEN]");
+  applyReplace(
+    /\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/([^:\s/]+):([^@\s]+)@/gi,
+    (_m, proto) => `${proto}://[REDACTED_CREDENTIALS]@`
+  );
+  applyReplace(
+    /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?secret|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(['"]?)([^\s'",;}{)\]]{6,})\3/gi,
+    (_m, keyName, sep, quote) => `${keyName}${sep}${quote}[REDACTED]${quote}`
+  );
+  return { text: text2, redactedCount };
+}
+function getTeamFilesystemBaseDir() {
+  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel5 ? path4.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path4.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+}
+function getTeamBlobDir() {
+  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel5 ? "/tmp/prism-ai-data/team-blobs" : path4.resolve(process.cwd(), ".data", "prism-team-blobs");
+}
+function ensureTeamDirectoryStructure() {
+  const rootDir = getTeamFilesystemBaseDir();
+  try {
+    if (!fs4.existsSync(rootDir)) {
+      fs4.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    }
+    for (const member of TEAM_MEMBERS) {
+      const memberDir = path4.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path4.sep)) continue;
+      if (!fs4.existsSync(memberDir)) {
+        fs4.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      }
+      for (const sub of TEAM_SUBFOLDERS) {
+        const subDir = path4.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path4.sep)) continue;
+        if (!fs4.existsSync(subDir)) {
+          fs4.mkdirSync(subDir, { recursive: true, mode: 488 });
+        }
+      }
+    }
+  } catch {
+  }
+  return rootDir;
+}
+function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
+  try {
+    const rootDir = ensureTeamDirectoryStructure();
+    const meta = getMemberMeta(memberKey);
+    const targetDir = path4.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path4.sep)) return;
+    const safeFile = sanitizeFileName(fileName);
+    const targetPath = path4.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path4.sep)) return;
+    fs4.writeFileSync(targetPath, data, { mode: 416 });
+  } catch {
+  }
+}
+function mirrorPromptArchiveToDisk(record) {
+  const safeExcerpt = record.responseExcerpt ? redactSecretsInText(record.responseExcerpt).text : "";
+  const md = [
+    `# Prompt Archive: ${record.id}`,
+    "",
+    `- **Member:** ${record.userName}`,
+    `- **Folder:** \`${record.folderPath}\``,
+    `- **Timestamp:** ${record.createdAt}`,
+    `- **Provider / Model:** ${record.provider} \xB7 \`${record.model}\``,
+    ...record.switchedFromModel ? [`- **Fallback Switched From:** \`${record.switchedFromModel}\``] : [],
+    `- **Status:** ${record.executionStatus}`,
+    `- **Project ID:** ${record.projectId || "None"}`,
+    `- **Task ID:** ${record.taskId || "None"}`,
+    `- **Duration:** ${record.durationMs != null ? `${record.durationMs}ms` : "N/A"}`,
+    `- **Tokens Used:** ${record.tokensUsed != null ? record.tokensUsed : "N/A"}`,
+    `- **Origin:** ${record.origin}`,
+    "",
+    "## Submitted Prompt",
+    "",
+    record.promptText,
+    "",
+    ...safeExcerpt ? ["## Response Reference", "", safeExcerpt, ""] : [],
+    ...record.errorMessage ? ["## Error", "", record.errorMessage, ""] : []
+  ].join("\n");
+  mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
+}
+function detectAllowedDocType(fileName, buffer) {
+  const ext = path4.extname(fileName).toLowerCase();
+  if (ext === ".pdf") {
+    if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+      return null;
+    }
+    return { docType: "pdf", mimeType: "application/pdf" };
+  }
+  if (ext === ".docx") {
+    if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
+      return null;
+    }
+    return {
+      docType: "docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    };
+  }
+  if (ext === ".md" || ext === ".markdown") {
+    return { docType: "markdown", mimeType: "text/markdown; charset=utf-8" };
+  }
+  if (ext === ".txt") {
+    return { docType: "txt", mimeType: "text/plain; charset=utf-8" };
+  }
+  return null;
+}
+function extractPreviewTextFromUpload(docType, buffer) {
+  if (docType === "markdown" || docType === "txt") {
+    return buffer.toString("utf8").slice(0, 1e5);
+  }
+  if (docType === "docx") {
+    try {
+      const files = unzipSync(new Uint8Array(buffer));
+      const docXml = files["word/document.xml"];
+      if (docXml) {
+        const xml = Buffer.from(docXml).toString("utf8");
+        const extracted = xml.replace(/<\/w:p>/g, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\n{3,}/g, "\n\n").trim();
+        if (extracted) return extracted.slice(0, 1e5);
+      }
+    } catch {
+    }
+    return "Binary DOCX document uploaded. Use Download to inspect formatted document.";
+  }
+  return "PDF document uploaded. Use Download to inspect original PDF.";
+}
+var TEAM_MEMBERS, TEAM_SUBFOLDERS, TEAM_DOCS_ROOT_NAME, MAX_UPLOAD_BYTES;
+var init_teamUtils = __esm({
+  "server/teamUtils.ts"() {
+    TEAM_MEMBERS = [
+      {
+        key: "priyatham",
+        folderName: "Priyatham",
+        displayName: "Priyatham",
+        code: "P4",
+        role: "super_admin",
+        scopeSummary: "Super Admin \xB7 Architecture, Backend, Database, Security & Final Approvals"
+      },
+      {
+        key: "sujith",
+        folderName: "Sujith",
+        displayName: "Sujith",
+        code: "P1",
+        role: "member",
+        scopeSummary: "Person 1 (P1) \xB7 Intro Experience & Authentication Frontend"
+      },
+      {
+        key: "avinash",
+        folderName: "Avinash",
+        displayName: "Avinash",
+        code: "P2",
+        role: "member",
+        scopeSummary: "Person 2 (P2) \xB7 Main Frontend & Application Interface"
+      },
+      {
+        key: "vikas",
+        folderName: "Vikas",
+        displayName: "Vikas",
+        code: "P3",
+        role: "member",
+        scopeSummary: "Person 3 (P3) \xB7 AI Engine, Code Tools & Backend Processing"
+      }
+    ];
+    TEAM_SUBFOLDERS = [
+      "Documentation",
+      "Prompts",
+      "Tasks",
+      "Progress_Reports",
+      "Implementation_Reports",
+      "Submissions",
+      "Meeting_Notes"
+    ];
+    TEAM_DOCS_ROOT_NAME = "PRISM_AI_TEAM_DOCUMENTATION";
+    MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
   }
 });
 
-// src/db/index.ts
-function isCloudSqlConfigured() {
-  return Boolean(
-    process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_PASSWORD"] && process.env["SQL_DB_NAME"]
+// server/teamDocsStore.ts
+import crypto8 from "node:crypto";
+import fs5 from "node:fs";
+import path5 from "node:path";
+function getEnvEmailsForMember(key) {
+  const map = {
+    priyatham: ["nani68629@gmail.com"],
+    sujith: [],
+    avinash: [],
+    vikas: []
+  };
+  const envNameMap = {
+    priyatham: "TEAM_PRIYATHAM_EMAILS",
+    sujith: "TEAM_SUJITH_EMAILS",
+    avinash: "TEAM_AVINASH_EMAILS",
+    vikas: "TEAM_VIKAS_EMAILS"
+  };
+  const raw = (process.env[envNameMap[key]] || "").trim();
+  const extra = raw ? raw.split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  const adminEnv = key === "priyatham" ? (process.env["PRISM_ADMIN_EMAILS"] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  return Array.from(/* @__PURE__ */ new Set([...map[key], ...extra, ...adminEnv]));
+}
+function getKvConfig4() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function seedBindingsIfMissing(store) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  for (const m of TEAM_MEMBERS) {
+    const existing = store.bindingsByKey.get(m.key);
+    const envEmails = getEnvEmailsForMember(m.key);
+    if (!existing) {
+      store.bindingsByKey.set(m.key, {
+        memberKey: m.key,
+        displayName: m.displayName,
+        code: m.code,
+        role: m.role,
+        emails: envEmails,
+        userIds: [],
+        updatedBy: "system",
+        updatedAt: now
+      });
+    } else if (envEmails.length > 0) {
+      const merged = Array.from(/* @__PURE__ */ new Set([...existing.emails, ...envEmails]));
+      if (merged.length !== existing.emails.length) {
+        existing.emails = merged;
+      }
+    }
+  }
+}
+function getStore3() {
+  if (!globalRef4.__prismTeamDocsStore) {
+    globalRef4.__prismTeamDocsStore = {
+      bindingsByKey: /* @__PURE__ */ new Map(),
+      documentsById: /* @__PURE__ */ new Map(),
+      versionsByDocId: /* @__PURE__ */ new Map(),
+      tasksById: /* @__PURE__ */ new Map(),
+      promptsById: /* @__PURE__ */ new Map(),
+      auditLogs: [],
+      blobsByKey: /* @__PURE__ */ new Map(),
+      initialized: false,
+      lastKvSyncAt: 0
+    };
+  }
+  const store = globalRef4.__prismTeamDocsStore;
+  if (!store.initialized) {
+    store.initialized = true;
+    ensureTeamDirectoryStructure();
+    loadFromDisk3(store);
+    seedBindingsIfMissing(store);
+  }
+  return store;
+}
+function serializeStore3(store) {
+  const versions = [];
+  for (const list of store.versionsByDocId.values()) {
+    versions.push(...list);
+  }
+  return {
+    bindings: Array.from(store.bindingsByKey.values()),
+    documents: Array.from(store.documentsById.values()),
+    versions,
+    tasks: Array.from(store.tasksById.values()),
+    prompts: Array.from(store.promptsById.values()),
+    auditLogs: store.auditLogs.slice(0, 1500)
+  };
+}
+function hydrateStore3(store, parsed) {
+  if (Array.isArray(parsed.bindings)) {
+    for (const b of parsed.bindings) {
+      if (b && isValidTeamMemberKey(b.memberKey)) {
+        store.bindingsByKey.set(b.memberKey, {
+          ...b,
+          emails: Array.isArray(b.emails) ? b.emails.map((e) => e.toLowerCase()) : [],
+          userIds: Array.isArray(b.userIds) ? b.userIds : []
+        });
+      }
+    }
+  }
+  if (Array.isArray(parsed.documents)) {
+    for (const d of parsed.documents) {
+      if (d?.id && isValidTeamMemberKey(d.memberKey) && isValidTeamSubfolder(d.subfolder)) {
+        store.documentsById.set(d.id, d);
+      }
+    }
+  }
+  if (Array.isArray(parsed.versions)) {
+    const grouped = /* @__PURE__ */ new Map();
+    for (const v of parsed.versions) {
+      if (v?.id && v?.documentId) {
+        const list = grouped.get(v.documentId) || [];
+        list.push(v);
+        grouped.set(v.documentId, list);
+      }
+    }
+    for (const [docId, list] of grouped.entries()) {
+      list.sort((a, b) => a.versionNumber - b.versionNumber);
+      store.versionsByDocId.set(docId, list);
+    }
+  }
+  if (Array.isArray(parsed.tasks)) {
+    for (const t of parsed.tasks) {
+      if (t?.id && isValidTeamMemberKey(t.memberKey)) {
+        store.tasksById.set(t.id, t);
+      }
+    }
+  }
+  if (Array.isArray(parsed.prompts)) {
+    for (const p of parsed.prompts) {
+      if (p?.id && isValidTeamMemberKey(p.memberKey)) {
+        store.promptsById.set(p.id, p);
+      }
+    }
+  }
+  if (Array.isArray(parsed.auditLogs)) {
+    store.auditLogs = parsed.auditLogs.slice(0, 1500);
+  }
+  seedBindingsIfMissing(store);
+}
+function loadFromDisk3(store) {
+  try {
+    if (!fs5.existsSync(DB_FILE3)) return;
+    const raw = fs5.readFileSync(DB_FILE3, "utf8");
+    hydrateStore3(store, JSON.parse(raw));
+  } catch {
+  }
+}
+function persistToDisk3(store) {
+  try {
+    const resolvedDb = path5.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR4 + path5.sep)) return;
+    if (!fs5.existsSync(DATA_DIR4)) {
+      fs5.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    }
+    const payload = serializeStore3(store);
+    const tmpFile = `${resolvedDb}.${crypto8.randomBytes(6).toString("hex")}.tmp`;
+    fs5.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs5.renameSync(tmpFile, resolvedDb);
+  } catch {
+  }
+}
+async function syncTeamStoreFromRemote(force = false) {
+  const kv = getKvConfig4();
+  if (!kv) return;
+  const store = getStore3();
+  const now = Date.now();
+  if (!force && now - store.lastKvSyncAt < 500) return;
+  try {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_TEAM_KEY)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` }
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (typeof data.result === "string" && data.result.length > 0) {
+      hydrateStore3(store, JSON.parse(data.result));
+    }
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+async function flushTeamStore() {
+  const store = getStore3();
+  persistToDisk3(store);
+  const kv = getKvConfig4();
+  if (!kv) return;
+  try {
+    const payload = JSON.stringify(serializeStore3(store));
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_TEAM_KEY)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        "Content-Type": "application/json"
+      },
+      body: payload
+    });
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+function byNewest2(a, b) {
+  return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
+}
+function fileListMemberBindings() {
+  const store = getStore3();
+  return TEAM_MEMBERS.map((m) => store.bindingsByKey.get(m.key));
+}
+async function fileUpdateMemberBinding(memberKey, patch) {
+  const store = getStore3();
+  const current = store.bindingsByKey.get(memberKey);
+  const next = {
+    ...current,
+    emails: patch.emails ? Array.from(new Set(patch.emails.map((e) => e.trim().toLowerCase()).filter(Boolean))) : current.emails,
+    userIds: patch.userIds ? Array.from(new Set(patch.userIds.map((u) => u.trim()).filter(Boolean))) : current.userIds,
+    updatedBy: patch.updatedBy,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.bindingsByKey.set(memberKey, next);
+  await flushTeamStore();
+  return next;
+}
+async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
+  const store = getStore3();
+  const dataBase64 = buffer.toString("base64");
+  store.blobsByKey.set(storageKey, { mimeType, dataBase64, size: buffer.length });
+  try {
+    const dir = getTeamBlobDir();
+    if (!fs5.existsSync(dir)) fs5.mkdirSync(dir, { recursive: true, mode: 448 });
+    const safeKey = sanitizeFileName(storageKey, "blob.bin");
+    const target = path5.resolve(dir, safeKey);
+    if (target.startsWith(dir + path5.sep)) {
+      fs5.writeFileSync(target, buffer, { mode: 384 });
+    }
+  } catch {
+  }
+}
+function fileGetDocumentBlob(storageKey) {
+  const store = getStore3();
+  const inMem = store.blobsByKey.get(storageKey);
+  if (inMem) {
+    return { mimeType: inMem.mimeType, buffer: Buffer.from(inMem.dataBase64, "base64") };
+  }
+  try {
+    const dir = getTeamBlobDir();
+    const safeKey = sanitizeFileName(storageKey, "blob.bin");
+    const target = path5.resolve(dir, safeKey);
+    if (target.startsWith(dir + path5.sep) && fs5.existsSync(target)) {
+      return { mimeType: "application/octet-stream", buffer: fs5.readFileSync(target) };
+    }
+  } catch {
+  }
+  return null;
+}
+function fileListDocuments(filter = {}) {
+  const store = getStore3();
+  const needle = (filter.q || "").trim().toLowerCase();
+  const fromTs = filter.fromDate ? Date.parse(filter.fromDate) : NaN;
+  const toTs = filter.toDate ? Date.parse(filter.toDate) : NaN;
+  return Array.from(store.documentsById.values()).filter((doc) => {
+    if (filter.memberKey && doc.memberKey !== filter.memberKey) return false;
+    if (filter.subfolder && doc.subfolder !== filter.subfolder) return false;
+    if (filter.docType && doc.docType !== filter.docType) return false;
+    if (filter.approvalStatus && doc.approvalStatus !== filter.approvalStatus) return false;
+    if (filter.origin && doc.origin !== filter.origin) return false;
+    if (filter.projectId && doc.linkedProjectId !== filter.projectId) return false;
+    if (filter.taskId && doc.linkedTaskId !== filter.taskId) return false;
+    if (Number.isFinite(fromTs) && Date.parse(doc.updatedAt) < fromTs) return false;
+    if (Number.isFinite(toTs) && Date.parse(doc.updatedAt) > toTs) return false;
+    if (needle) {
+      const hay = `${doc.title}
+${doc.fileName}
+${doc.content}
+${doc.createdByName}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  }).sort(byNewest2);
+}
+function fileGetDocument(docId) {
+  return getStore3().documentsById.get(docId) ?? null;
+}
+async function fileCreateDocument(input) {
+  const store = getStore3();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const id = input.id || makeTeamId("doc");
+  const docType = input.docType || "markdown";
+  const defaultExt = docType === "txt" ? ".txt" : ".md";
+  const fileName = sanitizeFileName(
+    input.fileName || `${input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "doc"}${defaultExt}`
+  );
+  const record = {
+    id,
+    memberKey: input.memberKey,
+    folderPath: buildMemberFolderPath(input.memberKey, input.subfolder),
+    subfolder: input.subfolder,
+    title: input.title.trim().slice(0, 160),
+    fileName,
+    docType,
+    mimeType: input.mimeType || (docType === "txt" ? "text/plain; charset=utf-8" : "text/markdown; charset=utf-8"),
+    content: input.content.slice(0, 2e5),
+    fileSize: typeof input.fileSize === "number" ? input.fileSize : Buffer.byteLength(input.content, "utf8"),
+    storageKey: input.storageKey ?? null,
+    origin: input.origin || "new",
+    sharedWithTeam: Boolean(input.sharedWithTeam),
+    approvalStatus: input.approvalStatus || "draft",
+    linkedProjectId: input.linkedProjectId ?? null,
+    linkedTaskId: input.linkedTaskId ?? null,
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    aiGeneratedLabel: input.aiGeneratedLabel ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    updatedByUserId: input.actorUserId,
+    updatedByName: input.actorName,
+    reviewedByName: null,
+    reviewComment: null,
+    reviewedAt: null,
+    versionCount: 1,
+    createdAt: now,
+    updatedAt: now
+  };
+  store.documentsById.set(record.id, record);
+  const v1 = {
+    id: makeTeamId("ver"),
+    documentId: record.id,
+    versionNumber: 1,
+    title: record.title,
+    content: record.content,
+    editedByUserId: input.actorUserId,
+    editedByName: input.actorName,
+    changeSummary: input.changeSummary || "Initial document created",
+    createdAt: now
+  };
+  store.versionsByDocId.set(record.id, [v1]);
+  if (docType === "markdown" || docType === "txt") {
+    mirrorDocumentToDisk(record.memberKey, record.subfolder, record.fileName, record.content);
+  }
+  await flushTeamStore();
+  return record;
+}
+async function fileUpdateDocument(docId, patch) {
+  const store = getStore3();
+  const doc = store.documentsById.get(docId);
+  if (!doc) return null;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const titleChanged = typeof patch.title === "string" && patch.title.trim() !== doc.title;
+  const contentChanged = typeof patch.content === "string" && patch.content !== doc.content;
+  if (typeof patch.title === "string" && patch.title.trim()) {
+    doc.title = patch.title.trim().slice(0, 160);
+  }
+  if (typeof patch.content === "string") {
+    doc.content = patch.content.slice(0, 2e5);
+    if (!doc.storageKey) {
+      doc.fileSize = Buffer.byteLength(doc.content, "utf8");
+    }
+  }
+  if (patch.subfolder && isValidTeamSubfolder(patch.subfolder)) {
+    doc.subfolder = patch.subfolder;
+    doc.folderPath = buildMemberFolderPath(doc.memberKey, patch.subfolder);
+  }
+  if (typeof patch.sharedWithTeam === "boolean") {
+    doc.sharedWithTeam = patch.sharedWithTeam;
+  }
+  if (patch.linkedProjectId !== void 0) doc.linkedProjectId = patch.linkedProjectId;
+  if (patch.linkedTaskId !== void 0) doc.linkedTaskId = patch.linkedTaskId;
+  if (patch.linkedPrUrl !== void 0) doc.linkedPrUrl = patch.linkedPrUrl;
+  if (patch.approvalStatus !== void 0) doc.approvalStatus = patch.approvalStatus;
+  if (patch.reviewedByName !== void 0) doc.reviewedByName = patch.reviewedByName;
+  if (patch.reviewComment !== void 0) doc.reviewComment = patch.reviewComment;
+  if (patch.reviewedAt !== void 0) doc.reviewedAt = patch.reviewedAt;
+  doc.updatedByUserId = patch.actorUserId;
+  doc.updatedByName = patch.actorName;
+  doc.updatedAt = now;
+  if (patch.createVersion !== false && (titleChanged || contentChanged)) {
+    const existingVersions = store.versionsByDocId.get(doc.id) || [];
+    const nextVersionNumber = (existingVersions[existingVersions.length - 1]?.versionNumber || 0) + 1;
+    const version = {
+      id: makeTeamId("ver"),
+      documentId: doc.id,
+      versionNumber: nextVersionNumber,
+      title: doc.title,
+      content: doc.content,
+      editedByUserId: patch.actorUserId,
+      editedByName: patch.actorName,
+      changeSummary: patch.changeSummary || `Edited v${nextVersionNumber}`,
+      createdAt: now
+    };
+    existingVersions.push(version);
+    store.versionsByDocId.set(doc.id, existingVersions);
+    doc.versionCount = existingVersions.length;
+  }
+  if (doc.docType === "markdown" || doc.docType === "txt") {
+    mirrorDocumentToDisk(doc.memberKey, doc.subfolder, doc.fileName, doc.content);
+  }
+  await flushTeamStore();
+  return doc;
+}
+async function fileDeleteDocument(docId) {
+  const store = getStore3();
+  const existed = store.documentsById.delete(docId);
+  if (!existed) return false;
+  store.versionsByDocId.delete(docId);
+  await flushTeamStore();
+  return true;
+}
+function fileListDocumentVersions(docId) {
+  const list = getStore3().versionsByDocId.get(docId) || [];
+  return [...list].sort((a, b) => b.versionNumber - a.versionNumber);
+}
+function fileListTasks(memberKey) {
+  const store = getStore3();
+  return Array.from(store.tasksById.values()).filter((t) => !memberKey ? true : t.memberKey === memberKey).sort(byNewest2);
+}
+function fileGetTask(taskId) {
+  return getStore3().tasksById.get(taskId) ?? null;
+}
+async function fileCreateTask(input) {
+  const store = getStore3();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const task = {
+    id: makeTeamId("tsk"),
+    memberKey: input.memberKey,
+    title: input.title.trim().slice(0, 160),
+    description: (input.description || "").trim().slice(0, 8e3),
+    status: "todo",
+    priority: input.priority || "medium",
+    projectId: input.projectId ?? null,
+    linkedDocIds: Array.isArray(input.linkedDocIds) ? input.linkedDocIds.slice(0, 20) : [],
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    implementationReportDocId: null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null
+  };
+  store.tasksById.set(task.id, task);
+  await flushTeamStore();
+  return task;
+}
+async function fileUpdateTask(taskId, patch) {
+  const store = getStore3();
+  const task = store.tasksById.get(taskId);
+  if (!task) return null;
+  if (typeof patch.title === "string" && patch.title.trim()) {
+    task.title = patch.title.trim().slice(0, 160);
+  }
+  if (typeof patch.description === "string") {
+    task.description = patch.description.trim().slice(0, 8e3);
+  }
+  if (patch.status) task.status = patch.status;
+  if (patch.priority) task.priority = patch.priority;
+  if (patch.projectId !== void 0) task.projectId = patch.projectId;
+  if (Array.isArray(patch.linkedDocIds)) task.linkedDocIds = patch.linkedDocIds.slice(0, 20);
+  if (patch.linkedPrUrl !== void 0) task.linkedPrUrl = patch.linkedPrUrl;
+  if (patch.implementationReportDocId !== void 0) {
+    task.implementationReportDocId = patch.implementationReportDocId;
+  }
+  if (patch.completedAt !== void 0) task.completedAt = patch.completedAt;
+  task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  await flushTeamStore();
+  return task;
+}
+async function fileDeleteTask(taskId) {
+  const store = getStore3();
+  const deleted = store.tasksById.delete(taskId);
+  if (!deleted) return false;
+  await flushTeamStore();
+  return true;
+}
+function fileListPromptArchives(filter = {}) {
+  const store = getStore3();
+  const needle = (filter.q || "").trim().toLowerCase();
+  const fromTs = filter.fromDate ? Date.parse(filter.fromDate) : NaN;
+  const toTs = filter.toDate ? Date.parse(filter.toDate) : NaN;
+  return Array.from(store.promptsById.values()).filter((p) => {
+    if (filter.memberKey && p.memberKey !== filter.memberKey) return false;
+    if (filter.projectId && p.projectId !== filter.projectId) return false;
+    if (filter.taskId && p.taskId !== filter.taskId) return false;
+    if (filter.provider && p.provider !== filter.provider) return false;
+    if (filter.executionStatus && p.executionStatus !== filter.executionStatus) return false;
+    if (filter.origin && p.origin !== filter.origin) return false;
+    if (Number.isFinite(fromTs) && Date.parse(p.createdAt) < fromTs) return false;
+    if (Number.isFinite(toTs) && Date.parse(p.createdAt) > toTs) return false;
+    if (needle) {
+      const hay = `${p.promptText}
+${p.userName}
+${p.model}
+${p.responseExcerpt || ""}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  }).sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+}
+async function fileCreatePromptArchive(input) {
+  const store = getStore3();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const record = {
+    ...input,
+    id: makeTeamId("prm"),
+    folderPath: buildMemberFolderPath(input.memberKey, "Prompts"),
+    createdAt: now,
+    updatedAt: now
+  };
+  store.promptsById.set(record.id, record);
+  mirrorPromptArchiveToDisk(record);
+  await flushTeamStore();
+  return record;
+}
+async function fileUpdatePromptArchive(promptId, patch) {
+  const store = getStore3();
+  const rec = store.promptsById.get(promptId);
+  if (!rec) return null;
+  Object.assign(rec, patch);
+  rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  mirrorPromptArchiveToDisk(rec);
+  await flushTeamStore();
+  return rec;
+}
+async function fileAppendAuditLog(input) {
+  const store = getStore3();
+  const entry = {
+    ...input,
+    id: makeTeamId("aud"),
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.auditLogs.unshift(entry);
+  if (store.auditLogs.length > 1500) {
+    store.auditLogs.length = 1500;
+  }
+  await flushTeamStore();
+  return entry;
+}
+function fileListAuditLogs(memberKey, limitCount = 200) {
+  const store = getStore3();
+  return store.auditLogs.filter((l) => !memberKey ? true : l.targetMemberKey === memberKey || l.actorMemberKey === memberKey).slice(0, limitCount);
+}
+var KV_TEAM_KEY, isVercel4, DATA_DIR4, DB_FILE3, globalRef4;
+var init_teamDocsStore = __esm({
+  "server/teamDocsStore.ts"() {
+    init_teamUtils();
+    KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
+    isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path5.resolve(process.cwd(), ".data");
+    DB_FILE3 = path5.join(DATA_DIR4, "prism-team-db.json");
+    globalRef4 = globalThis;
+  }
+});
+
+// src/db/teamRepository.ts
+var teamRepository_exports = {};
+__export(teamRepository_exports, {
+  sqlAppendAuditLog: () => sqlAppendAuditLog,
+  sqlCreateDocument: () => sqlCreateDocument,
+  sqlCreatePromptArchive: () => sqlCreatePromptArchive,
+  sqlCreateTask: () => sqlCreateTask,
+  sqlDeleteDocument: () => sqlDeleteDocument,
+  sqlDeleteTask: () => sqlDeleteTask,
+  sqlGetDocument: () => sqlGetDocument,
+  sqlGetDocumentBlob: () => sqlGetDocumentBlob,
+  sqlGetTask: () => sqlGetTask,
+  sqlListAuditLogs: () => sqlListAuditLogs,
+  sqlListDocumentVersions: () => sqlListDocumentVersions,
+  sqlListDocuments: () => sqlListDocuments,
+  sqlListMemberBindings: () => sqlListMemberBindings,
+  sqlListPromptArchives: () => sqlListPromptArchives,
+  sqlListTasks: () => sqlListTasks,
+  sqlSaveDocumentBlob: () => sqlSaveDocumentBlob,
+  sqlUpdateDocument: () => sqlUpdateDocument,
+  sqlUpdateMemberBinding: () => sqlUpdateMemberBinding,
+  sqlUpdatePromptArchive: () => sqlUpdatePromptArchive,
+  sqlUpdateTask: () => sqlUpdateTask
+});
+import { and, desc, eq as eq2, gte, lte, or } from "drizzle-orm";
+function toIso(date) {
+  if (date instanceof Date) return date.toISOString();
+  if (typeof date === "string" && date.trim()) return date;
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function parseJsonStringArray(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function getEnvEmailsForMember2(key) {
+  const base = {
+    priyatham: ["nani68629@gmail.com"],
+    sujith: [],
+    avinash: [],
+    vikas: []
+  };
+  const envNameMap = {
+    priyatham: "TEAM_PRIYATHAM_EMAILS",
+    sujith: "TEAM_SUJITH_EMAILS",
+    avinash: "TEAM_AVINASH_EMAILS",
+    vikas: "TEAM_VIKAS_EMAILS"
+  };
+  const extra = (process.env[envNameMap[key]] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  const adminEnv = key === "priyatham" ? (process.env["PRISM_ADMIN_EMAILS"] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  return Array.from(/* @__PURE__ */ new Set([...base[key], ...extra, ...adminEnv]));
+}
+function mapDocRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  const subfolder = isValidTeamSubfolder(row.subfolder) ? row.subfolder : "Documentation";
+  return {
+    id: row.id,
+    memberKey,
+    folderPath: buildMemberFolderPath(memberKey, subfolder),
+    subfolder,
+    title: row.title,
+    fileName: row.fileName,
+    docType: row.docType || "markdown",
+    mimeType: row.mimeType,
+    content: row.content,
+    fileSize: row.fileSize,
+    storageKey: row.storageKey ?? null,
+    origin: row.origin === "imported" ? "imported" : "new",
+    sharedWithTeam: Boolean(row.sharedWithTeam),
+    approvalStatus: row.approvalStatus || "draft",
+    linkedProjectId: row.linkedProjectId ?? null,
+    linkedTaskId: row.linkedTaskId ?? null,
+    linkedPrUrl: row.linkedPrUrl ?? null,
+    aiGeneratedLabel: row.aiGeneratedLabel ?? null,
+    createdByUserId: row.createdByUserId,
+    createdByName: row.createdByName,
+    updatedByUserId: row.updatedByUserId,
+    updatedByName: row.updatedByName,
+    reviewedByName: row.reviewedByName ?? null,
+    reviewComment: row.reviewComment ?? null,
+    reviewedAt: row.reviewedAt ? toIso(row.reviewedAt) : null,
+    versionCount: row.versionCount,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt)
+  };
+}
+function mapVersionRow(row) {
+  return {
+    id: row.id,
+    documentId: row.documentId,
+    versionNumber: row.versionNumber,
+    title: row.title,
+    content: row.content,
+    editedByUserId: row.editedByUserId,
+    editedByName: row.editedByName,
+    changeSummary: row.changeSummary,
+    createdAt: toIso(row.createdAt)
+  };
+}
+function mapTaskRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  return {
+    id: row.id,
+    memberKey,
+    title: row.title,
+    description: row.description,
+    status: row.status || "todo",
+    priority: row.priority || "medium",
+    projectId: row.projectId ?? null,
+    linkedDocIds: parseJsonStringArray(row.linkedDocIdsJson),
+    linkedPrUrl: row.linkedPrUrl ?? null,
+    implementationReportDocId: row.implementationReportDocId ?? null,
+    createdByUserId: row.createdByUserId,
+    createdByName: row.createdByName,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt),
+    completedAt: row.completedAt ? toIso(row.completedAt) : null
+  };
+}
+function mapPromptRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  return {
+    id: row.id,
+    memberKey,
+    userId: row.userId,
+    userName: row.userName,
+    folderPath: row.folderPath,
+    promptText: row.promptText,
+    secretsRedactedCount: row.secretsRedactedCount,
+    projectId: row.projectId ?? null,
+    taskId: row.taskId ?? null,
+    provider: row.provider,
+    model: row.model,
+    executionStatus: row.executionStatus || "Submitted",
+    origin: row.origin === "imported" ? "imported" : "new",
+    conversationId: row.conversationId ?? null,
+    assistantMessageId: row.assistantMessageId ?? null,
+    responseExcerpt: row.responseExcerpt ?? null,
+    errorMessage: row.errorMessage ?? null,
+    durationMs: row.durationMs ?? null,
+    tokensUsed: row.tokensUsed ?? null,
+    switchedFromModel: row.switchedFromModel ?? null,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt)
+  };
+}
+function mapAuditRow(row) {
+  let metadata;
+  if (row.metadataJson) {
+    try {
+      const parsed = JSON.parse(row.metadataJson);
+      if (typeof parsed === "object" && parsed !== null) {
+        metadata = parsed;
+      }
+    } catch {
+      metadata = void 0;
+    }
+  }
+  return {
+    id: row.id,
+    actorUserId: row.actorUserId,
+    actorName: row.actorName,
+    actorMemberKey: isValidTeamMemberKey(row.actorMemberKey) ? row.actorMemberKey : null,
+    action: row.action,
+    targetType: row.targetType || "document",
+    targetId: row.targetId,
+    targetMemberKey: isValidTeamMemberKey(row.targetMemberKey) ? row.targetMemberKey : null,
+    summary: row.summary,
+    ...metadata ? { metadata } : {},
+    createdAt: toIso(row.createdAt)
+  };
+}
+async function sqlListMemberBindings() {
+  const db = await getDb();
+  const rows = await db.select().from(teamMemberBindings);
+  const byKey = new Map(rows.map((r) => [r.memberKey, r]));
+  const result = [];
+  for (const meta of TEAM_MEMBERS) {
+    const envEmails = getEnvEmailsForMember2(meta.key);
+    const existing = byKey.get(meta.key);
+    if (!existing) {
+      const now = /* @__PURE__ */ new Date();
+      await db.insert(teamMemberBindings).values({
+        memberKey: meta.key,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        emailsJson: JSON.stringify(envEmails),
+        userIdsJson: "[]",
+        updatedBy: "system",
+        updatedAt: now
+      }).onConflictDoNothing();
+      result.push({
+        memberKey: meta.key,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        emails: envEmails,
+        userIds: [],
+        updatedBy: "system",
+        updatedAt: now.toISOString()
+      });
+    } else {
+      const emails = Array.from(
+        /* @__PURE__ */ new Set([...parseJsonStringArray(existing.emailsJson).map((e) => e.toLowerCase()), ...envEmails])
+      );
+      result.push({
+        memberKey: meta.key,
+        displayName: existing.displayName,
+        code: existing.code,
+        role: existing.role || meta.role,
+        emails,
+        userIds: parseJsonStringArray(existing.userIdsJson),
+        updatedBy: existing.updatedBy ?? null,
+        updatedAt: toIso(existing.updatedAt)
+      });
+    }
+  }
+  return result;
+}
+async function sqlUpdateMemberBinding(memberKey, patch) {
+  await sqlListMemberBindings();
+  const db = await getDb();
+  const [current] = await db.select().from(teamMemberBindings).where(eq2(teamMemberBindings.memberKey, memberKey)).limit(1);
+  const currentEmails = parseJsonStringArray(current?.emailsJson);
+  const currentUserIds = parseJsonStringArray(current?.userIdsJson);
+  const nextEmails = patch.emails ? Array.from(new Set(patch.emails.map((e) => e.trim().toLowerCase()).filter(Boolean))) : currentEmails;
+  const nextUserIds = patch.userIds ? Array.from(new Set(patch.userIds.map((u) => u.trim()).filter(Boolean))) : currentUserIds;
+  const now = /* @__PURE__ */ new Date();
+  const [updated] = await db.update(teamMemberBindings).set({
+    emailsJson: JSON.stringify(nextEmails),
+    userIdsJson: JSON.stringify(nextUserIds),
+    updatedBy: patch.updatedBy,
+    updatedAt: now
+  }).where(eq2(teamMemberBindings.memberKey, memberKey)).returning();
+  return {
+    memberKey,
+    displayName: updated.displayName,
+    code: updated.code,
+    role: updated.role || "member",
+    emails: nextEmails,
+    userIds: nextUserIds,
+    updatedBy: updated.updatedBy ?? null,
+    updatedAt: toIso(updated.updatedAt)
+  };
+}
+async function sqlSaveDocumentBlob(storageKey, mimeType, buffer) {
+  const db = await getDb();
+  await db.insert(teamDocumentBlobs).values({
+    storageKey,
+    mimeType,
+    dataBase64: buffer.toString("base64"),
+    size: buffer.length,
+    createdAt: /* @__PURE__ */ new Date()
+  }).onConflictDoUpdate({
+    target: teamDocumentBlobs.storageKey,
+    set: {
+      mimeType,
+      dataBase64: buffer.toString("base64"),
+      size: buffer.length
+    }
+  });
+}
+async function sqlGetDocumentBlob(storageKey) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocumentBlobs).where(eq2(teamDocumentBlobs.storageKey, storageKey)).limit(1);
+  if (!rows[0]) return null;
+  return {
+    mimeType: rows[0].mimeType,
+    buffer: Buffer.from(rows[0].dataBase64, "base64")
+  };
+}
+async function sqlListDocuments(filter = {}) {
+  const db = await getDb();
+  const conds = [];
+  if (filter.memberKey) conds.push(eq2(teamDocuments.memberKey, filter.memberKey));
+  if (filter.subfolder) conds.push(eq2(teamDocuments.subfolder, filter.subfolder));
+  if (filter.docType) conds.push(eq2(teamDocuments.docType, filter.docType));
+  if (filter.approvalStatus) conds.push(eq2(teamDocuments.approvalStatus, filter.approvalStatus));
+  if (filter.origin) conds.push(eq2(teamDocuments.origin, filter.origin));
+  if (filter.projectId) conds.push(eq2(teamDocuments.linkedProjectId, filter.projectId));
+  if (filter.taskId) conds.push(eq2(teamDocuments.linkedTaskId, filter.taskId));
+  if (filter.fromDate && Number.isFinite(Date.parse(filter.fromDate))) {
+    conds.push(gte(teamDocuments.updatedAt, new Date(filter.fromDate)));
+  }
+  if (filter.toDate && Number.isFinite(Date.parse(filter.toDate))) {
+    conds.push(lte(teamDocuments.updatedAt, new Date(filter.toDate)));
+  }
+  const rows = conds.length > 0 ? await db.select().from(teamDocuments).where(and(...conds)).orderBy(desc(teamDocuments.updatedAt)) : await db.select().from(teamDocuments).orderBy(desc(teamDocuments.updatedAt));
+  let mapped = rows.map(mapDocRow);
+  const needle = (filter.q || "").trim().toLowerCase();
+  if (needle) {
+    mapped = mapped.filter((doc) => {
+      const hay = `${doc.title}
+${doc.fileName}
+${doc.content}
+${doc.createdByName}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+  return mapped;
+}
+async function sqlGetDocument(docId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocuments).where(eq2(teamDocuments.id, docId)).limit(1);
+  return rows[0] ? mapDocRow(rows[0]) : null;
+}
+async function sqlCreateDocument(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const id = input.id || makeTeamId("doc");
+  const docType = input.docType || "markdown";
+  const defaultExt = docType === "txt" ? ".txt" : ".md";
+  const fileName = sanitizeFileName(
+    input.fileName || `${input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "doc"}${defaultExt}`
+  );
+  const trimmedTitle = input.title.trim().slice(0, 160);
+  const clampedContent = input.content.slice(0, 2e5);
+  const fileSize = typeof input.fileSize === "number" ? input.fileSize : Buffer.byteLength(clampedContent, "utf8");
+  const [inserted] = await db.insert(teamDocuments).values({
+    id,
+    memberKey: input.memberKey,
+    subfolder: input.subfolder,
+    title: trimmedTitle,
+    fileName,
+    docType,
+    mimeType: input.mimeType || (docType === "txt" ? "text/plain; charset=utf-8" : "text/markdown; charset=utf-8"),
+    content: clampedContent,
+    fileSize,
+    storageKey: input.storageKey ?? null,
+    origin: input.origin || "new",
+    sharedWithTeam: Boolean(input.sharedWithTeam),
+    approvalStatus: input.approvalStatus || "draft",
+    linkedProjectId: input.linkedProjectId ?? null,
+    linkedTaskId: input.linkedTaskId ?? null,
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    aiGeneratedLabel: input.aiGeneratedLabel ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    updatedByUserId: input.actorUserId,
+    updatedByName: input.actorName,
+    versionCount: 1,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  await db.insert(teamDocumentVersions).values({
+    id: makeTeamId("ver"),
+    documentId: id,
+    versionNumber: 1,
+    title: trimmedTitle,
+    content: clampedContent,
+    editedByUserId: input.actorUserId,
+    editedByName: input.actorName,
+    changeSummary: input.changeSummary || "Initial document created",
+    createdAt: now
+  });
+  if (docType === "markdown" || docType === "txt") {
+    mirrorDocumentToDisk(input.memberKey, input.subfolder, fileName, clampedContent);
+  }
+  return mapDocRow(inserted);
+}
+async function sqlUpdateDocument(docId, patch) {
+  const db = await getDb();
+  const existingRows = await db.select().from(teamDocuments).where(eq2(teamDocuments.id, docId)).limit(1);
+  const existing = existingRows[0];
+  if (!existing) return null;
+  const now = /* @__PURE__ */ new Date();
+  const nextTitle = typeof patch.title === "string" && patch.title.trim() ? patch.title.trim().slice(0, 160) : existing.title;
+  const nextContent = typeof patch.content === "string" ? patch.content.slice(0, 2e5) : existing.content;
+  const titleChanged = nextTitle !== existing.title;
+  const contentChanged = nextContent !== existing.content;
+  const nextSubfolder = patch.subfolder && isValidTeamSubfolder(patch.subfolder) ? patch.subfolder : existing.subfolder;
+  let nextVersionCount = existing.versionCount;
+  if (patch.createVersion !== false && (titleChanged || contentChanged)) {
+    const existingVers = await db.select({ versionNumber: teamDocumentVersions.versionNumber }).from(teamDocumentVersions).where(eq2(teamDocumentVersions.documentId, docId)).orderBy(desc(teamDocumentVersions.versionNumber)).limit(1);
+    const nextNum = (existingVers[0]?.versionNumber || existing.versionCount || 0) + 1;
+    await db.insert(teamDocumentVersions).values({
+      id: makeTeamId("ver"),
+      documentId: docId,
+      versionNumber: nextNum,
+      title: nextTitle,
+      content: nextContent,
+      editedByUserId: patch.actorUserId,
+      editedByName: patch.actorName,
+      changeSummary: patch.changeSummary || `Edited v${nextNum}`,
+      createdAt: now
+    });
+    nextVersionCount = existing.versionCount + 1;
+  }
+  const nextFileSize = !existing.storageKey && typeof patch.content === "string" ? Buffer.byteLength(nextContent, "utf8") : existing.fileSize;
+  const [updated] = await db.update(teamDocuments).set({
+    title: nextTitle,
+    content: nextContent,
+    fileSize: nextFileSize,
+    subfolder: nextSubfolder,
+    sharedWithTeam: typeof patch.sharedWithTeam === "boolean" ? patch.sharedWithTeam : existing.sharedWithTeam,
+    linkedProjectId: patch.linkedProjectId !== void 0 ? patch.linkedProjectId : existing.linkedProjectId,
+    linkedTaskId: patch.linkedTaskId !== void 0 ? patch.linkedTaskId : existing.linkedTaskId,
+    linkedPrUrl: patch.linkedPrUrl !== void 0 ? patch.linkedPrUrl : existing.linkedPrUrl,
+    approvalStatus: patch.approvalStatus !== void 0 ? patch.approvalStatus : existing.approvalStatus,
+    reviewedByName: patch.reviewedByName !== void 0 ? patch.reviewedByName : existing.reviewedByName,
+    reviewComment: patch.reviewComment !== void 0 ? patch.reviewComment : existing.reviewComment,
+    reviewedAt: patch.reviewedAt !== void 0 ? patch.reviewedAt ? new Date(patch.reviewedAt) : null : existing.reviewedAt,
+    updatedByUserId: patch.actorUserId,
+    updatedByName: patch.actorName,
+    versionCount: nextVersionCount,
+    updatedAt: now
+  }).where(eq2(teamDocuments.id, docId)).returning();
+  if (existing.docType === "markdown" || existing.docType === "txt") {
+    const memberKey = isValidTeamMemberKey(updated.memberKey) ? updated.memberKey : "priyatham";
+    mirrorDocumentToDisk(memberKey, nextSubfolder, updated.fileName, nextContent);
+  }
+  return mapDocRow(updated);
+}
+async function sqlDeleteDocument(docId) {
+  const db = await getDb();
+  const deleted = await db.delete(teamDocuments).where(eq2(teamDocuments.id, docId)).returning({ id: teamDocuments.id });
+  return deleted.length > 0;
+}
+async function sqlListDocumentVersions(docId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocumentVersions).where(eq2(teamDocumentVersions.documentId, docId)).orderBy(desc(teamDocumentVersions.versionNumber));
+  return rows.map(mapVersionRow);
+}
+async function sqlListTasks(memberKey) {
+  const db = await getDb();
+  const rows = memberKey ? await db.select().from(teamTasks).where(eq2(teamTasks.memberKey, memberKey)).orderBy(desc(teamTasks.updatedAt)) : await db.select().from(teamTasks).orderBy(desc(teamTasks.updatedAt));
+  return rows.map(mapTaskRow);
+}
+async function sqlGetTask(taskId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamTasks).where(eq2(teamTasks.id, taskId)).limit(1);
+  return rows[0] ? mapTaskRow(rows[0]) : null;
+}
+async function sqlCreateTask(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const [inserted] = await db.insert(teamTasks).values({
+    id: makeTeamId("tsk"),
+    memberKey: input.memberKey,
+    title: input.title.trim().slice(0, 160),
+    description: (input.description || "").trim().slice(0, 8e3),
+    status: "todo",
+    priority: input.priority || "medium",
+    projectId: input.projectId ?? null,
+    linkedDocIdsJson: JSON.stringify(
+      Array.isArray(input.linkedDocIds) ? input.linkedDocIds.slice(0, 20) : []
+    ),
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  return mapTaskRow(inserted);
+}
+async function sqlUpdateTask(taskId, patch) {
+  const db = await getDb();
+  const existingRows = await db.select().from(teamTasks).where(eq2(teamTasks.id, taskId)).limit(1);
+  const existing = existingRows[0];
+  if (!existing) return null;
+  const [updated] = await db.update(teamTasks).set({
+    title: typeof patch.title === "string" && patch.title.trim() ? patch.title.trim().slice(0, 160) : existing.title,
+    description: typeof patch.description === "string" ? patch.description.trim().slice(0, 8e3) : existing.description,
+    status: patch.status ?? existing.status,
+    priority: patch.priority ?? existing.priority,
+    projectId: patch.projectId !== void 0 ? patch.projectId : existing.projectId,
+    linkedDocIdsJson: Array.isArray(patch.linkedDocIds) ? JSON.stringify(patch.linkedDocIds.slice(0, 20)) : existing.linkedDocIdsJson,
+    linkedPrUrl: patch.linkedPrUrl !== void 0 ? patch.linkedPrUrl : existing.linkedPrUrl,
+    implementationReportDocId: patch.implementationReportDocId !== void 0 ? patch.implementationReportDocId : existing.implementationReportDocId,
+    completedAt: patch.completedAt !== void 0 ? patch.completedAt ? new Date(patch.completedAt) : null : existing.completedAt,
+    updatedAt: /* @__PURE__ */ new Date()
+  }).where(eq2(teamTasks.id, taskId)).returning();
+  return mapTaskRow(updated);
+}
+async function sqlDeleteTask(taskId) {
+  const db = await getDb();
+  const deleted = await db.delete(teamTasks).where(eq2(teamTasks.id, taskId)).returning({ id: teamTasks.id });
+  return deleted.length > 0;
+}
+async function sqlListPromptArchives(filter = {}) {
+  const db = await getDb();
+  const conds = [];
+  if (filter.memberKey) conds.push(eq2(teamPromptArchives.memberKey, filter.memberKey));
+  if (filter.projectId) conds.push(eq2(teamPromptArchives.projectId, filter.projectId));
+  if (filter.taskId) conds.push(eq2(teamPromptArchives.taskId, filter.taskId));
+  if (filter.provider) conds.push(eq2(teamPromptArchives.provider, filter.provider));
+  if (filter.executionStatus) {
+    conds.push(eq2(teamPromptArchives.executionStatus, filter.executionStatus));
+  }
+  if (filter.origin) conds.push(eq2(teamPromptArchives.origin, filter.origin));
+  if (filter.fromDate && Number.isFinite(Date.parse(filter.fromDate))) {
+    conds.push(gte(teamPromptArchives.createdAt, new Date(filter.fromDate)));
+  }
+  if (filter.toDate && Number.isFinite(Date.parse(filter.toDate))) {
+    conds.push(lte(teamPromptArchives.createdAt, new Date(filter.toDate)));
+  }
+  const rows = conds.length > 0 ? await db.select().from(teamPromptArchives).where(and(...conds)).orderBy(desc(teamPromptArchives.createdAt)) : await db.select().from(teamPromptArchives).orderBy(desc(teamPromptArchives.createdAt));
+  let mapped = rows.map(mapPromptRow);
+  const needle = (filter.q || "").trim().toLowerCase();
+  if (needle) {
+    mapped = mapped.filter((p) => {
+      const hay = `${p.promptText}
+${p.userName}
+${p.model}
+${p.responseExcerpt || ""}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+  return mapped;
+}
+async function sqlCreatePromptArchive(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const folderPath = buildMemberFolderPath(input.memberKey, "Prompts");
+  const [inserted] = await db.insert(teamPromptArchives).values({
+    id: makeTeamId("prm"),
+    memberKey: input.memberKey,
+    userId: input.userId,
+    userName: input.userName,
+    folderPath,
+    promptText: input.promptText,
+    secretsRedactedCount: input.secretsRedactedCount,
+    projectId: input.projectId ?? null,
+    taskId: input.taskId ?? null,
+    provider: input.provider,
+    model: input.model,
+    executionStatus: input.executionStatus,
+    origin: input.origin,
+    conversationId: input.conversationId ?? null,
+    assistantMessageId: input.assistantMessageId ?? null,
+    responseExcerpt: input.responseExcerpt ?? null,
+    errorMessage: input.errorMessage ?? null,
+    durationMs: input.durationMs ?? null,
+    tokensUsed: input.tokensUsed ?? null,
+    switchedFromModel: input.switchedFromModel ?? null,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  const mapped = mapPromptRow(inserted);
+  mirrorPromptArchiveToDisk(mapped);
+  return mapped;
+}
+async function sqlUpdatePromptArchive(promptId, patch) {
+  const db = await getDb();
+  const [updated] = await db.update(teamPromptArchives).set({
+    ...patch.executionStatus !== void 0 ? { executionStatus: patch.executionStatus } : {},
+    ...patch.provider !== void 0 ? { provider: patch.provider } : {},
+    ...patch.model !== void 0 ? { model: patch.model } : {},
+    ...patch.conversationId !== void 0 ? { conversationId: patch.conversationId } : {},
+    ...patch.assistantMessageId !== void 0 ? { assistantMessageId: patch.assistantMessageId } : {},
+    ...patch.responseExcerpt !== void 0 ? { responseExcerpt: patch.responseExcerpt } : {},
+    ...patch.errorMessage !== void 0 ? { errorMessage: patch.errorMessage } : {},
+    ...patch.durationMs !== void 0 ? { durationMs: patch.durationMs } : {},
+    ...patch.tokensUsed !== void 0 ? { tokensUsed: patch.tokensUsed } : {},
+    ...patch.switchedFromModel !== void 0 ? { switchedFromModel: patch.switchedFromModel } : {},
+    updatedAt: /* @__PURE__ */ new Date()
+  }).where(eq2(teamPromptArchives.id, promptId)).returning();
+  if (!updated) return null;
+  const mapped = mapPromptRow(updated);
+  mirrorPromptArchiveToDisk(mapped);
+  return mapped;
+}
+async function sqlAppendAuditLog(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const [inserted] = await db.insert(teamAuditLogs).values({
+    id: makeTeamId("aud"),
+    actorUserId: input.actorUserId,
+    actorName: input.actorName,
+    actorMemberKey: input.actorMemberKey ?? null,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    targetMemberKey: input.targetMemberKey ?? null,
+    summary: input.summary,
+    metadataJson: input.metadata ? JSON.stringify(input.metadata) : null,
+    createdAt: now
+  }).returning();
+  return mapAuditRow(inserted);
+}
+async function sqlListAuditLogs(memberKey, limitCount = 200) {
+  const db = await getDb();
+  const rows = memberKey ? await db.select().from(teamAuditLogs).where(
+    or(
+      eq2(teamAuditLogs.targetMemberKey, memberKey),
+      eq2(teamAuditLogs.actorMemberKey, memberKey)
+    )
+  ).orderBy(desc(teamAuditLogs.createdAt)).limit(limitCount) : await db.select().from(teamAuditLogs).orderBy(desc(teamAuditLogs.createdAt)).limit(limitCount);
+  return rows.map(mapAuditRow);
+}
+var init_teamRepository = __esm({
+  "src/db/teamRepository.ts"() {
+    init_db();
+    init_schema();
+    init_teamUtils();
+  }
+});
+
+// server/teamService.ts
+import fs6 from "node:fs";
+import path6 from "node:path";
+function getTeamRepo() {
+  if (!teamRepoPromise) {
+    teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
+  }
+  return teamRepoPromise;
+}
+async function listTeamMemberBindings() {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListMemberBindings();
+  }
+  await syncTeamStoreFromRemote();
+  return fileListMemberBindings();
+}
+async function updateTeamMemberBinding(memberKey, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateMemberBinding(memberKey, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateMemberBinding(memberKey, patch);
+}
+async function resolveTeamMemberIdentity(user) {
+  if (!user || user.isGuest) {
+    return {
+      isTeamMember: false,
+      isSuperAdmin: false,
+      memberKey: null,
+      folderName: null,
+      displayName: null,
+      code: null,
+      role: "guest"
+    };
+  }
+  const bindings = await listTeamMemberBindings();
+  const normalizedEmail = (user.email || "").trim().toLowerCase();
+  for (const b of bindings) {
+    const uidMatched = b.userIds.includes(user.id);
+    const verifiedEmailMatched = Boolean(user.emailVerified && normalizedEmail && b.emails.includes(normalizedEmail));
+    if (uidMatched || verifiedEmailMatched) {
+      const meta = getMemberMeta(b.memberKey);
+      return {
+        isTeamMember: true,
+        isSuperAdmin: meta.role === "super_admin",
+        memberKey: meta.key,
+        folderName: meta.folderName,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role
+      };
+    }
+  }
+  return {
+    isTeamMember: false,
+    isSuperAdmin: false,
+    memberKey: null,
+    folderName: null,
+    displayName: null,
+    code: null,
+    role: "unassigned"
+  };
+}
+function canReadDocument(identity, doc) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  if (doc.memberKey === identity.memberKey) return true;
+  return doc.sharedWithTeam === true;
+}
+function canModifyDocument(identity, doc) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  return doc.memberKey === identity.memberKey;
+}
+function canAccessTask(identity, task) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  return task.memberKey === identity.memberKey;
+}
+async function saveTeamBlob(storageKey, mimeType, buffer) {
+  if (isCloudSqlConfigured()) {
+    await (await getTeamRepo()).sqlSaveDocumentBlob(storageKey, mimeType, buffer);
+    return;
+  }
+  await syncTeamStoreFromRemote();
+  await fileSaveDocumentBlob(storageKey, mimeType, buffer);
+}
+async function getTeamBlob(storageKey) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetDocumentBlob(storageKey);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetDocumentBlob(storageKey);
+}
+async function listTeamDocuments(filter = {}) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListDocuments(filter);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListDocuments(filter);
+}
+async function getTeamDocument(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetDocument(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetDocument(docId);
+}
+async function createTeamDocument(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreateDocument(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreateDocument(input);
+}
+async function updateTeamDocument(docId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateDocument(docId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateDocument(docId, patch);
+}
+async function deleteTeamDocument(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlDeleteDocument(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileDeleteDocument(docId);
+}
+async function listTeamDocumentVersions(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListDocumentVersions(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListDocumentVersions(docId);
+}
+async function listTeamTasks(memberKey) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListTasks(memberKey);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListTasks(memberKey);
+}
+async function getTeamTask(taskId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetTask(taskId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetTask(taskId);
+}
+async function createTeamTask(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreateTask(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreateTask(input);
+}
+async function updateTeamTask(taskId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateTask(taskId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateTask(taskId, patch);
+}
+async function deleteTeamTask(taskId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlDeleteTask(taskId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileDeleteTask(taskId);
+}
+async function listTeamPromptArchives(filter = {}) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListPromptArchives(filter);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListPromptArchives(filter);
+}
+async function createTeamPromptArchive(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreatePromptArchive(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreatePromptArchive(input);
+}
+async function updateTeamPromptArchive(promptId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdatePromptArchive(promptId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdatePromptArchive(promptId, patch);
+}
+async function appendTeamAuditLog(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlAppendAuditLog(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileAppendAuditLog(input);
+}
+async function listTeamAuditLogs(memberKey, limitCount = 200) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListAuditLogs(memberKey, limitCount);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListAuditLogs(memberKey, limitCount);
+}
+async function archiveSubmittedAiPrompt(params) {
+  try {
+    const identity = await resolveTeamMemberIdentity(params.user);
+    if (!identity.isTeamMember || !identity.memberKey) {
+      return null;
+    }
+    const { text: text2, redactedCount } = redactSecretsInText(params.rawPrompt);
+    const archived = await createTeamPromptArchive({
+      memberKey: identity.memberKey,
+      userId: params.user.id,
+      userName: `${identity.displayName || params.user.name} (${params.user.email})`,
+      promptText: text2,
+      secretsRedactedCount: redactedCount,
+      projectId: params.projectId ?? null,
+      taskId: params.taskId ?? null,
+      provider: params.provider,
+      model: params.model,
+      executionStatus: "Processing",
+      origin: "new",
+      conversationId: null,
+      assistantMessageId: null,
+      responseExcerpt: null,
+      errorMessage: null,
+      durationMs: null,
+      tokensUsed: null,
+      switchedFromModel: null
+    });
+    return archived.id;
+  } catch (err) {
+    console.warn("Prompt archive creation skipped due to storage error:", err);
+    return null;
+  }
+}
+async function finalizeArchivedAiPrompt(promptArchiveId, patch) {
+  if (!promptArchiveId) return;
+  try {
+    const cleanExcerpt = patch.responseText ? redactSecretsInText(patch.responseText).text.slice(0, 800) : null;
+    await updateTeamPromptArchive(promptArchiveId, {
+      executionStatus: patch.executionStatus,
+      ...patch.provider ? { provider: patch.provider } : {},
+      ...patch.model ? { model: patch.model } : {},
+      conversationId: patch.conversationId ?? null,
+      assistantMessageId: patch.assistantMessageId ?? null,
+      responseExcerpt: cleanExcerpt,
+      errorMessage: patch.errorMessage ? patch.errorMessage.slice(0, 400) : null,
+      durationMs: typeof patch.durationMs === "number" ? Math.round(patch.durationMs) : null,
+      tokensUsed: typeof patch.tokensUsed === "number" ? Math.max(0, Math.round(patch.tokensUsed)) : null,
+      ...patch.switchedFromModel !== void 0 ? { switchedFromModel: patch.switchedFromModel } : {}
+    });
+  } catch (err) {
+    console.warn("Prompt archive status update failed:", err);
+  }
+}
+async function generateTaskImplementationReport(params) {
+  const { task } = params;
+  const memberMeta = getMemberMeta(task.memberKey);
+  const [linkedPrompts, allDocs] = await Promise.all([
+    listTeamPromptArchives({ memberKey: task.memberKey, taskId: task.id }),
+    listTeamDocuments({ memberKey: task.memberKey })
+  ]);
+  const linkedDocs = allDocs.filter(
+    (d) => task.linkedDocIds.includes(d.id) || d.linkedTaskId === task.id
+  );
+  const label = "AI-Generated - Awaiting Verification";
+  const contextLines = [
+    `Member: ${memberMeta.displayName} (${memberMeta.code})`,
+    `Task ID: ${task.id}`,
+    `Task Title: ${task.title}`,
+    `Task Description: ${task.description || "No extra description provided."}`,
+    `Priority: ${task.priority}`,
+    `Linked PR URL: ${task.linkedPrUrl || "None linked"}`,
+    `Linked Documents (${linkedDocs.length}): ${linkedDocs.map((d) => `${d.title} (${d.folderPath})`).join(", ") || "None"}`,
+    `Archived Prompts Linked to Task (${linkedPrompts.length}):`,
+    ...linkedPrompts.slice(0, 10).map(
+      (p, idx) => `${idx + 1}. [${p.executionStatus} \xB7 ${p.model}] ${p.promptText.slice(0, 260).replace(/\s+/g, " ")}`
+    )
+  ].join("\n");
+  let reportBody = "";
+  const aiStatus = getAiEngineStatus();
+  if (aiStatus.configured) {
+    try {
+      const reply = await generatePrismReply({
+        prompt: `Draft a concise, factual Markdown Implementation Report for a completed engineering task based STRICTLY on the verified task record below. Never invent files, tests, commits, or metrics not present in the context. Include sections: Summary, Linked Work & Prompts, Verification Checklist (for Super Admin Priyatham review), and Pending Items.
+
+${contextLines}`,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        projectContext: null,
+        requestId: makeTeamId("rpt"),
+        endpoint: "/api/team/tasks"
+      });
+      reportBody = reply.text;
+    } catch {
+      reportBody = "";
+    }
+  }
+  if (!reportBody) {
+    reportBody = [
+      `## Implementation Summary`,
+      `Task **${task.title}** was marked completed by ${params.actorName} on ${(/* @__PURE__ */ new Date()).toISOString()}.`,
+      "",
+      `## Task Details`,
+      `- **Assignee:** ${memberMeta.displayName} (${memberMeta.code})`,
+      `- **Priority:** ${task.priority}`,
+      `- **Pull Request:** ${task.linkedPrUrl || "None attached"}`,
+      `- **Description:** ${task.description || "No additional description recorded."}`,
+      "",
+      `## Linked Documentation (${linkedDocs.length})`,
+      linkedDocs.length > 0 ? linkedDocs.map((d) => `- ${d.title} (\`${d.folderPath}/${d.fileName}\`)`).join("\n") : "- No linked documents attached.",
+      "",
+      `## Linked Prompt Activity (${linkedPrompts.length})`,
+      linkedPrompts.length > 0 ? linkedPrompts.slice(0, 10).map(
+        (p) => `- [${p.executionStatus} \xB7 ${p.model}] ${p.promptText.slice(0, 200).replace(/\s+/g, " ")}`
+      ).join("\n") : "- No prompts linked directly to this task ID.",
+      "",
+      `## Verification Checklist (Priyatham Review)`,
+      `- [ ] Confirm implementation matches linked Pull Request / code changes`,
+      `- [ ] Verify automated build/tests pass`,
+      `- [ ] Approve Implementation Report`
+    ].join("\n");
+  }
+  const fullMarkdown = `> **Status Label:** \`${label}\`
+
+# Implementation Report: ${task.title}
+
+${reportBody}`;
+  const doc = await createTeamDocument({
+    memberKey: task.memberKey,
+    subfolder: "Implementation_Reports",
+    title: `Implementation Report \u2014 ${task.title}`.slice(0, 160),
+    fileName: `impl-${task.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || task.id}.md`,
+    docType: "markdown",
+    mimeType: "text/markdown; charset=utf-8",
+    content: fullMarkdown,
+    origin: "new",
+    sharedWithTeam: false,
+    approvalStatus: "pending_review",
+    linkedProjectId: task.projectId,
+    linkedTaskId: task.id,
+    linkedPrUrl: task.linkedPrUrl,
+    aiGeneratedLabel: label,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    changeSummary: `Auto-generated upon task completion (${label})`
+  });
+  await updateTeamTask(task.id, { implementationReportDocId: doc.id });
+  await appendTeamAuditLog({
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    actorMemberKey: task.memberKey,
+    action: "implementation_report_generated",
+    targetType: "document",
+    targetId: doc.id,
+    targetMemberKey: task.memberKey,
+    summary: `Generated "${label}" report for completed task "${task.title}"`,
+    metadata: { taskId: task.id }
+  });
+  return doc;
+}
+async function syncVerifiedRepoDocsIfNeeded() {
+  if (repoDocsSyncedOnce) return;
+  repoDocsSyncedOnce = true;
+  ensureTeamDirectoryStructure();
+  const repoRoot = path6.resolve(process.cwd());
+  const candidates = [
+    {
+      id: "imp_repo_team_partition",
+      relPath: "docs/TEAM_PARTITION.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Team Partition & Module Ownership (Imported)"
+    },
+    {
+      id: "imp_repo_project_arch",
+      relPath: "docs/PROJECT_ARCHITECTURE.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Project Architecture (Imported)"
+    },
+    {
+      id: "imp_repo_db_plan",
+      relPath: "docs/DATABASE_PLAN.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Database Plan (Imported)"
+    },
+    {
+      id: "imp_repo_api_contracts",
+      relPath: "docs/API_CONTRACTS.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "API Contracts (Imported)"
+    },
+    {
+      id: "imp_repo_deployment",
+      relPath: "docs/DEPLOYMENT_PLAN.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Deployment Plan (Imported)"
+    },
+    {
+      id: "imp_repo_auth_integration",
+      relPath: "docs/AUTH_INTEGRATION.md",
+      memberKey: "sujith",
+      subfolder: "Documentation",
+      title: "Auth Integration Architecture (Imported)"
+    },
+    {
+      id: "imp_repo_testing_plan",
+      relPath: "docs/TESTING_PLAN.md",
+      memberKey: "vikas",
+      subfolder: "Documentation",
+      title: "Testing Plan (Imported)"
+    },
+    {
+      id: "imp_repo_ai_reliability_report",
+      relPath: "PRISM_AI_AI_RELIABILITY_REPORT.md",
+      memberKey: "priyatham",
+      subfolder: "Implementation_Reports",
+      title: "PRISM AI Reliability & Code Studio Report (Imported)"
+    },
+    {
+      id: "imp_repo_auth_fix_report",
+      relPath: "PRODUCTION_AUTH_FIX_REPORT.md",
+      memberKey: "priyatham",
+      subfolder: "Implementation_Reports",
+      title: "Production Auth Fix Report (Imported)"
+    }
+  ];
+  try {
+    const existingDocs = await listTeamDocuments({ origin: "imported" });
+    const existingIds = new Set(existingDocs.map((d) => d.id));
+    for (const item of candidates) {
+      if (existingIds.has(item.id)) continue;
+      const absPath = path6.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path6.sep) || !fs6.existsSync(absPath)) continue;
+      const rawContent = fs6.readFileSync(absPath, "utf8");
+      if (!rawContent.trim()) continue;
+      await createTeamDocument({
+        id: item.id,
+        memberKey: item.memberKey,
+        subfolder: item.subfolder,
+        title: item.title,
+        fileName: path6.basename(item.relPath),
+        docType: "markdown",
+        mimeType: "text/markdown; charset=utf-8",
+        content: rawContent,
+        origin: "imported",
+        sharedWithTeam: true,
+        approvalStatus: "approved",
+        actorUserId: "system_repo_import",
+        actorName: "Verified Repo Sync (Imported)",
+        changeSummary: `Imported existing repository document ${item.relPath}`
+      });
+    }
+  } catch (err) {
+    console.warn("Verified repo doc import skipped:", err);
+  }
+}
+function getCanonicalFolderTreeSummary(identity, docs, prompts) {
+  const membersToInclude = identity.isSuperAdmin ? TEAM_MEMBERS : TEAM_MEMBERS.filter((m) => m.key === identity.memberKey);
+  return {
+    rootFolder: TEAM_DOCS_ROOT_NAME,
+    members: membersToInclude.map((meta) => {
+      const memberDocs = docs.filter((d) => d.memberKey === meta.key);
+      const memberPrompts = prompts.filter((p) => p.memberKey === meta.key);
+      return {
+        memberKey: meta.key,
+        folderName: meta.folderName,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        scopeSummary: meta.scopeSummary,
+        subfolders: TEAM_SUBFOLDERS.map((sub) => {
+          const count = sub === "Prompts" ? memberPrompts.length + memberDocs.filter((d) => d.subfolder === "Prompts").length : memberDocs.filter((d) => d.subfolder === sub).length;
+          return {
+            name: sub,
+            path: buildMemberFolderPath(meta.key, sub),
+            itemCount: count
+          };
+        })
+      };
+    })
+  };
+}
+var teamRepoPromise, repoDocsSyncedOnce;
+var init_teamService = __esm({
+  "server/teamService.ts"() {
+    init_aiService();
+    init_db();
+    init_teamUtils();
+    init_teamDocsStore();
+    teamRepoPromise = null;
+    repoDocsSyncedOnce = false;
+  }
+});
+
+// server/groqRoutes.ts
+function registerGroqRoutes(app, deps) {
+  const { requireAuth, requireSameOrigin, getSqlRepo: getSqlRepo2 } = deps;
+  app.get("/api/groq/settings", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      const settings = await getSanitizedGroqSettings(identity.isSuperAdmin);
+      res.json({ ok: true, settings });
+    } catch (err) {
+      console.error("Fetch Groq settings error:", err);
+      res.status(500).json({ error: "Unable to load Groq AI settings." });
+    }
+  });
+  app.patch("/api/groq/settings", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (!identity.isSuperAdmin) {
+        res.status(403).json({
+          error: "Only Super Admin (Priyatham) can configure Groq AI settings.",
+          code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+        });
+        return;
+      }
+      const enabled = typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0;
+      const defaultModel = typeof req.body?.defaultModel === "string" && isValidGroqModel(req.body.defaultModel) ? req.body.defaultModel : void 0;
+      const temperature = typeof req.body?.temperature === "number" && Number.isFinite(req.body.temperature) ? req.body.temperature : void 0;
+      const maxTokens = typeof req.body?.maxTokens === "number" && Number.isFinite(req.body.maxTokens) ? req.body.maxTokens : void 0;
+      const apiKey = typeof req.body?.apiKey === "string" ? req.body.apiKey : void 0;
+      const clearApiKey = req.body?.clearApiKey === true;
+      const updated = await updateGroqAdminSettings({
+        enabled,
+        defaultModel,
+        temperature,
+        maxTokens,
+        apiKey,
+        clearApiKey,
+        actorName: identity.displayName || user.name
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "groq_settings_updated",
+        targetType: "groq_settings",
+        targetId: "default",
+        targetMemberKey: null,
+        summary: `Updated Groq settings (enabled=${updated.enabled}, model=${updated.defaultModel}, temp=${updated.temperature}, maxTokens=${updated.maxTokens}${apiKey ? ", key updated" : clearApiKey ? ", key cleared" : ""})`
+      });
+      res.json({ ok: true, settings: updated });
+    } catch (err) {
+      if (err instanceof GroqServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Update Groq settings error:", err);
+      res.status(500).json({ error: "Unable to update Groq settings." });
+    }
+  });
+  app.post("/api/groq/test", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (!identity.isSuperAdmin) {
+        res.status(403).json({
+          error: "Only Super Admin (Priyatham) can test Groq AI credentials.",
+          code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+        });
+        return;
+      }
+      const apiKeyOverride = typeof req.body?.apiKey === "string" && req.body.apiKey.trim() ? req.body.apiKey.trim() : void 0;
+      const result = await testGroqConnection(apiKeyOverride);
+      res.json({ ok: true, result });
+    } catch (err) {
+      if (err instanceof GroqServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Test Groq connection error:", err);
+      res.status(503).json({ error: "Unable to reach Groq API right now." });
+    }
+  });
+  app.post("/api/groq/chat", requireSameOrigin, requireAuth, async (req, res) => {
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    const rateKey = `groq_chat:${identity.memberKey || user.id}`;
+    if (!checkRateLimit(rateKey, GROQ_RATE_LIMIT_PER_MIN, 6e4)) {
+      res.status(429).json({
+        error: "Groq rate limit exceeded (max 30 requests per minute per member). Please pause briefly.",
+        code: "GROQ_RATE_LIMIT_EXCEEDED",
+        retryable: true
+      });
+      return;
+    }
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!prompt) {
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT" });
+      return;
+    }
+    if (prompt.length > 16e3) {
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
+      return;
+    }
+    const requestedModel = typeof req.body?.model === "string" && isValidGroqModel(req.body.model) ? req.body.model : void 0;
+    const wantsStream = req.body?.stream !== false;
+    const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
+    const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
+    const cfg = await resolveEffectiveGroqConfig();
+    if (!cfg.stored.enabled) {
+      res.status(403).json({
+        error: "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+        code: "GROQ_DISABLED",
+        retryable: false
+      });
+      return;
+    }
+    if (!cfg.apiKey) {
+      res.status(422).json({
+        error: "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+        code: "GROQ_NOT_CONFIGURED",
+        retryable: false
+      });
+      return;
+    }
+    let existingConv = null;
+    if (conversationId) {
+      existingConv = useSql ? await (await getSqlRepo2()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+      if (!existingConv && useSql) {
+        res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND" });
+        return;
+      }
+    }
+    const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
+    let projectNote = "";
+    if (resolvedProjectId) {
+      const proj = useSql ? await (await getSqlRepo2()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+      if (proj) {
+        projectNote = `
+Active Project: ${proj.name}${proj.description ? ` \u2014 ${proj.description}` : ""}${proj.notes ? `
+Notes:
+${proj.notes.slice(0, 3e3)}` : ""}`;
+      }
+    }
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const attachments = [];
+    let totalAttachChars = 0;
+    for (const raw of rawAttachments.slice(0, 4)) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const rec = raw;
+      const name = typeof rec["name"] === "string" ? rec["name"].trim().slice(0, 120) : "";
+      const content = typeof rec["content"] === "string" ? rec["content"] : "";
+      const mimeType = typeof rec["mimeType"] === "string" ? rec["mimeType"].slice(0, 80) : "text/plain";
+      if (!name || !content) continue;
+      totalAttachChars += content.length;
+      if (totalAttachChars > 13e4) break;
+      attachments.push({ name, mimeType, size: content.length, content });
+    }
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (role && content) clientHistory.push({ role, content: content.slice(0, 12e3) });
+    }
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
+    const attachmentContext = attachments.length > 0 ? `
+
+Attached Workspace / Code Files:
+${attachments.map((a) => `### ${a.name}
+${a.content.slice(0, 18e3)}`).join("\n\n")}` : "";
+    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering studio.${projectNote}${attachmentContext}`;
+    const initialModel = requestedModel || cfg.stored.defaultModel;
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: "groq",
+      model: initialModel,
+      projectId: resolvedProjectId,
+      taskId
+    });
+    if (!wantsStream) {
+      const abortController2 = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) abortController2.abort();
+      });
+      try {
+        const result = await askGroq(prompt, {
+          model: initialModel,
+          history,
+          systemPrompt,
+          memberId: identity.memberKey || user.id,
+          taskId,
+          signal: abortController2.signal
+        });
+        const modelTag = `groq:${result.modelUsed}`;
+        const saved = useSql ? await (await getSqlRepo2()).sqlAppendConversationExchange({
+          uid: user.id,
+          conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        }) : await appendConversationExchange({
+          userId: user.id,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Completed",
+          provider: "groq",
+          model: result.modelUsed,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed,
+          switchedFromModel: result.switchedFromModel
+        });
+        res.json({
+          ok: true,
+          modelUsed: result.modelUsed,
+          modelLabel: result.modelLabel,
+          tokensUsed: result.tokensUsed,
+          durationMs: result.durationMs,
+          switchedFromModel: result.switchedFromModel,
+          fallbackEvents: result.fallbackEvents,
+          reply: result.text,
+          conversation: saved.conversation,
+          userMessage: saved.userMessage,
+          assistantMessage: saved.assistantMessage
+        });
+      } catch (err) {
+        if (abortController2.signal.aborted) {
+          await finalizeArchivedAiPrompt(promptArchiveId, {
+            executionStatus: "Cancelled",
+            errorMessage: "Cancelled by user."
+          });
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Groq AI request failed.";
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: message
+        });
+        if (err instanceof GroqServiceError) {
+          res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+          return;
+        }
+        console.error("Groq chat error:", err);
+        res.status(503).json({ error: "Groq AI service is temporarily unavailable. Please retry." });
+      }
+      return;
+    }
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    const abortController = new AbortController();
+    let streamClosed = false;
+    const sendSse = (payload) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}
+
+`);
+    };
+    const heartbeatTimer = setInterval(() => {
+      if (streamClosed || res.writableEnded) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 8e3);
+    heartbeatTimer.unref?.();
+    res.on("close", () => {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded) {
+        streamClosed = true;
+        abortController.abort();
+      }
+    });
+    try {
+      const result = await streamGroq(
+        prompt,
+        {
+          model: initialModel,
+          history,
+          systemPrompt,
+          memberId: identity.memberKey || user.id,
+          taskId,
+          signal: abortController.signal
+        },
+        (ev) => sendSse(ev)
+      );
+      if (result.text && !result.aborted) {
+        const modelTag = `groq:${result.modelUsed}`;
+        const saved = useSql ? await (await getSqlRepo2()).sqlAppendConversationExchange({
+          uid: user.id,
+          conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        }) : await appendConversationExchange({
+          userId: user.id,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Completed",
+          provider: "groq",
+          model: result.modelUsed,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed,
+          switchedFromModel: result.switchedFromModel
+        });
+        sendSse({
+          type: "done",
+          aborted: false,
+          modelUsed: result.modelUsed,
+          modelLabel: result.modelLabel,
+          tokensUsed: result.tokensUsed,
+          durationMs: result.durationMs,
+          switchedFromModel: result.switchedFromModel,
+          fallbackEvents: result.fallbackEvents,
+          conversation: saved.conversation,
+          userMessage: saved.userMessage,
+          assistantMessage: saved.assistantMessage
+        });
+      } else if (result.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          provider: "groq",
+          model: result.modelUsed,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed || null,
+          errorMessage: "Generation stopped by user."
+        });
+        sendSse({
+          type: "done",
+          aborted: true,
+          durationMs: result.durationMs,
+          modelUsed: result.modelUsed,
+          tokensUsed: result.tokensUsed
+        });
+      } else {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: "Empty Groq response."
+        });
+        sendSse({
+          type: "error",
+          error: "Groq returned an empty response. Please retry.",
+          code: "INVALID_AI_RESPONSE",
+          status: 502,
+          retryable: true
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Groq AI service temporarily unavailable.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        provider: "groq",
+        errorMessage: msg
+      });
+      if (err instanceof GroqServiceError) {
+        sendSse({
+          type: "error",
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable
+        });
+      } else {
+        console.error("Groq stream error:", err);
+        sendSse({
+          type: "error",
+          error: "Groq AI service temporarily unavailable. Please retry.",
+          code: "GROQ_UNAVAILABLE",
+          status: 503,
+          retryable: true
+        });
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded) res.end();
+    }
+  });
+}
+var init_groqRoutes = __esm({
+  "server/groqRoutes.ts"() {
+    init_authStore();
+    init_workspaceStore();
+    init_db();
+    init_groq();
+    init_groqService();
+    init_teamService();
+  }
+});
+
+// server/teamRoutes.ts
+function registerTeamRoutes(app, deps) {
+  const { requireAuth, requireSameOrigin } = deps;
+  async function requireTeamMember(_req, res, next) {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isTeamMember || !identity.memberKey) {
+      res.status(403).json({
+        error: "Team membership is required to access Team Documentation folders. Ask Super Admin Priyatham to bind your account.",
+        code: "FORBIDDEN_TEAM_MEMBER_REQUIRED"
+      });
+      return;
+    }
+    await syncVerifiedRepoDocsIfNeeded();
+    res.locals["teamIdentity"] = identity;
+    next();
+  }
+  function requireSuperAdmin(_req, res, next) {
+    const identity = res.locals["teamIdentity"];
+    if (!identity?.isSuperAdmin) {
+      res.status(403).json({
+        error: "Super Admin (Priyatham) access is required for this action.",
+        code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+      });
+      return;
+    }
+    next();
+  }
+  app.get("/api/team/me", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (identity.isTeamMember) {
+        await syncVerifiedRepoDocsIfNeeded();
+      }
+      res.json({
+        ok: true,
+        identity,
+        membersPublic: TEAM_MEMBERS,
+        subfolders: TEAM_SUBFOLDERS
+      });
+    } catch (err) {
+      console.error("Team identity lookup error:", err);
+      res.status(500).json({ error: "Unable to resolve team identity." });
+    }
+  });
+  app.get("/api/team/members", requireAuth, requireTeamMember, async (_req, res) => {
+    const identity = res.locals["teamIdentity"];
+    try {
+      if (identity.isSuperAdmin) {
+        const bindings = await listTeamMemberBindings();
+        res.json({ ok: true, members: bindings, meta: TEAM_MEMBERS });
+        return;
+      }
+      res.json({
+        ok: true,
+        members: TEAM_MEMBERS.map((m) => ({
+          memberKey: m.key,
+          displayName: m.displayName,
+          code: m.code,
+          role: m.role,
+          emails: [],
+          userIds: [],
+          updatedBy: null,
+          updatedAt: ""
+        })),
+        meta: TEAM_MEMBERS
+      });
+    } catch (err) {
+      console.error("List team members error:", err);
+      res.status(500).json({ error: "Unable to load team members." });
+    }
+  });
+  app.patch(
+    "/api/team/members/:memberKey",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const rawKey = String(req.params["memberKey"] || "").toLowerCase();
+      if (!isValidTeamMemberKey(rawKey)) {
+        res.status(400).json({ error: "Invalid team member key." });
+        return;
+      }
+      const emails = Array.isArray(req.body?.emails) ? req.body.emails.filter((e) => typeof e === "string") : void 0;
+      const userIds = Array.isArray(req.body?.userIds) ? req.body.userIds.filter((u) => typeof u === "string") : void 0;
+      try {
+        const updated = await updateTeamMemberBinding(rawKey, {
+          emails,
+          userIds,
+          updatedBy: identity.displayName || user.name
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "member_binding_updated",
+          targetType: "member_binding",
+          targetId: rawKey,
+          targetMemberKey: rawKey,
+          summary: `Updated account bindings for ${updated.displayName} (${updated.emails.length} emails, ${updated.userIds.length} user IDs)`
+        });
+        res.json({ ok: true, binding: updated });
+      } catch (err) {
+        console.error("Update member binding error:", err);
+        res.status(500).json({ error: "Unable to update member account bindings." });
+      }
+    }
+  );
+  app.get("/api/team/folders", requireAuth, requireTeamMember, async (_req, res) => {
+    const identity = res.locals["teamIdentity"];
+    try {
+      const [allDocs, allPrompts] = await Promise.all([
+        listTeamDocuments(identity.isSuperAdmin ? {} : { memberKey: identity.memberKey }),
+        listTeamPromptArchives(identity.isSuperAdmin ? {} : { memberKey: identity.memberKey })
+      ]);
+      const tree = getCanonicalFolderTreeSummary(identity, allDocs, allPrompts);
+      res.json({ ok: true, tree });
+    } catch (err) {
+      console.error("Folder tree error:", err);
+      res.status(500).json({ error: "Unable to load documentation folders." });
+    }
+  });
+  app.get("/api/team/docs", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    const rawSubfolder = typeof req.query["subfolder"] === "string" ? req.query["subfolder"] : "";
+    const subfolder = isValidTeamSubfolder(rawSubfolder) ? rawSubfolder : void 0;
+    const rawDocType = typeof req.query["docType"] === "string" ? req.query["docType"] : void 0;
+    const docType = rawDocType === "markdown" || rawDocType === "txt" || rawDocType === "pdf" || rawDocType === "docx" ? rawDocType : void 0;
+    const approvalStatus = typeof req.query["approvalStatus"] === "string" && ["draft", "pending_review", "approved", "changes_requested"].includes(req.query["approvalStatus"]) ? req.query["approvalStatus"] : void 0;
+    const origin = req.query["origin"] === "new" || req.query["origin"] === "imported" ? req.query["origin"] : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey && subfolder === "Prompts") {
+      res.status(403).json({
+        error: "Prompts folders are private to each team member and Super Admin.",
+        code: "FORBIDDEN_CROSS_MEMBER_PROMPTS"
+      });
+      return;
+    }
+    try {
+      const docs = await listTeamDocuments({
+        memberKey: requestedMemberKey,
+        subfolder,
+        docType,
+        approvalStatus,
+        origin,
+        projectId: typeof req.query["projectId"] === "string" ? req.query["projectId"] : void 0,
+        taskId: typeof req.query["taskId"] === "string" ? req.query["taskId"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0,
+        fromDate: typeof req.query["fromDate"] === "string" ? req.query["fromDate"] : void 0,
+        toDate: typeof req.query["toDate"] === "string" ? req.query["toDate"] : void 0
+      });
+      const filtered = identity.isSuperAdmin ? docs : docs.filter((d) => canReadDocument(identity, d));
+      res.json({ ok: true, documents: filtered });
+    } catch (err) {
+      console.error("List team docs error:", err);
+      res.status(500).json({ error: "Unable to load team documents." });
+    }
+  });
+  app.get("/api/team/docs/:id", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const doc = await getTeamDocument(docId);
+      if (!doc) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, doc)) {
+        res.status(403).json({
+          error: "You do not have permission to view this private team document.",
+          code: "FORBIDDEN_DOCUMENT"
+        });
+        return;
+      }
+      res.json({ ok: true, document: doc });
+    } catch (err) {
+      console.error("Get team doc error:", err);
+      res.status(500).json({ error: "Unable to load document." });
+    }
+  });
+  app.get("/api/team/docs/:id/download", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const doc = await getTeamDocument(docId);
+      if (!doc) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, doc)) {
+        res.status(403).json({
+          error: "You do not have permission to download this document.",
+          code: "FORBIDDEN_DOCUMENT"
+        });
+        return;
+      }
+      const safeDownloadName = sanitizeFileName(doc.fileName, `${doc.id}.txt`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
+      if (doc.storageKey) {
+        const blob = await getTeamBlob(doc.storageKey);
+        if (blob) {
+          res.setHeader("Content-Type", doc.mimeType || blob.mimeType);
+          res.send(blob.buffer);
+          return;
+        }
+      }
+      res.setHeader("Content-Type", doc.mimeType || "text/markdown; charset=utf-8");
+      res.send(Buffer.from(doc.content, "utf8"));
+    } catch (err) {
+      console.error("Download team doc error:", err);
+      res.status(500).json({ error: "Unable to download document." });
+    }
+  });
+  app.post("/api/team/docs", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+    if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({
+        error: "You can only create documents inside your own documentation folder.",
+        code: "FORBIDDEN_CROSS_MEMBER_WRITE"
+      });
+      return;
+    }
+    const subfolder = isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : "Documentation";
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const content = typeof req.body?.content === "string" ? req.body.content : "";
+    const docType = req.body?.docType === "txt" ? "txt" : "markdown";
+    const sharedWithTeam = req.body?.sharedWithTeam === true;
+    const linkedProjectId = typeof req.body?.linkedProjectId === "string" && req.body.linkedProjectId.trim() ? req.body.linkedProjectId.trim() : null;
+    const linkedTaskId = typeof req.body?.linkedTaskId === "string" && req.body.linkedTaskId.trim() ? req.body.linkedTaskId.trim() : null;
+    const linkedPrUrl = sanitizePrUrl(req.body?.linkedPrUrl);
+    if (!title || title.length > 160) {
+      res.status(400).json({ error: "Document title must be between 1 and 160 characters." });
+      return;
+    }
+    try {
+      const doc = await createTeamDocument({
+        memberKey: requestedMemberKey,
+        subfolder,
+        title,
+        docType,
+        content,
+        origin: "new",
+        sharedWithTeam,
+        approvalStatus: "draft",
+        linkedProjectId,
+        linkedTaskId,
+        linkedPrUrl,
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        changeSummary: "Created document"
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_created",
+        targetType: "document",
+        targetId: doc.id,
+        targetMemberKey: doc.memberKey,
+        summary: `Created "${doc.title}" in ${doc.folderPath}`
+      });
+      res.status(201).json({ ok: true, document: doc });
+    } catch (err) {
+      console.error("Create team doc error:", err);
+      res.status(500).json({ error: "Unable to create document." });
+    }
+  });
+  app.post(
+    "/api/team/docs/upload",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+      if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+        res.status(403).json({
+          error: "You can only upload files into your own documentation folder.",
+          code: "FORBIDDEN_CROSS_MEMBER_WRITE"
+        });
+        return;
+      }
+      const fileName = typeof req.body?.fileName === "string" ? req.body.fileName.trim() : "";
+      const contentBase64 = typeof req.body?.contentBase64 === "string" ? req.body.contentBase64.trim() : "";
+      const subfolder = isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : "Documentation";
+      if (!fileName || !contentBase64) {
+        res.status(400).json({ error: "File name and file payload are required." });
+        return;
+      }
+      const cleanBase64 = contentBase64.replace(/^data:[^;]+;base64,/, "");
+      const buffer = Buffer.from(cleanBase64, "base64");
+      if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        res.status(400).json({ error: "Uploaded file must be between 1 byte and 4 MB." });
+        return;
+      }
+      const detected = detectAllowedDocType(fileName, buffer);
+      if (!detected) {
+        res.status(400).json({
+          error: "Unsupported or invalid file format. Allowed formats: PDF, DOCX, Markdown (.md), and TXT (.txt)."
+        });
+        return;
+      }
+      const safeName = sanitizeFileName(fileName);
+      const title = typeof req.body?.title === "string" && req.body.title.trim() ? req.body.title.trim().slice(0, 160) : safeName.replace(/\.[^.]+$/, "");
+      const sharedWithTeam = req.body?.sharedWithTeam === true;
+      const linkedProjectId = typeof req.body?.linkedProjectId === "string" && req.body.linkedProjectId.trim() ? req.body.linkedProjectId.trim() : null;
+      const linkedTaskId = typeof req.body?.linkedTaskId === "string" && req.body.linkedTaskId.trim() ? req.body.linkedTaskId.trim() : null;
+      const linkedPrUrl = sanitizePrUrl(req.body?.linkedPrUrl);
+      try {
+        const storageKey = makeTeamId("blob");
+        await saveTeamBlob(storageKey, detected.mimeType, buffer);
+        const previewText = extractPreviewTextFromUpload(detected.docType, buffer);
+        const doc = await createTeamDocument({
+          memberKey: requestedMemberKey,
+          subfolder,
+          title,
+          fileName: safeName,
+          docType: detected.docType,
+          mimeType: detected.mimeType,
+          content: previewText,
+          fileSize: buffer.length,
+          storageKey,
+          origin: "new",
+          sharedWithTeam,
+          approvalStatus: "draft",
+          linkedProjectId,
+          linkedTaskId,
+          linkedPrUrl,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          changeSummary: `Uploaded ${safeName} (${detected.docType.toUpperCase()})`
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_uploaded",
+          targetType: "document",
+          targetId: doc.id,
+          targetMemberKey: doc.memberKey,
+          summary: `Uploaded "${doc.fileName}" (${doc.fileSize} bytes) to ${doc.folderPath}`
+        });
+        res.status(201).json({ ok: true, document: doc });
+      } catch (err) {
+        console.error("Upload team doc error:", err);
+        res.status(500).json({ error: "Unable to upload document." });
+      }
+    }
+  );
+  app.patch("/api/team/docs/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canModifyDocument(identity, existing)) {
+        res.status(403).json({
+          error: "Only the document owner or Super Admin Priyatham can modify this document.",
+          code: "FORBIDDEN_DOCUMENT_EDIT"
+        });
+        return;
+      }
+      const patch = {
+        title: typeof req.body?.title === "string" ? req.body.title : void 0,
+        content: typeof req.body?.content === "string" ? req.body.content : void 0,
+        subfolder: isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : void 0,
+        sharedWithTeam: typeof req.body?.sharedWithTeam === "boolean" ? req.body.sharedWithTeam : void 0,
+        linkedProjectId: req.body?.linkedProjectId === null ? null : typeof req.body?.linkedProjectId === "string" ? req.body.linkedProjectId.trim() || null : void 0,
+        linkedTaskId: req.body?.linkedTaskId === null ? null : typeof req.body?.linkedTaskId === "string" ? req.body.linkedTaskId.trim() || null : void 0,
+        linkedPrUrl: req.body?.linkedPrUrl === null ? null : req.body?.linkedPrUrl !== void 0 ? sanitizePrUrl(req.body.linkedPrUrl) : void 0,
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        changeSummary: typeof req.body?.changeSummary === "string" && req.body.changeSummary.trim() ? req.body.changeSummary.trim().slice(0, 120) : "Updated document"
+      };
+      const updated = await updateTeamDocument(docId, patch);
+      if (!updated) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_updated",
+        targetType: "document",
+        targetId: updated.id,
+        targetMemberKey: updated.memberKey,
+        summary: `Updated "${updated.title}" (v${updated.versionCount})`
+      });
+      res.json({ ok: true, document: updated });
+    } catch (err) {
+      console.error("Update team doc error:", err);
+      res.status(500).json({ error: "Unable to update document." });
+    }
+  });
+  app.delete("/api/team/docs/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canModifyDocument(identity, existing)) {
+        res.status(403).json({
+          error: "Only the document owner or Super Admin Priyatham can delete this document.",
+          code: "FORBIDDEN_DOCUMENT_DELETE"
+        });
+        return;
+      }
+      const deleted = await deleteTeamDocument(docId);
+      if (!deleted) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_deleted",
+        targetType: "document",
+        targetId: existing.id,
+        targetMemberKey: existing.memberKey,
+        summary: `Deleted "${existing.title}" from ${existing.folderPath}`
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete team doc error:", err);
+      res.status(500).json({ error: "Unable to delete document." });
+    }
+  });
+  app.get("/api/team/docs/:id/versions", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, existing)) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+      const versions = await listTeamDocumentVersions(docId);
+      res.json({ ok: true, versions });
+    } catch (err) {
+      console.error("List doc versions error:", err);
+      res.status(500).json({ error: "Unable to load document version history." });
+    }
+  });
+  app.post(
+    "/api/team/docs/:id/revert/:versionId",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      const versionId = String(req.params["versionId"] || "");
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        if (!canModifyDocument(identity, existing)) {
+          res.status(403).json({ error: "Forbidden." });
+          return;
+        }
+        const versions = await listTeamDocumentVersions(docId);
+        const target = versions.find((v) => v.id === versionId);
+        if (!target) {
+          res.status(404).json({ error: "Version not found." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          title: target.title,
+          content: target.content,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          changeSummary: `Reverted to v${target.versionNumber}`
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_reverted",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `Reverted "${existing.title}" to version ${target.versionNumber}`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Revert doc version error:", err);
+        res.status(500).json({ error: "Unable to revert document version." });
+      }
+    }
+  );
+  app.post(
+    "/api/team/docs/:id/submit",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        if (!canModifyDocument(identity, existing)) {
+          res.status(403).json({ error: "Forbidden." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          approvalStatus: "pending_review",
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          createVersion: false
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_submitted_for_review",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `Submitted "${existing.title}" for Super Admin Priyatham review`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Submit doc error:", err);
+        res.status(500).json({ error: "Unable to submit document for review." });
+      }
+    }
+  );
+  app.post(
+    "/api/team/docs/:id/review",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      const decision = req.body?.decision;
+      if (decision !== "approved" && decision !== "changes_requested") {
+        res.status(400).json({ error: 'Decision must be "approved" or "changes_requested".' });
+        return;
+      }
+      const comment = typeof req.body?.comment === "string" ? req.body.comment.trim().slice(0, 600) : null;
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          approvalStatus: decision,
+          reviewedByName: identity.displayName || user.name,
+          reviewComment: comment,
+          reviewedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          createVersion: false
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: decision === "approved" ? "document_approved" : "document_changes_requested",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `${decision === "approved" ? "Approved" : "Requested changes on"} "${existing.title}"`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Review doc error:", err);
+        res.status(500).json({ error: "Unable to review document." });
+      }
+    }
+  );
+  app.get("/api/team/tasks", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "You can only view your own tasks.", code: "FORBIDDEN_TASKS" });
+      return;
+    }
+    try {
+      const tasks = await listTeamTasks(
+        identity.isSuperAdmin ? requestedMemberKey : identity.memberKey
+      );
+      res.json({ ok: true, tasks });
+    } catch (err) {
+      console.error("List team tasks error:", err);
+      res.status(500).json({ error: "Unable to load tasks." });
+    }
+  });
+  app.post("/api/team/tasks", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+    if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "You can only create tasks for yourself." });
+      return;
+    }
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    if (!title || title.length > 160) {
+      res.status(400).json({ error: "Task title must be between 1 and 160 characters." });
+      return;
+    }
+    const priority = req.body?.priority === "low" || req.body?.priority === "high" ? req.body.priority : "medium";
+    try {
+      const task = await createTeamTask({
+        memberKey: requestedMemberKey,
+        title,
+        description: typeof req.body?.description === "string" ? req.body.description : "",
+        priority,
+        projectId: typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null,
+        linkedDocIds: Array.isArray(req.body?.linkedDocIds) ? req.body.linkedDocIds.filter((x) => typeof x === "string") : [],
+        linkedPrUrl: sanitizePrUrl(req.body?.linkedPrUrl),
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "task_created",
+        targetType: "task",
+        targetId: task.id,
+        targetMemberKey: task.memberKey,
+        summary: `Created task "${task.title}" (${task.priority})`
+      });
+      res.status(201).json({ ok: true, task });
+    } catch (err) {
+      console.error("Create task error:", err);
+      res.status(500).json({ error: "Unable to create task." });
+    }
+  });
+  app.patch("/api/team/tasks/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const taskId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamTask(taskId);
+      if (!existing) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      if (!canAccessTask(identity, existing)) {
+        res.status(403).json({ error: "You can only modify your own tasks." });
+        return;
+      }
+      const nextStatus = req.body?.status === "todo" || req.body?.status === "in_progress" || req.body?.status === "completed" ? req.body.status : void 0;
+      const transitioningToCompleted = nextStatus === "completed" && existing.status !== "completed";
+      const updated = await updateTeamTask(taskId, {
+        title: typeof req.body?.title === "string" ? req.body.title : void 0,
+        description: typeof req.body?.description === "string" ? req.body.description : void 0,
+        status: nextStatus,
+        priority: req.body?.priority === "low" || req.body?.priority === "medium" || req.body?.priority === "high" ? req.body.priority : void 0,
+        projectId: req.body?.projectId === null ? null : typeof req.body?.projectId === "string" ? req.body.projectId.trim() || null : void 0,
+        linkedDocIds: Array.isArray(req.body?.linkedDocIds) ? req.body.linkedDocIds.filter((x) => typeof x === "string") : void 0,
+        linkedPrUrl: req.body?.linkedPrUrl === null ? null : req.body?.linkedPrUrl !== void 0 ? sanitizePrUrl(req.body.linkedPrUrl) : void 0,
+        completedAt: transitioningToCompleted ? (/* @__PURE__ */ new Date()).toISOString() : nextStatus && nextStatus !== "completed" ? null : void 0
+      });
+      if (!updated) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      let implementationReport = null;
+      if (transitioningToCompleted && !updated.implementationReportDocId) {
+        implementationReport = await generateTaskImplementationReport({
+          task: updated,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name
+        });
+        updated.implementationReportDocId = implementationReport.id;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: transitioningToCompleted ? "task_completed" : "task_updated",
+        targetType: "task",
+        targetId: updated.id,
+        targetMemberKey: updated.memberKey,
+        summary: transitioningToCompleted ? `Completed task "${updated.title}"` : `Updated task "${updated.title}" (${updated.status})`
+      });
+      res.json({ ok: true, task: updated, implementationReport });
+    } catch (err) {
+      console.error("Update task error:", err);
+      res.status(500).json({ error: "Unable to update task." });
+    }
+  });
+  app.delete("/api/team/tasks/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const taskId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamTask(taskId);
+      if (!existing) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      if (!canAccessTask(identity, existing)) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+      await deleteTeamTask(taskId);
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "task_deleted",
+        targetType: "task",
+        targetId: taskId,
+        targetMemberKey: existing.memberKey,
+        summary: `Deleted task "${existing.title}"`
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete task error:", err);
+      res.status(500).json({ error: "Unable to delete task." });
+    }
+  });
+  app.get("/api/team/prompts", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({
+        error: "You can only view prompts inside your own folder.",
+        code: "FORBIDDEN_CROSS_MEMBER_PROMPTS"
+      });
+      return;
+    }
+    try {
+      const prompts = await listTeamPromptArchives({
+        memberKey: identity.isSuperAdmin ? requestedMemberKey : identity.memberKey,
+        projectId: typeof req.query["projectId"] === "string" ? req.query["projectId"] : void 0,
+        taskId: typeof req.query["taskId"] === "string" ? req.query["taskId"] : void 0,
+        provider: typeof req.query["provider"] === "string" ? req.query["provider"] : void 0,
+        executionStatus: typeof req.query["executionStatus"] === "string" ? req.query["executionStatus"] : void 0,
+        origin: req.query["origin"] === "new" || req.query["origin"] === "imported" ? req.query["origin"] : void 0,
+        fromDate: typeof req.query["fromDate"] === "string" ? req.query["fromDate"] : void 0,
+        toDate: typeof req.query["toDate"] === "string" ? req.query["toDate"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0
+      });
+      res.json({ ok: true, prompts });
+    } catch (err) {
+      console.error("List prompt archives error:", err);
+      res.status(500).json({ error: "Unable to load prompt archive." });
+    }
+  });
+  app.get("/api/team/prompts/export", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    const format = req.query["format"] === "csv" ? "csv" : "json";
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    try {
+      const prompts = await listTeamPromptArchives({
+        memberKey: identity.isSuperAdmin ? requestedMemberKey : identity.memberKey,
+        provider: typeof req.query["provider"] === "string" ? req.query["provider"] : void 0,
+        executionStatus: typeof req.query["executionStatus"] === "string" ? req.query["executionStatus"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0
+      });
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (format === "csv") {
+        const csvEscape = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+        const header = [
+          "id",
+          "memberKey",
+          "userName",
+          "folderPath",
+          "provider",
+          "model",
+          "executionStatus",
+          "tokensUsed",
+          "durationMs",
+          "taskId",
+          "projectId",
+          "origin",
+          "createdAt",
+          "promptText"
+        ].join(",");
+        const lines = prompts.map(
+          (p) => [
+            p.id,
+            p.memberKey,
+            p.userName,
+            p.folderPath,
+            p.provider,
+            p.model,
+            p.executionStatus,
+            p.tokensUsed ?? "",
+            p.durationMs ?? "",
+            p.taskId ?? "",
+            p.projectId ?? "",
+            p.origin,
+            p.createdAt,
+            p.promptText
+          ].map(csvEscape).join(",")
+        );
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", 'attachment; filename="prism-prompt-archive.csv"');
+        res.send([header, ...lines].join("\n"));
+        return;
+      }
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="prism-prompt-archive.json"');
+      res.send(JSON.stringify({ exportedAt: (/* @__PURE__ */ new Date()).toISOString(), count: prompts.length, prompts }, null, 2));
+    } catch (err) {
+      console.error("Export prompts error:", err);
+      res.status(500).json({ error: "Unable to export prompt archive." });
+    }
+  });
+  app.get(
+    "/api/team/overview",
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (_req, res) => {
+      try {
+        const [bindings, docs, prompts, tasks, auditLogs] = await Promise.all([
+          listTeamMemberBindings(),
+          listTeamDocuments(),
+          listTeamPromptArchives(),
+          listTeamTasks(),
+          listTeamAuditLogs(void 0, 80)
+        ]);
+        const members = TEAM_MEMBERS.map((meta) => {
+          const mDocs = docs.filter((d) => d.memberKey === meta.key);
+          const mPrompts = prompts.filter((p) => p.memberKey === meta.key);
+          const mTasks = tasks.filter((t) => t.memberKey === meta.key);
+          return {
+            memberKey: meta.key,
+            displayName: meta.displayName,
+            code: meta.code,
+            role: meta.role,
+            scopeSummary: meta.scopeSummary,
+            docsCount: mDocs.length,
+            promptsCount: mPrompts.length,
+            tasksOpenCount: mTasks.filter((t) => t.status !== "completed").length,
+            tasksCompletedCount: mTasks.filter((t) => t.status === "completed").length,
+            pendingApprovalsCount: mDocs.filter((d) => d.approvalStatus === "pending_review").length,
+            lastActivityAt: mPrompts[0]?.createdAt || mDocs[0]?.updatedAt || mTasks[0]?.updatedAt || null
+          };
+        });
+        res.json({
+          ok: true,
+          overview: {
+            totals: {
+              documents: docs.length,
+              prompts: prompts.length,
+              tasks: tasks.length,
+              pendingApprovals: docs.filter((d) => d.approvalStatus === "pending_review").length
+            },
+            members,
+            bindings,
+            pendingReviewDocs: docs.filter((d) => d.approvalStatus === "pending_review"),
+            auditLogs
+          }
+        });
+      } catch (err) {
+        console.error("Team overview error:", err);
+        res.status(500).json({ error: "Unable to load Super Admin team overview." });
+      }
+    }
+  );
+  app.get(
+    "/api/team/audit-logs",
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+      const memberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+      try {
+        const logs = await listTeamAuditLogs(memberKey, 200);
+        res.json({ ok: true, logs });
+      } catch (err) {
+        console.error("Audit logs error:", err);
+        res.status(500).json({ error: "Unable to load audit logs." });
+      }
+    }
   );
 }
-async function createPool() {
-  if (!global._postgresPool) {
-    const pgModule = await import("pg");
-    const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
-    if (!PoolCtor) {
-      throw new Error("PostgreSQL Pool constructor is unavailable.");
-    }
-    global._postgresPool = new PoolCtor({
-      host: process.env["SQL_HOST"],
-      user: process.env["SQL_USER"],
-      password: process.env["SQL_PASSWORD"],
-      database: process.env["SQL_DB_NAME"],
-      max: 10,
-      connectionTimeoutMillis: 15e3
-    });
-    global._postgresPool.on("error", (err) => {
-      console.error("Unexpected error on idle SQL pool client:", err);
-    });
-  }
-  return global._postgresPool;
-}
-async function getDb() {
-  if (!global._postgresDb) {
-    const [{ drizzle }, pool] = await Promise.all([
-      import("drizzle-orm/node-postgres"),
-      createPool()
-    ]);
-    global._postgresDb = drizzle(pool, { schema: schema_exports });
-  }
-  return global._postgresDb;
-}
-var init_db = __esm({
-  "src/db/index.ts"() {
-    init_schema();
+var init_teamRoutes = __esm({
+  "server/teamRoutes.ts"() {
+    init_teamUtils();
+    init_teamService();
   }
 });
 
@@ -4898,12 +9004,12 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto6 from "node:crypto";
-import { and, asc, desc, eq, gte, inArray } from "drizzle-orm";
+import crypto9 from "node:crypto";
+import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto6.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto9.randomBytes(8).toString("hex")}`;
 }
-function toIso(date) {
+function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
   if (typeof date === "string" && date.trim()) return date;
   return (/* @__PURE__ */ new Date()).toISOString();
@@ -4932,10 +9038,11 @@ function mapMessageRow(row) {
     id: row.id,
     role: row.role === "assistant" ? "assistant" : "user",
     content: row.content,
-    createdAt: toIso(row.createdAt),
+    createdAt: toIso2(row.createdAt),
     ...row.model ? { model: row.model } : {},
     ...row.thoughts ? { thoughts: row.thoughts } : {},
     ...typeof row.durationMs === "number" ? { durationMs: row.durationMs } : {},
+    ...typeof row.tokensUsed === "number" ? { tokensUsed: row.tokensUsed } : {},
     ...attachmentNames && attachmentNames.length > 0 ? { attachmentNames } : {},
     ...processSteps && processSteps.length > 0 ? { processSteps } : {}
   };
@@ -4967,7 +9074,7 @@ async function syncSqlUser(input) {
 async function resolveSqlUser(uid) {
   try {
     const db = await getDb();
-    const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    const rows = await db.select().from(users).where(eq3(users.uid, uid)).limit(1);
     return rows[0] ?? null;
   } catch (error) {
     console.error("Database user lookup failed:", error);
@@ -4984,15 +9091,15 @@ async function sqlListProjects(uid) {
       notes: projects.notes,
       createdAt: projects.createdAt,
       updatedAt: projects.updatedAt
-    }).from(projects).innerJoin(users, eq(projects.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(projects.updatedAt));
+    }).from(projects).innerJoin(users, eq3(projects.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(projects.updatedAt));
     return rows.map((r) => ({
       id: r.id,
       userId: uid,
       name: r.name,
       description: r.description,
       notes: r.notes,
-      createdAt: toIso(r.createdAt),
-      updatedAt: toIso(r.updatedAt)
+      createdAt: toIso2(r.createdAt),
+      updatedAt: toIso2(r.updatedAt)
     }));
   } catch (error) {
     console.error("Database list projects failed:", error);
@@ -5009,7 +9116,7 @@ async function sqlGetProject(uid, projectId) {
       notes: projects.notes,
       createdAt: projects.createdAt,
       updatedAt: projects.updatedAt
-    }).from(projects).innerJoin(users, eq(projects.userId, users.id)).where(and(eq(users.uid, uid), eq(projects.id, projectId))).limit(1);
+    }).from(projects).innerJoin(users, eq3(projects.userId, users.id)).where(and2(eq3(users.uid, uid), eq3(projects.id, projectId))).limit(1);
     const row = rows[0];
     if (!row) return null;
     return {
@@ -5018,8 +9125,8 @@ async function sqlGetProject(uid, projectId) {
       name: row.name,
       description: row.description,
       notes: row.notes,
-      createdAt: toIso(row.createdAt),
-      updatedAt: toIso(row.updatedAt)
+      createdAt: toIso2(row.createdAt),
+      updatedAt: toIso2(row.updatedAt)
     };
   } catch (error) {
     console.error("Database get project failed:", error);
@@ -5054,8 +9161,8 @@ async function sqlCreateProject(uid, input) {
       name: inserted.name,
       description: inserted.description,
       notes: inserted.notes,
-      createdAt: toIso(inserted.createdAt),
-      updatedAt: toIso(inserted.updatedAt)
+      createdAt: toIso2(inserted.createdAt),
+      updatedAt: toIso2(inserted.updatedAt)
     };
   } catch (error) {
     console.error("Database create project failed:", error);
@@ -5067,14 +9174,14 @@ async function sqlUpdateProject(uid, projectId, patch) {
   if (!userRow) return null;
   try {
     const db = await getDb();
-    const existing = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).limit(1);
+    const existing = await db.select().from(projects).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).limit(1);
     if (!existing[0]) return null;
     const [updated] = await db.update(projects).set({
       name: patch.name !== void 0 ? patch.name.trim().slice(0, 80) : existing[0].name,
       description: patch.description !== void 0 ? patch.description.trim().slice(0, 400) : existing[0].description,
       notes: patch.notes !== void 0 ? patch.notes.trim().slice(0, 8e3) : existing[0].notes,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).returning();
+    }).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).returning();
     if (!updated) return null;
     return {
       id: updated.id,
@@ -5082,8 +9189,8 @@ async function sqlUpdateProject(uid, projectId, patch) {
       name: updated.name,
       description: updated.description,
       notes: updated.notes,
-      createdAt: toIso(updated.createdAt),
-      updatedAt: toIso(updated.updatedAt)
+      createdAt: toIso2(updated.createdAt),
+      updatedAt: toIso2(updated.updatedAt)
     };
   } catch (error) {
     console.error("Database update project failed:", error);
@@ -5095,10 +9202,10 @@ async function sqlDeleteProject(uid, projectId) {
   if (!userRow) return false;
   try {
     const db = await getDb();
-    const deleted = await db.delete(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).returning({ id: projects.id });
+    const deleted = await db.delete(projects).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).returning({ id: projects.id });
     if (deleted.length === 0) return false;
     if (userRow.defaultProjectId === projectId) {
-      await db.update(users).set({ defaultProjectId: null, updatedAt: /* @__PURE__ */ new Date() }).where(eq(users.id, userRow.id));
+      await db.update(users).set({ defaultProjectId: null, updatedAt: /* @__PURE__ */ new Date() }).where(eq3(users.id, userRow.id));
     }
     return true;
   } catch (error) {
@@ -5116,7 +9223,7 @@ async function sqlListConversations(uid, searchQuery) {
       mode: conversations.mode,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt
-    }).from(conversations).innerJoin(users, eq(conversations.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(conversations.updatedAt));
+    }).from(conversations).innerJoin(users, eq3(conversations.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(conversations.updatedAt));
     if (convRows.length === 0) return [];
     const convIds = convRows.map((c) => c.id);
     const msgRows = await db.select().from(messages).where(inArray(messages.conversationId, convIds)).orderBy(asc(messages.createdAt), asc(messages.id));
@@ -5133,8 +9240,8 @@ async function sqlListConversations(uid, searchQuery) {
       projectId: c.projectId,
       mode: normalizeMode(c.mode),
       messages: msgsByConv.get(c.id) || [],
-      createdAt: toIso(c.createdAt),
-      updatedAt: toIso(c.updatedAt)
+      createdAt: toIso2(c.createdAt),
+      updatedAt: toIso2(c.updatedAt)
     }));
     const needle = (searchQuery || "").trim().toLowerCase();
     if (needle) {
@@ -5158,10 +9265,10 @@ async function sqlGetConversation(uid, conversationId) {
       mode: conversations.mode,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt
-    }).from(conversations).innerJoin(users, eq(conversations.userId, users.id)).where(and(eq(users.uid, uid), eq(conversations.id, conversationId))).limit(1);
+    }).from(conversations).innerJoin(users, eq3(conversations.userId, users.id)).where(and2(eq3(users.uid, uid), eq3(conversations.id, conversationId))).limit(1);
     const conv = rows[0];
     if (!conv) return null;
-    const msgRows = await db.select().from(messages).where(eq(messages.conversationId, conv.id)).orderBy(asc(messages.createdAt), asc(messages.id));
+    const msgRows = await db.select().from(messages).where(eq3(messages.conversationId, conv.id)).orderBy(asc(messages.createdAt), asc(messages.id));
     return {
       id: conv.id,
       userId: uid,
@@ -5169,8 +9276,8 @@ async function sqlGetConversation(uid, conversationId) {
       projectId: conv.projectId,
       mode: normalizeMode(conv.mode),
       messages: msgRows.map(mapMessageRow),
-      createdAt: toIso(conv.createdAt),
-      updatedAt: toIso(conv.updatedAt)
+      createdAt: toIso2(conv.createdAt),
+      updatedAt: toIso2(conv.updatedAt)
     };
   } catch (error) {
     console.error("Database get conversation failed:", error);
@@ -5189,25 +9296,25 @@ async function sqlAppendConversationExchange(input) {
     let convId = input.conversationId || "";
     let existingConv = null;
     if (convId) {
-      const found = await db.select().from(conversations).where(and(eq(conversations.id, convId), eq(conversations.userId, userRow.id))).limit(1);
+      const found = await db.select().from(conversations).where(and2(eq3(conversations.id, convId), eq3(conversations.userId, userRow.id))).limit(1);
       existingConv = found[0] ?? null;
     }
     if (existingConv) {
       convId = existingConv.id;
       if (input.replaceFromMessageId) {
         const anchor = await db.select({ createdAt: messages.createdAt }).from(messages).where(
-          and(
-            eq(messages.id, input.replaceFromMessageId),
-            eq(messages.conversationId, convId),
-            eq(messages.userId, userRow.id)
+          and2(
+            eq3(messages.id, input.replaceFromMessageId),
+            eq3(messages.conversationId, convId),
+            eq3(messages.userId, userRow.id)
           )
         ).limit(1);
         if (anchor[0]) {
           await db.delete(messages).where(
-            and(
-              eq(messages.conversationId, convId),
-              eq(messages.userId, userRow.id),
-              gte(messages.createdAt, anchor[0].createdAt)
+            and2(
+              eq3(messages.conversationId, convId),
+              eq3(messages.userId, userRow.id),
+              gte2(messages.createdAt, anchor[0].createdAt)
             )
           );
         }
@@ -5216,7 +9323,7 @@ async function sqlAppendConversationExchange(input) {
         projectId: input.projectId ?? existingConv.projectId,
         mode: input.mode,
         updatedAt: replyTime
-      }).where(eq(conversations.id, convId));
+      }).where(eq3(conversations.id, convId));
     } else {
       convId = makeId("cnv");
       await db.insert(conversations).values({
@@ -5230,8 +9337,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto6.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto6.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto9.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto9.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -5251,6 +9358,7 @@ async function sqlAppendConversationExchange(input) {
         model: input.model,
         thoughts: input.thoughts || null,
         durationMs: typeof input.durationMs === "number" && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
+        tokensUsed: typeof input.tokensUsed === "number" && Number.isFinite(input.tokensUsed) ? Math.max(0, Math.round(input.tokensUsed)) : null,
         processStepsJson: input.processSteps && input.processSteps.length > 0 ? JSON.stringify(input.processSteps) : null,
         createdAt: replyTime
       }
@@ -5274,7 +9382,7 @@ async function sqlDeleteConversation(uid, conversationId) {
   if (!userRow) return false;
   try {
     const db = await getDb();
-    const deleted = await db.delete(conversations).where(and(eq(conversations.id, conversationId), eq(conversations.userId, userRow.id))).returning({ id: conversations.id });
+    const deleted = await db.delete(conversations).where(and2(eq3(conversations.id, conversationId), eq3(conversations.userId, userRow.id))).returning({ id: conversations.id });
     return deleted.length > 0;
   } catch (error) {
     console.error("Database delete conversation failed:", error);
@@ -5286,7 +9394,7 @@ async function sqlClearUserConversations(uid) {
   if (!userRow) return 0;
   try {
     const db = await getDb();
-    const deleted = await db.delete(conversations).where(eq(conversations.userId, userRow.id)).returning({ id: conversations.id });
+    const deleted = await db.delete(conversations).where(eq3(conversations.userId, userRow.id)).returning({ id: conversations.id });
     return deleted.length;
   } catch (error) {
     console.error("Database clear conversations failed:", error);
@@ -5303,7 +9411,7 @@ async function sqlListSavedItems(uid) {
       conversationId: savedItems.conversationId,
       projectId: savedItems.projectId,
       createdAt: savedItems.createdAt
-    }).from(savedItems).innerJoin(users, eq(savedItems.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(savedItems.createdAt));
+    }).from(savedItems).innerJoin(users, eq3(savedItems.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(savedItems.createdAt));
     return rows.map((r) => ({
       id: r.id,
       userId: uid,
@@ -5311,7 +9419,7 @@ async function sqlListSavedItems(uid) {
       content: r.content,
       conversationId: r.conversationId,
       projectId: r.projectId,
-      createdAt: toIso(r.createdAt)
+      createdAt: toIso2(r.createdAt)
     }));
   } catch (error) {
     console.error("Database list saved items failed:", error);
@@ -5342,7 +9450,7 @@ async function sqlCreateSavedItem(uid, input) {
       content: inserted.content,
       conversationId: inserted.conversationId,
       projectId: inserted.projectId,
-      createdAt: toIso(inserted.createdAt)
+      createdAt: toIso2(inserted.createdAt)
     };
   } catch (error) {
     console.error("Database create saved item failed:", error);
@@ -5354,7 +9462,7 @@ async function sqlDeleteSavedItem(uid, itemId) {
   if (!userRow) return false;
   try {
     const db = await getDb();
-    const deleted = await db.delete(savedItems).where(and(eq(savedItems.id, itemId), eq(savedItems.userId, userRow.id))).returning({ id: savedItems.id });
+    const deleted = await db.delete(savedItems).where(and2(eq3(savedItems.id, itemId), eq3(savedItems.userId, userRow.id))).returning({ id: savedItems.id });
     return deleted.length > 0;
   } catch (error) {
     console.error("Database delete saved item failed:", error);
@@ -5390,7 +9498,7 @@ async function sqlUpdateUserPreferences(uid, patch) {
       defaultProjectId: nextDefaultProjectId,
       name: nextName,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(eq(users.id, userRow.id));
+    }).where(eq3(users.id, userRow.id));
     return {
       theme: nextTheme,
       defaultProjectId: nextDefaultProjectId ?? null
@@ -5505,10 +9613,13 @@ function createAuthApp() {
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "512kb" });
   const codeStudioJsonParser = express.json({ limit: "2mb" });
+  const teamUploadJsonParser = express.json({ limit: "6mb" });
   app.use((req, res, next) => {
-    if (req.path.startsWith("/api/code/") || req.path === "/api/ai/providers/orchestrate") {
+    if (req.path === "/api/team/docs/upload") {
+      teamUploadJsonParser(req, res, next);
+    } else if (req.path.startsWith("/api/code/") || req.path === "/api/ai/providers/orchestrate") {
       codeStudioJsonParser(req, res, next);
-    } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
+    } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path.startsWith("/api/groq/") || req.path.startsWith("/api/team/") || req.path === "/api/saved" || req.path.startsWith("/api/projects")) {
       workspaceJsonParser(req, res, next);
     } else {
       smallJsonParser(req, res, next);
@@ -6193,9 +10304,18 @@ Active Workspace Code Context:
 ${codeContext}` : "You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.";
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
     const abortController = new AbortController();
     res.on("close", () => {
       if (!res.writableEnded) abortController.abort();
+    });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: providerMode,
+      model: providerMode === "gemini" ? getAiEngineStatus().model : providerMode,
+      projectId,
+      taskId
     });
     try {
       const result = await orchestrateAiProviders({
@@ -6226,6 +10346,15 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         model: modelLabel,
         durationMs: result.durationMs
       });
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Completed",
+        provider: providerMode,
+        model: modelLabel,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: result.consolidatedText,
+        durationMs: result.durationMs
+      });
       res.json({
         ok: true,
         result,
@@ -6235,9 +10364,18 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       });
     } catch (err) {
       if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          errorMessage: "Cancelled by user."
+        });
         if (!res.writableEnded) res.end();
         return;
       }
+      const errMsg = err instanceof Error ? err.message : "Unable to execute AI provider request.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
       if (err instanceof AiServiceError) {
         res.status(err.status).json({
           error: err.message,
@@ -6437,6 +10575,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
     const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
     const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
     const clientHistory = [];
     for (const item of rawClientHistory.slice(-24)) {
@@ -6522,6 +10661,14 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         abortController.abort();
       }
     });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: "gemini",
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId
+    });
     try {
       const reply = await generatePrismReply({
         prompt,
@@ -6559,6 +10706,15 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         model: reply.model,
         durationMs: reply.durationMs
       });
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Completed",
+        provider: "gemini",
+        model: reply.model,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: reply.text,
+        durationMs: reply.durationMs
+      });
       res.json({
         ok: true,
         requestId: reply.requestId,
@@ -6568,9 +10724,18 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       });
     } catch (err) {
       if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          errorMessage: "Cancelled by user."
+        });
         if (!res.writableEnded) res.end();
         return;
       }
+      const errMsg = err instanceof Error ? err.message : "PRISM AI request failed.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
       if (err instanceof AiServiceError) {
         res.status(err.status).json({
           error: err.message,
@@ -6614,6 +10779,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
     const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
     if (!getAiEngineStatus().configured) {
       res.status(422).json({
         error: "AI configuration is missing.",
@@ -6734,6 +10900,14 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         abortController.abort();
       }
     });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: voiceMode ? "gemini-voice" : "gemini",
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId
+    });
     try {
       const result = await streamPrismReply({
         prompt,
@@ -6778,6 +10952,15 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
           thoughts: result.thoughts || void 0,
           durationMs: result.durationMs
         });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: result.aborted ? "Cancelled" : "Completed",
+          provider: voiceMode ? "gemini-voice" : "gemini",
+          model: result.model,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs
+        });
         sendSse({
           type: "done",
           requestId: result.requestId,
@@ -6788,6 +10971,10 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
           assistantMessage: saved.assistantMessage
         });
       } else if (!result.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: "AI returned an invalid response."
+        });
         sendSse({
           type: "error",
           error: "AI returned an invalid response. Please retry.",
@@ -6797,6 +10984,11 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
           requestId
         });
       } else {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          durationMs: result.durationMs,
+          errorMessage: "Generation stopped by user."
+        });
         sendSse({
           type: "done",
           requestId: result.requestId,
@@ -6805,6 +10997,11 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         });
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "AI service temporarily unavailable.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
       if (err instanceof AiServiceError) {
         sendSse({
           type: "error",
@@ -7103,6 +11300,8 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       res.status(500).json({ error: "Unable to update settings." });
     }
   });
+  registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
+  registerTeamRoutes(app, { requireAuth, requireSameOrigin });
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });
@@ -7140,6 +11339,9 @@ var init_createAuthApp = __esm({
     init_firebase_admin();
     init_auth();
     init_db();
+    init_groqRoutes();
+    init_teamRoutes();
+    init_teamService();
     sqlRepoPromise = null;
   }
 });

@@ -57,6 +57,7 @@ function mapMessageRow(row: typeof messages.$inferSelect): AiMessage {
     ...(row.model ? { model: row.model } : {}),
     ...(row.thoughts ? { thoughts: row.thoughts } : {}),
     ...(typeof row.durationMs === 'number' ? { durationMs: row.durationMs } : {}),
+    ...(typeof row.tokensUsed === 'number' ? { tokensUsed: row.tokensUsed } : {}),
     ...(attachmentNames && attachmentNames.length > 0 ? { attachmentNames } : {}),
     ...(processSteps && processSteps.length > 0 ? { processSteps } : {}),
   };
@@ -428,6 +429,7 @@ export async function sqlAppendConversationExchange(input: {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }): Promise<{
   conversation: AiConversation;
   userMessage: AiMessage;
@@ -531,6 +533,10 @@ export async function sqlAppendConversationExchange(input: {
           durationMs:
             typeof input.durationMs === 'number' && Number.isFinite(input.durationMs)
               ? Math.max(0, Math.round(input.durationMs))
+              : null,
+          tokensUsed:
+            typeof input.tokensUsed === 'number' && Number.isFinite(input.tokensUsed)
+              ? Math.max(0, Math.round(input.tokensUsed))
               : null,
           processStepsJson:
             input.processSteps && input.processSteps.length > 0

@@ -18,10 +18,29 @@ import type {
   CodeReviewReport,
   DashboardSummary,
   GitHubImportMetadata,
+  GroqModelId,
+  GroqSettingsPublic,
+  GroqTestResult,
   MultiProviderResponse,
   PrismProject,
   ProviderExecutionMode,
   SavedItem,
+  TeamAdminOverview,
+  TeamApprovalStatus,
+  TeamDocOrigin,
+  TeamDocType,
+  TeamDocumentRecord,
+  TeamDocumentVersionRecord,
+  TeamFolderTreeSummary,
+  TeamMemberBinding,
+  TeamMemberIdentity,
+  TeamMemberKey,
+  TeamMemberMeta,
+  TeamPromptArchiveRecord,
+  TeamSubfolder,
+  TeamTaskPriority,
+  TeamTaskRecord,
+  TeamTaskStatus,
   ThemeMode,
   UserPreferences,
 } from '../types/contracts';
@@ -211,6 +230,7 @@ export async function orchestrateAiProviders(
     codeContext?: string;
     conversationId?: string | null;
     projectId?: string | null;
+    taskId?: string | null;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   },
   signal?: AbortSignal,
@@ -345,6 +365,7 @@ export async function sendAiChatMessage(payload: {
   replaceFromMessageId?: string | null;
   history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   projectId?: string | null;
+  taskId?: string | null;
   attachments?: AiAttachment[];
 }, signal?: AbortSignal): Promise<{
   conversation: AiConversation;
@@ -396,6 +417,7 @@ export async function streamAiChatMessage(
     replaceFromMessageId?: string | null;
     history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     projectId?: string | null;
+    taskId?: string | null;
     attachments?: AiAttachment[];
   },
   callbacks: StreamAiChatCallbacks = {},
@@ -793,4 +815,670 @@ export function formatRelativeDate(iso: string): string {
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 7) return `${diffDay}d ago`;
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+// ---------------------------------------------------------------------------
+// Groq High-Speed AI Endpoints & SSE Streaming
+// ---------------------------------------------------------------------------
+
+export interface StreamGroqCallbacks {
+  signal?: AbortSignal;
+  onStatus?: (event: {
+    message: string;
+    model: string;
+    switchedFromModel?: string;
+  }) => void;
+  onDelta?: (delta: string) => void;
+}
+
+export interface StreamGroqResult {
+  conversation?: AiConversation;
+  userMessage?: AiMessage;
+  assistantMessage?: AiMessage;
+  modelUsed?: string;
+  modelLabel?: string;
+  tokensUsed?: number;
+  switchedFromModel?: string | null;
+  aborted: boolean;
+  durationMs: number;
+}
+
+export async function fetchGroqSettings(): Promise<GroqSettingsPublic> {
+  const data = await requestWorkspaceApi<{ ok: boolean; settings: GroqSettingsPublic }>(
+    '/api/groq/settings',
+  );
+  return data.settings;
+}
+
+export async function updateGroqSettings(patch: {
+  enabled?: boolean;
+  defaultModel?: GroqModelId;
+  temperature?: number;
+  maxTokens?: number;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}): Promise<GroqSettingsPublic> {
+  const data = await requestWorkspaceApi<{ ok: boolean; settings: GroqSettingsPublic }>(
+    '/api/groq/settings',
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.settings;
+}
+
+export async function testGroqConnection(apiKey?: string): Promise<GroqTestResult> {
+  const data = await requestWorkspaceApi<{ ok: boolean; result: GroqTestResult }>(
+    '/api/groq/test',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(apiKey ? { apiKey } : {}),
+    },
+  );
+  return data.result;
+}
+
+export async function streamGroqChatMessage(
+  payload: {
+    prompt: string;
+    model?: GroqModelId;
+    conversationId?: string | null;
+    conversationTitle?: string;
+    replaceFromMessageId?: string | null;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    projectId?: string | null;
+    taskId?: string | null;
+    attachments?: AiAttachment[];
+  },
+  callbacks: StreamGroqCallbacks = {},
+): Promise<StreamGroqResult> {
+  const linkedController = new AbortController();
+  let timedOutReason: 'connect' | 'idle' | 'total' | null = null;
+
+  const onUserAbort = () => linkedController.abort(callbacks.signal?.reason);
+  if (callbacks.signal) {
+    if (callbacks.signal.aborted) {
+      return { aborted: true, durationMs: 0 };
+    }
+    callbacks.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  let idleTimer = window.setTimeout(() => {
+    timedOutReason = 'connect';
+    linkedController.abort(new Error('Groq stream timed out'));
+  }, STREAM_FIRST_EVENT_TIMEOUT_MS);
+
+  const totalTimer = window.setTimeout(() => {
+    timedOutReason = 'total';
+    linkedController.abort(new Error('Groq total timeout'));
+  }, STREAM_TOTAL_TIMEOUT_MS);
+
+  const resetIdle = (ms: number) => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOutReason = 'idle';
+      linkedController.abort(new Error('Groq stream stalled'));
+    }, ms);
+  };
+
+  const cleanup = () => {
+    window.clearTimeout(idleTimer);
+    window.clearTimeout(totalTimer);
+    callbacks.signal?.removeEventListener('abort', onUserAbort);
+  };
+
+  let resp: Response;
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    const authHeader = await resolveAuthHeader();
+    if (authHeader) headers['Authorization'] = authHeader;
+
+    resp = await fetch(apiUrl('/api/groq/chat'), {
+      method: 'POST',
+      credentials: 'include',
+      signal: linkedController.signal,
+      headers,
+      body: JSON.stringify({ ...payload, stream: true }),
+    });
+  } catch (err) {
+    cleanup();
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+        retryable: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { aborted: true, durationMs: 0 };
+    }
+    throw new WorkspaceApiError(
+      'Unable to reach PRISM AI Groq endpoint. Check your connection and try again.',
+      0,
+      'NETWORK_ERROR',
+      { retryable: true },
+    );
+  }
+
+  if (!resp.ok) {
+    cleanup();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(await resp.text()) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    const msg =
+      (typeof parsed?.['error'] === 'string' && parsed['error'].trim()) ||
+      `Groq request failed (HTTP ${resp.status}).`;
+    const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
+    throw new WorkspaceApiError(msg, resp.status, code, {
+      retryable: resp.status >= 500 || resp.status === 429,
+    });
+  }
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream') || !resp.body) {
+    cleanup();
+    const parsed = (await resp.json()) as {
+      conversation?: AiConversation;
+      userMessage?: AiMessage;
+      assistantMessage?: AiMessage;
+      modelUsed?: string;
+      modelLabel?: string;
+      tokensUsed?: number;
+      switchedFromModel?: string | null;
+      durationMs?: number;
+    };
+    if (parsed.assistantMessage?.content) {
+      callbacks.onDelta?.(parsed.assistantMessage.content);
+    }
+    return {
+      conversation: parsed.conversation,
+      userMessage: parsed.userMessage,
+      assistantMessage: parsed.assistantMessage,
+      modelUsed: parsed.modelUsed,
+      modelLabel: parsed.modelLabel,
+      tokensUsed: parsed.tokensUsed,
+      switchedFromModel: parsed.switchedFromModel,
+      aborted: false,
+      durationMs: parsed.durationMs ?? 0,
+    };
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let receivedDelta = false;
+  let accumulatedDelta = '';
+  let receivedDone = false;
+  let finalResult: StreamGroqResult = { aborted: false, durationMs: 0 };
+
+  const processBlock = (block: string) => {
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith(':')) {
+        resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+        continue;
+      }
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+    const type = parsed['type'];
+    if (type === 'status') {
+      callbacks.onStatus?.({
+        message: typeof parsed['message'] === 'string' ? parsed['message'] : '',
+        model: typeof parsed['model'] === 'string' ? parsed['model'] : '',
+        switchedFromModel:
+          typeof parsed['switchedFromModel'] === 'string' ? parsed['switchedFromModel'] : undefined,
+      });
+    } else if (type === 'delta' && typeof parsed['text'] === 'string') {
+      if (parsed['text'].length > 0) {
+        receivedDelta = true;
+        accumulatedDelta += parsed['text'];
+      }
+      callbacks.onDelta?.(parsed['text']);
+    } else if (type === 'done') {
+      receivedDone = true;
+      finalResult = {
+        conversation: parsed['conversation'] as AiConversation | undefined,
+        userMessage: parsed['userMessage'] as AiMessage | undefined,
+        assistantMessage: parsed['assistantMessage'] as AiMessage | undefined,
+        modelUsed: typeof parsed['modelUsed'] === 'string' ? parsed['modelUsed'] : undefined,
+        modelLabel: typeof parsed['modelLabel'] === 'string' ? parsed['modelLabel'] : undefined,
+        tokensUsed: typeof parsed['tokensUsed'] === 'number' ? parsed['tokensUsed'] : undefined,
+        switchedFromModel:
+          typeof parsed['switchedFromModel'] === 'string' ? parsed['switchedFromModel'] : null,
+        aborted: Boolean(parsed['aborted']),
+        durationMs: typeof parsed['durationMs'] === 'number' ? parsed['durationMs'] : 0,
+      };
+    } else if (type === 'error') {
+      const errMsg =
+        typeof parsed['error'] === 'string' && parsed['error'].trim()
+          ? parsed['error']
+          : 'Groq AI service temporarily unavailable. Please retry.';
+      const status = typeof parsed['status'] === 'number' ? parsed['status'] : 503;
+      const code = typeof parsed['code'] === 'string' ? parsed['code'] : undefined;
+      throw new WorkspaceApiError(errMsg, status, code, {
+        retryable: typeof parsed['retryable'] === 'boolean' ? parsed['retryable'] : status >= 500 || status === 429,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let idx: number;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 2);
+        if (block) processBlock(block);
+      }
+    }
+    if (buffer.trim()) processBlock(buffer.trim());
+  } catch (err) {
+    if (err instanceof WorkspaceApiError) throw err;
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
+    }
+    if (callbacks.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return { ...finalResult, aborted: true };
+    }
+    throw new WorkspaceApiError(
+      receivedDelta
+        ? 'Groq connection interrupted mid-stream. Partial reply preserved.'
+        : 'Groq connection interrupted before receiving a reply. Please retry.',
+      503,
+      'STREAM_INTERRUPTED',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
+  } finally {
+    cleanup();
+    reader.releaseLock();
+  }
+
+  if (finalResult.aborted) return finalResult;
+  if (!receivedDone || !finalResult.conversation || !finalResult.assistantMessage?.content) {
+    throw new WorkspaceApiError(
+      'Groq stream closed before completing. Please retry.',
+      502,
+      'STREAM_INCOMPLETE',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
+  }
+  return finalResult;
+}
+
+// ---------------------------------------------------------------------------
+// PRISM AI Team Documentation & Prompt Archive Endpoints
+// ---------------------------------------------------------------------------
+
+async function authenticatedDownloadBlob(path: string, fallbackName: string): Promise<void> {
+  const headers = new Headers();
+  const authHeader = await resolveAuthHeader();
+  if (authHeader) headers.set('Authorization', authHeader);
+  const resp = await fetch(apiUrl(path), {
+    credentials: 'include',
+    headers,
+  });
+  if (!resp.ok) {
+    let msg = `Download failed (HTTP ${resp.status}).`;
+    try {
+      const parsed = (await resp.json()) as { error?: string };
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      // ignore
+    }
+    throw new WorkspaceApiError(msg, resp.status);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fallbackName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function fetchTeamMe(): Promise<{
+  identity: TeamMemberIdentity;
+  membersPublic: TeamMemberMeta[];
+  subfolders: TeamSubfolder[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    identity: TeamMemberIdentity;
+    membersPublic: TeamMemberMeta[];
+    subfolders: TeamSubfolder[];
+  }>('/api/team/me');
+  return {
+    identity: data.identity,
+    membersPublic: data.membersPublic,
+    subfolders: data.subfolders,
+  };
+}
+
+export async function fetchTeamMembers(): Promise<{
+  members: TeamMemberBinding[];
+  meta: TeamMemberMeta[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    members: TeamMemberBinding[];
+    meta: TeamMemberMeta[];
+  }>('/api/team/members');
+  return { members: data.members, meta: data.meta };
+}
+
+export async function updateTeamMemberBinding(
+  memberKey: TeamMemberKey,
+  patch: { emails?: string[]; userIds?: string[] },
+): Promise<TeamMemberBinding> {
+  const data = await requestWorkspaceApi<{ ok: boolean; binding: TeamMemberBinding }>(
+    `/api/team/members/${encodeURIComponent(memberKey)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.binding;
+}
+
+export async function fetchTeamFolders(): Promise<TeamFolderTreeSummary> {
+  const data = await requestWorkspaceApi<{ ok: boolean; tree: TeamFolderTreeSummary }>(
+    '/api/team/folders',
+  );
+  return data.tree;
+}
+
+export async function fetchTeamDocs(filters?: {
+  memberKey?: TeamMemberKey;
+  subfolder?: TeamSubfolder;
+  docType?: TeamDocType;
+  approvalStatus?: TeamApprovalStatus;
+  origin?: TeamDocOrigin;
+  q?: string;
+}): Promise<TeamDocumentRecord[]> {
+  const params = new URLSearchParams();
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.subfolder) params.set('subfolder', filters.subfolder);
+  if (filters?.docType) params.set('docType', filters.docType);
+  if (filters?.approvalStatus) params.set('approvalStatus', filters.approvalStatus);
+  if (filters?.origin) params.set('origin', filters.origin);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; documents: TeamDocumentRecord[] }>(
+    `/api/team/docs${qs}`,
+  );
+  return data.documents;
+}
+
+export async function createTeamDoc(payload: {
+  memberKey?: TeamMemberKey;
+  subfolder: TeamSubfolder;
+  title: string;
+  content: string;
+  docType?: 'markdown' | 'txt';
+  sharedWithTeam?: boolean;
+  linkedProjectId?: string | null;
+  linkedTaskId?: string | null;
+  linkedPrUrl?: string | null;
+}): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    '/api/team/docs',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.document;
+}
+
+export async function uploadTeamDoc(payload: {
+  memberKey?: TeamMemberKey;
+  subfolder: TeamSubfolder;
+  fileName: string;
+  contentBase64: string;
+  title?: string;
+  sharedWithTeam?: boolean;
+  linkedProjectId?: string | null;
+  linkedTaskId?: string | null;
+  linkedPrUrl?: string | null;
+}): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    '/api/team/docs/upload',
+    {
+      method: 'POST',
+      timeoutMs: 45_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.document;
+}
+
+export async function updateTeamDoc(
+  docId: string,
+  patch: {
+    title?: string;
+    content?: string;
+    subfolder?: TeamSubfolder;
+    sharedWithTeam?: boolean;
+    linkedProjectId?: string | null;
+    linkedTaskId?: string | null;
+    linkedPrUrl?: string | null;
+    changeSummary?: string;
+  },
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.document;
+}
+
+export async function deleteTeamDoc(docId: string): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>(
+    `/api/team/docs/${encodeURIComponent(docId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function downloadTeamDocument(docId: string, fileName: string): Promise<void> {
+  await authenticatedDownloadBlob(
+    `/api/team/docs/${encodeURIComponent(docId)}/download`,
+    fileName,
+  );
+}
+
+export async function fetchTeamDocVersions(
+  docId: string,
+): Promise<TeamDocumentVersionRecord[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; versions: TeamDocumentVersionRecord[] }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/versions`,
+  );
+  return data.versions;
+}
+
+export async function revertTeamDocVersion(
+  docId: string,
+  versionId: string,
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/revert/${encodeURIComponent(versionId)}`,
+    { method: 'POST' },
+  );
+  return data.document;
+}
+
+export async function submitTeamDocForReview(docId: string): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/submit`,
+    { method: 'POST' },
+  );
+  return data.document;
+}
+
+export async function reviewTeamDoc(
+  docId: string,
+  decision: 'approved' | 'changes_requested',
+  comment?: string,
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, comment }),
+    },
+  );
+  return data.document;
+}
+
+export async function fetchTeamTasks(memberKey?: TeamMemberKey): Promise<TeamTaskRecord[]> {
+  const qs = memberKey ? `?memberKey=${encodeURIComponent(memberKey)}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; tasks: TeamTaskRecord[] }>(
+    `/api/team/tasks${qs}`,
+  );
+  return data.tasks;
+}
+
+export async function createTeamTask(payload: {
+  memberKey?: TeamMemberKey;
+  title: string;
+  description?: string;
+  priority?: TeamTaskPriority;
+  projectId?: string | null;
+  linkedDocIds?: string[];
+  linkedPrUrl?: string | null;
+}): Promise<TeamTaskRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; task: TeamTaskRecord }>(
+    '/api/team/tasks',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.task;
+}
+
+export async function updateTeamTask(
+  taskId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    status?: TeamTaskStatus;
+    priority?: TeamTaskPriority;
+    projectId?: string | null;
+    linkedDocIds?: string[];
+    linkedPrUrl?: string | null;
+  },
+): Promise<{ task: TeamTaskRecord; implementationReport: TeamDocumentRecord | null }> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    task: TeamTaskRecord;
+    implementationReport: TeamDocumentRecord | null;
+  }>(`/api/team/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    timeoutMs: 45_000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return { task: data.task, implementationReport: data.implementationReport };
+}
+
+export async function deleteTeamTask(taskId: string): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>(
+    `/api/team/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function fetchTeamPrompts(filters?: {
+  memberKey?: TeamMemberKey;
+  provider?: string;
+  executionStatus?: string;
+  origin?: TeamDocOrigin;
+  fromDate?: string;
+  toDate?: string;
+  q?: string;
+}): Promise<TeamPromptArchiveRecord[]> {
+  const params = new URLSearchParams();
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.provider) params.set('provider', filters.provider);
+  if (filters?.executionStatus) params.set('executionStatus', filters.executionStatus);
+  if (filters?.origin) params.set('origin', filters.origin);
+  if (filters?.fromDate) params.set('fromDate', filters.fromDate);
+  if (filters?.toDate) params.set('toDate', filters.toDate);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; prompts: TeamPromptArchiveRecord[] }>(
+    `/api/team/prompts${qs}`,
+  );
+  return data.prompts;
+}
+
+export async function exportTeamPrompts(
+  format: 'json' | 'csv',
+  filters?: {
+    memberKey?: TeamMemberKey;
+    provider?: string;
+    executionStatus?: string;
+    q?: string;
+  },
+): Promise<void> {
+  const params = new URLSearchParams();
+  params.set('format', format);
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.provider) params.set('provider', filters.provider);
+  if (filters?.executionStatus) params.set('executionStatus', filters.executionStatus);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  await authenticatedDownloadBlob(
+    `/api/team/prompts/export?${params.toString()}`,
+    `prism-prompt-archive.${format}`,
+  );
+}
+
+export async function fetchTeamOverview(): Promise<TeamAdminOverview> {
+  const data = await requestWorkspaceApi<{ ok: boolean; overview: TeamAdminOverview }>(
+    '/api/team/overview',
+  );
+  return data.overview;
 }

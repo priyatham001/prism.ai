@@ -10,6 +10,10 @@ import {
   Download,
   FileCode2,
   FolderGit2,
+  Archive,
+  BarChart3,
+  CheckSquare,
+  FileText,
   FolderKanban,
   History,
   LayoutGrid,
@@ -30,6 +34,7 @@ import {
   Sun,
   Trash2,
   Upload,
+  Users,
   X,
   Zap,
 } from 'lucide-react';
@@ -46,8 +51,11 @@ import type {
   CodeReviewReport,
   DashboardSummary,
   GitHubImportMetadata,
+  GroqSettingsPublic,
   PrismProject,
   SavedItem,
+  TeamMemberIdentity,
+  TeamTaskRecord,
 } from '../../types/contracts';
 import { useTheme } from '../../contexts/ThemeContext';
 import {
@@ -58,9 +66,12 @@ import {
   fetchCodeReviews,
   fetchConversations,
   fetchDashboardSummary,
+  fetchGroqSettings,
   fetchProjects,
   fetchSavedItems,
   fetchSettings,
+  fetchTeamMe,
+  fetchTeamTasks,
   importGitHubRepository,
   parseCodeDiff,
   requestCodeFix,
@@ -73,6 +84,8 @@ import { AiWorkspaceView, StudioSharedContext } from '../workspace/AiWorkspaceVi
 import { ProjectsView } from '../projects/ProjectsView';
 import { HistoryView } from '../history/HistoryView';
 import { SettingsView } from '../settings/SettingsView';
+import { TeamDocsView } from '../team/TeamDocsView';
+import { PromptArchiveView } from '../team/PromptArchiveView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
 import {
   ImportDiffModal,
@@ -83,7 +96,19 @@ import {
   readUploadedSourceFiles,
 } from '../studio/ImportModals';
 
-type ActiveTab = 'workspace' | 'home' | 'projects' | 'history' | 'saved' | 'settings';
+type ActiveTab =
+  | 'workspace'
+  | 'home'
+  | 'projects'
+  | 'history'
+  | 'saved'
+  | 'settings'
+  | 'team_docs'
+  | 'team_prompts'
+  | 'team_tasks'
+  | 'team_reports'
+  | 'admin_team_docs'
+  | 'admin_prompt_archive';
 type MobileStudioPane = 'editor' | 'ai';
 
 interface PrismAppShellProps {
@@ -132,6 +157,12 @@ const SECTION_TITLES: Record<ActiveTab, string> = {
   history: 'History',
   saved: 'Saved Items',
   settings: 'Settings',
+  team_docs: 'My Documentation',
+  team_prompts: 'My Prompts',
+  team_tasks: 'My Tasks',
+  team_reports: 'My Progress Reports',
+  admin_team_docs: 'Team Documentation',
+  admin_prompt_archive: 'Complete Prompt Archive',
 };
 
 export const PrismAppShell: React.FC<PrismAppShellProps> = ({
@@ -160,6 +191,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [reviewHistory, setReviewHistory] = useState<CodeReviewHistoryEntry[]>([]);
   const [adminProviders, setAdminProviders] = useState<AiProviderDescriptor[]>([]);
+  const [teamIdentity, setTeamIdentity] = useState<TeamMemberIdentity | null>(null);
+  const [teamTasks, setTeamTasks] = useState<TeamTaskRecord[]>([]);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [groqSettings, setGroqSettings] = useState<GroqSettingsPublic | null>(null);
   const [loading, setLoading] = useState(true);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [recoveringWorkspace, setRecoveringWorkspace] = useState(false);
@@ -211,15 +246,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const loadWorkspaceData = useCallback(async () => {
     setWorkspaceError(null);
     try {
-      const [sum, proj, convs, saved, settings, reviews, provs] = await Promise.all([
-        fetchDashboardSummary(),
-        fetchProjects(),
-        fetchConversations(),
-        fetchSavedItems(),
-        fetchSettings(),
-        fetchCodeReviews().catch(() => []),
-        fetchAiProviders(false).catch(() => []),
-      ]);
+      const [sum, proj, convs, saved, settings, reviews, provs, teamMeRes, groqRes] =
+        await Promise.all([
+          fetchDashboardSummary(),
+          fetchProjects(),
+          fetchConversations(),
+          fetchSavedItems(),
+          fetchSettings(),
+          fetchCodeReviews().catch(() => []),
+          fetchAiProviders(false).catch(() => []),
+          fetchTeamMe().catch(() => null),
+          fetchGroqSettings().catch(() => null),
+        ]);
       guestRecoveryAttemptedRef.current = false;
       setSummary(sum);
       setProjects(proj);
@@ -227,6 +265,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setSavedItems(saved);
       setReviewHistory(reviews);
       if (provs.length > 0) setAdminProviders(provs);
+      if (groqRes) setGroqSettings(groqRes);
+      if (teamMeRes?.identity) {
+        setTeamIdentity(teamMeRes.identity);
+        if (teamMeRes.identity.isTeamMember && teamMeRes.identity.memberKey) {
+          fetchTeamTasks(teamMeRes.identity.memberKey)
+            .then((tasks) => setTeamTasks(tasks))
+            .catch(() => {});
+        } else {
+          setTeamTasks([]);
+        }
+      }
       if (settings.preferences.theme === 'light' || settings.preferences.theme === 'dark') {
         setTheme(settings.preferences.theme);
       }
@@ -855,9 +904,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onClick={() => {
               setAdminDrawerOpen(true);
               setMobileNavOpen(false);
-              void fetchAiProviders(false)
-                .then((list) => setAdminProviders(list))
-                .catch(() => {});
+              void Promise.all([
+                fetchAiProviders(false).then((list) => setAdminProviders(list)),
+                fetchGroqSettings().then((s) => setGroqSettings(s)),
+              ]).catch(() => {});
             }}
             className="w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/55 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-pointer"
           >
@@ -865,6 +915,58 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             <span>Admin controls</span>
           </button>
         </div>
+
+        {/* Team Member Documentation & Prompt Archive Navigation */}
+        {teamIdentity?.isTeamMember && (
+          <div className="pt-1.5 mt-1.5 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
+            <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+              Documentation
+            </p>
+            {(
+              [
+                { id: 'team_docs', label: 'My Documentation', Icon: FileText },
+                { id: 'team_prompts', label: 'My Prompts', Icon: Archive },
+                { id: 'team_tasks', label: 'My Tasks', Icon: CheckSquare },
+                { id: 'team_reports', label: 'My Progress Reports', Icon: BarChart3 },
+                ...(teamIdentity.isSuperAdmin
+                  ? ([
+                      {
+                        id: 'admin_team_docs',
+                        label: 'Team Documentation',
+                        Icon: Users,
+                      },
+                      {
+                        id: 'admin_prompt_archive',
+                        label: 'Complete Prompt Archive',
+                        Icon: ShieldCheck,
+                      },
+                    ] as const)
+                  : []),
+              ] as Array<{ id: ActiveTab; label: string; Icon: React.FC<{ className?: string }> }>
+            ).map(({ id, label, Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(id);
+                    setMobileNavOpen(false);
+                  }}
+                  aria-current={active ? 'page' : undefined}
+                  className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors cursor-pointer ${
+                    active
+                      ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-950 dark:text-white'
+                      : 'text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/55 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Scrollable Sections: Project Explorer + Previous Conversations + Review History */}
@@ -1442,6 +1544,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   voiceModalOpen={voiceModalOpen}
                   embedded={true}
                   studioContext={studioContext}
+                  teamTasks={teamTasks}
+                  selectedTaskId={selectedTaskId}
                   pendingQuickPrompt={pendingQuickPrompt}
                   onModeChange={setMode}
                   onSpeedChange={setSpeed}
@@ -1449,6 +1553,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
                   onSelectConversation={setActiveConversationId}
                   onSelectProject={setSelectedProjectId}
+                  onSelectTask={setSelectedTaskId}
                   onWorkspaceMutated={refreshSummaryAndLists}
                   onConversationUpdated={handleConversationUpdated}
                 />
@@ -1506,6 +1611,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               {activeTab === 'settings' && (
                 <SettingsView
                   user={user}
+                  isSuperAdmin={Boolean(teamIdentity?.isSuperAdmin)}
                   signingOut={signingOut}
                   onUserUpdated={onUserUpdated}
                   onHistoryCleared={() => {
@@ -1515,8 +1621,49 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   }}
                   onSignOut={onSignOut}
                   onSwitchToAccountAuth={onSwitchToAccountAuth}
+                  onGroqSettingsChanged={() => {
+                    void fetchAiProviders(true).then((list) => setAdminProviders(list)).catch(() => {});
+                    void fetchGroqSettings().then((s) => setGroqSettings(s)).catch(() => {});
+                  }}
                 />
               )}
+
+              {(activeTab === 'team_docs' ||
+                activeTab === 'team_tasks' ||
+                activeTab === 'team_reports' ||
+                activeTab === 'admin_team_docs') &&
+                teamIdentity?.isTeamMember && (
+                  <TeamDocsView
+                    mode={
+                      activeTab === 'team_tasks'
+                        ? 'my_tasks'
+                        : activeTab === 'team_reports'
+                          ? 'my_reports'
+                          : activeTab === 'admin_team_docs'
+                            ? 'admin_team_docs'
+                            : 'my_docs'
+                    }
+                    identity={teamIdentity}
+                    projects={projects}
+                    onTasksChanged={() => {
+                      if (teamIdentity.memberKey) {
+                        void fetchTeamTasks(teamIdentity.memberKey)
+                          .then((tasks) => setTeamTasks(tasks))
+                          .catch(() => {});
+                      }
+                    }}
+                  />
+                )}
+
+              {(activeTab === 'team_prompts' || activeTab === 'admin_prompt_archive') &&
+                teamIdentity?.isTeamMember && (
+                  <PromptArchiveView
+                    mode={
+                      activeTab === 'admin_prompt_archive' ? 'complete_archive' : 'my_prompts'
+                    }
+                    identity={teamIdentity}
+                  />
+                )}
             </div>
           )}
         </main>
@@ -1585,10 +1732,41 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 <p className="text-zinc-600 dark:text-zinc-300">
                   Account: {user.name} ({user.isGuest ? 'Guest mode' : user.email})
                 </p>
+                {teamIdentity?.isTeamMember && (
+                  <p className="text-emerald-600 dark:text-emerald-400 font-medium">
+                    Team Role: {teamIdentity.displayName} ({teamIdentity.code}) ·{' '}
+                    {teamIdentity.isSuperAdmin ? 'Super Admin' : 'Team Member'}
+                  </p>
+                )}
                 <p className="text-zinc-500 dark:text-zinc-400">
                   Files in studio: {codeFiles.length} · Saved code scans: {reviewHistory.length}
                 </p>
               </div>
+
+              {groqSettings && (
+                <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-1.5 text-xs">
+                  <div className="flex items-center justify-between">
+                    <p className="font-semibold text-zinc-900 dark:text-white">Groq Fast Tier</p>
+                    <span
+                      className={`text-[11px] font-medium ${
+                        groqSettings.enabled && groqSettings.configured
+                          ? 'text-emerald-600 dark:text-emerald-400'
+                          : 'text-zinc-500'
+                      }`}
+                    >
+                      {groqSettings.enabled
+                        ? groqSettings.configured
+                          ? 'Ready'
+                          : 'Key needed'
+                        : 'Disabled'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-mono-dev text-zinc-500">
+                    Model: {groqSettings.defaultModel} · Temp {groqSettings.temperature} · Max{' '}
+                    {groqSettings.maxTokens} tok
+                  </p>
+                </div>
+              )}
 
               <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] p-3.5 space-y-2.5 text-xs">
                 <div className="flex items-center justify-between">

@@ -7,6 +7,11 @@ import {
   getConfiguredApiKey,
   logAiDiagnostic,
 } from './aiService.ts';
+import {
+  GroqServiceError,
+  askGroq,
+  getSanitizedGroqSettings,
+} from './groqService.ts';
 
 export type ExternalAiProviderId = 'gemini' | 'groq' | 'openrouter' | 'cloudflare';
 export type ProviderExecutionMode = 'all' | ExternalAiProviderId;
@@ -47,11 +52,15 @@ function hasValidEnvToken(name: string): string | null {
 }
 
 export async function getAllAiProviderStatuses(forceGeminiCheck = false): Promise<AiProviderDescriptor[]> {
-  const geminiHealth = await checkAiHealth({ force: forceGeminiCheck });
-  const groqKey = hasValidEnvToken('GROQ_API_KEY');
+  const [geminiHealth, groqInfo] = await Promise.all([
+    checkAiHealth({ force: forceGeminiCheck }),
+    getSanitizedGroqSettings(false).catch(() => null),
+  ]);
   const openRouterKey = hasValidEnvToken('OPENROUTER_API_KEY');
   const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
   const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
+  const groqConfigured = Boolean(groqInfo?.configured && groqInfo?.enabled);
+  const groqModel = groqInfo?.defaultModel || GROQ_MODEL;
 
   return [
     {
@@ -66,12 +75,14 @@ export async function getAllAiProviderStatuses(forceGeminiCheck = false): Promis
     {
       id: 'groq',
       label: 'Groq',
-      model: GROQ_MODEL,
-      configured: Boolean(groqKey),
-      status: groqKey ? 'ready' : 'not_configured',
-      message: groqKey
-        ? `Ready (${GROQ_MODEL})`
-        : 'Add GROQ_API_KEY on server to enable Groq.',
+      model: groqModel,
+      configured: groqConfigured,
+      status: groqConfigured ? 'ready' : 'not_configured',
+      message: !groqInfo?.enabled
+        ? 'Groq is disabled by Super Admin in Settings.'
+        : groqConfigured
+          ? `Ready (${groqModel})`
+          : 'Groq API Key not configured. Ask Priyatham to add key in Settings.',
     },
     {
       id: 'openrouter',
@@ -322,7 +333,7 @@ export async function orchestrateAiProviders(params: {
   const requestId = createAiRequestId();
 
   const geminiKey = getConfiguredApiKey();
-  const groqKey = hasValidEnvToken('GROQ_API_KEY');
+  const groqInfo = await getSanitizedGroqSettings(false).catch(() => null);
   const openRouterKey = hasValidEnvToken('OPENROUTER_API_KEY');
   const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
   const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
@@ -374,28 +385,48 @@ export async function orchestrateAiProviders(params: {
   };
 
   const runGroq = async (): Promise<ProviderExecutionResult> => {
-    if (!groqKey) {
+    if (!groqInfo?.configured || !groqInfo?.enabled) {
       return {
         providerId: 'groq',
         label: 'Groq',
-        model: GROQ_MODEL,
+        model: groqInfo?.defaultModel || GROQ_MODEL,
         configured: false,
         status: 'not_configured',
-        error: 'Add GROQ_API_KEY on server to enable Groq.',
+        error: !groqInfo?.enabled
+          ? 'Groq is disabled in Settings.'
+          : 'Groq API Key not configured. Ask Priyatham to add key in Settings.',
         durationMs: 0,
       };
     }
-    return callOpenAiCompatibleProvider({
-      providerId: 'groq',
-      label: 'Groq',
-      endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-      apiKey: groqKey,
-      model: GROQ_MODEL,
-      systemPrompt: params.systemPrompt,
-      userPrompt: params.prompt,
-      history: params.history,
-      signal: params.signal,
-    });
+    try {
+      const res = await askGroq(params.prompt, {
+        systemPrompt: params.systemPrompt,
+        history: params.history,
+        signal: params.signal,
+      });
+      return {
+        providerId: 'groq',
+        label: 'Groq',
+        model: res.modelUsed,
+        configured: true,
+        status: 'completed',
+        text: res.text,
+        durationMs: res.durationMs,
+      };
+    } catch (err) {
+      return {
+        providerId: 'groq',
+        label: 'Groq',
+        model: groqInfo.defaultModel,
+        configured: err instanceof GroqServiceError && err.code === 'GROQ_NOT_CONFIGURED' ? false : true,
+        status:
+          err instanceof GroqServiceError && err.code === 'GROQ_NOT_CONFIGURED'
+            ? 'not_configured'
+            : 'failed',
+        error: err instanceof Error ? err.message : 'Groq execution failed.',
+        durationMs: 0,
+      };
+    }
   };
 
   const runOpenRouter = async (): Promise<ProviderExecutionResult> => {

@@ -43,6 +43,7 @@ import type {
   PrismProject,
   ProviderExecutionMode,
   ProviderExecutionResult,
+  TeamTaskRecord,
 } from '../../types/contracts';
 import {
   WorkspaceApiError,
@@ -51,6 +52,7 @@ import {
   orchestrateAiProviders,
   saveItem,
   streamAiChatMessage,
+  streamGroqChatMessage,
 } from '../../services/workspaceService';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { MarkdownMessage } from './MarkdownMessage';
@@ -83,6 +85,8 @@ interface AiWorkspaceViewProps {
   voiceModalOpen: boolean;
   embedded?: boolean;
   studioContext?: StudioSharedContext | null;
+  teamTasks?: TeamTaskRecord[];
+  selectedTaskId?: string | null;
   pendingQuickPrompt: { prompt: string; mode: AiWorkspaceMode; id?: number } | null;
   onModeChange: (mode: AiWorkspaceMode) => void;
   onSpeedChange: (speed: AiSpeedMode) => void;
@@ -90,6 +94,7 @@ interface AiWorkspaceViewProps {
   onClearPendingQuickPrompt: () => void;
   onSelectConversation: (conversationId: string | null) => void;
   onSelectProject: (projectId: string | null) => void;
+  onSelectTask?: (taskId: string | null) => void;
   onWorkspaceMutated: () => void;
   onConversationUpdated: (conversation: AiConversation) => void;
 }
@@ -145,12 +150,26 @@ const MODE_LABELS: Record<AiWorkspaceMode, string> = {
 const ALLOWED_TEXT_EXTENSIONS =
   /\.(txt|md|markdown|json|ts|tsx|js|jsx|py|java|go|rs|c|cpp|h|css|html|xml|yaml|yml|csv|sql|sh|env\.example)$/i;
 
+const GROQ_LABEL_MAP: Record<string, string> = {
+  'llama-3.3-70b-versatile': 'Llama 3.3 70B',
+  'llama-3.1-8b-instant': 'Llama 3.1 8B Instant',
+  'mixtral-8x7b-32768': 'Mixtral 8x7B',
+  'gemma2-9b-it': 'Gemma 2 9B',
+};
+
+function formatGroqModelLabel(rawModel: string): string {
+  const clean = rawModel.replace(/^groq:/, '');
+  return GROQ_LABEL_MAP[clean] || clean;
+}
+
 interface StreamingState {
   conversationKey: string;
   userPrompt: string;
   attachmentNames: string[];
   text: string;
   thoughts: string;
+  statusNote?: string;
+  provider?: ProviderExecutionMode;
   steps: AiProcessStep[];
   startedAt: number;
   speed: AiSpeedMode;
@@ -181,6 +200,8 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   voiceModalOpen,
   embedded = false,
   studioContext = null,
+  teamTasks = [],
+  selectedTaskId = null,
   pendingQuickPrompt,
   onModeChange,
   onSpeedChange,
@@ -188,6 +209,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   onClearPendingQuickPrompt,
   onSelectConversation,
   onSelectProject,
+  onSelectTask,
   onWorkspaceMutated,
   onConversationUpdated,
 }) => {
@@ -502,6 +524,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
         attachmentNames: chosenAttachments.map((a) => a.name),
         text: '',
         thoughts: '',
+        provider: providerMode,
         steps: [],
         startedAt,
         speed: chosenSpeed,
@@ -514,7 +537,60 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             ? [studioAttach, ...chosenAttachments]
             : chosenAttachments;
 
-        if (providerMode !== 'gemini') {
+        if (providerMode === 'groq') {
+          const groqResult = await streamGroqChatMessage(
+            {
+              prompt: trimmed,
+              conversationId: convId,
+              conversationTitle: convForHistory?.title,
+              replaceFromMessageId: options?.replaceFromMessageId ?? null,
+              history: historyPayload,
+              projectId: selectedProjectId,
+              taskId: selectedTaskId,
+              attachments: combinedAttachments,
+            },
+            {
+              signal: controller.signal,
+              onStatus: (ev) => {
+                setStreaming((prev) =>
+                  prev && prev.conversationKey === convKey
+                    ? { ...prev, statusNote: ev.message }
+                    : prev,
+                );
+              },
+              onDelta: (textDelta) => {
+                setStreaming((prev) =>
+                  prev && prev.conversationKey === convKey
+                    ? { ...prev, text: prev.text + textDelta }
+                    : prev,
+                );
+              },
+            },
+          );
+
+          if (groqResult.conversation) {
+            setLastMultiProviderRuns([
+              {
+                providerId: 'groq',
+                label: 'Groq',
+                model: groqResult.modelUsed || 'llama-3.3-70b-versatile',
+                configured: true,
+                status: 'completed',
+                durationMs: groqResult.durationMs,
+              },
+            ]);
+            onConversationUpdated(groqResult.conversation);
+            if (activeConvIdRef.current === convId) {
+              onSelectConversation(groqResult.conversation.id);
+            }
+            onWorkspaceMutated();
+          } else if (groqResult.aborted) {
+            if (activeConvIdRef.current === convId) {
+              setPrompt(trimmed);
+              setAttachments(chosenAttachments);
+            }
+          }
+        } else if (providerMode !== 'gemini') {
           const orch = await orchestrateAiProviders(
             {
               providerMode,
@@ -522,6 +598,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               codeContext: studioAttach?.content,
               conversationId: convId,
               projectId: selectedProjectId,
+              taskId: selectedTaskId,
               history: historyPayload,
             },
             controller.signal,
@@ -543,6 +620,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               replaceFromMessageId: options?.replaceFromMessageId ?? null,
               history: historyPayload,
               projectId: selectedProjectId,
+              taskId: selectedTaskId,
               attachments: combinedAttachments,
             },
             {
@@ -958,6 +1036,33 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                       </select>
                     </div>
                   )}
+
+                  {teamTasks.length > 0 && onSelectTask && (
+                    <div className="border-t border-zinc-100 dark:border-white/[0.08] pt-2 px-2 pb-1">
+                      <label
+                        htmlFor="composer-task-select"
+                        className="block pb-1 text-[11px] font-medium text-zinc-400"
+                      >
+                        Link prompt to team task
+                      </label>
+                      <select
+                        id="composer-task-select"
+                        value={selectedTaskId || ''}
+                        onChange={(e) => {
+                          onSelectTask(e.target.value || null);
+                          setToolsPopoverOpen(false);
+                        }}
+                        className="w-full rounded-lg border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#1f1f23] px-2.5 py-1.5 text-xs text-zinc-800 dark:text-zinc-100 focus:outline-none cursor-pointer"
+                      >
+                        <option value="">No linked task</option>
+                        {teamTasks.map((t) => (
+                          <option key={t.id} value={t.id}>
+                            {t.title} ({t.status})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1096,10 +1201,10 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 
   const providerModes: Array<{ id: ProviderExecutionMode; label: string }> = [
     { id: 'gemini', label: 'Gemini' },
-    { id: 'all', label: 'All Providers' },
     { id: 'groq', label: 'Groq' },
     { id: 'openrouter', label: 'OpenRouter' },
     { id: 'cloudflare', label: 'Cloudflare' },
+    { id: 'all', label: 'All Providers' },
   ];
 
   const studioProviderBar = (
@@ -1340,6 +1445,15 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                         </div>
 
                         <div className="flex-1 min-w-0">
+                          {msg.model?.startsWith('groq:') && (
+                            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px]">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/12 text-amber-700 dark:text-amber-300 font-medium">
+                                <Zap className="w-3 h-3" />
+                                <span>Groq • {formatGroqModelLabel(msg.model)} • Fast</span>
+                              </span>
+                            </div>
+                          )}
+
                           {/* Claude-like Collapsible Process & Reasoning Drawer */}
                           {(msg.processSteps?.length || msg.thoughts) && (
                             <ProcessStepsPanel
@@ -1412,10 +1526,23 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                               <RotateCcw className="w-3.5 h-3.5" />
                             </button>
 
-                            {typeof msg.durationMs === 'number' && msg.durationMs > 0 && (
-                              <span className="ml-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                                {(msg.durationMs / 1000).toFixed(1)}s
+                            {msg.model?.startsWith('groq:') ? (
+                              <span className="ml-1.5 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                                Answered by Groq - {msg.model.slice(5)}
+                                {typeof msg.durationMs === 'number' && msg.durationMs > 0
+                                  ? ` · Answered in ${(msg.durationMs / 1000).toFixed(1)}s`
+                                  : ''}
+                                {typeof msg.tokensUsed === 'number' && msg.tokensUsed > 0
+                                  ? ` · ${msg.tokensUsed} tokens`
+                                  : ''}
                               </span>
+                            ) : (
+                              typeof msg.durationMs === 'number' &&
+                              msg.durationMs > 0 && (
+                                <span className="ml-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                                  {(msg.durationMs / 1000).toFixed(1)}s
+                                </span>
+                              )
                             )}
                           </div>
                         </div>
@@ -1452,6 +1579,12 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                       <PrismLogoMark className="w-4 h-4" />
                     </div>
                     <div className="flex-1 min-w-0">
+                      {visibleStreaming.statusNote && (
+                        <div className="mb-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-500/10 border border-amber-500/25 text-[11.5px] text-amber-700 dark:text-amber-300">
+                          <Zap className="w-3.5 h-3.5 shrink-0" />
+                          <span>{visibleStreaming.statusNote}</span>
+                        </div>
+                      )}
                       {visibleStreaming.speed === 'deep' || visibleStreaming.thoughts.length > 0 ? (
                         <ProcessStepsPanel
                           steps={visibleStreaming.steps}
@@ -1466,7 +1599,11 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                           className="inline-flex items-center gap-2 py-1 text-sm text-zinc-500 dark:text-zinc-400"
                         >
                           <Loader2 className="w-4 h-4 animate-spin text-zinc-500 dark:text-zinc-300" />
-                          <span>Generating response...</span>
+                          <span>
+                            {visibleStreaming.provider === 'groq'
+                              ? 'Streaming fast reply via Groq...'
+                              : 'Generating response...'}
+                          </span>
                         </div>
                       ) : null}
                       {visibleStreaming.text && (
