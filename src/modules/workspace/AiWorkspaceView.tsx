@@ -1031,7 +1031,11 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               </button>
 
               {toolsPopoverOpen && (
-                <div className="absolute left-0 bottom-11 z-40 w-72 rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#2a2a2e] shadow-xl p-2 space-y-1">
+                <div
+                  className={`absolute left-0 z-50 w-72 max-h-[min(360px,55dvh)] overflow-y-auto rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#2a2a2e] shadow-xl p-2 space-y-1 ${
+                    !hasMessages && embedded ? 'top-11' : 'bottom-11'
+                  }`}
+                >
                   <p className="px-2 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
                     Import & Attach Code Context
                   </p>

@@ -451,6 +451,40 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [openFileTab, refreshSummaryAndLists],
   );
 
+  const syncImportToStudioWorkspace = useCallback(
+    (detail: ImportedWorkspaceDetail | null, paths: string[]) => {
+      if (!detail || detail.files.length === 0) return;
+      const filtered = paths.length
+        ? detail.files.filter((f) => paths.includes(f.path))
+        : detail.files;
+      const filesToLoad = (filtered.length > 0 ? filtered : detail.files).map((f) => ({
+        path: f.path,
+        name: f.path.split('/').pop() || f.path,
+        content: f.content,
+        language: f.language,
+        size: f.size,
+        changed: f.status === 'added' || f.status === 'modified',
+      }));
+      let ghMeta: GitHubImportMetadata | null = null;
+      if (detail.repoFullName && detail.repoFullName.includes('/')) {
+        const [owner, repo] = detail.repoFullName.split('/');
+        ghMeta = {
+          owner,
+          repo,
+          branch: detail.branch || 'main',
+          ...(detail.prNumber ? { pullNumber: detail.prNumber } : {}),
+          sourceUrl: `https://github.com/${detail.repoFullName}`,
+          totalFilesFound: detail.totalFiles,
+          importedFilesCount: filesToLoad.length,
+          changedFilesCount: filesToLoad.filter((f) => f.changed).length,
+          truncated: detail.skippedFiles > 0,
+        };
+      }
+      void loadCodeSetIntoWorkspace(filesToLoad, detail.label, ghMeta, false);
+    },
+    [loadCodeSetIntoWorkspace],
+  );
+
   const handleRunCodeReview = useCallback(
     async (overrideFiles?: CodeProjectFile[]) => {
       const targetFiles = overrideFiles || codeFiles;
@@ -1583,6 +1617,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onSetImportContext={(detail, paths) => {
                     setActiveImport(detail);
                     setSelectedImportPaths(paths);
+                    if (detail) {
+                      syncImportToStudioWorkspace(detail, paths);
+                    }
                   }}
                   onRunCodeReviewForImport={async (detail, paths) => {
                     setActiveImport(detail);
