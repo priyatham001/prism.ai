@@ -226,6 +226,7 @@ export interface GitHubImportMetadata {
   owner: string;
   repo: string;
   branch: string;
+  commitSha?: string;
   pullNumber?: number;
   sourceUrl: string;
   totalFilesFound: number;
@@ -459,6 +460,78 @@ export interface ImportedFileEntry {
 export interface ImportedWorkspaceDetail extends ImportedWorkspaceSummary {
   files: ImportedFileEntry[];
   rawDiff?: string;
+  baselineFiles?: Record<string, string>;
+}
+
+export interface WorkspaceFileMutationOp {
+  action: 'update' | 'create' | 'delete' | 'reset';
+  path: string;
+  content?: string;
+}
+
+export interface WorkspaceFileDiffEntry {
+  path: string;
+  status: 'modified' | 'added' | 'deleted';
+  additions: number;
+  deletions: number;
+  patch: string;
+}
+
+export interface WorkspaceDiffSummary {
+  importId: string;
+  label: string;
+  repoFullName?: string;
+  branch?: string;
+  commitSha?: string;
+  changedFiles: WorkspaceFileDiffEntry[];
+  totalAdditions: number;
+  totalDeletions: number;
+}
+
+export interface FrameworkAnalysisResult {
+  framework: 'static-web' | 'react-vite' | 'nextjs' | 'node-express' | 'python' | 'unknown';
+  label: string;
+  previewSupported: boolean;
+  previewReason: string;
+  entryHtmlPath: string | null;
+  entryScriptPaths: string[];
+  stylePaths: string[];
+  hasPackageJson: boolean;
+  externalScriptWarnings: string[];
+}
+
+export interface GitCommitResult {
+  ok: true;
+  repoFullName: string;
+  branch: string;
+  commitSha: string;
+  commitUrl: string;
+  filesCommitted: number;
+}
+
+export interface GitPullRequestResult {
+  ok: true;
+  number: number;
+  title: string;
+  htmlUrl: string;
+  headBranch: string;
+  baseBranch: string;
+}
+
+export interface MultiFilePatchItem {
+  path: string;
+  action: 'modify' | 'create';
+  explanation: string;
+  originalContent: string;
+  proposedContent: string;
+  unifiedDiff: string;
+}
+
+export interface MultiFilePatchPlan {
+  summary: string;
+  model: string;
+  durationMs: number;
+  patches: MultiFilePatchItem[];
 }
 
 export interface GitHubConnectionStatus {

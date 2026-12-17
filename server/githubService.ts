@@ -763,12 +763,24 @@ async function fetchGitHubArchiveImport(params: {
     : extracted.files;
 
   const finalFiles = filteredFiles.length > 0 ? filteredFiles : extracted.files;
+  let commitSha: string | undefined;
+  try {
+    const refUrl = `https://api.github.com/repos/${params.owner}/${params.repo}/git/ref/heads/${encodeURIComponent(resolvedBranch)}`;
+    const refRes = await githubApiJson<{ object?: { sha?: string } }>(refUrl, params.token);
+    if (refRes.data?.object?.sha) {
+      commitSha = refRes.data.object.sha;
+    }
+  } catch {
+    // Best-effort commit SHA lookup; non-fatal if rate-limited
+  }
+
   return {
     ...extracted,
     sourceType: 'github_repo',
     label: `${params.fullName} (${resolvedBranch})`,
     repoFullName: params.fullName,
     branch: resolvedBranch,
+    ...(commitSha ? { commitSha } : {}),
     includedFiles: finalFiles.length,
     totalBytes: finalFiles.reduce((sum, f) => sum + f.size, 0),
     files: finalFiles,
@@ -1141,6 +1153,240 @@ export async function publishPullRequestComment(params: {
 
   return {
     id: String(data.id),
+    htmlUrl: data.html_url,
+  };
+}
+
+function assertSafeGitBranchName(branch: string): string {
+  const clean = branch.trim();
+  if (!clean || clean.length > 120 || !/^[A-Za-z0-9._/-]+$/.test(clean) || clean.includes('..')) {
+    throw new ImportValidationError('Invalid Git branch name.');
+  }
+  return clean;
+}
+
+export async function createGitHubBranch(params: {
+  userId: string;
+  repoFullName: string;
+  branchName: string;
+  fromBranch?: string;
+}): Promise<{ branch: string; sha: string }> {
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      'Connect your GitHub account via OAuth before creating branches.',
+      401,
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const branchName = assertSafeGitBranchName(params.branchName);
+  if (branchName === 'main' || branchName === 'master') {
+    throw new ImportValidationError('Create a non-main feature branch name (e.g. feat/prism-fix).');
+  }
+
+  const baseBranch = params.fromBranch ? assertSafeGitBranchName(params.fromBranch) : 'main';
+  const { data: baseRef } = await githubApiJson<{ object: { sha: string } }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+    token,
+  );
+
+  await githubApiJson<{ ref: string }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/refs`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        ref: `refs/heads/${branchName}`,
+        sha: baseRef.object.sha,
+      }),
+    },
+  );
+
+  return { branch: branchName, sha: baseRef.object.sha };
+}
+
+export async function commitChangesToGitHubBranch(params: {
+  userId: string;
+  repoFullName: string;
+  branchName: string;
+  commitMessage: string;
+  changes: Array<{ path: string; status: 'added' | 'modified' | 'deleted'; content?: string }>;
+  confirmed: boolean;
+}): Promise<{ commitSha: string; commitUrl: string; filesCommitted: number }> {
+  if (!params.confirmed) {
+    throw new ImportValidationError(
+      'Explicit user confirmation is required before committing changes to GitHub.',
+      400,
+    );
+  }
+  const branchName = assertSafeGitBranchName(params.branchName);
+  if (branchName === 'main' || branchName === 'master') {
+    throw new ImportValidationError(
+      'Direct commits to main/master are blocked. Commit to a feature branch and request Priyatham (P4 Super Admin) Pull Request approval.',
+      403,
+    );
+  }
+
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      'Connect your GitHub account via OAuth before pushing commits.',
+      401,
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const message = params.commitMessage.trim();
+  if (!message || message.length > 500) {
+    throw new ImportValidationError('A concise commit message (1-500 characters) is required.');
+  }
+  if (!params.changes.length) {
+    throw new ImportValidationError('No modified, added, or deleted files to commit.');
+  }
+
+  // 1. Resolve current branch HEAD commit & tree
+  const { data: refData } = await githubApiJson<{ object: { sha: string } }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/ref/heads/${encodeURIComponent(branchName)}`,
+    token,
+  );
+  const parentCommitSha = refData.object.sha;
+
+  const { data: parentCommit } = await githubApiJson<{ tree: { sha: string } }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/commits/${parentCommitSha}`,
+    token,
+  );
+
+  // 2. Build atomic Git tree entries safely (never accepting .env/secrets or traversal paths)
+  const treeEntries: Array<{
+    path: string;
+    mode: '100644';
+    type: 'blob';
+    sha: string | null;
+  }> = [];
+
+  for (const ch of params.changes) {
+    const clean = sanitizeArchivePath(ch.path);
+    if (!clean.ok) throw new ImportValidationError(clean.reason);
+    const exclusion = checkFileExclusionReason(clean.path);
+    if (exclusion && ch.status !== 'deleted') {
+      throw new ImportValidationError(exclusion);
+    }
+
+    if (ch.status === 'deleted') {
+      treeEntries.push({ path: clean.path, mode: '100644', type: 'blob', sha: null });
+      continue;
+    }
+
+    const { data: blob } = await githubApiJson<{ sha: string }>(
+      `https://api.github.com/repos/${target.owner}/${target.repo}/git/blobs`,
+      token,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          content: ch.content ?? '',
+          encoding: 'utf-8',
+        }),
+      },
+    );
+    treeEntries.push({ path: clean.path, mode: '100644', type: 'blob', sha: blob.sha });
+  }
+
+  const { data: newTree } = await githubApiJson<{ sha: string }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/trees`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        base_tree: parentCommit.tree.sha,
+        tree: treeEntries,
+      }),
+    },
+  );
+
+  const { data: newCommit } = await githubApiJson<{ sha: string; html_url: string }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/commits`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        message,
+        tree: newTree.sha,
+        parents: [parentCommitSha],
+      }),
+    },
+  );
+
+  await githubApiJson<{ ref: string }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/refs/heads/${encodeURIComponent(branchName)}`,
+    token,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sha: newCommit.sha, force: false }),
+    },
+  );
+
+  return {
+    commitSha: newCommit.sha,
+    commitUrl: newCommit.html_url,
+    filesCommitted: treeEntries.length,
+  };
+}
+
+export async function createGitHubPullRequest(params: {
+  userId: string;
+  repoFullName: string;
+  title: string;
+  body: string;
+  headBranch: string;
+  baseBranch: string;
+  confirmed: boolean;
+}): Promise<{ number: number; title: string; htmlUrl: string }> {
+  if (!params.confirmed) {
+    throw new ImportValidationError(
+      'Explicit user confirmation is required before opening a Pull Request.',
+      400,
+    );
+  }
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      'Connect your GitHub account via OAuth before opening Pull Requests.',
+      401,
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const headBranch = assertSafeGitBranchName(params.headBranch);
+  const baseBranch = assertSafeGitBranchName(params.baseBranch);
+  if (headBranch === baseBranch) {
+    throw new ImportValidationError('Head branch and base branch must differ.');
+  }
+  const title = params.title.trim();
+  if (!title) {
+    throw new ImportValidationError('Pull Request title is required.');
+  }
+
+  const { data } = await githubApiJson<{ number: number; title: string; html_url: string }>(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/pulls`,
+    token,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        title,
+        body: params.body.trim(),
+        head: headBranch,
+        base: baseBranch,
+      }),
+    },
+  );
+
+  return {
+    number: data.number,
+    title: data.title,
     htmlUrl: data.html_url,
   };
 }

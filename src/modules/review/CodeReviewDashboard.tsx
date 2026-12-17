@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Code2,
+  Download,
   ExternalLink,
   FileCode2,
   Filter,
@@ -42,6 +43,10 @@ import {
   runMultiAgentReview,
   updateFindingDecision,
 } from '../../services/reviewService';
+import {
+  downloadReportAsMarkdown,
+  downloadReportAsPdf,
+} from '../../utils/downloadReport';
 
 interface CodeReviewDashboardProps {
   initialImport?: ImportedWorkspaceDetail | null;
@@ -395,6 +400,63 @@ export const CodeReviewDashboard: React.FC<CodeReviewDashboardProps> = ({
             <FolderGit2 className="w-3.5 h-3.5" />
             <span>Import Code / GitHub</span>
           </button>
+
+          {activeReport && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadReportAsMarkdown({
+                    title: activeReport.sourceLabel,
+                    sourceLabel: activeReport.sourceLabel,
+                    generatedAt: activeReport.createdAt,
+                    findings: activeReport.findings.map((f) => ({
+                      agent: f.agent,
+                      file: f.file,
+                      lineStart: f.lineStart,
+                      lineEnd: f.lineEnd,
+                      severity: f.severity,
+                      confidence: f.confidence,
+                      title: f.title,
+                      evidence: f.evidence,
+                      explanation: f.explanation,
+                      suggestedFix: f.suggestedFix,
+                    })),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.12] text-xs font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>.md</span>
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  downloadReportAsPdf({
+                    title: activeReport.sourceLabel,
+                    sourceLabel: activeReport.sourceLabel,
+                    generatedAt: activeReport.createdAt,
+                    findings: activeReport.findings.map((f) => ({
+                      agent: f.agent,
+                      file: f.file,
+                      lineStart: f.lineStart,
+                      lineEnd: f.lineEnd,
+                      severity: f.severity,
+                      confidence: f.confidence,
+                      title: f.title,
+                      evidence: f.evidence,
+                      explanation: f.explanation,
+                      suggestedFix: f.suggestedFix,
+                    })),
+                  })
+                }
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.12] text-xs font-medium hover:bg-zinc-100 dark:hover:bg-white/[0.08] cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>PDF</span>
+              </button>
+            </>
+          )}
         </div>
       </div>
 

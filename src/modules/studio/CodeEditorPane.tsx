@@ -5,15 +5,18 @@ import {
   ChevronDown,
   ChevronUp,
   ClipboardPaste,
+  Eye,
   FileCode2,
   FilePlus2,
   FolderGit2,
   FolderKanban,
+  GitBranch,
   GitPullRequest,
   Loader2,
   MessageSquareCode,
   Play,
   Plus,
+  Save,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -31,6 +34,7 @@ import type {
   GitHubImportMetadata,
 } from '../../types/contracts';
 import { CodeEditorCanvas, FixDiffPreviewCard } from './codeSyntax';
+import { LivePreviewPane } from '../preview/LivePreviewPane';
 
 export type ImportMenuAction =
   | 'github'
@@ -54,6 +58,14 @@ interface CodeEditorPaneProps {
   fixPreview: CodeFixSuggestion | null;
   generatingFixId: string | null;
   fixError: string | null;
+  unsavedPaths?: Set<string>;
+  autoSaveEnabled?: boolean;
+  savingWorkspace?: boolean;
+  saveError?: string | null;
+  lastSavedAt?: string | null;
+  onSaveWorkspace?: () => void;
+  onToggleAutoSave?: () => void;
+  onOpenGitSync?: () => void;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onUpdateFileContent: (path: string, nextContent: string) => void;
@@ -95,6 +107,14 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   fixPreview,
   generatingFixId,
   fixError,
+  unsavedPaths,
+  autoSaveEnabled = true,
+  savingWorkspace = false,
+  saveError = null,
+  lastSavedAt = null,
+  onSaveWorkspace,
+  onToggleAutoSave,
+  onOpenGitSync,
   onSelectTab,
   onCloseTab,
   onUpdateFileContent,
@@ -108,6 +128,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
 }) => {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
+  const [showPreview, setShowPreview] = useState(false);
   const [analysisOpen, setAnalysisOpen] = useState(true);
   const [agentFilter, setAgentFilter] = useState<'all' | CodeFindingAgent>('all');
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -233,15 +254,15 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             </p>
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
               {files.length > 0
-                ? `${files.length} files${githubMeta ? ` · ${githubMeta.branch}` : ''}`
+                ? `${files.length} files${githubMeta ? ` · ${githubMeta.branch}${githubMeta.commitSha ? ` @ ${githubMeta.commitSha.slice(0, 7)}` : ''}` : ''}${lastSavedAt ? ' · Saved' : ''}`
                 : 'Import a repository, ZIP, diff, or paste code'}
             </p>
           </div>
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
           {report && (
-            <div className="hidden sm:flex items-center gap-1.5 text-[11px] tabular-nums">
+            <div className="hidden xl:flex items-center gap-1.5 text-[11px] tabular-nums">
               {report.summaryCounts.critical > 0 && (
                 <span className="px-2 py-0.5 rounded border border-rose-500/30 bg-rose-500/12 text-rose-600 dark:text-rose-400 font-medium">
                   {report.summaryCounts.critical} Critical
@@ -256,6 +277,73 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                 {report.findings.length} Total
               </span>
             </div>
+          )}
+
+          {files.length > 0 && onToggleAutoSave && (
+            <button
+              type="button"
+              onClick={onToggleAutoSave}
+              title="Toggle automatic saving of workspace edits"
+              className={`hidden md:inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-medium transition-colors cursor-pointer ${
+                autoSaveEnabled
+                  ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                  : 'border-zinc-200 dark:border-white/[0.12] text-zinc-600 dark:text-zinc-300'
+              }`}
+            >
+              <span>Auto-save {autoSaveEnabled ? 'On' : 'Off'}</span>
+            </button>
+          )}
+
+          {files.length > 0 && onSaveWorkspace && (
+            <button
+              type="button"
+              onClick={onSaveWorkspace}
+              disabled={savingWorkspace || !(unsavedPaths && unsavedPaths.size > 0)}
+              aria-label="Save workspace changes"
+              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-white/[0.12] text-[11px] font-medium text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.08] disabled:opacity-45 cursor-pointer"
+            >
+              {savingWorkspace ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Save className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {savingWorkspace
+                  ? 'Saving...'
+                  : unsavedPaths && unsavedPaths.size > 0
+                    ? `Save (${unsavedPaths.size})`
+                    : 'Saved'}
+              </span>
+            </button>
+          )}
+
+          {files.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowPreview((p) => !p)}
+              aria-pressed={showPreview}
+              aria-label="Toggle isolated live preview"
+              className={`inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-medium transition-colors cursor-pointer ${
+                showPreview
+                  ? 'border-sky-500/40 bg-sky-500/15 text-sky-700 dark:text-sky-300'
+                  : 'border-zinc-200 dark:border-white/[0.12] text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.08]'
+              }`}
+            >
+              <Eye className="w-3.5 h-3.5" />
+              <span>Preview</span>
+            </button>
+          )}
+
+          {files.length > 0 && onOpenGitSync && (
+            <button
+              type="button"
+              onClick={onOpenGitSync}
+              aria-label="Open Git Diff and Pull Request Sync"
+              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1 rounded-xl border border-zinc-200 dark:border-white/[0.12] text-[11px] font-medium text-zinc-800 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-white/[0.08] cursor-pointer"
+            >
+              <GitBranch className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Git</span>
+            </button>
           )}
 
           <button
@@ -285,6 +373,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             const tabFile = files.find((f) => f.path === tabPath);
             if (!tabFile) return null;
             const active = tabPath === activeFilePath;
+            const isUnsaved = Boolean(unsavedPaths?.has(tabPath));
             const issueCount =
               report?.findings.filter((f) => f.filePath === tabPath).length || 0;
 
@@ -302,6 +391,12 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               >
                 <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-70" />
                 <span className="truncate">{tabFile.name}</span>
+                {isUnsaved && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-sky-500 shrink-0"
+                    title="Unsaved changes"
+                  />
+                )}
                 {issueCount > 0 && (
                   <span className="text-[10px] font-mono-dev px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 tabular-nums">
                     {issueCount}
@@ -324,17 +419,28 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         </div>
       )}
 
-      {/* Main Code Editor Canvas or Empty State */}
+      {saveError && (
+        <div className="px-3.5 py-2 border-b border-rose-500/25 bg-rose-500/10 text-xs text-rose-700 dark:text-rose-200 flex items-center gap-2 shrink-0">
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>{saveError}</span>
+        </div>
+      )}
+
+      {/* Main Code Editor Canvas / Live Preview Split or Empty State */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-        {activeFile ? (
+        {showPreview && files.length > 0 ? (
+          <LivePreviewPane files={files} sourceLabel={sourceLabel} />
+        ) : activeFile ? (
           <CodeEditorCanvas
             file={activeFile}
             findings={report?.findings || []}
             selectedFindingId={selectedFinding?.id ?? null}
             highlightLine={highlightLine}
             editMode={editMode}
+            isUnsaved={Boolean(unsavedPaths?.has(activeFile.path))}
             onToggleEditMode={() => setEditMode((prev) => !prev)}
             onChangeContent={(nextContent) => onUpdateFileContent(activeFile.path, nextContent)}
+            onSaveFile={onSaveWorkspace}
             onSelectFinding={onSelectFinding}
           />
         ) : (

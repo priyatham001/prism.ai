@@ -47,6 +47,8 @@ import type {
   CodeFinding,
   CodeProjectFile,
   CodeReviewReport,
+  MultiFilePatchItem,
+  MultiFilePatchPlan,
   PrismProject,
   ProviderExecutionMode,
   ProviderExecutionResult,
@@ -70,6 +72,8 @@ import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { MarkdownMessage } from './MarkdownMessage';
 import { ProcessStepsPanel } from './ProcessStepsPanel';
 import { VoiceModeModal } from './VoiceModeModal';
+import { VoiceRecordingBar } from './VoiceRecordingBar';
+import { generateAiPatchPlan } from '../../services/reviewService';
 import {
   SpeechRecognitionInstance,
   getSpeechRecognitionCtor,
@@ -97,6 +101,8 @@ interface AiWorkspaceViewProps {
   voiceModalOpen: boolean;
   embedded?: boolean;
   studioContext?: StudioSharedContext | null;
+  studioFiles?: CodeProjectFile[];
+  onApplyMultiFilePatches?: (patches: MultiFilePatchItem[]) => Promise<void>;
   teamTasks?: TeamTaskRecord[];
   selectedTaskId?: string | null;
   pendingQuickPrompt: { prompt: string; mode: AiWorkspaceMode; id?: number } | null;
@@ -216,6 +222,8 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   voiceModalOpen,
   embedded = false,
   studioContext = null,
+  studioFiles = [],
+  onApplyMultiFilePatches,
   teamTasks = [],
   selectedTaskId = null,
   pendingQuickPrompt,
@@ -260,6 +268,11 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const [savingId, setSavingId] = useState<string | null>(null);
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
+  const [patchPlanning, setPatchPlanning] = useState(false);
+  const [pendingPatchPlan, setPendingPatchPlan] = useState<MultiFilePatchPlan | null>(null);
+  const [selectedPatchPaths, setSelectedPatchPaths] = useState<Set<string>>(() => new Set());
+  const [applyingPatches, setApplyingPatches] = useState(false);
+  const [patchAppliedNote, setPatchAppliedNote] = useState<string | null>(null);
   const [toolsPopoverOpen, setToolsPopoverOpen] = useState(false);
   const [importModalState, setImportModalState] = useState<{ open: boolean; tab: PlusImportTab }>({
     open: false,
@@ -906,6 +919,49 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     }
   };
 
+  const handleGenerateMultiFilePatches = async () => {
+    const trimmed = prompt.trim();
+    if (!trimmed || patchPlanning || !studioFiles.length) return;
+    setPatchPlanning(true);
+    setError(null);
+    setPatchAppliedNote(null);
+    try {
+      const res = await generateAiPatchPlan({
+        instruction: trimmed,
+        activeFilePath: studioContext?.activeFile?.path ?? null,
+        files: studioFiles.map((f) => ({
+          path: f.path,
+          content: f.content,
+          language: f.language,
+        })),
+      });
+      setPendingPatchPlan(res.plan);
+      setSelectedPatchPaths(new Set(res.plan.patches.map((p) => p.path)));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to generate multi-file patch plan.');
+    } finally {
+      setPatchPlanning(false);
+    }
+  };
+
+  const handleConfirmMultiFilePatches = async () => {
+    if (!pendingPatchPlan || !onApplyMultiFilePatches || applyingPatches) return;
+    const chosen = pendingPatchPlan.patches.filter((p) => selectedPatchPaths.has(p.path));
+    if (chosen.length === 0) return;
+    setApplyingPatches(true);
+    setError(null);
+    try {
+      await onApplyMultiFilePatches(chosen);
+      setPatchAppliedNote(`Applied ${chosen.length} approved file patch(es) to workspace.`);
+      setPendingPatchPlan(null);
+      setPrompt('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to apply approved patches.');
+    } finally {
+      setApplyingPatches(false);
+    }
+  };
+
   const firstName = user.name.trim().split(/\s+/)[0] || '';
   const greetingText =
     user.isGuest || !firstName
@@ -934,6 +990,107 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           </button>
         </div>
       )}
+
+      {patchAppliedNote && (
+        <div className="mb-2.5 flex items-center justify-between gap-2 px-3.5 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-200">
+          <span>{patchAppliedNote}</span>
+          <button
+            type="button"
+            onClick={() => setPatchAppliedNote(null)}
+            className="text-emerald-600 dark:text-emerald-300 cursor-pointer"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {pendingPatchPlan && (
+        <div className="mb-2.5 rounded-2xl border border-sky-500/30 bg-white dark:bg-[#191a1e] p-3.5 space-y-2.5 text-xs">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <p className="font-semibold text-zinc-950 dark:text-white">
+                Proposed Multi-File Patch Plan ({pendingPatchPlan.patches.length} file
+                {pendingPatchPlan.patches.length === 1 ? '' : 's'})
+              </p>
+              <p className="text-zinc-500 dark:text-zinc-400 mt-0.5">{pendingPatchPlan.summary}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setPendingPatchPlan(null)}
+              className="p-1 text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
+              aria-label="Dismiss patch plan"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="max-h-56 overflow-y-auto space-y-2">
+            {pendingPatchPlan.patches.map((patch) => {
+              const checked = selectedPatchPaths.has(patch.path);
+              return (
+                <div
+                  key={patch.path}
+                  className="rounded-xl border border-zinc-200 dark:border-white/[0.1] overflow-hidden"
+                >
+                  <label className="px-3 py-1.5 bg-zinc-50 dark:bg-white/[0.04] flex items-center justify-between gap-2 cursor-pointer">
+                    <span className="flex items-center gap-2 font-mono-dev text-zinc-900 dark:text-white truncate">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setSelectedPatchPaths((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(patch.path)) next.delete(patch.path);
+                            else next.add(patch.path);
+                            return next;
+                          })
+                        }
+                      />
+                      <span className="uppercase text-[10px] px-1 rounded bg-sky-500/15 text-sky-600 dark:text-sky-300">
+                        {patch.action}
+                      </span>
+                      <span className="truncate">{patch.path}</span>
+                    </span>
+                  </label>
+                  <p className="px-3 py-1.5 text-[11px] text-zinc-600 dark:text-zinc-300 border-t border-zinc-200/70 dark:border-white/[0.06]">
+                    {patch.explanation}
+                  </p>
+                  <pre className="p-2.5 overflow-x-auto bg-zinc-50 dark:bg-[#0e0f12] font-mono-dev text-[10.5px] leading-4 text-zinc-800 dark:text-zinc-200">
+                    {patch.unifiedDiff}
+                  </pre>
+                </div>
+              );
+            })}
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setPendingPatchPlan(null)}
+              className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-white/[0.12] text-zinc-700 dark:text-zinc-300 cursor-pointer"
+            >
+              Reject All
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleConfirmMultiFilePatches()}
+              disabled={applyingPatches || selectedPatchPaths.size === 0 || !onApplyMultiFilePatches}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 font-medium disabled:opacity-45 cursor-pointer"
+            >
+              {applyingPatches && <Loader2 className="w-3 h-3 animate-spin" />}
+              <span>Approve &amp; Apply ({selectedPatchPaths.size})</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      <VoiceRecordingBar
+        active={dictating}
+        transcript={prompt}
+        onStop={stopDictation}
+        onCancel={() => {
+          stopDictation();
+          setPrompt('');
+        }}
+      />
 
       <form
         onSubmit={handleSubmit}
@@ -1223,6 +1380,23 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                 <FolderKanban className="w-3 h-3 shrink-0" />
                 <span className="truncate">{activeProject.name}</span>
                 <X className="w-3 h-3 shrink-0 opacity-70" />
+              </button>
+            )}
+
+            {studioFiles.length > 0 && onApplyMultiFilePatches && prompt.trim().length > 0 && (
+              <button
+                type="button"
+                onClick={() => void handleGenerateMultiFilePatches()}
+                disabled={patchPlanning || isGenerating}
+                title="Generate multi-file code edit proposal (requires your approval before applying)"
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full border border-sky-500/35 bg-sky-500/10 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 disabled:opacity-45 cursor-pointer"
+              >
+                {patchPlanning ? (
+                  <Loader2 className="w-3 h-3 animate-spin" />
+                ) : (
+                  <FileDiff className="w-3 h-3" />
+                )}
+                <span>{patchPlanning ? 'Planning edits...' : 'Propose Patches'}</span>
               </button>
             )}
           </div>

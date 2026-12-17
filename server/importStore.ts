@@ -2,12 +2,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type {
   HumanDecisionStatus,
+  ImportedFileEntry,
   ImportedWorkspaceDetail,
   ImportedWorkspaceSummary,
   PublishedPrCommentRecord,
   ReviewFinding,
   ReviewReport,
+  WorkspaceDiffSummary,
+  WorkspaceFileDiffEntry,
+  WorkspaceFileMutationOp,
 } from '../src/types/contracts.ts';
+import {
+  IMPORT_LIMITS,
+  ImportValidationError,
+  checkFileExclusionReason,
+  detectLanguageFromPath,
+  sanitizeArchivePath,
+} from './zipImportService.ts';
 
 interface PersistedImportsDb {
   imports: ImportedWorkspaceDetail[];
@@ -153,17 +164,251 @@ async function persistStore(store: GlobalImportStore): Promise<void> {
 }
 
 export function toImportSummary(detail: ImportedWorkspaceDetail): ImportedWorkspaceSummary {
-  const { files: _files, rawDiff: _rawDiff, ...summary } = detail;
+  const { files: _files, rawDiff: _rawDiff, baselineFiles: _baseline, ...summary } = detail;
   return summary;
+}
+
+function buildBaselineSnapshot(files: ImportedFileEntry[]): Record<string, string> {
+  const baseline: Record<string, string> = {};
+  for (const f of files) {
+    baseline[f.path] = f.content;
+  }
+  return baseline;
 }
 
 export async function saveImportedWorkspace(
   detail: ImportedWorkspaceDetail,
 ): Promise<ImportedWorkspaceDetail> {
   const store = await ensureInitialized();
-  store.importsById.set(detail.id, detail);
+  const normalized: ImportedWorkspaceDetail = {
+    ...detail,
+    baselineFiles: detail.baselineFiles ?? buildBaselineSnapshot(detail.files),
+  };
+  store.importsById.set(normalized.id, normalized);
   await persistStore(store);
-  return detail;
+  return normalized;
+}
+
+export function createSimpleUnifiedDiff(
+  filePath: string,
+  oldText: string,
+  newText: string,
+): { additions: number; deletions: number; patch: string } {
+  const oldLines = oldText.length === 0 ? [] : oldText.split(/\r?\n/);
+  const newLines = newText.length === 0 ? [] : newText.split(/\r?\n/);
+
+  let prefix = 0;
+  while (
+    prefix < oldLines.length &&
+    prefix < newLines.length &&
+    oldLines[prefix] === newLines[prefix]
+  ) {
+    prefix += 1;
+  }
+
+  let suffix = 0;
+  while (
+    oldLines.length - 1 - suffix >= prefix &&
+    newLines.length - 1 - suffix >= prefix &&
+    oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]
+  ) {
+    suffix += 1;
+  }
+
+  const removedSlice = oldLines.slice(prefix, oldLines.length - suffix);
+  const addedSlice = newLines.slice(prefix, newLines.length - suffix);
+  const contextBefore = oldLines.slice(Math.max(0, prefix - 2), prefix);
+  const contextAfter = oldLines.slice(
+    oldLines.length - suffix,
+    Math.min(oldLines.length, oldLines.length - suffix + 2),
+  );
+
+  const oldStart = Math.max(1, prefix - contextBefore.length + 1);
+  const newStart = oldStart;
+  const oldCount = contextBefore.length + removedSlice.length + contextAfter.length;
+  const newCount = contextBefore.length + addedSlice.length + contextAfter.length;
+
+  const hunkLines = [
+    `--- a/${filePath}`,
+    `+++ b/${filePath}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+    ...contextBefore.map((l) => ` ${l}`),
+    ...removedSlice.map((l) => `-${l}`),
+    ...addedSlice.map((l) => `+${l}`),
+    ...contextAfter.map((l) => ` ${l}`),
+  ];
+
+  return {
+    additions: addedSlice.length,
+    deletions: removedSlice.length,
+    patch: hunkLines.slice(0, 120).join('\n'),
+  };
+}
+
+export function computeWorkspaceDiff(detail: ImportedWorkspaceDetail): WorkspaceDiffSummary {
+  const baseline = detail.baselineFiles ?? {};
+  const currentByPath = new Map(detail.files.map((f) => [f.path, f]));
+  const allPaths = Array.from(
+    new Set([...Object.keys(baseline), ...detail.files.map((f) => f.path)]),
+  ).sort();
+
+  const changedFiles: WorkspaceFileDiffEntry[] = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+
+  for (const p of allPaths) {
+    const oldContent = baseline[p];
+    const current = currentByPath.get(p);
+
+    if (oldContent === undefined && current) {
+      const diff = createSimpleUnifiedDiff(p, '', current.content);
+      totalAdditions += diff.additions;
+      changedFiles.push({
+        path: p,
+        status: 'added',
+        additions: diff.additions,
+        deletions: 0,
+        patch: diff.patch,
+      });
+    } else if (oldContent !== undefined && !current) {
+      const diff = createSimpleUnifiedDiff(p, oldContent, '');
+      totalDeletions += diff.deletions;
+      changedFiles.push({
+        path: p,
+        status: 'deleted',
+        additions: 0,
+        deletions: diff.deletions,
+        patch: diff.patch,
+      });
+    } else if (oldContent !== undefined && current && oldContent !== current.content) {
+      const diff = createSimpleUnifiedDiff(p, oldContent, current.content);
+      totalAdditions += diff.additions;
+      totalDeletions += diff.deletions;
+      changedFiles.push({
+        path: p,
+        status: 'modified',
+        additions: diff.additions,
+        deletions: diff.deletions,
+        patch: diff.patch,
+      });
+    }
+  }
+
+  return {
+    importId: detail.id,
+    label: detail.label,
+    repoFullName: detail.repoFullName,
+    branch: detail.branch,
+    commitSha: detail.commitSha,
+    changedFiles,
+    totalAdditions,
+    totalDeletions,
+  };
+}
+
+export async function updateImportedWorkspaceFiles(params: {
+  userId: string;
+  importId: string;
+  ops: WorkspaceFileMutationOp[];
+  nextBranch?: string;
+  nextCommitSha?: string;
+  rebaseBaseline?: boolean;
+}): Promise<ImportedWorkspaceDetail | null> {
+  const store = await ensureInitialized();
+  const existing = store.importsById.get(params.importId);
+  if (!existing || existing.userId !== params.userId) return null;
+
+  const baseline = existing.baselineFiles ?? buildBaselineSnapshot(existing.files);
+  const fileMap = new Map(existing.files.map((f) => [f.path, { ...f }]));
+
+  for (const op of params.ops) {
+    const clean = sanitizeArchivePath(op.path);
+    if (!clean.ok) {
+      throw new ImportValidationError(clean.reason);
+    }
+    const exclusion = checkFileExclusionReason(clean.path);
+    if (exclusion && op.action !== 'delete') {
+      throw new ImportValidationError(exclusion);
+    }
+
+    if (op.action === 'delete') {
+      fileMap.delete(clean.path);
+      continue;
+    }
+
+    if (op.action === 'reset') {
+      const orig = baseline[clean.path];
+      if (orig === undefined) {
+        fileMap.delete(clean.path);
+      } else {
+        fileMap.set(clean.path, {
+          path: clean.path,
+          language: detectLanguageFromPath(clean.path),
+          size: Buffer.byteLength(orig, 'utf8'),
+          lines: orig.split(/\r?\n/).length,
+          status: 'unchanged',
+          content: orig,
+        });
+      }
+      continue;
+    }
+
+    const content = typeof op.content === 'string' ? op.content : '';
+    const size = Buffer.byteLength(content, 'utf8');
+    if (size > IMPORT_LIMITS.MAX_FILE_BYTES) {
+      throw new ImportValidationError(
+        `${clean.path} exceeds max file size (${IMPORT_LIMITS.MAX_FILE_BYTES} bytes).`,
+      );
+    }
+
+    const existedInBaseline = baseline[clean.path] !== undefined;
+    const status = !existedInBaseline
+      ? 'added'
+      : baseline[clean.path] === content
+        ? 'unchanged'
+        : 'modified';
+
+    fileMap.set(clean.path, {
+      path: clean.path,
+      language: detectLanguageFromPath(clean.path),
+      size,
+      lines: content.split(/\r?\n/).length,
+      status,
+      content,
+    });
+  }
+
+  const nextFiles = Array.from(fileMap.values());
+  if (nextFiles.length > IMPORT_LIMITS.MAX_FILES_PER_IMPORT) {
+    throw new ImportValidationError(
+      `Workspace cannot exceed ${IMPORT_LIMITS.MAX_FILES_PER_IMPORT} files.`,
+    );
+  }
+  const totalBytes = nextFiles.reduce((s, f) => s + f.size, 0);
+  if (totalBytes > IMPORT_LIMITS.MAX_UNCOMPRESSED_BYTES) {
+    throw new ImportValidationError('Workspace exceeds total size limit (6 MB).');
+  }
+
+  const nextBaseline = params.rebaseBaseline ? buildBaselineSnapshot(nextFiles) : baseline;
+  const normalizedFiles = params.rebaseBaseline
+    ? nextFiles.map((f) => ({ ...f, status: 'unchanged' as const }))
+    : nextFiles;
+
+  const updated: ImportedWorkspaceDetail = {
+    ...existing,
+    branch: params.nextBranch ?? existing.branch,
+    commitSha: params.nextCommitSha ?? existing.commitSha,
+    files: normalizedFiles,
+    baselineFiles: nextBaseline,
+    includedFiles: normalizedFiles.length,
+    totalFiles: Math.max(existing.totalFiles, normalizedFiles.length),
+    totalBytes,
+    updatedAt: new Date().toISOString(),
+  };
+
+  store.importsById.set(updated.id, updated);
+  await persistStore(store);
+  return updated;
 }
 
 export async function listUserImports(userId: string): Promise<ImportedWorkspaceDetail[]> {

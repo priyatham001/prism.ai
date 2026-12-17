@@ -83,8 +83,10 @@ interface CodeEditorCanvasProps {
   selectedFindingId: string | null;
   highlightLine: number | null;
   editMode: boolean;
+  isUnsaved?: boolean;
   onToggleEditMode: () => void;
   onChangeContent: (nextContent: string) => void;
+  onSaveFile?: () => void;
   onSelectFinding: (finding: CodeFinding) => void;
 }
 
@@ -94,8 +96,10 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
   selectedFindingId,
   highlightLine,
   editMode,
+  isUnsaved = false,
   onToggleEditMode,
   onChangeContent,
+  onSaveFile,
   onSelectFinding,
 }) => {
   const lineRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -136,6 +140,11 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
               Modified
             </span>
           )}
+          {isUnsaved && (
+            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0">
+              Unsaved
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -156,6 +165,47 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
           <textarea
             value={file.content}
             onChange={(e) => onChangeContent(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                e.preventDefault();
+                onSaveFile?.();
+                return;
+              }
+              if (e.key === 'Tab') {
+                e.preventDefault();
+                const target = e.currentTarget;
+                const start = target.selectionStart;
+                const end = target.selectionEnd;
+                const next =
+                  file.content.slice(0, start) + '  ' + file.content.slice(end);
+                onChangeContent(next);
+                requestAnimationFrame(() => {
+                  target.selectionStart = target.selectionEnd = start + 2;
+                });
+                return;
+              }
+              if (e.key === 'Enter') {
+                const target = e.currentTarget;
+                const start = target.selectionStart;
+                const lineStart = file.content.lastIndexOf('\n', start - 1) + 1;
+                const currentLine = file.content.slice(lineStart, start);
+                const indentMatch = currentLine.match(/^([ \t]+)/);
+                if (indentMatch) {
+                  e.preventDefault();
+                  const indent = indentMatch[1];
+                  const next =
+                    file.content.slice(0, start) +
+                    '\n' +
+                    indent +
+                    file.content.slice(target.selectionEnd);
+                  onChangeContent(next);
+                  requestAnimationFrame(() => {
+                    const cursor = start + 1 + indent.length;
+                    target.selectionStart = target.selectionEnd = cursor;
+                  });
+                }
+              }
+            }}
             spellCheck={false}
             aria-label={`Edit ${file.path}`}
             className="flex-1 w-full h-full p-4 bg-transparent font-mono-dev text-[12.5px] leading-6 text-zinc-900 dark:text-zinc-100 resize-none focus:outline-none"

@@ -52,8 +52,10 @@ import type {
   CodeReviewReport,
   DashboardSummary,
   ImportedWorkspaceDetail,
+  GitHubConnectionStatus,
   GitHubImportMetadata,
   GroqSettingsPublic,
+  MultiFilePatchItem,
   PrismProject,
   ReviewReport,
   SavedItem,
@@ -82,7 +84,13 @@ import {
   runCodeAnalysis,
   updateSettings,
 } from '../../services/workspaceService';
-import { runMultiAgentReview } from '../../services/reviewService';
+import {
+  getGitHubStatus,
+  runMultiAgentReview,
+  saveWorkspaceFiles,
+} from '../../services/reviewService';
+import { FileExplorerTree } from '../studio/FileExplorerTree';
+import { GitSyncDrawer } from '../studio/GitSyncDrawer';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { DashboardView } from '../dashboard/DashboardView';
 import { AiWorkspaceView, StudioSharedContext } from '../workspace/AiWorkspaceView';
@@ -249,6 +257,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [fixPreview, setFixPreview] = useState<CodeFixSuggestion | null>(null);
   const [generatingFixId, setGeneratingFixId] = useState<string | null>(null);
   const [fixError, setFixError] = useState<string | null>(null);
+  const [unsavedPaths, setUnsavedPaths] = useState<Set<string>>(() => new Set());
+  const [autoSaveEnabled, setAutoSaveEnabled] = useState(true);
+  const [savingWorkspace, setSavingWorkspace] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [lastSavedAt, setLastSavedAt] = useState<string | null>(null);
+  const [gitSyncOpen, setGitSyncOpen] = useState(false);
+  const [ghStatus, setGhStatus] = useState<GitHubConnectionStatus | null>(null);
 
   // Import Modals & File Inputs
   const [githubModalOpen, setGithubModalOpen] = useState(false);
@@ -288,6 +303,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setSavedItems(saved);
       setReviewHistory(reviews);
       if (provs.length > 0) setAdminProviders(provs);
+      void getGitHubStatus()
+        .then((s) => setGhStatus(s))
+        .catch(() => {});
       if (groqRes) setGroqSettings(groqRes);
       if (teamMeRes?.identity) {
         setTeamIdentity(teamMeRes.identity);
@@ -474,6 +492,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           owner,
           repo,
           branch: detail.branch || 'main',
+          ...(detail.commitSha ? { commitSha: detail.commitSha } : {}),
           ...(detail.prNumber ? { pullNumber: detail.prNumber } : {}),
           sourceUrl: `https://github.com/${detail.repoFullName}`,
           totalFilesFound: detail.totalFiles,
@@ -482,6 +501,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           truncated: detail.skippedFiles > 0,
         };
       }
+      setUnsavedPaths(new Set());
+      setSaveError(null);
       void loadCodeSetIntoWorkspace(filesToLoad, detail.label, ghMeta, false);
     },
     [loadCodeSetIntoWorkspace],
@@ -650,6 +671,130 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
+  const handleSaveWorkspace = useCallback(async () => {
+    if (savingWorkspace || unsavedPaths.size === 0) return;
+    if (!activeImport) {
+      setUnsavedPaths(new Set());
+      setLastSavedAt(new Date().toISOString());
+      return;
+    }
+    setSavingWorkspace(true);
+    setSaveError(null);
+    try {
+      const ops = Array.from(unsavedPaths).map((path) => {
+        const match = codeFiles.find((f) => f.path === path);
+        if (!match) return { action: 'delete' as const, path };
+        return { action: 'update' as const, path, content: match.content };
+      });
+      const res = await saveWorkspaceFiles(activeImport.id, ops);
+      setActiveImport(res.importDetail);
+      setUnsavedPaths(new Set());
+      setLastSavedAt(new Date().toISOString());
+    } catch (err) {
+      setSaveError(err instanceof Error ? err.message : 'Unable to persist workspace changes.');
+    } finally {
+      setSavingWorkspace(false);
+    }
+  }, [activeImport, codeFiles, savingWorkspace, unsavedPaths]);
+
+  useEffect(() => {
+    if (!autoSaveEnabled || !activeImport || unsavedPaths.size === 0 || savingWorkspace) return;
+    const timer = window.setTimeout(() => {
+      void handleSaveWorkspace();
+    }, 1200);
+    return () => window.clearTimeout(timer);
+  }, [autoSaveEnabled, activeImport, unsavedPaths, savingWorkspace, handleSaveWorkspace]);
+
+  const handleCreateWorkspaceFile = useCallback(
+    async (newPath: string) => {
+      const clean = newPath.trim().replace(/^\/+/, '');
+      if (!clean) return;
+      if (codeFiles.some((f) => f.path === clean)) {
+        openFileTab(clean);
+        return;
+      }
+      const nextFile: CodeProjectFile = {
+        path: clean,
+        name: clean.split('/').pop() || clean,
+        content: '',
+        language: clean.split('.').pop() || 'text',
+        size: 0,
+        changed: true,
+      };
+      setCodeFiles((prev) => [...prev, nextFile]);
+      openFileTab(clean);
+      setUnsavedPaths((prev) => new Set(prev).add(clean));
+    },
+    [codeFiles, openFileTab],
+  );
+
+  const handleDeleteWorkspaceFile = useCallback(
+    async (targetPath: string) => {
+      setCodeFiles((prev) => prev.filter((f) => f.path !== targetPath));
+      closeFileTab(targetPath);
+      setUnsavedPaths((prev) => new Set(prev).add(targetPath));
+    },
+    [closeFileTab],
+  );
+
+  const handleResetWorkspaceFile = useCallback(
+    async (targetPath: string) => {
+      if (!activeImport) return;
+      try {
+        const res = await saveWorkspaceFiles(activeImport.id, [
+          { action: 'reset', path: targetPath },
+        ]);
+        setActiveImport(res.importDetail);
+        syncImportToStudioWorkspace(res.importDetail, selectedImportPaths);
+      } catch (err) {
+        setSaveError(err instanceof Error ? err.message : 'Unable to reset file.');
+      }
+    },
+    [activeImport, selectedImportPaths, syncImportToStudioWorkspace],
+  );
+
+  const handleApplyPatchPlan = useCallback(
+    async (patches: MultiFilePatchItem[]) => {
+      if (patches.length === 0) return;
+      const nextFiles = [...codeFiles];
+      for (const patch of patches) {
+        const idx = nextFiles.findIndex((f) => f.path === patch.path);
+        const fileObj: CodeProjectFile = {
+          path: patch.path,
+          name: patch.path.split('/').pop() || patch.path,
+          content: patch.proposedContent,
+          language: patch.path.split('.').pop() || 'text',
+          size: patch.proposedContent.length,
+          changed: true,
+        };
+        if (idx >= 0) nextFiles[idx] = fileObj;
+        else nextFiles.push(fileObj);
+      }
+      setCodeFiles(nextFiles);
+      if (patches[0]) openFileTab(patches[0].path);
+
+      if (activeImport) {
+        const res = await saveWorkspaceFiles(
+          activeImport.id,
+          patches.map((p) => ({
+            action: p.action === 'create' ? ('create' as const) : ('update' as const),
+            path: p.path,
+            content: p.proposedContent,
+          })),
+        );
+        setActiveImport(res.importDetail);
+        setLastSavedAt(new Date().toISOString());
+      } else {
+        setUnsavedPaths((prev) => {
+          const s = new Set(prev);
+          patches.forEach((p) => s.add(p.path));
+          return s;
+        });
+      }
+    },
+    [activeImport, codeFiles, openFileTab],
+  );
+
   const handleConfirmApplyFix = async (fix: CodeFixSuggestion) => {
     const nextFiles = codeFiles.map((f) =>
       f.path === fix.filePath
@@ -657,6 +802,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         : f,
     );
     setCodeFiles(nextFiles);
+    setUnsavedPaths((prev) => new Set(prev).add(fix.filePath));
     setFixPreview(null);
     setFixError(null);
     await handleRunCodeReview(nextFiles);
@@ -1057,35 +1203,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               No repository loaded yet
             </p>
           ) : (
-            <div className="max-h-44 overflow-y-auto space-y-0.5">
-              {filteredCodeFiles.map((file) => {
-                const selected = activeTab === 'workspace' && file.path === activeFilePath;
-                const issueCount =
-                  codeReport?.findings.filter((f) => f.filePath === file.path).length || 0;
-                return (
-                  <button
-                    key={file.path}
-                    type="button"
-                    onClick={() => openFileTab(file.path)}
-                    title={file.path}
-                    className={`w-full flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] transition-colors cursor-pointer ${
-                      selected
-                        ? 'bg-zinc-200/80 dark:bg-white/[0.1] text-zinc-950 dark:text-white font-medium'
-                        : 'text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200/50 dark:hover:bg-white/[0.05]'
-                    }`}
-                  >
-                    <span className="flex items-center gap-1.5 min-w-0">
-                      <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-65" />
-                      <span className="truncate font-mono-dev text-[11.5px]">{file.path}</span>
-                    </span>
-                    {issueCount > 0 && (
-                      <span className="text-[10px] font-mono-dev px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 shrink-0 tabular-nums">
-                        {issueCount}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            <div className="max-h-56 overflow-y-auto pr-0.5">
+              <FileExplorerTree
+                files={codeFiles}
+                activeFilePath={activeTab === 'workspace' ? activeFilePath : null}
+                report={codeReport}
+                query={explorerQuery}
+                dirtyPaths={unsavedPaths}
+                onSelectFile={(path) => openFileTab(path)}
+                onCreateFile={(path) => void handleCreateWorkspaceFile(path)}
+                onDeleteFile={(path) => void handleDeleteWorkspaceFile(path)}
+                onResetFile={
+                  activeImport ? (path) => void handleResetWorkspaceFile(path) : undefined
+                }
+              />
             </div>
           )}
         </div>
@@ -1553,6 +1684,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   fixPreview={fixPreview}
                   generatingFixId={generatingFixId}
                   fixError={fixError}
+                  unsavedPaths={unsavedPaths}
+                  autoSaveEnabled={autoSaveEnabled}
+                  savingWorkspace={savingWorkspace}
+                  saveError={saveError}
+                  lastSavedAt={lastSavedAt}
+                  onSaveWorkspace={() => void handleSaveWorkspace()}
+                  onToggleAutoSave={() => setAutoSaveEnabled((prev) => !prev)}
+                  onOpenGitSync={() => {
+                    void getGitHubStatus().then((s) => setGhStatus(s)).catch(() => {});
+                    setGitSyncOpen(true);
+                  }}
                   onSelectTab={(path) => openFileTab(path)}
                   onCloseTab={closeFileTab}
                   onUpdateFileContent={(path, nextContent) => {
@@ -1563,6 +1705,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                           : f,
                       ),
                     );
+                    setUnsavedPaths((prev) => new Set(prev).add(path));
                   }}
                   onTriggerImport={handleTriggerImport}
                   onRunCodeReview={() => void handleRunCodeReview()}
@@ -1602,6 +1745,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   voiceModalOpen={voiceModalOpen}
                   embedded={true}
                   studioContext={studioContext}
+                  studioFiles={codeFiles}
+                  onApplyMultiFilePatches={handleApplyPatchPlan}
                   teamTasks={teamTasks}
                   selectedTaskId={selectedTaskId}
                   pendingQuickPrompt={pendingQuickPrompt}
@@ -1790,11 +1935,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onAttachToChat={(detail, paths) => {
               setActiveImport(detail);
               setSelectedImportPaths(paths);
+              syncImportToStudioWorkspace(detail, paths);
               setActiveTab('workspace');
             }}
             onRunCodeReview={async (detail, paths) => {
               setActiveImport(detail);
               setSelectedImportPaths(paths);
+              syncImportToStudioWorkspace(detail, paths);
               setActiveTab('review');
               try {
                 const res = await runMultiAgentReview({
@@ -1844,6 +1991,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         projects={projects}
         onClose={() => setOpenProjectModalOpen(false)}
         onSelectProject={(proj) => handleOpenProjectInWorkspace(proj.id)}
+      />
+
+      <GitSyncDrawer
+        open={gitSyncOpen}
+        importDetail={activeImport}
+        githubConnected={Boolean(ghStatus?.connected)}
+        githubUsername={ghStatus?.username ?? null}
+        onClose={() => setGitSyncOpen(false)}
+        onWorkspaceUpdated={(updated) => {
+          setActiveImport(updated);
+          syncImportToStudioWorkspace(updated, selectedImportPaths);
+        }}
       />
 
       {/* Embedded Admin Controls Drawer (preserves active workspace state) */}

@@ -131,6 +131,7 @@ import { isCloudSqlConfigured } from '../src/db/index.ts';
 import type * as WorkspaceRepoModule from '../src/db/workspaceRepository.ts';
 import { registerGroqRoutes } from './groqRoutes.ts';
 import { registerTeamRoutes } from './teamRoutes.ts';
+import { registerWorkspaceGitRoutes } from './workspaceGitRoutes.ts';
 import { archiveSubmittedAiPrompt, finalizeArchivedAiPrompt } from './teamService.ts';
 
 let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
@@ -2509,7 +2510,12 @@ export function createAuthApp(): Express {
       const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
       const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
       const files = rawFiles.map((f: Record<string, unknown>) => ({
-        name: typeof f['name'] === 'string' ? f['name'] : 'file.txt',
+        name:
+          typeof f['name'] === 'string'
+            ? f['name']
+            : typeof f['path'] === 'string'
+              ? f['path']
+              : 'file.txt',
         content: typeof f['content'] === 'string' ? f['content'] : '',
       }));
       const imported = buildIndividualFilesImport({
@@ -2741,6 +2747,7 @@ export function createAuthApp(): Express {
   // Groq API Integration & Team Documentation / Prompt Archive Routes
   registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
   registerTeamRoutes(app, { requireAuth, requireSameOrigin });
+  registerWorkspaceGitRoutes(app, { requireAuth, requireSameOrigin });
 
   // Guarantee JSON responses for unknown /api/* routes (never HTML or text/plain)
   app.use('/api', (_req, res) => {

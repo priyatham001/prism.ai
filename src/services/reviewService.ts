@@ -1,14 +1,20 @@
 import type {
+  FrameworkAnalysisResult,
+  GitCommitResult,
   GitHubBranchSummary,
   GitHubCommitSummary,
   GitHubConnectionStatus,
   GitHubPullRequestSummary,
   GitHubRepoSummary,
+  GitPullRequestResult,
   HumanDecisionStatus,
   ImportedWorkspaceDetail,
   ImportedWorkspaceSummary,
+  MultiFilePatchPlan,
   ReviewAgentId,
   ReviewReport,
+  WorkspaceDiffSummary,
+  WorkspaceFileMutationOp,
 } from '../types/contracts';
 import { apiUrl, resolveAuthHeader } from './workspaceService';
 
@@ -232,4 +238,82 @@ export function requestFindingExplanation(payload: {
       body: JSON.stringify({ question: payload.question || '' }),
     },
   );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Persisted Workspace Edits, Diff, Git Sync & Multi-File AI Patches          */
+/* -------------------------------------------------------------------------- */
+
+export function saveWorkspaceFiles(
+  importId: string,
+  ops: WorkspaceFileMutationOp[],
+): Promise<{
+  ok: boolean;
+  importDetail: ImportedWorkspaceDetail;
+  diff: WorkspaceDiffSummary;
+  framework: FrameworkAnalysisResult;
+}> {
+  return apiRequest(`/api/imports/${encodeURIComponent(importId)}/files`, {
+    method: 'PATCH',
+    body: JSON.stringify({ ops }),
+  });
+}
+
+export function fetchWorkspaceDiff(importId: string): Promise<{
+  ok: boolean;
+  diff: WorkspaceDiffSummary;
+  framework: FrameworkAnalysisResult;
+}> {
+  return apiRequest(`/api/imports/${encodeURIComponent(importId)}/diff`);
+}
+
+export function createGitBranch(payload: {
+  repoFullName: string;
+  branchName: string;
+  fromBranch?: string;
+  importId?: string;
+}): Promise<{ ok: boolean; branch: string; sha: string }> {
+  return apiRequest('/api/github/git/branch', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function commitWorkspaceToGit(payload: {
+  importId?: string;
+  repoFullName: string;
+  branchName: string;
+  commitMessage: string;
+  changes?: Array<{ path: string; status: 'added' | 'modified' | 'deleted'; content?: string }>;
+  confirmed: boolean;
+}): Promise<GitCommitResult> {
+  return apiRequest('/api/github/git/commit', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function createGitPullRequest(payload: {
+  repoFullName: string;
+  title: string;
+  body: string;
+  headBranch: string;
+  baseBranch?: string;
+  confirmed: boolean;
+}): Promise<GitPullRequestResult> {
+  return apiRequest('/api/github/git/pull-request', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function generateAiPatchPlan(payload: {
+  instruction: string;
+  activeFilePath?: string | null;
+  files: Array<{ path: string; content: string; language: string }>;
+}): Promise<{ ok: boolean; plan: MultiFilePatchPlan }> {
+  return apiRequest('/api/code/patch-plan', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 }

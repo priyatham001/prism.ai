@@ -3567,12 +3567,22 @@ async function fetchGitHubArchiveImport(params) {
   });
   const filteredFiles = params.selectedPaths?.length ? extracted.files.filter((f) => params.selectedPaths.includes(f.path)) : extracted.files;
   const finalFiles = filteredFiles.length > 0 ? filteredFiles : extracted.files;
+  let commitSha;
+  try {
+    const refUrl = `https://api.github.com/repos/${params.owner}/${params.repo}/git/ref/heads/${encodeURIComponent(resolvedBranch)}`;
+    const refRes = await githubApiJson(refUrl, params.token);
+    if (refRes.data?.object?.sha) {
+      commitSha = refRes.data.object.sha;
+    }
+  } catch {
+  }
   return {
     ...extracted,
     sourceType: "github_repo",
     label: `${params.fullName} (${resolvedBranch})`,
     repoFullName: params.fullName,
     branch: resolvedBranch,
+    ...commitSha ? { commitSha } : {},
     includedFiles: finalFiles.length,
     totalBytes: finalFiles.reduce((sum, f) => sum + f.size, 0),
     files: finalFiles
@@ -3858,6 +3868,193 @@ async function publishPullRequestComment(params) {
     htmlUrl: data.html_url
   };
 }
+function assertSafeGitBranchName(branch) {
+  const clean = branch.trim();
+  if (!clean || clean.length > 120 || !/^[A-Za-z0-9._/-]+$/.test(clean) || clean.includes("..")) {
+    throw new ImportValidationError("Invalid Git branch name.");
+  }
+  return clean;
+}
+async function createGitHubBranch(params) {
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      "Connect your GitHub account via OAuth before creating branches.",
+      401
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const branchName = assertSafeGitBranchName(params.branchName);
+  if (branchName === "main" || branchName === "master") {
+    throw new ImportValidationError("Create a non-main feature branch name (e.g. feat/prism-fix).");
+  }
+  const baseBranch = params.fromBranch ? assertSafeGitBranchName(params.fromBranch) : "main";
+  const { data: baseRef } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
+    token
+  );
+  await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/refs`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        ref: `refs/heads/${branchName}`,
+        sha: baseRef.object.sha
+      })
+    }
+  );
+  return { branch: branchName, sha: baseRef.object.sha };
+}
+async function commitChangesToGitHubBranch(params) {
+  if (!params.confirmed) {
+    throw new ImportValidationError(
+      "Explicit user confirmation is required before committing changes to GitHub.",
+      400
+    );
+  }
+  const branchName = assertSafeGitBranchName(params.branchName);
+  if (branchName === "main" || branchName === "master") {
+    throw new ImportValidationError(
+      "Direct commits to main/master are blocked. Commit to a feature branch and request Priyatham (P4 Super Admin) Pull Request approval.",
+      403
+    );
+  }
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      "Connect your GitHub account via OAuth before pushing commits.",
+      401
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const message = params.commitMessage.trim();
+  if (!message || message.length > 500) {
+    throw new ImportValidationError("A concise commit message (1-500 characters) is required.");
+  }
+  if (!params.changes.length) {
+    throw new ImportValidationError("No modified, added, or deleted files to commit.");
+  }
+  const { data: refData } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/ref/heads/${encodeURIComponent(branchName)}`,
+    token
+  );
+  const parentCommitSha = refData.object.sha;
+  const { data: parentCommit } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/commits/${parentCommitSha}`,
+    token
+  );
+  const treeEntries = [];
+  for (const ch of params.changes) {
+    const clean = sanitizeArchivePath(ch.path);
+    if (!clean.ok) throw new ImportValidationError(clean.reason);
+    const exclusion = checkFileExclusionReason(clean.path);
+    if (exclusion && ch.status !== "deleted") {
+      throw new ImportValidationError(exclusion);
+    }
+    if (ch.status === "deleted") {
+      treeEntries.push({ path: clean.path, mode: "100644", type: "blob", sha: null });
+      continue;
+    }
+    const { data: blob } = await githubApiJson(
+      `https://api.github.com/repos/${target.owner}/${target.repo}/git/blobs`,
+      token,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          content: ch.content ?? "",
+          encoding: "utf-8"
+        })
+      }
+    );
+    treeEntries.push({ path: clean.path, mode: "100644", type: "blob", sha: blob.sha });
+  }
+  const { data: newTree } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/trees`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        base_tree: parentCommit.tree.sha,
+        tree: treeEntries
+      })
+    }
+  );
+  const { data: newCommit } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/commits`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message,
+        tree: newTree.sha,
+        parents: [parentCommitSha]
+      })
+    }
+  );
+  await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/git/refs/heads/${encodeURIComponent(branchName)}`,
+    token,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sha: newCommit.sha, force: false })
+    }
+  );
+  return {
+    commitSha: newCommit.sha,
+    commitUrl: newCommit.html_url,
+    filesCommitted: treeEntries.length
+  };
+}
+async function createGitHubPullRequest(params) {
+  if (!params.confirmed) {
+    throw new ImportValidationError(
+      "Explicit user confirmation is required before opening a Pull Request.",
+      400
+    );
+  }
+  const token = await getUserGitHubToken(params.userId);
+  if (!token) {
+    throw new ImportValidationError(
+      "Connect your GitHub account via OAuth before opening Pull Requests.",
+      401
+    );
+  }
+  const target = parseGitHubTarget(params.repoFullName);
+  const headBranch = assertSafeGitBranchName(params.headBranch);
+  const baseBranch = assertSafeGitBranchName(params.baseBranch);
+  if (headBranch === baseBranch) {
+    throw new ImportValidationError("Head branch and base branch must differ.");
+  }
+  const title = params.title.trim();
+  if (!title) {
+    throw new ImportValidationError("Pull Request title is required.");
+  }
+  const { data } = await githubApiJson(
+    `https://api.github.com/repos/${target.owner}/${target.repo}/pulls`,
+    token,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        title,
+        body: params.body.trim(),
+        head: headBranch,
+        base: baseBranch
+      })
+    }
+  );
+  return {
+    number: data.number,
+    title: data.title,
+    htmlUrl: data.html_url
+  };
+}
 var GITHUB_KV_KEY, GITHUB_STATE_COOKIE;
 var init_githubService = __esm({
   "server/githubService.ts"() {
@@ -3968,14 +4165,198 @@ async function persistStore(store) {
   }
 }
 function toImportSummary(detail) {
-  const { files: _files, rawDiff: _rawDiff, ...summary } = detail;
+  const { files: _files, rawDiff: _rawDiff, baselineFiles: _baseline, ...summary } = detail;
   return summary;
+}
+function buildBaselineSnapshot(files) {
+  const baseline = {};
+  for (const f of files) {
+    baseline[f.path] = f.content;
+  }
+  return baseline;
 }
 async function saveImportedWorkspace(detail) {
   const store = await ensureInitialized();
-  store.importsById.set(detail.id, detail);
+  const normalized = {
+    ...detail,
+    baselineFiles: detail.baselineFiles ?? buildBaselineSnapshot(detail.files)
+  };
+  store.importsById.set(normalized.id, normalized);
   await persistStore(store);
-  return detail;
+  return normalized;
+}
+function createSimpleUnifiedDiff(filePath, oldText, newText) {
+  const oldLines = oldText.length === 0 ? [] : oldText.split(/\r?\n/);
+  const newLines = newText.length === 0 ? [] : newText.split(/\r?\n/);
+  let prefix = 0;
+  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (oldLines.length - 1 - suffix >= prefix && newLines.length - 1 - suffix >= prefix && oldLines[oldLines.length - 1 - suffix] === newLines[newLines.length - 1 - suffix]) {
+    suffix += 1;
+  }
+  const removedSlice = oldLines.slice(prefix, oldLines.length - suffix);
+  const addedSlice = newLines.slice(prefix, newLines.length - suffix);
+  const contextBefore = oldLines.slice(Math.max(0, prefix - 2), prefix);
+  const contextAfter = oldLines.slice(
+    oldLines.length - suffix,
+    Math.min(oldLines.length, oldLines.length - suffix + 2)
+  );
+  const oldStart = Math.max(1, prefix - contextBefore.length + 1);
+  const newStart = oldStart;
+  const oldCount = contextBefore.length + removedSlice.length + contextAfter.length;
+  const newCount = contextBefore.length + addedSlice.length + contextAfter.length;
+  const hunkLines = [
+    `--- a/${filePath}`,
+    `+++ b/${filePath}`,
+    `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`,
+    ...contextBefore.map((l) => ` ${l}`),
+    ...removedSlice.map((l) => `-${l}`),
+    ...addedSlice.map((l) => `+${l}`),
+    ...contextAfter.map((l) => ` ${l}`)
+  ];
+  return {
+    additions: addedSlice.length,
+    deletions: removedSlice.length,
+    patch: hunkLines.slice(0, 120).join("\n")
+  };
+}
+function computeWorkspaceDiff(detail) {
+  const baseline = detail.baselineFiles ?? {};
+  const currentByPath = new Map(detail.files.map((f) => [f.path, f]));
+  const allPaths = Array.from(
+    /* @__PURE__ */ new Set([...Object.keys(baseline), ...detail.files.map((f) => f.path)])
+  ).sort();
+  const changedFiles = [];
+  let totalAdditions = 0;
+  let totalDeletions = 0;
+  for (const p of allPaths) {
+    const oldContent = baseline[p];
+    const current = currentByPath.get(p);
+    if (oldContent === void 0 && current) {
+      const diff = createSimpleUnifiedDiff(p, "", current.content);
+      totalAdditions += diff.additions;
+      changedFiles.push({
+        path: p,
+        status: "added",
+        additions: diff.additions,
+        deletions: 0,
+        patch: diff.patch
+      });
+    } else if (oldContent !== void 0 && !current) {
+      const diff = createSimpleUnifiedDiff(p, oldContent, "");
+      totalDeletions += diff.deletions;
+      changedFiles.push({
+        path: p,
+        status: "deleted",
+        additions: 0,
+        deletions: diff.deletions,
+        patch: diff.patch
+      });
+    } else if (oldContent !== void 0 && current && oldContent !== current.content) {
+      const diff = createSimpleUnifiedDiff(p, oldContent, current.content);
+      totalAdditions += diff.additions;
+      totalDeletions += diff.deletions;
+      changedFiles.push({
+        path: p,
+        status: "modified",
+        additions: diff.additions,
+        deletions: diff.deletions,
+        patch: diff.patch
+      });
+    }
+  }
+  return {
+    importId: detail.id,
+    label: detail.label,
+    repoFullName: detail.repoFullName,
+    branch: detail.branch,
+    commitSha: detail.commitSha,
+    changedFiles,
+    totalAdditions,
+    totalDeletions
+  };
+}
+async function updateImportedWorkspaceFiles(params) {
+  const store = await ensureInitialized();
+  const existing = store.importsById.get(params.importId);
+  if (!existing || existing.userId !== params.userId) return null;
+  const baseline = existing.baselineFiles ?? buildBaselineSnapshot(existing.files);
+  const fileMap = new Map(existing.files.map((f) => [f.path, { ...f }]));
+  for (const op of params.ops) {
+    const clean = sanitizeArchivePath(op.path);
+    if (!clean.ok) {
+      throw new ImportValidationError(clean.reason);
+    }
+    const exclusion = checkFileExclusionReason(clean.path);
+    if (exclusion && op.action !== "delete") {
+      throw new ImportValidationError(exclusion);
+    }
+    if (op.action === "delete") {
+      fileMap.delete(clean.path);
+      continue;
+    }
+    if (op.action === "reset") {
+      const orig = baseline[clean.path];
+      if (orig === void 0) {
+        fileMap.delete(clean.path);
+      } else {
+        fileMap.set(clean.path, {
+          path: clean.path,
+          language: detectLanguageFromPath(clean.path),
+          size: Buffer.byteLength(orig, "utf8"),
+          lines: orig.split(/\r?\n/).length,
+          status: "unchanged",
+          content: orig
+        });
+      }
+      continue;
+    }
+    const content = typeof op.content === "string" ? op.content : "";
+    const size = Buffer.byteLength(content, "utf8");
+    if (size > IMPORT_LIMITS.MAX_FILE_BYTES) {
+      throw new ImportValidationError(
+        `${clean.path} exceeds max file size (${IMPORT_LIMITS.MAX_FILE_BYTES} bytes).`
+      );
+    }
+    const existedInBaseline = baseline[clean.path] !== void 0;
+    const status = !existedInBaseline ? "added" : baseline[clean.path] === content ? "unchanged" : "modified";
+    fileMap.set(clean.path, {
+      path: clean.path,
+      language: detectLanguageFromPath(clean.path),
+      size,
+      lines: content.split(/\r?\n/).length,
+      status,
+      content
+    });
+  }
+  const nextFiles = Array.from(fileMap.values());
+  if (nextFiles.length > IMPORT_LIMITS.MAX_FILES_PER_IMPORT) {
+    throw new ImportValidationError(
+      `Workspace cannot exceed ${IMPORT_LIMITS.MAX_FILES_PER_IMPORT} files.`
+    );
+  }
+  const totalBytes = nextFiles.reduce((s, f) => s + f.size, 0);
+  if (totalBytes > IMPORT_LIMITS.MAX_UNCOMPRESSED_BYTES) {
+    throw new ImportValidationError("Workspace exceeds total size limit (6 MB).");
+  }
+  const nextBaseline = params.rebaseBaseline ? buildBaselineSnapshot(nextFiles) : baseline;
+  const normalizedFiles = params.rebaseBaseline ? nextFiles.map((f) => ({ ...f, status: "unchanged" })) : nextFiles;
+  const updated = {
+    ...existing,
+    branch: params.nextBranch ?? existing.branch,
+    commitSha: params.nextCommitSha ?? existing.commitSha,
+    files: normalizedFiles,
+    baselineFiles: nextBaseline,
+    includedFiles: normalizedFiles.length,
+    totalFiles: Math.max(existing.totalFiles, normalizedFiles.length),
+    totalBytes,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.importsById.set(updated.id, updated);
+  await persistStore(store);
+  return updated;
 }
 async function listUserImports(userId) {
   const store = await ensureInitialized();
@@ -4067,6 +4448,7 @@ async function recordPublishedPrComment(userId, reviewId, record) {
 var KV_KEY;
 var init_importStore = __esm({
   "server/importStore.ts"() {
+    init_zipImportService();
     KV_KEY = "prism:imports:v1";
   }
 });
@@ -11312,6 +11694,488 @@ var init_teamRoutes = __esm({
   }
 });
 
+// server/frameworkAnalyzer.ts
+function detectExternalScripts(files) {
+  const warnings = [];
+  for (const file of files) {
+    if (!/\.html?$/i.test(file.path)) continue;
+    const matches = file.content.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["']/gi);
+    for (const m of matches) {
+      const src = (m[1] || "").trim();
+      if (/^https?:\/\//i.test(src)) {
+        warnings.push(`${file.path}: external script (${src}) blocked in isolated preview CSP`);
+      }
+    }
+  }
+  return warnings.slice(0, 8);
+}
+function analyzeImportedFramework(files) {
+  const paths = new Set(files.map((f) => f.path.toLowerCase()));
+  const pkgFile = files.find((f) => f.path.toLowerCase() === "package.json");
+  let pkgJson = null;
+  if (pkgFile) {
+    try {
+      pkgJson = JSON.parse(pkgFile.content);
+    } catch {
+      pkgJson = null;
+    }
+  }
+  const allDeps = {
+    ...pkgJson?.dependencies || {},
+    ...pkgJson?.devDependencies || {}
+  };
+  const entryHtmlFile = files.find((f) => f.path.toLowerCase() === "index.html") || files.find((f) => f.path.toLowerCase() === "public/index.html") || files.find((f) => /\.html?$/i.test(f.path));
+  const stylePaths = files.filter((f) => /\.css$/i.test(f.path)).map((f) => f.path);
+  const scriptPaths = files.filter((f) => /\.(m?js|cjs)$/i.test(f.path)).map((f) => f.path);
+  const tsxCount = files.filter((f) => /\.(tsx|jsx|ts)$/i.test(f.path)).length;
+  const pyCount = files.filter((f) => /\.py$/i.test(f.path)).length;
+  const externalScriptWarnings = detectExternalScripts(
+    files.map((f) => ({
+      path: f.path,
+      content: f.content,
+      language: f.language,
+      size: f.content.length,
+      lines: 0
+    }))
+  );
+  if (allDeps["next"] || paths.has("next.config.js") || paths.has("next.config.mjs") || paths.has("next.config.ts")) {
+    return {
+      framework: "nextjs",
+      label: "Next.js Application",
+      previewSupported: false,
+      previewReason: "Next.js SSR and React Server Components require a Node build server rather than static browser sandbox execution.",
+      entryHtmlPath: entryHtmlFile?.path ?? null,
+      entryScriptPaths: scriptPaths,
+      stylePaths,
+      hasPackageJson: Boolean(pkgFile),
+      externalScriptWarnings
+    };
+  }
+  const hasViteOrReact = Boolean(allDeps["react"] || allDeps["vite"]);
+  const hasCompiledBundleScripts = Boolean(entryHtmlFile) && scriptPaths.length > 0 && !/type=["']module["'][^>]*\bsrc=["'][^"']*\.(tsx|jsx|ts)["']/i.test(entryHtmlFile?.content || "");
+  if (hasViteOrReact && tsxCount > 0 && !hasCompiledBundleScripts) {
+    return {
+      framework: "react-vite",
+      label: "React / Vite (TypeScript/JSX)",
+      previewSupported: false,
+      previewReason: "TSX/JSX module imports require a local or container Vite/esbuild bundler; use a static HTML+JS bundle or built dist/ for sandboxed iframe preview.",
+      entryHtmlPath: entryHtmlFile?.path ?? null,
+      entryScriptPaths: scriptPaths,
+      stylePaths,
+      hasPackageJson: Boolean(pkgFile),
+      externalScriptWarnings
+    };
+  }
+  if (entryHtmlFile) {
+    return {
+      framework: "static-web",
+      label: "Static HTML / CSS / JavaScript",
+      previewSupported: true,
+      previewReason: 'Runs safely inside an isolated sandboxed iframe (`sandbox="allow-scripts"`, CSP network isolation, no parent origin access).',
+      entryHtmlPath: entryHtmlFile.path,
+      entryScriptPaths: scriptPaths,
+      stylePaths,
+      hasPackageJson: Boolean(pkgFile),
+      externalScriptWarnings
+    };
+  }
+  if (allDeps["express"] || allDeps["fastify"] || paths.has("server.ts") || paths.has("server.js")) {
+    return {
+      framework: "node-express",
+      label: "Node.js / Express Backend",
+      previewSupported: false,
+      previewReason: "Server-side Node/Express applications cannot execute inside a browser iframe sandbox and are kept isolated from host APIs.",
+      entryHtmlPath: null,
+      entryScriptPaths: scriptPaths,
+      stylePaths,
+      hasPackageJson: Boolean(pkgFile),
+      externalScriptWarnings
+    };
+  }
+  if (pyCount > 0 || paths.has("requirements.txt")) {
+    return {
+      framework: "python",
+      label: "Python Project",
+      previewSupported: false,
+      previewReason: "Python server/CLI code requires a backend runtime and is not executed in browser preview.",
+      entryHtmlPath: null,
+      entryScriptPaths: [],
+      stylePaths,
+      hasPackageJson: Boolean(pkgFile),
+      externalScriptWarnings
+    };
+  }
+  return {
+    framework: "unknown",
+    label: "Source Library / Code Snippet",
+    previewSupported: false,
+    previewReason: "No HTML entry file (`index.html`) found in workspace. Static preview supports HTML/CSS/JS bundles.",
+    entryHtmlPath: null,
+    entryScriptPaths: scriptPaths,
+    stylePaths,
+    hasPackageJson: Boolean(pkgFile),
+    externalScriptWarnings
+  };
+}
+var init_frameworkAnalyzer = __esm({
+  "server/frameworkAnalyzer.ts"() {
+  }
+});
+
+// server/workspaceGitRoutes.ts
+import { Type as Type2 } from "@google/genai";
+function normalizeOps(rawOps) {
+  if (!Array.isArray(rawOps) || rawOps.length === 0 || rawOps.length > 40) {
+    throw new ImportValidationError("Provide between 1 and 40 file operations.");
+  }
+  const ops = [];
+  for (const item of rawOps) {
+    if (typeof item !== "object" || item === null) continue;
+    const rec = item;
+    const action = rec["action"];
+    const p = typeof rec["path"] === "string" ? rec["path"].trim() : "";
+    if (action !== "update" && action !== "create" && action !== "delete" && action !== "reset") {
+      throw new ImportValidationError("Unsupported file mutation action.");
+    }
+    if (!p) {
+      throw new ImportValidationError("File path is required for every operation.");
+    }
+    const content = typeof rec["content"] === "string" ? rec["content"] : void 0;
+    ops.push({ action, path: p, ...content !== void 0 ? { content } : {} });
+  }
+  if (ops.length === 0) {
+    throw new ImportValidationError("No valid file operations found.");
+  }
+  return ops;
+}
+function registerWorkspaceGitRoutes(app, deps) {
+  const { requireAuth, requireSameOrigin } = deps;
+  app.patch("/api/imports/:id/files", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`workspace_save:${user.id}`, 120, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many save requests. Please wait a moment." });
+      return;
+    }
+    const importId = String(req.params["id"] || "").trim();
+    if (!importId) {
+      res.status(400).json({ error: "Import ID is required." });
+      return;
+    }
+    try {
+      const ops = normalizeOps(req.body?.ops);
+      const updated = await updateImportedWorkspaceFiles({
+        userId: user.id,
+        importId,
+        ops
+      });
+      if (!updated) {
+        res.status(404).json({ error: "Imported workspace not found." });
+        return;
+      }
+      const diff = computeWorkspaceDiff(updated);
+      const framework = analyzeImportedFramework(updated.files);
+      res.json({ ok: true, importDetail: updated, diff, framework });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error("Workspace file update error:", err);
+      res.status(500).json({ error: "Unable to save workspace file changes." });
+    }
+  });
+  app.get("/api/imports/:id/diff", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const importId = String(req.params["id"] || "").trim();
+    const detail = await getUserImport(user.id, importId);
+    if (!detail) {
+      res.status(404).json({ error: "Imported workspace not found." });
+      return;
+    }
+    const diff = computeWorkspaceDiff(detail);
+    const framework = analyzeImportedFramework(detail.files);
+    res.json({ ok: true, diff, framework });
+  });
+  app.post("/api/github/git/branch", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`git_branch:${user.id}`, 20, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many branch creation requests." });
+      return;
+    }
+    const repoFullName = typeof req.body?.repoFullName === "string" ? req.body.repoFullName.trim() : "";
+    const branchName = typeof req.body?.branchName === "string" ? req.body.branchName.trim() : "";
+    const fromBranch = typeof req.body?.fromBranch === "string" ? req.body.fromBranch.trim() : void 0;
+    const importId = typeof req.body?.importId === "string" ? req.body.importId.trim() : "";
+    try {
+      const created = await createGitHubBranch({
+        userId: user.id,
+        repoFullName,
+        branchName,
+        fromBranch
+      });
+      if (importId) {
+        await updateImportedWorkspaceFiles({
+          userId: user.id,
+          importId,
+          ops: [],
+          nextBranch: created.branch,
+          nextCommitSha: created.sha
+        }).catch(() => null);
+      }
+      res.status(201).json({ ok: true, branch: created.branch, sha: created.sha });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error("GitHub branch create error:", err);
+      res.status(500).json({ error: "Failed to create GitHub branch." });
+    }
+  });
+  app.post("/api/github/git/commit", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`git_commit:${user.id}`, 15, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many commit requests. Please pause a moment." });
+      return;
+    }
+    const importId = typeof req.body?.importId === "string" ? req.body.importId.trim() : "";
+    const repoFullNameBody = typeof req.body?.repoFullName === "string" ? req.body.repoFullName.trim() : "";
+    const branchName = typeof req.body?.branchName === "string" ? req.body.branchName.trim() : "";
+    const commitMessage = typeof req.body?.commitMessage === "string" ? req.body.commitMessage.trim() : "";
+    const confirmed = req.body?.confirmed === true;
+    try {
+      let changes = [];
+      let repoFullName = repoFullNameBody;
+      if (importId) {
+        const detail = await getUserImport(user.id, importId);
+        if (!detail) {
+          res.status(404).json({ error: "Imported workspace not found." });
+          return;
+        }
+        repoFullName = repoFullName || detail.repoFullName || "";
+        const diff = computeWorkspaceDiff(detail);
+        const byPath = new Map(detail.files.map((f) => [f.path, f]));
+        changes = diff.changedFiles.map((c) => ({
+          path: c.path,
+          status: c.status,
+          ...c.status !== "deleted" ? { content: byPath.get(c.path)?.content ?? "" } : {}
+        }));
+      } else if (Array.isArray(req.body?.changes)) {
+        for (const ch of req.body.changes.slice(0, 40)) {
+          if (typeof ch !== "object" || ch === null) continue;
+          const rec = ch;
+          const p = typeof rec["path"] === "string" ? rec["path"].trim() : "";
+          const status = rec["status"];
+          if (p && (status === "added" || status === "modified" || status === "deleted")) {
+            changes.push({
+              path: p,
+              status,
+              ...typeof rec["content"] === "string" ? { content: rec["content"] } : {}
+            });
+          }
+        }
+      }
+      const committed = await commitChangesToGitHubBranch({
+        userId: user.id,
+        repoFullName,
+        branchName,
+        commitMessage,
+        changes,
+        confirmed
+      });
+      if (importId) {
+        await updateImportedWorkspaceFiles({
+          userId: user.id,
+          importId,
+          ops: [],
+          nextBranch: branchName,
+          nextCommitSha: committed.commitSha,
+          rebaseBaseline: true
+        }).catch(() => null);
+      }
+      res.status(201).json({
+        ok: true,
+        repoFullName,
+        branch: branchName,
+        commitSha: committed.commitSha,
+        commitUrl: committed.commitUrl,
+        filesCommitted: committed.filesCommitted
+      });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        const code = err.statusCode === 403 ? "PROTECTED_MAIN_BRANCH" : void 0;
+        res.status(err.statusCode).json({ error: err.message, ...code ? { code } : {} });
+        return;
+      }
+      console.error("GitHub commit error:", err);
+      res.status(500).json({ error: "Unable to commit changes to GitHub." });
+    }
+  });
+  app.post("/api/github/git/pull-request", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`git_pr:${user.id}`, 10, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many Pull Request requests." });
+      return;
+    }
+    const repoFullName = typeof req.body?.repoFullName === "string" ? req.body.repoFullName.trim() : "";
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const body = typeof req.body?.body === "string" ? req.body.body : "";
+    const headBranch = typeof req.body?.headBranch === "string" ? req.body.headBranch.trim() : "";
+    const baseBranch = typeof req.body?.baseBranch === "string" && req.body.baseBranch.trim() ? req.body.baseBranch.trim() : "main";
+    const confirmed = req.body?.confirmed === true;
+    try {
+      const pr = await createGitHubPullRequest({
+        userId: user.id,
+        repoFullName,
+        title,
+        body,
+        headBranch,
+        baseBranch,
+        confirmed
+      });
+      res.status(201).json({
+        ok: true,
+        number: pr.number,
+        title: pr.title,
+        htmlUrl: pr.htmlUrl,
+        headBranch,
+        baseBranch
+      });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error("GitHub PR create error:", err);
+      res.status(500).json({ error: "Unable to create GitHub Pull Request." });
+    }
+  });
+  app.post("/api/code/patch-plan", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`ai_patch_plan:${user.id}`, 20, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many AI patch planning requests. Please wait a moment." });
+      return;
+    }
+    const instruction = typeof req.body?.instruction === "string" ? req.body.instruction.trim() : "";
+    const activeFilePath = typeof req.body?.activeFilePath === "string" ? req.body.activeFilePath.trim() : "";
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    if (!instruction || instruction.length > 4e3) {
+      res.status(400).json({ error: "Provide an instruction (1-4000 characters) for AI patch planning." });
+      return;
+    }
+    const safeFiles = [];
+    let totalChars = 0;
+    for (const raw of rawFiles.slice(0, 35)) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const rec = raw;
+      const rawPath = typeof rec["path"] === "string" ? rec["path"] : "";
+      const content = typeof rec["content"] === "string" ? rec["content"] : "";
+      const language = typeof rec["language"] === "string" ? rec["language"] : "text";
+      const check = sanitizeArchivePath(rawPath);
+      if (!check.ok || checkFileExclusionReason(check.path)) continue;
+      if (totalChars + content.length > 135e3) break;
+      totalChars += content.length;
+      safeFiles.push({ path: check.path, content, language });
+    }
+    if (safeFiles.length === 0) {
+      res.status(400).json({ error: "Load at least one source file into the workspace before generating patches." });
+      return;
+    }
+    const prioritized = [...safeFiles].sort((a, b) => {
+      if (a.path === activeFilePath) return -1;
+      if (b.path === activeFilePath) return 1;
+      return a.content.length - b.content.length;
+    });
+    const contextBlocks = prioritized.slice(0, 12).map((f) => `### File: ${f.path} (${f.language})
+\`\`\`${f.language}
+${f.content}
+\`\`\``).join("\n\n");
+    const startedAt = Date.now();
+    try {
+      const aiOut = await generateStructuredAiJson({
+        systemInstruction: 'You are PRISM AI Multi-File Code Architect. Propose exact, minimal, production-safe code changes across the user workspace. Return complete updated file content inside proposedContent for each touched file, and use action "modify" (for existing files) or "create" (for new files). Never invent secrets or target .env/key files.',
+        prompt: `Workspace file tree (${safeFiles.length} files):
+${safeFiles.map((f) => `- ${f.path}`).join("\n")}
+
+Active editor file: ${activeFilePath || "None"}
+
+User instruction:
+${instruction}
+
+Source files:
+${contextBlocks}`,
+        responseSchema: MULTI_FILE_PATCH_SCHEMA
+      });
+      const byPath = new Map(safeFiles.map((f) => [f.path, f.content]));
+      const patches = [];
+      for (const rawPatch of (aiOut.patches || []).slice(0, 8)) {
+        const pathCheck = sanitizeArchivePath(rawPatch.path || "");
+        if (!pathCheck.ok || checkFileExclusionReason(pathCheck.path)) continue;
+        const proposedContent = typeof rawPatch.proposedContent === "string" ? rawPatch.proposedContent : "";
+        if (!proposedContent) continue;
+        const existingContent = byPath.get(pathCheck.path);
+        const action = existingContent !== void 0 ? "modify" : "create";
+        const originalContent = existingContent ?? "";
+        if (originalContent === proposedContent) continue;
+        const diff = createSimpleUnifiedDiff(pathCheck.path, originalContent, proposedContent);
+        patches.push({
+          path: pathCheck.path,
+          action,
+          explanation: (rawPatch.explanation || "").trim() || "Proposed update",
+          originalContent,
+          proposedContent,
+          unifiedDiff: diff.patch
+        });
+      }
+      const plan = {
+        summary: (aiOut.summary || "").trim() || `Proposed ${patches.length} file update(s).`,
+        model: PRISM_AI_MODEL,
+        durationMs: Date.now() - startedAt,
+        patches
+      };
+      res.json({ ok: true, plan });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error("Multi-file patch plan error:", err);
+      res.status(500).json({ error: "Unable to generate multi-file patch plan right now." });
+    }
+  });
+}
+var MULTI_FILE_PATCH_SCHEMA;
+var init_workspaceGitRoutes = __esm({
+  "server/workspaceGitRoutes.ts"() {
+    init_authStore();
+    init_aiService();
+    init_githubService();
+    init_importStore();
+    init_zipImportService();
+    init_frameworkAnalyzer();
+    MULTI_FILE_PATCH_SCHEMA = {
+      type: Type2.OBJECT,
+      properties: {
+        summary: { type: Type2.STRING },
+        patches: {
+          type: Type2.ARRAY,
+          items: {
+            type: Type2.OBJECT,
+            properties: {
+              path: { type: Type2.STRING },
+              action: { type: Type2.STRING },
+              explanation: { type: Type2.STRING },
+              proposedContent: { type: Type2.STRING }
+            },
+            required: ["path", "action", "explanation", "proposedContent"]
+          }
+        }
+      },
+      required: ["summary", "patches"]
+    };
+  }
+});
+
 // src/db/workspaceRepository.ts
 var workspaceRepository_exports = {};
 __export(workspaceRepository_exports, {
@@ -13847,7 +14711,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       const label = typeof req.body?.label === "string" ? req.body.label : void 0;
       const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
       const files = rawFiles.map((f) => ({
-        name: typeof f["name"] === "string" ? f["name"] : "file.txt",
+        name: typeof f["name"] === "string" ? f["name"] : typeof f["path"] === "string" ? f["path"] : "file.txt",
         content: typeof f["content"] === "string" ? f["content"] : ""
       }));
       const imported = buildIndividualFilesImport({
@@ -14043,6 +14907,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
   });
   registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
   registerTeamRoutes(app, { requireAuth, requireSameOrigin });
+  registerWorkspaceGitRoutes(app, { requireAuth, requireSameOrigin });
   app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });
@@ -14138,6 +15003,7 @@ var init_createAuthApp = __esm({
     init_db();
     init_groqRoutes();
     init_teamRoutes();
+    init_workspaceGitRoutes();
     init_teamService();
     sqlRepoPromise = null;
   }
