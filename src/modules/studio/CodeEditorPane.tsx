@@ -11,6 +11,8 @@ import {
   FolderGit2,
   FolderKanban,
   GitBranch,
+  GitCompare,
+  RefreshCw,
   GitPullRequest,
   Info,
   Loader2,
@@ -35,13 +37,24 @@ import type {
   CodeFindingAgent,
   CodeFindingDecision,
   CodeFindingSeverity,
+  CodeFixItemState,
   CodeFixSuggestion,
+  AgentExecutionSummary,
+  RepairBatchProgress,
   CodeProjectFile,
   CodeReviewReport,
+  FindingVerificationStatus,
   GitHubImportMetadata,
+  GitHubPrPublishCommentInput,
+  GitHubPrPublishResult,
 } from '../../types/contracts';
-import { CodeEditorCanvas, FixDiffPreviewCard } from './codeSyntax';
+import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
+import type {
+  UploadNoticeState,
+  UploadProgressState,
+  UploadedFileEntry,
+} from './ImportModals';
 
 export type ImportMenuAction =
   | 'github'
@@ -55,6 +68,9 @@ interface CodeEditorPaneProps {
   sourceLabel: string;
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
+  originalFiles?: CodeProjectFile[];
+  workspaceViewMode?: 'repaired' | 'original';
+  onChangeWorkspaceViewMode?: (mode: 'repaired' | 'original') => void;
   openTabs: string[];
   activeFilePath: string | null;
   highlightLine: number | null;
@@ -66,23 +82,48 @@ interface CodeEditorPaneProps {
   fixPreview: CodeFixSuggestion | null;
   generatingFixId: string | null;
   fixError: string | null;
+  fixLedger?: Record<string, CodeFixItemState>;
+  repairBatchProgress?: RepairBatchProgress | null;
   preferredAgentFilter?: 'all' | CodeFindingAgent;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
   onUpdateFileContent: (path: string, nextContent: string) => void;
   onTriggerImport: (action: ImportMenuAction) => void;
-  onUploadFiles?: (files: FileList | File[]) => void;
+  onUploadFiles?: (files: FileList | File[] | UploadedFileEntry[]) => void;
+  uploadProgress?: UploadProgressState | null;
+  uploadNotice?: UploadNoticeState | null;
+  onDismissUploadNotice?: () => void;
   onRunCodeReview: () => void;
   onRunDemoReview?: (focus?: 'all' | 'security') => void;
   onResetWorkspace?: () => void;
   onSelectFinding: (finding: CodeFinding) => void;
-  onRequestFix: (finding: CodeFinding) => void;
+  onRequestFix: (
+    finding: CodeFinding,
+    options?: { regenerate?: boolean; instruction?: string },
+  ) => void;
   onConfirmApplyFix: (fix: CodeFixSuggestion) => void;
+  onRejectFix?: (target: CodeFinding | CodeFixSuggestion) => void;
   onDiscardFix: () => void;
+  onPreviewStoredFix?: (fix: CodeFixSuggestion) => void;
+  onRepairAllFindings?: () => void;
+  onCancelRepairBatch?: () => void;
+  onApplyBatchFixes?: (fixes: CodeFixSuggestion[]) => void;
+  onRevertFileToOriginal?: (path: string) => void;
+  onResetRepairWorkspace?: () => void;
+  onDownloadSingleFile?: (path?: string) => void;
+  onDownloadRepairedZip?: () => void;
   onAskAiAboutFinding: (finding: CodeFinding) => void;
   onOpenVoiceMode?: () => void;
   onOpenVoiceSettings?: () => void;
   onSubmitInitialPrompt?: (text: string, mode: 'ask' | 'review_code') => void;
+  onPublishPrReview?: (payload: {
+    repository: string;
+    pullNumber: number;
+    summaryBody: string;
+    comments: GitHubPrPublishCommentInput[];
+    humanApproved: boolean;
+    token?: string;
+  }) => Promise<GitHubPrPublishResult>;
 }
 
 function normalizeConfidencePct(score?: number): number {
@@ -169,6 +210,9 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   sourceLabel,
   githubMeta,
   files,
+  originalFiles = [],
+  workspaceViewMode = 'repaired',
+  onChangeWorkspaceViewMode,
   openTabs,
   activeFilePath,
   highlightLine,
@@ -180,23 +224,38 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   fixPreview,
   generatingFixId,
   fixError,
+  fixLedger = {},
+  repairBatchProgress = null,
   preferredAgentFilter,
   onSelectTab,
   onCloseTab,
   onUpdateFileContent,
   onTriggerImport,
   onUploadFiles,
+  uploadProgress = null,
+  uploadNotice = null,
+  onDismissUploadNotice,
   onRunCodeReview,
   onRunDemoReview,
   onResetWorkspace,
   onSelectFinding,
   onRequestFix,
   onConfirmApplyFix,
+  onRejectFix,
   onDiscardFix,
+  onPreviewStoredFix,
+  onRepairAllFindings,
+  onCancelRepairBatch,
+  onApplyBatchFixes,
+  onRevertFileToOriginal,
+  onResetRepairWorkspace,
+  onDownloadSingleFile,
+  onDownloadRepairedZip,
   onAskAiAboutFinding,
   onOpenVoiceMode,
   onOpenVoiceSettings,
   onSubmitInitialPrompt,
+  onPublishPrReview,
 }) => {
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
@@ -210,6 +269,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [decisions, setDecisions] = useState<Record<string, CodeFindingDecision>>({});
   const [prModalOpen, setPrModalOpen] = useState(false);
   const [prSubmittedNotice, setPrSubmittedNotice] = useState<string | null>(null);
+  const [prPublishOpen, setPrPublishOpen] = useState(false);
+  const [prSelectedIds, setPrSelectedIds] = useState<Record<string, boolean>>({});
+  const [prToken, setPrToken] = useState('');
+  const [prPublishing, setPrPublishing] = useState(false);
+  const [prPublishResult, setPrPublishResult] = useState<GitHubPrPublishResult | null>(null);
+  const [prPublishError, setPrPublishError] = useState<string | null>(null);
+  const [compareModalOpen, setCompareModalOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -239,10 +305,56 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
       setFindingQuery('');
       setDecisions({});
       setPrSubmittedNotice(null);
+      setPrPublishResult(null);
+      setPrPublishError(null);
+      const initialSel: Record<string, boolean> = {};
+      for (const f of report.findings.slice(0, 15)) {
+        if (f.verificationStatus !== 'false_positive') {
+          initialSel[f.id] = true;
+        }
+      }
+      setPrSelectedIds(initialSel);
     }
   }, [report?.scanId]);
 
-  const activeFile = files.find((f) => f.path === activeFilePath) || null;
+  const repairedFilePaths = useMemo(() => {
+    const originalByPath = new Map(originalFiles.map((f) => [f.path, f.content]));
+    const modified = new Set<string>();
+    for (const f of files) {
+      const orig = originalByPath.get(f.path);
+      if (orig !== undefined && orig !== f.content) {
+        modified.add(f.path);
+      }
+    }
+    return modified;
+  }, [files, originalFiles]);
+
+  const activeRepairedFile = files.find((f) => f.path === activeFilePath) || null;
+  const activeOriginalFile = originalFiles.find((f) => f.path === activeFilePath) || null;
+  const activeFile =
+    workspaceViewMode === 'original' && activeOriginalFile
+      ? activeOriginalFile
+      : activeRepairedFile;
+
+  const ledgerStats = useMemo(() => {
+    const entries = Object.values(fixLedger);
+    const readyValidFixes: CodeFixSuggestion[] = [];
+    let applied = 0;
+    let rejected = 0;
+    let errors = 0;
+    for (const entry of entries) {
+      if (entry.status === 'ready' && entry.fix && entry.fix.validation?.valid !== false) {
+        readyValidFixes.push(entry.fix);
+      } else if (entry.status === 'applied') {
+        applied += 1;
+      } else if (entry.status === 'rejected') {
+        rejected += 1;
+      } else if (entry.status === 'error') {
+        errors += 1;
+      }
+    }
+    return { readyValidFixes, applied, rejected, errors };
+  }, [fixLedger]);
 
   const uniqueFindingFiles = useMemo(() => {
     const set = new Set<string>();
@@ -385,6 +497,9 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             if (onUploadFiles) onUploadFiles(fileList);
             else onTriggerImport('files');
           }}
+          uploadProgress={uploadProgress}
+          uploadNotice={uploadNotice}
+          onDismissUploadNotice={onDismissUploadNotice}
           onStartDemoReview={(focus) => onRunDemoReview?.(focus)}
           onOpenPasteCode={() => onTriggerImport('paste')}
           onOpenVoiceMode={() => onOpenVoiceMode?.()}
@@ -483,7 +598,64 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {onChangeWorkspaceViewMode && (repairedFilePaths.size > 0 || workspaceViewMode === 'original') && (
+            <div
+              role="group"
+              aria-label="Workspace snapshot mode"
+              className="inline-flex items-center rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] p-0.5 text-[11px]"
+            >
+              <button
+                type="button"
+                onClick={() => onChangeWorkspaceViewMode('repaired')}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                  workspaceViewMode === 'repaired'
+                    ? 'bg-emerald-600 text-white'
+                    : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8]'
+                }`}
+              >
+                Repaired{repairedFilePaths.size > 0 ? ` (${repairedFilePaths.size})` : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeWorkspaceViewMode('original')}
+                className={`px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                  workspaceViewMode === 'original'
+                    ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
+                    : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8]'
+                }`}
+              >
+                Original
+              </button>
+            </div>
+          )}
+
+          {onDownloadSingleFile && activeRepairedFile && (
+            <button
+              type="button"
+              onClick={() => onDownloadSingleFile(activeRepairedFile.path)}
+              title={`Download ${activeRepairedFile.name}`}
+              aria-label="Download active file"
+              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] transition-colors cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Download File</span>
+            </button>
+          )}
+
+          {onDownloadRepairedZip && files.length > 0 && (
+            <button
+              type="button"
+              onClick={onDownloadRepairedZip}
+              title="Download Repaired Workspace as ZIP archive"
+              aria-label="Download project ZIP"
+              className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] transition-colors cursor-pointer"
+            >
+              <Archive className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Download ZIP</span>
+            </button>
+          )}
+
           {onResetWorkspace && (
             <button
               type="button"
@@ -493,7 +665,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               className="inline-flex items-center gap-1 min-h-[34px] px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] transition-colors cursor-pointer"
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span className="hidden xl:inline">Reset</span>
+              <span className="hidden 2xl:inline">Reset</span>
             </button>
           )}
 
@@ -529,6 +701,57 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Upload / Import Progress & Feedback Banner */}
+      {uploadProgress?.active && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="px-3.5 py-2 border-b border-sky-500/25 bg-sky-500/[0.07] text-xs space-y-1 shrink-0"
+        >
+          <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
+            <span className="inline-flex items-center gap-2 min-w-0 truncate">
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+              <span className="truncate">{uploadProgress.label}</span>
+            </span>
+            <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+          </div>
+          <div className="h-1 w-full rounded-full bg-sky-500/20 overflow-hidden">
+            <div
+              className="h-full bg-sky-500 transition-all duration-150"
+              style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
+            />
+          </div>
+        </div>
+      )}
+
+      {uploadNotice && (
+        <div
+          role={uploadNotice.tone === 'error' ? 'alert' : 'status'}
+          className={`px-3.5 py-1.5 border-b text-xs flex items-center justify-between gap-2 shrink-0 ${
+            uploadNotice.tone === 'error'
+              ? 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+              : uploadNotice.tone === 'warning'
+                ? 'border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+          }`}
+        >
+          <div className="min-w-0 truncate">
+            <span className="font-semibold">{uploadNotice.title}</span>
+            {uploadNotice.detail && <span className="opacity-85"> — {uploadNotice.detail}</span>}
+          </div>
+          {onDismissUploadNotice && (
+            <button
+              type="button"
+              onClick={onDismissUploadNotice}
+              aria-label="Dismiss notification"
+              className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
 
       {/* File Tabs */}
       {openTabs.length > 0 && (
@@ -583,6 +806,50 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         </div>
       )}
 
+      {/* Active File Repair Workspace Context Banner */}
+      {activeFile && (repairedFilePaths.has(activeFile.path) || workspaceViewMode === 'original') && (
+        <div className="px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-[#272D36] bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] flex flex-wrap items-center justify-between gap-2 text-[11px] shrink-0">
+          <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={`px-2 py-0.5 rounded font-medium ${
+                workspaceViewMode === 'original'
+                  ? 'bg-zinc-800 text-white dark:bg-zinc-200 dark:text-zinc-900'
+                  : 'bg-emerald-600 text-white'
+              }`}
+            >
+              {workspaceViewMode === 'original' ? 'Original Snapshot (Read-Only)' : 'Repaired Workspace Copy'}
+            </span>
+            <span className="text-zinc-600 dark:text-[#9BA4B0] truncate">
+              {workspaceViewMode === 'original'
+                ? 'Preserved unmodified import. Switch to Repaired mode to edit or apply fixes.'
+                : 'AI/user repairs applied here; your original imported file remains preserved.'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {activeOriginalFile && activeRepairedFile && activeOriginalFile.content !== activeRepairedFile.content && (
+              <button
+                type="button"
+                onClick={() => setCompareModalOpen(true)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] text-zinc-700 dark:text-[#F4F6F8] font-medium hover:bg-zinc-100 dark:hover:bg-[#1f252e] cursor-pointer"
+              >
+                <GitCompare className="w-3 h-3" />
+                <span>Compare Original vs Repaired</span>
+              </button>
+            )}
+            {onRevertFileToOriginal && repairedFilePaths.has(activeFile.path) && (
+              <button
+                type="button"
+                onClick={() => onRevertFileToOriginal(activeFile.path)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 font-medium hover:bg-amber-500/20 cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3" />
+                <span>Revert File</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Main Code Editor Canvas */}
       <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
         {activeFile ? (
@@ -591,9 +858,20 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             findings={report?.findings || []}
             selectedFindingId={selectedFinding?.id ?? null}
             highlightLine={highlightLine}
-            editMode={editMode}
-            onToggleEditMode={() => setEditMode((prev) => !prev)}
-            onChangeContent={(nextContent) => onUpdateFileContent(activeFile.path, nextContent)}
+            editMode={workspaceViewMode === 'original' ? false : editMode}
+            onToggleEditMode={() => {
+              if (workspaceViewMode === 'original' && onChangeWorkspaceViewMode) {
+                onChangeWorkspaceViewMode('repaired');
+                setEditMode(true);
+              } else {
+                setEditMode((prev) => !prev);
+              }
+            }}
+            onChangeContent={(nextContent) => {
+              if (workspaceViewMode !== 'original') {
+                onUpdateFileContent(activeFile.path, nextContent);
+              }
+            }}
             onSelectFinding={onSelectFinding}
             onDropFiles={onUploadFiles}
           />
@@ -620,7 +898,24 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         {fixPreview && (
           <FixDiffPreviewCard
             fix={fixPreview}
+            regenerating={generatingFixId === fixPreview.findingId}
             onConfirmApply={onConfirmApplyFix}
+            onRegenerate={(curFix) => {
+              const matched = report?.findings.find((f) => f.id === curFix.findingId);
+              if (matched) {
+                onRequestFix(matched, {
+                  regenerate: true,
+                  instruction:
+                    curFix.validation && !curFix.validation.valid && curFix.validation.errors.length > 0
+                      ? `Fix validation errors: ${curFix.validation.errors.join('; ')}`
+                      : undefined,
+                });
+              }
+            }}
+            onReject={(curFix) => {
+              if (onRejectFix) onRejectFix(curFix);
+              else onDiscardFix();
+            }}
             onDiscard={onDiscardFix}
           />
         )}
@@ -660,6 +955,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             {report && (
               <span className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums hidden sm:inline">
                 {report.filesScanned} files · {(report.durationMs / 1000).toFixed(2)}s
+                {report.tokenUsage && report.tokenUsage.totalTokens > 0
+                  ? ` · ${report.tokenUsage.totalTokens.toLocaleString()} tok`
+                  : ''}
+                {typeof report.overallConfidence === 'number'
+                  ? ` · ${Math.round(report.overallConfidence * 100)}% conf`
+                  : ''}
+                {report.cacheHits > 0 ? ` · ${report.cacheHits} cached` : ''}
                 {report.providerBadge ? ` · ${report.providerBadge}` : ''}
               </span>
             )}
@@ -723,18 +1025,169 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               </div>
             )}
 
-            {!report ? (
+            {analyzing ? (
+              <div className="px-4 py-6 text-xs text-zinc-500 dark:text-[#9BA4B0] flex items-center justify-center gap-2">
+                <Loader2 className="w-4 h-4 animate-spin text-sky-500" />
+                <span>Running deterministic scanners + Security, Performance, Quality AI agents &amp; Coordinator...</span>
+              </div>
+            ) : !report ? (
               <div className="px-4 py-5 text-xs text-zinc-500 dark:text-[#9BA4B0] text-center space-y-2">
                 <p>
                   Click <strong>Run Code Review</strong> above to execute Coordinator, Security, Secret, Performance, Quality, and OSV.dev dependency analysis.
                 </p>
                 <p className="text-[11px] opacity-80">
-                  Uses PRISM built-in SAST &amp; Secret rule engines, live OSV.dev advisory API, and multi-agent LLM verification (local Semgrep/Gitleaks CLIs are not installed in this container).
+                  Uses PRISM built-in SAST &amp; Secret rule engines, live OSV.dev advisory API, and multi-agent LLM verification.
                 </p>
               </div>
             ) : (
               <>
-                {/* 5 Severity Summary Cards + Honest Scanner Status */}
+                {/* Multi-Agent & Coordinator Execution Telemetry Bar */}
+                {(report.agentStatuses || report.coordinatorStatus) && (
+                  <div className="px-3 py-2 border-b border-zinc-200/70 dark:border-[#272D36] bg-zinc-100/60 dark:bg-[#151518] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {[...(report.agentStatuses || []), ...(report.coordinatorStatus ? [report.coordinatorStatus] : [])].map(
+                        (st: AgentExecutionSummary) => {
+                          const pillStyle =
+                            st.status === 'completed'
+                              ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : st.status === 'failed'
+                                ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                                : st.status === 'partial'
+                                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                                  : 'border-zinc-300 dark:border-[#272D36] bg-white/60 dark:bg-[#171B22] text-zinc-600 dark:text-[#9BA4B0]';
+                          const labelMap: Record<string, string> = {
+                            security: 'Security',
+                            performance: 'Performance',
+                            quality: 'Quality',
+                            dependencies: 'OSV Deps',
+                            coordinator: 'Coordinator',
+                          };
+                          return (
+                            <span
+                              key={st.agent}
+                              title={st.error || st.note || `${st.provider} · ${st.model} · ${st.durationMs}ms · ${st.totalTokens} tok`}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10.5px] font-medium ${pillStyle}`}
+                            >
+                              <span>{labelMap[st.agent] || st.agent}:</span>
+                              <span className="uppercase">{st.status}</span>
+                              {st.model && st.model !== 'none' && (
+                                <span className="font-mono-dev opacity-75 hidden md:inline">
+                                  ({st.model.split('/').pop()})
+                                </span>
+                              )}
+                            </span>
+                          );
+                        },
+                      )}
+                    </div>
+
+                    {githubMeta?.pullNumber && onPublishPrReview && report.findings.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setPrPublishOpen((v) => !v)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 cursor-pointer shrink-0"
+                      >
+                        <GitPullRequest className="w-3 h-3" />
+                        <span>Publish to PR #{githubMeta.pullNumber}</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {report.aiNotice && (
+                  <div className="px-3.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 bg-amber-500/10 border-b border-amber-500/20 flex items-center gap-1.5 shrink-0">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>{report.aiNotice}</span>
+                  </div>
+                )}
+
+                {/* Human-Confirmed GitHub PR Publish Drawer */}
+                {prPublishOpen && githubMeta?.pullNumber && onPublishPrReview && (
+                  <div className="px-3.5 py-2.5 border-b border-sky-500/25 bg-sky-500/[0.06] space-y-2 text-xs shrink-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-900 dark:text-white">
+                        Human Approval Required — Publish Review Comments to {githubMeta.owner}/{githubMeta.repo} #{githubMeta.pullNumber}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setPrPublishOpen(false)}
+                        className="text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                      Posts selected findings as non-blocking PR comments (`COMMENT` only; never auto-approves or merges). Duplicate comments are skipped automatically.
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="password"
+                        value={prToken}
+                        onChange={(e) => setPrToken(e.target.value)}
+                        placeholder="GitHub PAT with pull_requests:write (or leave blank if server token set)"
+                        className="flex-1 min-w-[220px] px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#141416] text-[11px] font-mono-dev text-zinc-900 dark:text-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={prPublishing}
+                        onClick={async () => {
+                          if (prPublishing) return;
+                          setPrPublishing(true);
+                          setPrPublishError(null);
+                          setPrPublishResult(null);
+                          try {
+                            const chosen = report.findings
+                              .filter((f) => prSelectedIds[f.id])
+                              .slice(0, 25)
+                              .map((f) => ({
+                                findingId: f.id,
+                                filePath: f.filePath,
+                                line: f.startLine,
+                                body: `**[${f.severity.toUpperCase()}] ${f.title}** (${f.source || f.tool})\n\n${f.explanation || f.description}\n\n**Recommendation:** ${f.recommendation}`,
+                              }));
+                            const summaryBody =
+                              report.aiSummary ||
+                              `PRISM AI Multi-Agent Review: ${report.summaryCounts.critical} critical, ${report.summaryCounts.high} high, ${report.summaryCounts.medium} medium, ${report.summaryCounts.low} low.`;
+                            const res = await onPublishPrReview({
+                              repository: `${githubMeta.owner}/${githubMeta.repo}`,
+                              pullNumber: githubMeta.pullNumber!,
+                              summaryBody,
+                              comments: chosen,
+                              humanApproved: true,
+                              token: prToken.trim() || undefined,
+                            });
+                            setPrPublishResult(res);
+                          } catch (err) {
+                            setPrPublishError(
+                              err instanceof Error ? err.message : 'Unable to publish PR review comments.',
+                            );
+                          } finally {
+                            setPrPublishing(false);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                      >
+                        {prPublishing && <Loader2 className="w-3 h-3 animate-spin" />}
+                        <span>
+                          Confirm &amp; Publish ({report.findings.filter((f) => prSelectedIds[f.id]).length})
+                        </span>
+                      </button>
+                    </div>
+                    {prPublishError && (
+                      <p className="text-[11px] text-rose-600 dark:text-rose-400">{prPublishError}</p>
+                    )}
+                    {prPublishResult && (
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                        {prPublishResult.message}
+                        {prPublishResult.htmlUrl && (
+                          <> · <a href={prPublishResult.htmlUrl} target="_blank" rel="noreferrer" className="underline">View on GitHub</a></>
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* 5 Severity Summary Cards + Filters */}
                 <div className="px-3 py-2 border-b border-zinc-200/70 dark:border-[#272D36] bg-zinc-100/50 dark:bg-[#0B0D10]/70 space-y-2 shrink-0">
                   <div className="grid grid-cols-5 gap-1.5">
                     {(
@@ -820,6 +1273,84 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   </div>
                 </div>
 
+                {/* Project-Wide AI Repair Workflow Strip */}
+                {report.findings.length > 0 && (
+                  <div className="px-3 py-2 border-b border-zinc-200/70 dark:border-[#272D36] bg-sky-500/[0.04] flex flex-wrap items-center justify-between gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                      <span className="inline-flex items-center gap-1 font-semibold text-zinc-900 dark:text-[#F4F6F8]">
+                        <Wrench className="w-3.5 h-3.5 text-sky-500" />
+                        <span>AI Repair Workflow</span>
+                      </span>
+                      {repairBatchProgress?.active ? (
+                        <span className="inline-flex items-center gap-1.5 text-sky-700 dark:text-sky-300 font-medium">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          <span>
+                            Generating {repairBatchProgress.completed}/{repairBatchProgress.total}
+                            {repairBatchProgress.currentFindingTitle
+                              ? ` · ${repairBatchProgress.currentFindingTitle}`
+                              : ''}
+                          </span>
+                        </span>
+                      ) : (
+                        <span className="text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
+                          {ledgerStats.readyValidFixes.length} ready · {ledgerStats.applied} applied · {ledgerStats.rejected} rejected
+                          {repairedFilePaths.size > 0 ? ` · ${repairedFilePaths.size} file(s) repaired` : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {repairBatchProgress?.active ? (
+                        onCancelRepairBatch && (
+                          <button
+                            type="button"
+                            onClick={onCancelRepairBatch}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/20 cursor-pointer"
+                          >
+                            <X className="w-3 h-3" />
+                            <span>Stop Batch</span>
+                          </button>
+                        )
+                      ) : (
+                        onRepairAllFindings && (
+                          <button
+                            type="button"
+                            disabled={Boolean(generatingFixId) || analyzing}
+                            onClick={onRepairAllFindings}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 cursor-pointer disabled:opacity-45"
+                          >
+                            <Sparkles className="w-3 h-3" />
+                            <span>Repair All Issues ({report.findings.length})</span>
+                          </button>
+                        )
+                      )}
+
+                      {onApplyBatchFixes && ledgerStats.readyValidFixes.length > 0 && !repairBatchProgress?.active && (
+                        <button
+                          type="button"
+                          disabled={analyzing}
+                          onClick={() => onApplyBatchFixes(ledgerStats.readyValidFixes)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium cursor-pointer disabled:opacity-45"
+                        >
+                          <Check className="w-3 h-3" />
+                          <span>Apply Ready Fixes ({ledgerStats.readyValidFixes.length})</span>
+                        </button>
+                      )}
+
+                      {onResetRepairWorkspace && repairedFilePaths.size > 0 && (
+                        <button
+                          type="button"
+                          onClick={onResetRepairWorkspace}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] text-zinc-600 dark:text-[#9BA4B0] text-[11px] font-medium hover:text-zinc-900 dark:hover:text-[#F4F6F8] cursor-pointer"
+                        >
+                          <RotateCcw className="w-3 h-3" />
+                          <span>Reset Repairs</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
                 {/* Agent Filter Tabs + Transparent Tooling Strip */}
                 <div className="px-3 py-1.5 border-b border-zinc-200/70 dark:border-[#272D36] flex flex-wrap items-center justify-between gap-2 shrink-0">
                   <div className="flex items-center gap-1 overflow-x-auto">
@@ -846,31 +1377,47 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   </div>
 
                   <span
-                    title="Static scanning uses PRISM built-in SAST/Secret rule engines + OSV.dev advisory API (external Semgrep/Gitleaks CLIs not installed on host)."
+                    title="Static scanning uses PRISM built-in SAST/Secret rule engines + OSV.dev advisory API alongside live Security, Performance, and Quality AI agents."
                     className="inline-flex items-center gap-1 text-[10.5px] text-zinc-500 dark:text-[#9BA4B0]"
                   >
                     <Info className="w-3 h-3 shrink-0" />
-                    <span>PRISM SAST + Secrets + OSV.dev</span>
+                    <span>PRISM SAST + Secrets + OSV.dev + AI</span>
                   </span>
                 </div>
 
                 <div className="flex-1 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-[#272D36]">
-                  {report.aiSummary && agentFilter === 'all' && severityFilter === 'all' && (
-                    <div className="px-3.5 py-2.5 bg-sky-500/[0.06] text-xs text-zinc-700 dark:text-[#F4F6F8] space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1.5 font-semibold text-sky-700 dark:text-sky-300">
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>Coordinator Agent Triage</span>
+                  {(report.aiSummary || (report.aiPriorities && report.aiPriorities.length > 0)) &&
+                    agentFilter === 'all' &&
+                    severityFilter === 'all' && (
+                      <div className="px-3.5 py-2.5 bg-sky-500/[0.06] text-xs text-zinc-700 dark:text-[#F4F6F8] space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5 font-semibold text-sky-700 dark:text-sky-300">
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>AI Coordinator Triage</span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {typeof report.dismissedFindingsCount === 'number' && report.dismissedFindingsCount > 0 && (
+                              <span className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0]">
+                                {report.dismissedFindingsCount} false positive(s) filtered
+                              </span>
+                            )}
+                            {report.providerBadge && (
+                              <span className="text-[10.5px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 font-medium">
+                                {report.providerBadge}
+                              </span>
+                            )}
+                          </div>
                         </div>
-                        {report.providerBadge && (
-                          <span className="text-[10.5px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 font-medium">
-                            {report.providerBadge}
-                          </span>
+                        {report.aiSummary && <p className="leading-relaxed">{report.aiSummary}</p>}
+                        {report.aiPriorities && report.aiPriorities.length > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                            {report.aiPriorities.map((p, idx) => (
+                              <li key={idx}>{p}</li>
+                            ))}
+                          </ul>
                         )}
                       </div>
-                      <p className="leading-relaxed">{report.aiSummary}</p>
-                    </div>
-                  )}
+                    )}
 
                   {visibleFindings.length === 0 ? (
                     <div className="px-4 py-5 text-xs text-emerald-700 dark:text-emerald-300 text-center">
@@ -881,7 +1428,25 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                       const isSel = selectedFinding?.id === finding.id;
                       const isFixing = generatingFixId === finding.id;
                       const decision = decisions[finding.id] || 'pending';
+                      const fixEntry = fixLedger[finding.id];
+                      const readyFix = fixEntry?.fix || null;
                       const confidencePct = normalizeConfidencePct(finding.confidenceScore);
+                      const vStatus: FindingVerificationStatus =
+                        finding.verificationStatus || 'needs_human_verification';
+                      const vLabel =
+                        vStatus === 'confirmed'
+                          ? 'Confirmed'
+                          : vStatus === 'likely'
+                            ? 'Likely'
+                            : vStatus === 'false_positive'
+                              ? 'Dismissed'
+                              : 'Needs Verification';
+                      const vClass =
+                        vStatus === 'confirmed'
+                          ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                          : vStatus === 'likely'
+                            ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                            : 'border-zinc-300 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0]';
                       return (
                         <div
                           key={finding.id}
@@ -895,16 +1460,40 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                           <div className="flex flex-wrap items-start justify-between gap-3">
                             <div className="min-w-0 flex-1 space-y-1.5">
                               <div className="flex flex-wrap items-center gap-1.5">
+                                {prPublishOpen && (
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(prSelectedIds[finding.id])}
+                                    onClick={(e) => e.stopPropagation()}
+                                    onChange={(e) =>
+                                      setPrSelectedIds((prev) => ({
+                                        ...prev,
+                                        [finding.id]: e.target.checked,
+                                      }))
+                                    }
+                                    aria-label={`Select ${finding.title} for PR comment`}
+                                    className="rounded border-zinc-300 cursor-pointer"
+                                  />
+                                )}
                                 <span
                                   className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${SEVERITY_PILL[finding.severity]}`}
                                 >
                                   {finding.severity}
                                 </span>
+                                <span className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${vClass}`}>
+                                  {vLabel}
+                                </span>
+                                {finding.isChangedLine && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-700 dark:text-amber-300 text-[10px] font-medium">
+                                    Diff Line
+                                  </span>
+                                )}
                                 <span className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
                                   {finding.title}
                                 </span>
                                 <span className="text-[11px] font-mono-dev text-zinc-500 dark:text-[#9BA4B0]">
                                   {finding.filePath}:{finding.startLine}
+                                  {finding.endLine > finding.startLine ? `-${finding.endLine}` : ''}
                                 </span>
                                 <span className="text-[10.5px] px-1.5 py-0.5 rounded bg-zinc-200/70 dark:bg-[#171B22] border border-zinc-200 dark:border-[#272D36] text-zinc-700 dark:text-[#F4F6F8] tabular-nums">
                                   {confidencePct}% confidence
@@ -920,16 +1509,53 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                                     {decision}
                                   </span>
                                 )}
+                                {fixEntry && fixEntry.status !== 'idle' && (
+                                  <span
+                                    className={`text-[10px] px-1.5 py-0.5 rounded border font-medium ${
+                                      fixEntry.status === 'applied'
+                                        ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : fixEntry.status === 'ready'
+                                          ? fixEntry.fix?.validation?.valid === false
+                                            ? 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                                            : 'border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300'
+                                          : fixEntry.status === 'rejected'
+                                            ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                                            : fixEntry.status === 'error'
+                                              ? 'border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300'
+                                              : 'border-zinc-300 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0]'
+                                    }`}
+                                  >
+                                    {fixEntry.status === 'applied'
+                                      ? 'Fix Applied'
+                                      : fixEntry.status === 'ready'
+                                        ? fixEntry.fix?.validation?.valid === false
+                                          ? 'Fix Syntax Error'
+                                          : 'Fix Ready'
+                                        : fixEntry.status === 'rejected'
+                                          ? 'Fix Rejected'
+                                          : fixEntry.status === 'error'
+                                            ? 'Fix Error'
+                                            : 'Generating Fix...'}
+                                  </span>
+                                )}
                               </div>
-
                               <p className="text-[11.5px] text-zinc-600 dark:text-[#F4F6F8]/85 leading-relaxed">
-                                {finding.description}
+                                {finding.explanation || finding.description}
                               </p>
 
-                              {finding.snippet && (
+                              {(finding.evidence || finding.snippet) && (
                                 <pre className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-100/80 dark:bg-[#0B0D10] px-2.5 py-1.5 text-[11px] font-mono-dev text-zinc-800 dark:text-[#F4F6F8] overflow-x-auto">
-                                  <code>{finding.snippet}</code>
+                                  <code>{finding.evidence || finding.snippet}</code>
                                 </pre>
+                              )}
+
+                              {finding.impact && finding.impact !== (finding.explanation || finding.description) && (
+                                <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
+                                  <strong className="font-medium text-zinc-800 dark:text-[#F4F6F8]">
+                                    Impact:
+                                  </strong>{' '}
+                                  {finding.impact}
+                                </p>
                               )}
 
                               <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
@@ -939,7 +1565,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                                 {finding.recommendation}
                               </p>
                               <p className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0]/80">
-                                Agent: {finding.agent} · {finding.tool} · {finding.ruleId}
+                                Agent: {finding.agent} · {finding.source || finding.tool} · {finding.ruleId}
+                                {finding.contributingAgents && finding.contributingAgents.length > 1
+                                  ? ` · Corroborated: ${finding.contributingAgents.join(' + ')}`
+                                  : ''}
                               </p>
                             </div>
 
@@ -989,19 +1618,75 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                                   <MessageSquareCode className="w-3 h-3" />
                                   <span>Explain</span>
                                 </button>
-                                <button
-                                  type="button"
-                                  disabled={Boolean(generatingFixId)}
-                                  onClick={() => onRequestFix(finding)}
-                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium hover:opacity-90 disabled:opacity-45 cursor-pointer"
-                                >
-                                  {isFixing ? (
-                                    <Loader2 className="w-3 h-3 animate-spin" />
-                                  ) : (
-                                    <Wrench className="w-3 h-3" />
-                                  )}
-                                  <span>{isFixing ? 'Fixing...' : 'Suggest Fix'}</span>
-                                </button>
+                                {readyFix && fixEntry?.status === 'ready' && onPreviewStoredFix ? (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() => onPreviewStoredFix(readyFix)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 cursor-pointer"
+                                    >
+                                      <span>View Diff</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={Boolean(generatingFixId)}
+                                      onClick={() => onRequestFix(finding, { regenerate: true })}
+                                      title="Regenerate alternative AI fix"
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] disabled:opacity-45 cursor-pointer"
+                                    >
+                                      {isFixing ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <RefreshCw className="w-3 h-3" />
+                                      )}
+                                      <span>Regenerate</span>
+                                    </button>
+                                    <button
+                                      type="button"
+                                      disabled={readyFix.validation?.valid === false || Boolean(generatingFixId)}
+                                      onClick={() => onConfirmApplyFix(readyFix)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-medium disabled:opacity-45 cursor-pointer"
+                                    >
+                                      <Check className="w-3 h-3" />
+                                      <span>Apply</span>
+                                    </button>
+                                    {onRejectFix && (
+                                      <button
+                                        type="button"
+                                        disabled={Boolean(generatingFixId)}
+                                        onClick={() => onRejectFix(finding)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/10 cursor-pointer"
+                                      >
+                                        <X className="w-3 h-3" />
+                                        <span>Reject</span>
+                                      </button>
+                                    )}
+                                  </>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    disabled={Boolean(generatingFixId)}
+                                    onClick={() =>
+                                      onRequestFix(finding, {
+                                        regenerate: fixEntry?.status === 'rejected',
+                                      })
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                                  >
+                                    {isFixing ? (
+                                      <Loader2 className="w-3 h-3 animate-spin" />
+                                    ) : (
+                                      <Wrench className="w-3 h-3" />
+                                    )}
+                                    <span>
+                                      {isFixing
+                                        ? 'Fixing...'
+                                        : fixEntry?.status === 'rejected'
+                                          ? 'Regenerate Fix'
+                                          : 'Generate Fix'}
+                                    </span>
+                                  </button>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -1015,6 +1700,29 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         )}
       </div>
+
+      {activeOriginalFile && activeRepairedFile && (
+        <FileComparisonModal
+          open={compareModalOpen}
+          filePath={activeRepairedFile.path}
+          originalContent={activeOriginalFile.content}
+          repairedContent={activeRepairedFile.content}
+          onClose={() => setCompareModalOpen(false)}
+          onRevertFile={
+            onRevertFileToOriginal
+              ? () => {
+                  onRevertFileToOriginal(activeRepairedFile.path);
+                  setCompareModalOpen(false);
+                }
+              : undefined
+          }
+          onDownloadRepaired={
+            onDownloadSingleFile
+              ? () => onDownloadSingleFile(activeRepairedFile.path)
+              : undefined
+          }
+        />
+      )}
 
       {/* Human-Confirmed Publish to PR Modal */}
       {prModalOpen && report && (

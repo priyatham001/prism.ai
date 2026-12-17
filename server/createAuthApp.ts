@@ -99,10 +99,13 @@ import {
 import {
   CodeFindingSeverity,
   DEMO_VULNERABLE_FILES,
+  GitHubPrPublishCommentInput,
   analyzeCodeProject,
   generateCodeFixSuggestion,
   importGitHubRepository,
   parseUnifiedDiffToFiles,
+  publishGitHubPrReview,
+  verifyGitHubWebhookSignature,
 } from './codeAnalysisEngine.ts';
 import { isFirebaseAdminConfigured, verifyFirebaseIdToken } from '../src/lib/firebase-admin.ts';
 import { verifyFirebaseBearerToken } from '../src/middleware/auth.ts';
@@ -175,10 +178,13 @@ export function createAuthApp(): Express {
   app.disable('x-powered-by');
   const smallJsonParser = express.json({ limit: '16kb' });
   const workspaceJsonParser = express.json({ limit: '512kb' });
-  const codeStudioJsonParser = express.json({ limit: '2mb' });
+  const codeStudioJsonParser = express.json({ limit: '4mb' });
   const teamUploadJsonParser = express.json({ limit: '6mb' });
+  const webhookRawParser = express.raw({ type: 'application/json', limit: '256kb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/team/docs/upload') {
+    if (req.path === '/api/code/github/webhook') {
+      webhookRawParser(req, res, next);
+    } else if (req.path === '/api/team/docs/upload') {
       teamUploadJsonParser(req, res, next);
     } else if (
       req.path.startsWith('/api/code/') ||
@@ -1215,6 +1221,149 @@ export function createAuthApp(): Express {
     }
   });
 
+  app.post('/api/code/github/pr/publish', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_publish:${user.id}`, 10, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many PR publish requests. Please wait a moment.' });
+      return;
+    }
+
+    const repository = typeof req.body?.repository === 'string' ? req.body.repository.trim() : '';
+    const rawPull = req.body?.pullNumber;
+    const pullNumber =
+      typeof rawPull === 'number' && Number.isInteger(rawPull) && rawPull > 0
+        ? rawPull
+        : typeof rawPull === 'string' && /^\d+$/.test(rawPull.trim())
+          ? Number(rawPull.trim())
+          : 0;
+    const humanApproved = req.body?.humanApproved === true;
+    const summaryBody = typeof req.body?.summaryBody === 'string' ? req.body.summaryBody.trim() : '';
+    const token = typeof req.body?.token === 'string' ? req.body.token.trim() : undefined;
+    const rawComments = Array.isArray(req.body?.comments) ? req.body.comments : [];
+
+    const comments: GitHubPrPublishCommentInput[] = [];
+    for (const c of rawComments.slice(0, 25)) {
+      if (!c || typeof c !== 'object') continue;
+      const rec = c as Record<string, unknown>;
+      const findingId = typeof rec['findingId'] === 'string' ? rec['findingId'].trim().slice(0, 64) : '';
+      const filePath = typeof rec['filePath'] === 'string' ? rec['filePath'].trim().slice(0, 260) : '';
+      const line = typeof rec['line'] === 'number' && Number.isInteger(rec['line']) && rec['line'] > 0 ? rec['line'] : 0;
+      const body = typeof rec['body'] === 'string' ? rec['body'].trim().slice(0, 2000) : '';
+      if (findingId && filePath && line > 0 && body) {
+        comments.push({ findingId, filePath, line, body });
+      }
+    }
+
+    if (!repository || !pullNumber) {
+      res.status(400).json({ error: 'Repository and valid Pull Request number are required.' });
+      return;
+    }
+    if (!humanApproved) {
+      res.status(400).json({
+        error: 'Human confirmation is required before posting PR review comments.',
+        code: 'HUMAN_APPROVAL_REQUIRED',
+      });
+      return;
+    }
+
+    try {
+      const result = await publishGitHubPrReview({
+        repository,
+        pullNumber,
+        summaryBody: summaryBody || 'PRISM AI Multi-Agent Code Review summary.',
+        comments,
+        humanApproved,
+        token,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('GitHub PR publish error:', err);
+      res.status(502).json({ error: 'Unable to publish PR review comments right now.' });
+    }
+  });
+
+  app.post('/api/code/github/webhook', async (req, res) => {
+    const secret = (process.env['GITHUB_WEBHOOK_SECRET'] || '').trim();
+    if (!secret || secret.length < 16) {
+      res.status(503).json({
+        error: 'GitHub webhook signature verification is not configured (GITHUB_WEBHOOK_SECRET missing).',
+        code: 'WEBHOOK_NOT_CONFIGURED',
+      });
+      return;
+    }
+
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}), 'utf8');
+    const sigHeader = req.headers['x-hub-signature-256'];
+    const sig = Array.isArray(sigHeader) ? sigHeader[0] : sigHeader;
+
+    if (!verifyGitHubWebhookSignature(rawBody, sig, secret)) {
+      res.status(401).json({ error: 'Invalid GitHub webhook signature.', code: 'INVALID_SIGNATURE' });
+      return;
+    }
+
+    const eventHeader = req.headers['x-github-event'];
+    const ghEvent = Array.isArray(eventHeader) ? eventHeader[0] : eventHeader;
+    let payload: Record<string, unknown>;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+    } catch {
+      res.status(400).json({ error: 'Invalid JSON webhook payload.' });
+      return;
+    }
+
+    if (ghEvent !== 'pull_request') {
+      res.json({ ok: true, ignored: true, event: ghEvent || 'unknown' });
+      return;
+    }
+
+    const action = typeof payload['action'] === 'string' ? payload['action'] : '';
+    if (action !== 'opened' && action !== 'synchronize' && action !== 'reopened') {
+      res.json({ ok: true, ignored: true, action });
+      return;
+    }
+
+    const repoObj = payload['repository'] as { full_name?: string } | undefined;
+    const prObj = payload['pull_request'] as { number?: number } | undefined;
+    const fullName = typeof repoObj?.full_name === 'string' ? repoObj.full_name : '';
+    const prNum = typeof prObj?.number === 'number' ? prObj.number : 0;
+    if (!fullName || !prNum) {
+      res.status(400).json({ error: 'Missing repository or pull_request.number in webhook payload.' });
+      return;
+    }
+
+    try {
+      const imported = await importGitHubRepository({ repository: fullName, pullNumber: prNum });
+      const report = await analyzeCodeProject({
+        files: imported.files,
+        sourceLabel: `${fullName} #${prNum}`,
+        includeAiSummary: true,
+      });
+      res.json({
+        ok: true,
+        scanId: report.scanId,
+        repository: fullName,
+        pullNumber: prNum,
+        summaryCounts: report.summaryCounts,
+        overallSeverity: report.overallSeverity,
+        publishedAutomatically: false,
+        note: 'Automated PR scan completed safely without modifying or auto-approving PR.',
+      });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('GitHub webhook scan error:', err);
+      res.status(500).json({ error: 'Unable to analyze webhook pull request.' });
+    }
+  });
+
   app.post('/api/code/diff/parse', requireSameOrigin, requireAuth, async (req, res) => {
     const diffText = typeof req.body?.diffText === 'string' ? req.body.diffText : '';
     if (!diffText.trim()) {
@@ -1237,7 +1386,7 @@ export function createAuthApp(): Express {
     const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
     const files = rawFiles
       .filter(
-        (f: unknown): f is { path: string; content: string; changed?: boolean } =>
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
           typeof f === 'object' &&
           f !== null &&
           typeof (f as Record<string, unknown>)['path'] === 'string' &&
@@ -1292,7 +1441,7 @@ export function createAuthApp(): Express {
 
   app.post('/api/code/fix', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
-    if (!checkRateLimit(`code_fix:${user.id}`, 30, 5 * 60 * 1000)) {
+    if (!checkRateLimit(`code_fix:${user.id}`, 60, 5 * 60 * 1000)) {
       res.status(429).json({ error: 'Too many fix generation requests. Please pause a moment.' });
       return;
     }
@@ -1300,6 +1449,20 @@ export function createAuthApp(): Express {
     const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
     const fileContent = typeof req.body?.fileContent === 'string' ? req.body.fileContent : '';
     const finding = req.body?.finding as Record<string, unknown> | undefined;
+    const regenerate = Boolean(req.body?.regenerate);
+    const previousFixedSnippet =
+      typeof req.body?.previousFixedSnippet === 'string'
+        ? req.body.previousFixedSnippet.slice(0, 6_000)
+        : undefined;
+    const previousExplanation =
+      typeof req.body?.previousExplanation === 'string'
+        ? req.body.previousExplanation.slice(0, 1_000)
+        : undefined;
+    const instruction =
+      typeof req.body?.instruction === 'string' ? req.body.instruction.slice(0, 500) : undefined;
+    const attempt = Number.isFinite(Number(req.body?.attempt))
+      ? Math.max(1, Math.min(10, Math.round(Number(req.body.attempt))))
+      : undefined;
 
     if (!filePath || !fileContent || !finding || typeof finding['title'] !== 'string') {
       res.status(400).json({ error: 'File content and finding details are required to generate a fix.' });
@@ -1331,6 +1494,11 @@ export function createAuthApp(): Express {
           recommendation:
             typeof finding['recommendation'] === 'string' ? finding['recommendation'] : '',
         },
+        regenerate,
+        previousFixedSnippet,
+        previousExplanation,
+        instruction,
+        attempt,
         signal: abortController.signal,
       });
 
@@ -1907,6 +2075,7 @@ export function createAuthApp(): Express {
             resolvedSwitchedFrom = null;
             resolvedSteps = result.processSteps;
             resolvedDurationMs = result.durationMs;
+            resolvedTokensUsed = result.usage?.totalTokens > 0 ? result.usage.totalTokens : undefined;
             resolvedAborted = result.aborted;
           } else if (result.aborted) {
             resolvedAborted = true;
@@ -1915,7 +2084,7 @@ export function createAuthApp(): Express {
             geminiStreamFailedPreOutput = !emittedVisibleText;
           }
         } catch (geminiErr) {
-          if (abortController.signal.aborted || emittedVisibleText) {
+          if (abortController.signal.aborted || (emittedVisibleText && preferredProvider !== 'auto')) {
             throw geminiErr;
           }
           const msg = geminiErr instanceof Error ? geminiErr.message : 'Gemini busy';
@@ -1984,7 +2153,7 @@ export function createAuthApp(): Express {
             durationMs: resolvedDurationMs,
           },
         });
-        sendSse({ type: 'delta', text: resolvedText });
+        sendSse({ type: emittedVisibleText ? 'replace' : 'delta', text: resolvedText });
       }
 
       if (resolvedText) {

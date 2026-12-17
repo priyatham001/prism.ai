@@ -11,6 +11,7 @@ import {
   Search,
   Terminal,
   ChevronsUpDown,
+  X,
 } from 'lucide-react';
 import type { CodeFinding, CodeFindingSeverity, CodeProjectFile } from '../../types/contracts';
 
@@ -187,6 +188,7 @@ interface FileExplorerTreeProps {
   activeFilePath: string | null;
   findings: CodeFinding[];
   onSelectFile: (path: string) => void;
+  onRemoveFile?: (path: string) => void;
   compact?: boolean;
 }
 
@@ -195,6 +197,7 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
   activeFilePath,
   findings,
   onSelectFile,
+  onRemoveFile,
   compact = false,
 }) => {
   const [filter, setFilter] = useState('');
@@ -278,35 +281,53 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
 
       const active = node.path === activeFilePath;
       return (
-        <button
+        <div
           key={`file:${node.path}`}
-          type="button"
-          onClick={() => onSelectFile(node.path)}
-          style={{ paddingLeft: `${22 + depth * 12}px` }}
-          title={node.path}
-          className={`w-full pr-2 py-1.5 rounded-md flex items-center gap-2 text-left text-[12px] transition-colors cursor-pointer ${
+          className={`group flex items-center gap-0.5 rounded-md transition-colors ${
             active
               ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] font-medium'
               : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/40 dark:hover:bg-[#171B22]/60'
           }`}
         >
-          {renderLanguageIcon(node.file.language)}
-          <span className="truncate flex-1 font-mono-dev text-[11.5px]">{node.name}</span>
-          {node.file.changed && (
-            <span
-              title="Modified in workspace"
-              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-            />
-          )}
-          {node.findingCount > 0 && (
-            <span className="inline-flex items-center gap-1 shrink-0">
-              <span className={`w-1.5 h-1.5 rounded-full ${getSeverityDotClass(node.maxSeverity)}`} />
-              <span className="text-[10px] tabular-nums text-zinc-500 dark:text-[#9BA4B0]">
-                {node.findingCount}
+          <button
+            type="button"
+            onClick={() => onSelectFile(node.path)}
+            style={{ paddingLeft: `${22 + depth * 12}px` }}
+            title={node.path}
+            className="flex-1 min-w-0 pr-1 py-1.5 flex items-center gap-2 text-left text-[12px] cursor-pointer"
+          >
+            {renderLanguageIcon(node.file.language)}
+            <span className="truncate flex-1 font-mono-dev text-[11.5px]">{node.name}</span>
+            {node.file.changed && (
+              <span
+                title="Modified in workspace"
+                className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+              />
+            )}
+            {node.findingCount > 0 && (
+              <span className="inline-flex items-center gap-1 shrink-0">
+                <span className={`w-1.5 h-1.5 rounded-full ${getSeverityDotClass(node.maxSeverity)}`} />
+                <span className="text-[10px] tabular-nums text-zinc-500 dark:text-[#9BA4B0]">
+                  {node.findingCount}
+                </span>
               </span>
-            </span>
+            )}
+          </button>
+          {onRemoveFile && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onRemoveFile(node.path);
+              }}
+              title={`Remove ${node.name} from workspace`}
+              aria-label={`Remove ${node.name}`}
+              className="p-1 mr-1 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-200/80 dark:hover:bg-white/[0.08] transition-opacity cursor-pointer shrink-0"
+            >
+              <X className="w-3 h-3" />
+            </button>
           )}
-        </button>
+        </div>
       );
     });
   };

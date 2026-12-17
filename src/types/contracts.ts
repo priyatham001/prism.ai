@@ -155,9 +155,39 @@ export interface AiHealthReport {
 }
 
 export type CodeFindingAgent = 'security' | 'performance' | 'quality' | 'dependencies';
+export type ReviewAgentRole = 'security' | 'performance' | 'quality';
 export type CodeFindingSeverity = 'critical' | 'high' | 'medium' | 'low';
 export type CodeFindingConfidence = 'high' | 'medium' | 'low';
 export type CodeFindingDecision = 'pending' | 'accepted' | 'rejected';
+export type FindingVerificationStatus =
+  | 'confirmed'
+  | 'likely'
+  | 'needs_human_verification'
+  | 'false_positive';
+export type AgentExecutionStatus = 'completed' | 'partial' | 'skipped' | 'failed';
+
+export interface AgentTokenUsage {
+  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export interface AgentExecutionSummary {
+  agent: ReviewAgentRole | 'dependencies' | 'coordinator';
+  status: AgentExecutionStatus;
+  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  model: string;
+  durationMs: number;
+  findingsCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  error?: string;
+  fallbackUsed?: boolean;
+  note?: string;
+}
 
 export interface CodeProjectFile {
   path: string;
@@ -167,6 +197,7 @@ export interface CodeProjectFile {
   size: number;
   sha256?: string;
   changed?: boolean;
+  changedLines?: number[];
 }
 
 export interface CodeFinding {
@@ -174,17 +205,26 @@ export interface CodeFinding {
   agent: CodeFindingAgent;
   tool: string;
   ruleId: string;
+  category?: string;
   title: string;
   description: string;
   severity: CodeFindingSeverity;
   confidence: CodeFindingConfidence;
-  confidenceScore: number;
+  confidenceScore?: number;
   filePath: string;
   startLine: number;
   endLine: number;
+  isChangedLine?: boolean;
   snippet: string;
+  evidence?: string;
+  explanation?: string;
+  impact?: string;
   recommendation: string;
   decisionStatus?: CodeFindingDecision;
+  source?: string;
+  verificationStatus?: FindingVerificationStatus;
+  contributingAgents?: CodeFindingAgent[];
+  mergedFindingIds?: string[];
 }
 
 export interface DependencyAdvisory {
@@ -216,6 +256,44 @@ export interface CodeReviewReport {
   aiSummary?: string;
   aiPriorities?: string[];
   dependencyCheckStatus: 'checked' | 'skipped' | 'unavailable';
+  agentStatuses?: AgentExecutionSummary[];
+  coordinatorStatus?: AgentExecutionSummary;
+  overallSeverity?: CodeFindingSeverity | 'none';
+  overallConfidence?: number;
+  tokenUsage?: {
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    totalTokens: number;
+    byAgent: Record<string, AgentTokenUsage>;
+  };
+  aiAnalysisAvailable?: boolean;
+  aiNotice?: string;
+  dismissedFindingsCount?: number;
+}
+
+export interface GitHubPrPublishCommentInput {
+  findingId: string;
+  filePath: string;
+  line: number;
+  body: string;
+}
+
+export interface GitHubPrPublishResult {
+  ok: boolean;
+  reviewId?: number;
+  htmlUrl?: string;
+  commentsPublished: number;
+  skippedDuplicates: number;
+  summaryCommentPosted: boolean;
+  message: string;
+}
+
+export interface CodeFixValidationResult {
+  valid: boolean;
+  language: string;
+  checks: string[];
+  warnings: string[];
+  errors: string[];
 }
 
 export interface CodeFixSuggestion {
@@ -228,7 +306,36 @@ export interface CodeFixSuggestion {
   fixedSnippet: string;
   fixedFileContent: string;
   model: string;
+  provider?: string;
+  attempt?: number;
   durationMs: number;
+  validation?: CodeFixValidationResult;
+}
+
+export type CodeFixItemStatus =
+  | 'idle'
+  | 'generating'
+  | 'ready'
+  | 'applied'
+  | 'rejected'
+  | 'error';
+
+export interface CodeFixItemState {
+  findingId: string;
+  filePath: string;
+  status: CodeFixItemStatus;
+  fix: CodeFixSuggestion | null;
+  error: string | null;
+  attempts: number;
+}
+
+export interface RepairBatchProgress {
+  active: boolean;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  currentFindingTitle: string | null;
 }
 
 export interface GitHubImportMetadata {
@@ -349,6 +456,9 @@ export interface PrismToolSlot {
 
 // Groq API Integration Contracts
 export type GroqModelId =
+  | 'openai/gpt-oss-120b'
+  | 'openai/gpt-oss-20b'
+  | 'qwen/qwen3.8-27b'
   | 'llama-3.3-70b-versatile'
   | 'llama-3.1-8b-instant'
   | 'mixtral-8x7b-32768'

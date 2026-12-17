@@ -18,6 +18,8 @@ import type {
   CodeReviewReport,
   DashboardSummary,
   GitHubImportMetadata,
+  GitHubPrPublishCommentInput,
+  GitHubPrPublishResult,
   GroqModelId,
   GroqSettingsPublic,
   GroqTestResult,
@@ -358,7 +360,7 @@ export async function parseCodeDiff(diffText: string): Promise<CodeProjectFile[]
 
 export async function runCodeAnalysis(
   payload: {
-    files: Array<{ path: string; content: string; changed?: boolean }>;
+    files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
     sourceLabel?: string;
     includeAiSummary?: boolean;
   },
@@ -368,7 +370,7 @@ export async function runCodeAnalysis(
     '/api/code/analyze',
     {
       method: 'POST',
-      timeoutMs: 45_000,
+      timeoutMs: 56_000,
       signal,
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
@@ -377,11 +379,35 @@ export async function runCodeAnalysis(
   return data.report;
 }
 
+export async function publishGitHubPrReview(payload: {
+  repository: string;
+  pullNumber: number;
+  summaryBody: string;
+  comments: GitHubPrPublishCommentInput[];
+  humanApproved: boolean;
+  token?: string;
+}): Promise<GitHubPrPublishResult> {
+  return requestWorkspaceApi<GitHubPrPublishResult & Record<string, unknown>>(
+    '/api/code/github/pr/publish',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
 export async function requestCodeFix(
   payload: {
     filePath: string;
     fileContent: string;
     finding: CodeFinding;
+    regenerate?: boolean;
+    previousFixedSnippet?: string;
+    previousExplanation?: string;
+    instruction?: string;
+    attempt?: number;
   },
   signal?: AbortSignal,
 ): Promise<CodeFixSuggestion> {
@@ -461,6 +487,7 @@ export interface StreamAiChatCallbacks {
   onStep?: (step: AiProcessStep) => void;
   onThought?: (delta: string) => void;
   onDelta?: (delta: string) => void;
+  onReplace?: (text: string) => void;
 }
 
 export interface StreamAiChatResult {
@@ -657,6 +684,12 @@ export async function streamAiChatMessage(
         accumulatedDelta += parsed['text'];
       }
       callbacks.onDelta?.(parsed['text']);
+    } else if (type === 'replace' && typeof parsed['text'] === 'string') {
+      if (parsed['text'].length > 0) {
+        receivedDelta = true;
+        accumulatedDelta = parsed['text'];
+      }
+      callbacks.onReplace?.(parsed['text']);
     } else if (type === 'done') {
       receivedDone = true;
       finalResult = {

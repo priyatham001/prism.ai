@@ -1,6 +1,9 @@
 import Groq from 'groq-sdk';
 
 export type GroqModelId =
+  | 'openai/gpt-oss-120b'
+  | 'openai/gpt-oss-20b'
+  | 'qwen/qwen3.8-27b'
   | 'llama-3.3-70b-versatile'
   | 'llama-3.1-8b-instant'
   | 'mixtral-8x7b-32768'
@@ -15,38 +18,60 @@ export interface GroqModelDefinition {
 
 export const GROQ_MODELS: readonly GroqModelDefinition[] = [
   {
+    id: 'openai/gpt-oss-120b',
+    label: 'GPT-OSS 120B',
+    tier: 'primary',
+    note: 'Reasoning & Code Quality · High-speed 120B open-weight model',
+  },
+  {
+    id: 'openai/gpt-oss-20b',
+    label: 'GPT-OSS 20B',
+    tier: 'fallback',
+    note: 'Fallback 1 · Fast open-weight reasoning fallback',
+  },
+  {
+    id: 'qwen/qwen3.8-27b',
+    label: 'Qwen 3.8 27B',
+    tier: 'fallback',
+    note: 'Fallback 2 · Ultra-fast coding & structured JSON fallback',
+  },
+  {
     id: 'llama-3.3-70b-versatile',
     label: 'Llama 3.3 70B',
     tier: 'primary',
-    note: 'Primary · Balanced intelligence & speed',
+    note: 'Legacy Default · Balanced intelligence & speed',
   },
   {
     id: 'llama-3.1-8b-instant',
     label: 'Llama 3.1 8B Instant',
     tier: 'fallback',
-    note: 'Fallback 1 · Fastest ultra-low latency',
+    note: 'Legacy Fallback 1 · Ultra-low latency',
   },
   {
     id: 'mixtral-8x7b-32768',
     label: 'Mixtral 8x7B',
     tier: 'fallback',
-    note: 'Fallback 2 · 32K context mixture-of-experts',
+    note: 'Legacy Fallback 2 · 32K context mixture-of-experts',
   },
   {
     id: 'gemma2-9b-it',
     label: 'Gemma 2 9B',
     tier: 'fallback',
-    note: 'Fallback 3 · Compact reasoning fallback',
+    note: 'Legacy Fallback 3 · Compact reasoning fallback',
   },
 ] as const;
 
-export const GROQ_DEFAULT_MODEL: GroqModelId = 'llama-3.3-70b-versatile';
+export const GROQ_DEFAULT_MODEL: GroqModelId = 'openai/gpt-oss-120b';
+export const GROQ_CODE_QUALITY_PREFERRED_MODEL: GroqModelId = 'openai/gpt-oss-120b';
 export const GROQ_DEFAULT_TEMPERATURE = 0.3;
 export const GROQ_DEFAULT_MAX_TOKENS = 2048;
 export const GROQ_RATE_LIMIT_PER_MIN = 30;
 export const GROQ_TIMEOUT_MS = 32_000;
 
 export const GROQ_MODEL_LABELS: Record<GroqModelId, string> = {
+  'openai/gpt-oss-120b': 'GPT-OSS 120B',
+  'openai/gpt-oss-20b': 'GPT-OSS 20B',
+  'qwen/qwen3.8-27b': 'Qwen 3.8 27B',
   'llama-3.3-70b-versatile': 'Llama 3.3 70B',
   'llama-3.1-8b-instant': 'Llama 3.1 8B Instant',
   'mixtral-8x7b-32768': 'Mixtral 8x7B',
@@ -55,11 +80,29 @@ export const GROQ_MODEL_LABELS: Record<GroqModelId, string> = {
 
 export function isValidGroqModel(value: unknown): value is GroqModelId {
   return (
+    value === 'openai/gpt-oss-120b' ||
+    value === 'openai/gpt-oss-20b' ||
+    value === 'qwen/qwen3.8-27b' ||
     value === 'llama-3.3-70b-versatile' ||
     value === 'llama-3.1-8b-instant' ||
     value === 'mixtral-8x7b-32768' ||
     value === 'gemma2-9b-it'
   );
+}
+
+export function buildCodeQualityGroqFallbackOrder(): GroqModelId[] {
+  const envPreferred = (process.env['PRISM_GROQ_QUALITY_MODEL'] || '').trim();
+  const base: GroqModelId[] = [
+    'openai/gpt-oss-120b',
+    'openai/gpt-oss-20b',
+    'qwen/qwen3.8-27b',
+    'llama-3.3-70b-versatile',
+    'llama-3.1-8b-instant',
+  ];
+  if (isValidGroqModel(envPreferred)) {
+    return [envPreferred, ...base.filter((m) => m !== envPreferred)];
+  }
+  return base;
 }
 
 export function formatGroqModelLabel(model: string): string {

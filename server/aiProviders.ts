@@ -49,11 +49,14 @@ export interface ProviderExecutionResult {
   text?: string;
   error?: string;
   durationMs: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
 }
 
 const PROVIDER_TIMEOUT_MS = 30_000;
 
-const GROQ_MODEL = 'llama-3.3-70b-versatile';
+const GROQ_MODEL = 'openai/gpt-oss-120b';
 const SAMBANOVA_MODEL = 'Meta-Llama-3.1-70B-Instruct';
 const OPENROUTER_MODEL = 'meta-llama/llama-3.1-8b-instruct:free';
 const MISTRAL_MODEL = 'mistral-small-latest';
@@ -88,7 +91,7 @@ export async function getAllAiProviderStatuses(
       id: 'gemini',
       label: 'Google Gemini',
       roleLabel: 'Primary',
-      badgeText: 'Answered by Gemini - 2.0 Flash',
+      badgeText: geminiRt.config.badgeText,
       model: geminiRt.model || PRISM_AI_MODEL,
       configured: geminiConfigured,
       enabled: geminiRt.enabled,
@@ -106,7 +109,7 @@ export async function getAllAiProviderStatuses(
       id: 'groq',
       label: 'Groq',
       roleLabel: 'Backup 1',
-      badgeText: 'Answered by Groq - Llama 3.3',
+      badgeText: groqRt.config.badgeText,
       model: groqRt.model || GROQ_MODEL,
       configured: Boolean(groqRt.apiKey),
       enabled: groqRt.enabled,
@@ -262,6 +265,7 @@ async function callOpenAiCompatibleProvider(params: {
 
     const data = (await resp.json()) as {
       choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
     };
     const text = data.choices?.[0]?.message?.content?.trim() || '';
     if (!text) {
@@ -275,6 +279,13 @@ async function callOpenAiCompatibleProvider(params: {
         durationMs,
       };
     }
+    const inputTokens = typeof data.usage?.prompt_tokens === 'number' ? data.usage.prompt_tokens : 0;
+    const outputTokens =
+      typeof data.usage?.completion_tokens === 'number' ? data.usage.completion_tokens : 0;
+    const totalTokens =
+      typeof data.usage?.total_tokens === 'number'
+        ? data.usage.total_tokens
+        : inputTokens + outputTokens;
 
     return {
       providerId: params.providerId,
@@ -284,6 +295,9 @@ async function callOpenAiCompatibleProvider(params: {
       status: 'completed',
       text,
       durationMs,
+      inputTokens,
+      outputTokens,
+      totalTokens,
     };
   } catch (err) {
     return {
@@ -729,4 +743,53 @@ export async function orchestrateAiProviders(params: {
     durationMs,
     requestId,
   };
+}
+
+/**
+ * Secondary provider fallback (OpenRouter -> Cloudflare Workers AI) for code review agents
+ * when primary Gemini / Groq providers are unavailable or rate-limited.
+ */
+/**
+ * Routes secondary multi-agent review fallback through the unified Managed Provider Registry
+ * (SambaNova, OpenRouter, Mistral, Cloudflare Workers AI, NVIDIA NIM).
+ */
+export async function callSecondaryReviewProvider(params: {
+  systemPrompt: string;
+  userPrompt: string;
+  signal?: AbortSignal;
+}): Promise<ProviderExecutionResult | null> {
+  const backupOrder: Array<'sambanova' | 'openrouter' | 'mistral' | 'cloudflare' | 'nvidia'> = ['sambanova', 'openrouter', 'mistral', 'cloudflare', 'nvidia'];
+  for (const providerId of backupOrder) {
+    if (params.signal?.aborted) break;
+    const rt = await resolveProviderRuntimeConfig(providerId).catch(() => null);
+    if (!rt || !rt.enabled || !rt.apiKey) continue;
+    if (providerId === 'cloudflare') {
+      if (!rt.accountId) continue;
+      const res = await callCloudflareProvider({
+        accountId: rt.accountId,
+        apiToken: rt.apiKey,
+        systemPrompt: params.systemPrompt,
+        userPrompt: params.userPrompt,
+        history: [],
+        signal: params.signal,
+      });
+      if (res.status === 'completed' && res.text) return res;
+      continue;
+    }
+    if (!rt.config.endpoint) continue;
+    const res = await callOpenAiCompatibleProvider({
+      providerId,
+      label: rt.config.name,
+      endpoint: rt.config.endpoint,
+      apiKey: rt.apiKey,
+      model: rt.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.userPrompt,
+      history: [],
+      extraHeaders: providerId === 'openrouter' ? { 'X-Title': 'PRISM AI Code Review' } : undefined,
+      signal: params.signal,
+    });
+    if (res.status === 'completed' && res.text) return res;
+  }
+  return null;
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { unzipSync } from 'fflate';
+import { strToU8, unzipSync, zipSync } from 'fflate';
 import {
   FileCode2,
   FolderKanban,
@@ -10,14 +10,48 @@ import {
 } from 'lucide-react';
 import type { CodeProjectFile, PrismProject } from '../../types/contracts';
 
-const ALLOWED_TEXT_CODE_RE =
-  /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i;
+export const ALLOWED_TEXT_CODE_RE =
+  /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i;
 const IGNORED_PATH_RE =
-  /(^|\/)(node_modules|dist|build|\.git|\.next|__pycache__|vendor|\.venv)(\/|$)/i;
+  /(^|\/)(node_modules|dist|build|\.git|\.next|__pycache__|__macosx|vendor|\.venv)(\/|$)/i;
 
-const MAX_IMPORT_FILES = 60;
-const MAX_SINGLE_FILE_BYTES = 90_000;
-const MAX_TOTAL_IMPORT_BYTES = 1_500_000;
+export const MAX_IMPORT_FILES = 60;
+export const MAX_SINGLE_FILE_BYTES = 90_000;
+export const MAX_TOTAL_IMPORT_BYTES = 1_500_000;
+export const MAX_ZIP_ARCHIVE_BYTES = 15_000_000;
+
+export interface UploadProgressState {
+  active: boolean;
+  phase: 'validating' | 'extracting' | 'importing' | 'analyzing';
+  label: string;
+  processed: number;
+  total: number;
+  percent: number;
+}
+
+export interface UploadNoticeState {
+  tone: 'success' | 'warning' | 'error';
+  title: string;
+  detail?: string;
+}
+
+export type UploadSkipReason =
+  | 'ignored_folder'
+  | 'unsupported'
+  | 'oversized'
+  | 'binary'
+  | 'limit_reached';
+
+export interface UploadExtractionReport {
+  files: CodeProjectFile[];
+  skipped: Array<{ path: string; reason: UploadSkipReason }>;
+  totalInputCount: number;
+}
+
+export interface UploadedFileEntry {
+  file: File;
+  relativePath?: string;
+}
 
 export function inferClientLanguage(filePath: string): string {
   const lower = filePath.toLowerCase();
@@ -29,21 +63,38 @@ export function inferClientLanguage(filePath: string): string {
   if (lower.endsWith('.go')) return 'go';
   if (lower.endsWith('.rs')) return 'rust';
   if (lower.endsWith('.java')) return 'java';
+  if (lower.endsWith('.kt') || lower.endsWith('.kts')) return 'kotlin';
+  if (lower.endsWith('.cs')) return 'csharp';
+  if (lower.endsWith('.swift')) return 'swift';
+  if (lower.endsWith('.scala')) return 'scala';
+  if (lower.endsWith('.dart')) return 'dart';
+  if (lower.endsWith('.rb')) return 'ruby';
+  if (lower.endsWith('.php')) return 'php';
+  if (lower.endsWith('.vue') || lower.endsWith('.svelte')) return 'html';
   if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx') || lower.endsWith('.hpp') || lower.endsWith('.hh')) return 'cpp';
   if (lower.endsWith('.c') || lower.endsWith('.h')) return 'c';
   if (lower.endsWith('.sql')) return 'sql';
-  if (lower.endsWith('.json')) return 'json';
+  if (lower.endsWith('.json') || lower.endsWith('.jsonc')) return 'json';
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
-  if (lower.endsWith('.css') || lower.endsWith('.scss')) return 'css';
+  if (lower.endsWith('.css') || lower.endsWith('.scss') || lower.endsWith('.less')) return 'css';
+  if (lower.endsWith('.xml') || lower.endsWith('.gradle')) return 'xml';
   if (lower.endsWith('.yml') || lower.endsWith('.yaml')) return 'yaml';
   if (lower.endsWith('.sh') || lower.endsWith('.bash')) return 'bash';
   if (lower.endsWith('.md')) return 'markdown';
+  if (lower.endsWith('dockerfile')) return 'dockerfile';
   return 'text';
 }
 
-function isAcceptedSourcePath(cleanPath: string): boolean {
-  if (!cleanPath || cleanPath.includes('..') || IGNORED_PATH_RE.test(cleanPath)) return false;
+function normalizeRelativePath(raw: string): string {
+  return raw.replace(/\\/g, '/').replace(/^(\.?\/)+/, '').trim();
+}
+
+function classifyPathRejection(cleanPath: string): UploadSkipReason | null {
+  if (!cleanPath || cleanPath.includes('..') || IGNORED_PATH_RE.test(cleanPath)) {
+    return 'ignored_folder';
+  }
   const base = cleanPath.split('/').pop()?.toLowerCase() || '';
+  if (!base || base === '.ds_store') return 'ignored_folder';
   if (
     base === 'package-lock.json' ||
     base === 'yarn.lock' ||
@@ -52,40 +103,82 @@ function isAcceptedSourcePath(cleanPath: string): boolean {
     base.endsWith('.min.css') ||
     base.endsWith('.map')
   ) {
-    return false;
+    return 'ignored_folder';
   }
-  return ALLOWED_TEXT_CODE_RE.test(base) || base === 'dockerfile' || base === 'requirements.txt';
+  if (
+    ALLOWED_TEXT_CODE_RE.test(base) ||
+    base === 'dockerfile' ||
+    base === 'makefile' ||
+    base === 'requirements.txt'
+  ) {
+    return null;
+  }
+  return 'unsupported';
 }
 
-export async function extractFilesFromZip(file: File): Promise<CodeProjectFile[]> {
-  if (file.size > 15_000_000) {
-    throw new Error('ZIP archive exceeds 15MB limit. Exclude node_modules/ or build folders first.');
+export async function extractFilesFromZipDetailed(
+  file: File,
+  onProgress?: (processed: number, total: number, currentPath?: string) => void,
+): Promise<UploadExtractionReport> {
+  if (file.size > MAX_ZIP_ARCHIVE_BYTES) {
+    throw new Error(
+      `ZIP archive "${file.name}" (${(file.size / 1_000_000).toFixed(1)} MB) exceeds the 15 MB limit. Exclude node_modules/ or build folders first.`,
+    );
   }
+  onProgress?.(0, 1, file.name);
   const buffer = new Uint8Array(await file.arrayBuffer());
-  const unzipped = unzipSync(buffer);
+  let unzipped: Record<string, Uint8Array>;
+  try {
+    unzipped = unzipSync(buffer);
+  } catch {
+    throw new Error(`"${file.name}" is not a valid or readable ZIP archive.`);
+  }
+  const entries = Object.entries(unzipped).filter(([rawPath]) => !rawPath.endsWith('/'));
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const extracted: CodeProjectFile[] = [];
+  const skipped: Array<{ path: string; reason: UploadSkipReason }> = [];
   let totalBytes = 0;
+  const totalEntries = Math.max(1, entries.length);
 
-  for (const [rawPath, bytes] of Object.entries(unzipped)) {
-    if (rawPath.endsWith('/')) continue;
-    const cleanPath = rawPath.replace(/^\/+/, '').replace(/\\/g, '/');
-    if (!isAcceptedSourcePath(cleanPath)) continue;
-    if (bytes.byteLength > MAX_SINGLE_FILE_BYTES) continue;
+  for (let i = 0; i < entries.length; i += 1) {
+    const [rawPath, bytes] = entries[i];
+    const cleanPath = normalizeRelativePath(rawPath);
+    if (!cleanPath) continue;
+    if (i === 0 || (i + 1) % 20 === 0 || i === entries.length - 1) {
+      onProgress?.(i + 1, totalEntries, cleanPath);
+      if ((i + 1) % 40 === 0) {
+        await new Promise((r) => setTimeout(r, 0));
+      }
+    }
 
-    // Skip binary payloads with null bytes
+    const rejected = classifyPathRejection(cleanPath);
+    if (rejected) {
+      skipped.push({ path: cleanPath, reason: rejected });
+      continue;
+    }
+    if (bytes.byteLength > MAX_SINGLE_FILE_BYTES) {
+      skipped.push({ path: cleanPath, reason: 'oversized' });
+      continue;
+    }
+
     let hasNull = false;
     const checkLen = Math.min(bytes.byteLength, 512);
-    for (let i = 0; i < checkLen; i += 1) {
-      if (bytes[i] === 0) {
+    for (let j = 0; j < checkLen; j += 1) {
+      if (bytes[j] === 0) {
         hasNull = true;
         break;
       }
     }
-    if (hasNull) continue;
+    if (hasNull) {
+      skipped.push({ path: cleanPath, reason: 'binary' });
+      continue;
+    }
 
     const text = decoder.decode(bytes);
-    if (totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) break;
+    if (extracted.length >= MAX_IMPORT_FILES || totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) {
+      skipped.push({ path: cleanPath, reason: 'limit_reached' });
+      continue;
+    }
     totalBytes += text.length;
 
     extracted.push({
@@ -96,28 +189,60 @@ export async function extractFilesFromZip(file: File): Promise<CodeProjectFile[]
       size: text.length,
       changed: true,
     });
-    if (extracted.length >= MAX_IMPORT_FILES) break;
   }
 
   if (extracted.length === 0) {
-    throw new Error('No supported source code files were found inside this ZIP archive.');
+    const hasOversized = skipped.some((s) => s.reason === 'oversized');
+    const detail = hasOversized
+      ? 'All candidate source files exceeded the 90 KB per-file size limit.'
+      : `No supported source files found in "${file.name}". Supported: Java, Python, JS/TS, C/C++, Go, Rust, HTML, CSS, JSON, SQL, etc.`;
+    throw new Error(detail);
   }
-  return extracted;
+  return { files: extracted, skipped, totalInputCount: entries.length };
 }
 
-export async function readUploadedSourceFiles(files: File[]): Promise<CodeProjectFile[]> {
-  const result: CodeProjectFile[] = [];
-  let totalBytes = 0;
+export async function extractFilesFromZip(file: File): Promise<CodeProjectFile[]> {
+  const report = await extractFilesFromZipDetailed(file);
+  return report.files;
+}
 
-  for (const file of files) {
+export async function readUploadedSourceFilesDetailed(
+  entries: Array<File | UploadedFileEntry>,
+  onProgress?: (processed: number, total: number, currentPath?: string) => void,
+): Promise<UploadExtractionReport> {
+  const result: CodeProjectFile[] = [];
+  const skipped: Array<{ path: string; reason: UploadSkipReason }> = [];
+  let totalBytes = 0;
+  const totalCount = Math.max(1, entries.length);
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const item = entries[i];
+    const file = item instanceof File ? item : item.file;
     const rawRel =
-      (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name;
-    const cleanPath = rawRel.replace(/^\/+/, '').replace(/\\/g, '/');
-    if (!isAcceptedSourcePath(cleanPath)) continue;
-    if (file.size > MAX_SINGLE_FILE_BYTES) continue;
+      (item instanceof File ? undefined : item.relativePath) ||
+      (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
+      file.name;
+    const cleanPath = normalizeRelativePath(rawRel);
+    onProgress?.(i + 1, totalCount, cleanPath);
+
+    const rejected = classifyPathRejection(cleanPath);
+    if (rejected) {
+      skipped.push({ path: cleanPath, reason: rejected });
+      continue;
+    }
+    if (file.size > MAX_SINGLE_FILE_BYTES) {
+      skipped.push({ path: cleanPath, reason: 'oversized' });
+      continue;
+    }
     const text = await file.text();
-    if (text.includes('\u0000')) continue;
-    if (totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) break;
+    if (text.includes('\u0000')) {
+      skipped.push({ path: cleanPath, reason: 'binary' });
+      continue;
+    }
+    if (result.length >= MAX_IMPORT_FILES || totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) {
+      skipped.push({ path: cleanPath, reason: 'limit_reached' });
+      continue;
+    }
     totalBytes += text.length;
 
     result.push({
@@ -128,13 +253,103 @@ export async function readUploadedSourceFiles(files: File[]): Promise<CodeProjec
       size: text.length,
       changed: true,
     });
-    if (result.length >= MAX_IMPORT_FILES) break;
   }
 
   if (result.length === 0) {
-    throw new Error('Selected files were either binary, too large, or unsupported.');
+    const oversized = skipped.filter((s) => s.reason === 'oversized').map((s) => s.path);
+    if (oversized.length > 0 && skipped.length === oversized.length) {
+      throw new Error(
+        `File${oversized.length > 1 ? 's' : ''} exceeded the 90 KB single-file limit: ${oversized.slice(0, 3).join(', ')}.`,
+      );
+    }
+    throw new Error(
+      'No supported non-binary source code files were found (supports Java, Python, JS/TS, C/C++, Go, Rust, HTML, CSS, JSON, SQL, and .zip archives).',
+    );
   }
-  return result;
+  return { files: result, skipped, totalInputCount: entries.length };
+}
+
+export async function readUploadedSourceFiles(files: File[]): Promise<CodeProjectFile[]> {
+  const report = await readUploadedSourceFilesDetailed(files);
+  return report.files;
+}
+
+interface WebkitEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+  fullPath?: string;
+  file?: (cb: (file: File) => void, errCb?: (err: unknown) => void) => void;
+  createReader?: () => {
+    readEntries: (cb: (entries: WebkitEntryLike[]) => void, errCb?: (err: unknown) => void) => void;
+  };
+}
+
+export async function collectDroppedFilesFromDataTransfer(
+  dataTransfer: DataTransfer,
+): Promise<UploadedFileEntry[]> {
+  const items = Array.from(dataTransfer.items || []);
+  const hasEntries = items.some(
+    (it) => typeof (it as DataTransferItem & { webkitGetAsEntry?: () => unknown }).webkitGetAsEntry === 'function',
+  );
+  if (!hasEntries) {
+    return Array.from(dataTransfer.files || []).map((file) => ({ file }));
+  }
+
+  const collected: UploadedFileEntry[] = [];
+  const readAllDirectoryEntries = async (entry: WebkitEntryLike): Promise<WebkitEntryLike[]> => {
+    if (!entry.createReader) return [];
+    const reader = entry.createReader();
+    const out: WebkitEntryLike[] = [];
+    while (true) {
+      const batch = await new Promise<WebkitEntryLike[]>((resolve) => {
+        reader.readEntries(resolve, () => resolve([]));
+      });
+      if (!batch || batch.length === 0) break;
+      out.push(...batch);
+    }
+    return out;
+  };
+
+  const walkEntry = async (entry: WebkitEntryLike, prefix: string): Promise<void> => {
+    if (entry.isFile && entry.file) {
+      const file = await new Promise<File | null>((resolve) => {
+        entry.file?.(resolve, () => resolve(null));
+      });
+      if (file) {
+        const rel = normalizeRelativePath(prefix ? `${prefix}/${file.name}` : file.name);
+        collected.push({ file, relativePath: rel });
+      }
+      return;
+    }
+    if (entry.isDirectory) {
+      const dirName = entry.name;
+      if (/^(node_modules|\.git|dist|build|\.next|__pycache__|__macosx|\.venv)$/i.test(dirName)) {
+        return;
+      }
+      const children = await readAllDirectoryEntries(entry);
+      const nextPrefix = prefix ? `${prefix}/${dirName}` : dirName;
+      for (const child of children) {
+        await walkEntry(child, nextPrefix);
+      }
+    }
+  };
+
+  for (const item of items) {
+    const getter = (item as DataTransferItem & { webkitGetAsEntry?: () => WebkitEntryLike | null }).webkitGetAsEntry;
+    const entry = getter ? getter.call(item) : null;
+    if (entry) {
+      await walkEntry(entry, '');
+    } else if (item.kind === 'file') {
+      const fallbackFile = item.getAsFile();
+      if (fallbackFile) collected.push({ file: fallbackFile });
+    }
+  }
+
+  if (collected.length === 0 && dataTransfer.files?.length) {
+    return Array.from(dataTransfer.files).map((file) => ({ file }));
+  }
+  return collected;
 }
 
 interface ImportGitHubModalProps {
@@ -212,7 +427,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
               required
               value={repository}
               onChange={(e) => setRepository(e.target.value)}
-              placeholder="https://github.com/owner/repo or owner/repo"
+              placeholder="https://github.com/owner/repo, PR URL, or owner/repo"
               className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
             />
           </div>
@@ -557,3 +772,55 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
     </div>
   );
 };
+
+
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export function downloadSingleCodeFile(
+  file: Pick<CodeProjectFile, 'path' | 'name' | 'content'>,
+): void {
+  const downloadName = (file.name || file.path.split('/').pop() || 'repaired-file.txt').trim();
+  const blob = new Blob([file.content], { type: 'text/plain;charset=utf-8' });
+  triggerBrowserDownload(blob, downloadName);
+}
+
+export function buildRepairedProjectZipBytes(files: CodeProjectFile[]): Uint8Array {
+  const entries: Record<string, Uint8Array> = {};
+  for (const file of files) {
+    const cleanRelPath = file.path
+      .replace(/\\/g, '/')
+      .replace(/^\/+/, '')
+      .replace(/\.\.\//g, '')
+      .trim();
+    if (!cleanRelPath) continue;
+    entries[cleanRelPath] = strToU8(file.content);
+  }
+  return zipSync(entries, { level: 6 });
+}
+
+export function downloadProjectArchiveZip(
+  files: CodeProjectFile[],
+  archiveName = 'prism-repaired-project',
+): string {
+  const zipBytes = buildRepairedProjectZipBytes(files);
+  const safeBase =
+    archiveName
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9._-]+/g, '-')
+      .replace(/^-+|-+$/g, '') || 'prism-repaired-project';
+  const finalName = safeBase.endsWith('.zip') ? safeBase : `${safeBase}.zip`;
+  const zipArrayBuffer = new Uint8Array(zipBytes).buffer;
+  const blob = new Blob([zipArrayBuffer], { type: 'application/zip' });
+  triggerBrowserDownload(blob, finalName);
+  return finalName;
+}

@@ -1,12 +1,19 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  Download,
+  Loader2,
   Pencil,
+  RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
+  ShieldCheck,
+  ThumbsDown,
   X,
 } from 'lucide-react';
 import type {
@@ -15,6 +22,10 @@ import type {
   CodeFixSuggestion,
   CodeProjectFile,
 } from '../../types/contracts';
+import {
+  collectDroppedFilesFromDataTransfer,
+  type UploadedFileEntry,
+} from './ImportModals';
 
 interface SyntaxToken {
   text: string;
@@ -170,7 +181,7 @@ interface CodeEditorCanvasProps {
   onToggleEditMode: () => void;
   onChangeContent: (nextContent: string) => void;
   onSelectFinding: (finding: CodeFinding) => void;
-  onDropFiles?: (files: FileList | File[]) => void;
+  onDropFiles?: (files: FileList | File[] | UploadedFileEntry[]) => void;
 }
 
 export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
@@ -372,14 +383,24 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
         if (!onDropFiles) return;
         e.preventDefault();
         setDragOver(false);
-        if (e.dataTransfer.files?.length) {
-          onDropFiles(e.dataTransfer.files);
-        }
+        void collectDroppedFilesFromDataTransfer(e.dataTransfer).then((entries) => {
+          if (entries.length > 0) {
+            onDropFiles(entries);
+          }
+        });
       }}
-      className={`flex flex-col h-full min-h-0 outline-none ${
-        dragOver ? 'ring-2 ring-inset ring-sky-500/50' : ''
+      className={`relative flex flex-col h-full min-h-0 outline-none ${
+        dragOver ? 'ring-2 ring-inset ring-sky-500/60 bg-sky-500/[0.03]' : ''
       }`}
     >
+      {dragOver && (
+        <div className="pointer-events-none absolute inset-0 z-30 flex items-center justify-center bg-sky-500/10 backdrop-blur-[1px]">
+          <div className="rounded-xl border border-sky-500/40 bg-white/95 dark:bg-[#171B22]/95 px-4 py-2.5 text-xs font-medium text-sky-700 dark:text-sky-300 shadow-lg">
+            Drop source files, folders, or .zip archives to add to Code Workspace
+          </div>
+        </div>
+      )}
+
       {/* Subbar: File Metadata + Search + Read/Edit Toggle */}
       <div className="px-3.5 py-2 border-b border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/70 dark:bg-[#111419] flex items-center justify-between gap-2 text-xs shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -631,49 +652,128 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
 
 interface FixDiffPreviewCardProps {
   fix: CodeFixSuggestion;
+  regenerating?: boolean;
   onConfirmApply: (fix: CodeFixSuggestion) => void;
+  onRegenerate?: (fix: CodeFixSuggestion) => void;
+  onReject?: (fix: CodeFixSuggestion) => void;
   onDiscard: () => void;
 }
 
 export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
   fix,
+  regenerating = false,
   onConfirmApply,
+  onRegenerate,
+  onReject,
   onDiscard,
 }) => {
   const beforeLines = fix.originalSnippet.split(/\r?\n/);
   const afterLines = fix.fixedSnippet.split(/\r?\n/);
+  const validation = fix.validation;
+  const syntaxInvalid = validation ? !validation.valid : false;
 
   return (
-    <div className="border-t border-zinc-200/85 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] p-3.5 space-y-3 shrink-0">
+    <div
+      data-testid="fix-diff-preview-card"
+      className="border-t border-zinc-200/85 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] p-3.5 space-y-2.5 shrink-0 max-h-[320px] overflow-y-auto"
+    >
       <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-2 text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-            <span>Suggested Fix Preview</span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
+            <span>AI Repair Diff Preview</span>
             <span className="font-mono-dev text-[11px] font-normal text-zinc-500 dark:text-[#9BA4B0]">
               {fix.filePath}:{fix.startLine}–{fix.endLine}
             </span>
+            <span className="px-1.5 py-0.5 rounded bg-zinc-200/75 dark:bg-[#0B0D10] border border-zinc-300/60 dark:border-[#272D36] text-[10px] font-medium text-zinc-700 dark:text-[#9BA4B0]">
+              {fix.model} · {(fix.durationMs / 1000).toFixed(2)}s
+            </span>
+            {typeof fix.attempt === 'number' && fix.attempt > 1 && (
+              <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-700 dark:text-sky-300 text-[10px] font-medium">
+                Attempt #{fix.attempt}
+              </span>
+            )}
+            {validation && (
+              <span
+                title={validation.checks.join(' · ')}
+                className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                  validation.valid
+                    ? 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'border-rose-500/35 bg-rose-500/12 text-rose-700 dark:text-rose-300'
+                }`}
+              >
+                {validation.valid ? (
+                  <ShieldCheck className="w-3 h-3" />
+                ) : (
+                  <AlertTriangle className="w-3 h-3" />
+                )}
+                <span>{validation.valid ? 'Syntax Validated' : 'Syntax Error'}</span>
+              </span>
+            )}
           </div>
           <p className="text-xs text-zinc-600 dark:text-[#9BA4B0] mt-1 leading-relaxed">
             {fix.explanation}
           </p>
+          {validation && validation.errors.length > 0 && (
+            <div className="mt-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
+              {validation.errors.join(' · ')} Please regenerate the fix before applying.
+            </div>
+          )}
+          {validation && validation.warnings.length > 0 && validation.valid && (
+            <div className="mt-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-800 dark:text-amber-200">
+              {validation.warnings.join(' · ')}
+            </div>
+          )}
         </div>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+          {onReject && (
+            <button
+              type="button"
+              disabled={regenerating}
+              onClick={() => onReject(fix)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/30 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/10 cursor-pointer disabled:opacity-45"
+            >
+              <ThumbsDown className="w-3.5 h-3.5" />
+              <span>Reject Fix</span>
+            </button>
+          )}
+          {onRegenerate && (
+            <button
+              type="button"
+              disabled={regenerating}
+              onClick={() => onRegenerate(fix)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 text-xs font-medium text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 cursor-pointer disabled:opacity-45"
+            >
+              {regenerating ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="w-3.5 h-3.5" />
+              )}
+              <span>{regenerating ? 'Regenerating...' : 'Regenerate Fix'}</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={onDiscard}
-            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#111419] cursor-pointer"
+            aria-label="Close diff preview"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#111419] cursor-pointer"
           >
             <X className="w-3.5 h-3.5" />
-            <span>Discard</span>
+            <span>Close</span>
           </button>
           <button
             type="button"
+            disabled={regenerating || syntaxInvalid}
             onClick={() => onConfirmApply(fix)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors cursor-pointer"
+            title={
+              syntaxInvalid
+                ? 'Cannot apply fix with syntax errors. Regenerate first.'
+                : 'Apply patch to Repaired Workspace (original file stays preserved)'
+            }
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
           >
             <Check className="w-3.5 h-3.5" />
-            <span>Confirm & Apply Fix</span>
+            <span>Apply Fix</span>
           </button>
         </div>
       </div>
@@ -681,26 +781,154 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 font-mono-dev text-[11.5px] leading-5">
         <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] overflow-x-auto p-2.5">
           <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 mb-1">
-            Before (Lines {fix.startLine}–{fix.endLine})
+            Original (Lines {fix.startLine}–{fix.endLine})
           </p>
           {beforeLines.map((ln, idx) => (
-            <div key={idx} className="whitespace-pre text-rose-800 dark:text-rose-200">
-              <span className="select-none opacity-60 mr-2">-</span>
-              {ln}
+            <div key={idx} className="flex items-start whitespace-pre text-rose-800 dark:text-rose-200">
+              <span className="select-none opacity-55 w-8 shrink-0 text-right pr-2 tabular-nums">
+                {fix.startLine + idx}
+              </span>
+              <span className="select-none opacity-65 mr-1.5">-</span>
+              <span>{ln}</span>
             </div>
           ))}
         </div>
 
         <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] overflow-x-auto p-2.5">
           <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1">
-            After (Proposed Change)
+            Corrected Code (Repair Workspace)
           </p>
           {afterLines.map((ln, idx) => (
-            <div key={idx} className="whitespace-pre text-emerald-900 dark:text-emerald-200">
-              <span className="select-none opacity-60 mr-2">+</span>
-              {ln}
+            <div key={idx} className="flex items-start whitespace-pre text-emerald-900 dark:text-emerald-200">
+              <span className="select-none opacity-55 w-8 shrink-0 text-right pr-2 tabular-nums">
+                {fix.startLine + idx}
+              </span>
+              <span className="select-none opacity-65 mr-1.5">+</span>
+              <span>{ln}</span>
             </div>
           ))}
+        </div>
+      </div>
+    </div>
+  );
+};
+
+interface FileComparisonModalProps {
+  open: boolean;
+  filePath: string;
+  originalContent: string;
+  repairedContent: string;
+  onClose: () => void;
+  onRevertFile?: () => void;
+  onDownloadRepaired?: () => void;
+}
+
+export const FileComparisonModal: React.FC<FileComparisonModalProps> = ({
+  open,
+  filePath,
+  originalContent,
+  repairedContent,
+  onClose,
+  onRevertFile,
+  onDownloadRepaired,
+}) => {
+  if (!open) return null;
+
+  const origLines = originalContent.replace(/\r\n/g, '\n').split('\n');
+  const repLines = repairedContent.replace(/\r\n/g, '\n').split('\n');
+  const maxRows = Math.max(origLines.length, repLines.length);
+
+  return (
+    <div
+      data-testid="file-comparison-modal"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-xs p-4"
+    >
+      <div className="w-full max-w-5xl max-h-[86vh] flex flex-col rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-2xl overflow-hidden">
+        <div className="px-4 py-3 border-b border-zinc-200 dark:border-[#272D36] flex flex-wrap items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h3 className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
+              Original vs Repaired Workspace — {filePath}
+            </h3>
+            <p className="text-xs text-zinc-500 dark:text-[#9BA4B0]">
+              Original imported files remain untouched in the snapshot. Only Repaired Workspace files reflect approved patches.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRevertFile && (
+              <button
+                type="button"
+                onClick={onRevertFile}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs font-medium hover:bg-amber-500/20 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Revert File to Original</span>
+              </button>
+            )}
+            {onDownloadRepaired && (
+              <button
+                type="button"
+                onClick={onDownloadRepaired}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Download Corrected File</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close file comparison"
+              className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-[#F4F6F8] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-auto p-3 grid grid-cols-1 lg:grid-cols-2 gap-3 font-mono-dev text-[11.5px] leading-5 bg-zinc-50 dark:bg-[#0B0D10]">
+          <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-2.5 overflow-x-auto">
+            <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#9BA4B0] mb-1.5">
+              Original Snapshot ({origLines.length} lines)
+            </p>
+            {origLines.map((ln, idx) => {
+              const changed = repLines[idx] !== ln;
+              return (
+                <div
+                  key={idx}
+                  className={`flex items-start whitespace-pre px-1 rounded ${
+                    changed ? 'bg-rose-500/10 text-rose-800 dark:text-rose-200' : 'text-zinc-700 dark:text-[#F4F6F8]/85'
+                  }`}
+                >
+                  <span className="select-none opacity-45 w-8 shrink-0 text-right pr-2 tabular-nums">
+                    {idx + 1}
+                  </span>
+                  <span>{ln}</span>
+                </div>
+              );
+            })}
+          </div>
+
+          <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-2.5 overflow-x-auto">
+            <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1.5">
+              Repaired Workspace ({repLines.length} lines · {maxRows} max)
+            </p>
+            {repLines.map((ln, idx) => {
+              const changed = origLines[idx] !== ln;
+              return (
+                <div
+                  key={idx}
+                  className={`flex items-start whitespace-pre px-1 rounded ${
+                    changed ? 'bg-emerald-500/12 text-emerald-900 dark:text-emerald-200' : 'text-zinc-700 dark:text-[#F4F6F8]/85'
+                  }`}
+                >
+                  <span className="select-none opacity-45 w-8 shrink-0 text-right pr-2 tabular-nums">
+                    {idx + 1}
+                  </span>
+                  <span>{ln}</span>
+                </div>
+              );
+            })}
+          </div>
         </div>
       </div>
     </div>

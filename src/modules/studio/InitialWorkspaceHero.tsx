@@ -1,17 +1,27 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   ArrowUp,
+  CheckCircle2,
   Code2,
   FileCode2,
   GitBranch,
+  Loader2,
   Mic,
   MicOff,
   Play,
   ShieldCheck,
   SlidersHorizontal,
   Upload,
+  X,
 } from 'lucide-react';
+import {
+  collectDroppedFilesFromDataTransfer,
+  type UploadNoticeState,
+  type UploadProgressState,
+  type UploadedFileEntry,
+} from './ImportModals';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { VoiceRecordingBar } from '../workspace/VoiceRecordingBar';
 import {
@@ -47,7 +57,10 @@ interface SpeechRecognitionLike {
 
 interface InitialWorkspaceHeroProps {
   onImportGitHub: () => void;
-  onUploadFiles: (files: FileList | File[]) => void;
+  onUploadFiles: (files: FileList | File[] | UploadedFileEntry[]) => void;
+  uploadProgress?: UploadProgressState | null;
+  uploadNotice?: UploadNoticeState | null;
+  onDismissUploadNotice?: () => void;
   onStartDemoReview: (focus?: 'all' | 'security') => void;
   onOpenPasteCode: () => void;
   onOpenVoiceMode: () => void;
@@ -68,6 +81,9 @@ function looksLikeCodeSnippet(value: string): boolean {
 export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
   onImportGitHub,
   onUploadFiles,
+  uploadProgress = null,
+  uploadNotice = null,
+  onDismissUploadNotice,
   onStartDemoReview,
   onOpenPasteCode,
   onOpenVoiceMode,
@@ -226,9 +242,11 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
       onDrop={(e) => {
         e.preventDefault();
         setDragOver(false);
-        if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-          onUploadFiles(e.dataTransfer.files);
-        }
+        void collectDroppedFilesFromDataTransfer(e.dataTransfer).then((entries) => {
+          if (entries.length > 0) {
+            onUploadFiles(entries);
+          }
+        });
       }}
       className={`flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-6 py-8 transition-colors ${
         dragOver ? 'bg-sky-500/[0.05]' : 'bg-[#fafafa] dark:bg-[#0B0D10]'
@@ -250,6 +268,64 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
             Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.
           </p>
         </div>
+
+        {/* Upload Progress & Validation Notification */}
+        {uploadProgress?.active && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="rounded-xl border border-sky-500/30 bg-sky-500/[0.07] px-3.5 py-2.5 text-xs space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
+              <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span className="truncate">{uploadProgress.label}</span>
+              </span>
+              <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+            </div>
+            <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
+              <div
+                className="h-full bg-sky-500 transition-all duration-150"
+                style={{ width: `${Math.max(5, Math.min(100, uploadProgress.percent))}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        {uploadNotice && (
+          <div
+            role={uploadNotice.tone === 'error' ? 'alert' : 'status'}
+            className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start justify-between gap-2 ${
+              uploadNotice.tone === 'error'
+                ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+                : uploadNotice.tone === 'warning'
+                  ? 'border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                  : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+            }`}
+          >
+            <div className="flex items-start gap-2 min-w-0">
+              {uploadNotice.tone === 'success' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-semibold">{uploadNotice.title}</p>
+                {uploadNotice.detail && <p className="text-[11px] opacity-90">{uploadNotice.detail}</p>}
+              </div>
+            </div>
+            {onDismissUploadNotice && (
+              <button
+                type="button"
+                onClick={onDismissUploadNotice}
+                aria-label="Dismiss notification"
+                className="p-0.5 rounded hover:bg-black/10 dark:hover:bg-white/10 cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Main Prompt & Code Composer */}
         <div
@@ -327,7 +403,8 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
               <input
                 ref={zipInputRef}
                 type="file"
-                accept=".zip,application/zip"
+                multiple
+                accept=".zip,application/zip,application/x-zip-compressed"
                 className="hidden"
                 onChange={(e) => {
                   if (e.target.files?.length) onUploadFiles(e.target.files);

@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { PRISM_AI_MODEL } from './aiService.ts';
 import { resolveEffectiveGroqConfig, updateGroqAdminSettings } from './groqService.ts';
-import { isPlaceholderOrEmptyGroqKey } from './config/groq.ts';
+import { GROQ_DEFAULT_MODEL, isPlaceholderOrEmptyGroqKey } from './config/groq.ts';
 
 export type ManagedProviderId =
   | 'gemini'
@@ -30,8 +31,8 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     name: 'Google Gemini',
     shortLabel: 'Gemini',
     roleLabel: 'Primary',
-    model: 'gemini-2.0-flash',
-    badgeText: 'Answered by Gemini - 2.0 Flash',
+    model: PRISM_AI_MODEL,
+    badgeText: 'Answered by Gemini - 3.5 Flash Lite',
     envVar: 'GEMINI_API_KEY',
   },
   {
@@ -39,8 +40,8 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     name: 'Groq',
     shortLabel: 'Groq',
     roleLabel: 'Backup 1',
-    model: 'llama-3.3-70b-versatile',
-    badgeText: 'Answered by Groq - Llama 3.3',
+    model: GROQ_DEFAULT_MODEL,
+    badgeText: 'Answered by Groq - GPT-OSS 120B',
     envVar: 'GROQ_API_KEY',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',
   },
@@ -141,8 +142,8 @@ const globalRef = globalThis as typeof globalThis & {
 
 function defaultProviderMap(): StoredProviderMap {
   return {
-    gemini: { enabled: true, model: 'gemini-2.0-flash' },
-    groq: { enabled: true, model: 'llama-3.3-70b-versatile' },
+    gemini: { enabled: true, model: PRISM_AI_MODEL },
+    groq: { enabled: true, model: GROQ_DEFAULT_MODEL },
     sambanova: { enabled: true, model: 'Meta-Llama-3.1-70B-Instruct' },
     openrouter: { enabled: true, model: 'meta-llama/llama-3.1-8b-instruct:free' },
     mistral: { enabled: true, model: 'mistral-small-latest' },
@@ -228,8 +229,15 @@ function loadProviderMap(): StoredProviderMap {
     if (fs.existsSync(PROVIDERS_FILE)) {
       const parsed = JSON.parse(fs.readFileSync(PROVIDERS_FILE, 'utf8')) as Partial<StoredProviderMap>;
       for (const cfg of MANAGED_PROVIDERS) {
-        if (parsed[cfg.id]) {
-          base[cfg.id] = { ...base[cfg.id], ...parsed[cfg.id] };
+        const entry = parsed[cfg.id];
+        if (entry) {
+          const normalizedModel =
+            cfg.id === 'gemini' && entry.model === 'gemini-2.0-flash'
+              ? PRISM_AI_MODEL
+              : cfg.id === 'groq' && entry.model === 'llama-3.3-70b-versatile'
+                ? GROQ_DEFAULT_MODEL
+                : entry.model;
+          base[cfg.id] = { ...base[cfg.id], ...entry, ...(normalizedModel ? { model: normalizedModel } : {}) };
         }
       }
     }
