@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
   AlertCircle,
   Archive,
   AudioLines,
@@ -11,19 +10,23 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Code2,
-  Cpu,
   Download,
   FileCode2,
+  Files,
   FileText,
+  Folder,
   FolderGit2,
-  FolderKanban,
   FolderTree,
+  Gauge,
   GitBranch,
   GitPullRequest,
   HelpCircle,
   History,
-  LayoutGrid,
+  LayoutDashboard,
   LogOut,
   Menu,
   Moon,
@@ -223,6 +226,100 @@ function inferPastedFileName(code: string): string {
   return 'src/snippet.ts';
 }
 
+const WORKSPACE_AURORA_PARTICLES: Array<{
+  left: string;
+  top: string;
+  size: string;
+  dur: string;
+  delay: string;
+  hideOnMobile?: boolean;
+}> = [
+  { left: '10%', top: '22%', size: '2px', dur: '11s', delay: '0s' },
+  { left: '23%', top: '68%', size: '2.5px', dur: '14s', delay: '-3s' },
+  { left: '36%', top: '16%', size: '1.5px', dur: '12s', delay: '-6s', hideOnMobile: true },
+  { left: '51%', top: '76%', size: '2px', dur: '13s', delay: '-2s' },
+  { left: '66%', top: '20%', size: '2.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
+  { left: '79%', top: '60%', size: '2px', dur: '10s', delay: '-4s' },
+  { left: '87%', top: '32%', size: '1.5px', dur: '13s', delay: '-7s', hideOnMobile: true },
+  { left: '17%', top: '46%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
+  { left: '71%', top: '84%', size: '2px', dur: '12s', delay: '-1s', hideOnMobile: true },
+  { left: '44%', top: '32%', size: '2px', dur: '14s', delay: '-9s' },
+  { left: '59%', top: '48%', size: '1.5px', dur: '15s', delay: '-4s', hideOnMobile: true },
+  { left: '31%', top: '86%', size: '2px', dur: '13s', delay: '-6s', hideOnMobile: true },
+];
+
+const WorkspaceAuroraBackdrop: React.FC = React.memo(() => (
+  <div
+    aria-hidden="true"
+    className="pointer-events-none absolute inset-0 overflow-hidden select-none z-0"
+  >
+    {/* Deep subtle radial base depth */}
+    <div
+      className="absolute inset-0 opacity-30 dark:opacity-100"
+      style={{
+        background:
+          'radial-gradient(ellipse 90% 72% at 50% 38%, rgba(15, 23, 42, 0.34) 0%, transparent 74%)',
+      }}
+    />
+
+    {/* Aurora Wave A — Royal Blue & Indigo */}
+    <div
+      className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[78vw] max-w-[960px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[82px] sm:blur-[118px]"
+      style={{
+        background:
+          'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.38) 0%, rgba(99, 102, 241, 0.25) 42%, transparent 74%)',
+      }}
+    />
+
+    {/* Aurora Wave B — Violet & Deep Purple */}
+    <div
+      className="prism-aurora-layer-b absolute -top-[14%] -right-[14%] w-[74vw] max-w-[900px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[86px] sm:blur-[126px]"
+      style={{
+        background:
+          'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.34) 0%, rgba(168, 85, 247, 0.22) 44%, transparent 74%)',
+      }}
+    />
+
+    {/* Aurora Wave C — Cyan, Indigo & Faint Magenta Whisper */}
+    <div
+      className="prism-aurora-layer-c absolute -bottom-[26%] left-[18%] w-[74vw] max-w-[840px] h-[56vh] rounded-full opacity-20 dark:opacity-75 blur-[86px] sm:blur-[122px]"
+      style={{
+        background:
+          'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.26) 0%, rgba(79, 70, 229, 0.18) 46%, rgba(217, 70, 239, 0.08) 64%, transparent 78%)',
+      }}
+    />
+
+    {/* Diagonal Fluid Light Curtain */}
+    <div
+      className="prism-aurora-curtain absolute top-[12%] -left-[8%] w-[116%] h-[42vh] rounded-full opacity-20 dark:opacity-55 blur-[92px]"
+      style={{
+        background:
+          'linear-gradient(108deg, transparent 10%, rgba(56, 189, 248, 0.16) 32%, rgba(129, 140, 248, 0.2) 52%, rgba(168, 85, 247, 0.15) 72%, transparent 90%)',
+      }}
+    />
+
+    {/* Subtle Ambient Drifting Particles */}
+    {WORKSPACE_AURORA_PARTICLES.map((p, idx) => (
+      <span
+        key={idx}
+        className={`prism-studio-particle absolute rounded-full bg-indigo-400/50 dark:bg-sky-200/75 shadow-[0_0_8px_rgba(129,140,248,0.6)] ${
+          p.hideOnMobile ? 'hidden sm:block' : ''
+        }`}
+        style={
+          {
+            left: p.left,
+            top: p.top,
+            width: p.size,
+            height: p.size,
+            '--p-dur': p.dur,
+            '--p-delay': p.delay,
+          } as React.CSSProperties
+        }
+      />
+    ))}
+  </div>
+));
+
 export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   user,
   signingOut,
@@ -238,6 +335,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [activeTab, setActiveTab] = useState<ActiveTab>('workspace');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(272);
+  const [sidebarManualLock, setSidebarManualLock] = useState(false);
+  const [sidebarHovered, setSidebarHovered] = useState(false);
+  const [sidebarFocused, setSidebarFocused] = useState(false);
+  const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [sidebarAutoHintVisible, setSidebarAutoHintVisible] = useState(false);
+  const [railTooltip, setRailTooltip] = useState<{ label: string; top: number; left: number } | null>(
+    null,
+  );
   const [assistantView, setAssistantView] = useState<FloatingAssistantView>('closed');
   const [assistantStreaming, setAssistantStreaming] = useState(false);
   const [preferredAgentFilter, setPreferredAgentFilter] = useState<'all' | CodeFindingAgent>('all');
@@ -1615,17 +1720,64 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [analyzingCode, codeFiles.length, codeReport, handleRunCodeReview],
   );
 
-  const startSidebarResize = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleManualToggleSidebar = useCallback(() => {
+    setSidebarManualLock(true);
+    setSidebarAutoHintVisible(false);
+    setRailTooltip(null);
+    setSidebarOpen((prev) => !prev);
+  }, []);
+
+  const showRailTooltip = useCallback(
+    (e: React.SyntheticEvent<HTMLElement>, label: string, compact: boolean) => {
+      if (!compact) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      setRailTooltip({
+        label,
+        left: Math.round(rect.right + 10),
+        top: Math.round(rect.top + rect.height / 2),
+      });
+    },
+    [],
+  );
+
+  const hideRailTooltip = useCallback(() => {
+    setRailTooltip(null);
+  }, []);
+
+  const startSidebarResize = (e: React.PointerEvent<HTMLElement>) => {
     e.preventDefault();
     const startX = e.clientX;
-    const startW = sidebarWidth;
+    const startW = sidebarOpen ? sidebarWidth : 68;
+    let didDrag = false;
+
     const onMove = (mv: PointerEvent) => {
-      setSidebarWidth(Math.min(380, Math.max(220, startW + (mv.clientX - startX))));
+      const delta = mv.clientX - startX;
+      if (!didDrag && Math.abs(delta) >= 4) {
+        didDrag = true;
+        setIsResizingSidebar(true);
+        setSidebarManualLock(true);
+        setSidebarAutoHintVisible(false);
+        setRailTooltip(null);
+      }
+      if (!didDrag) return;
+      const nextW = startW + delta;
+      if (nextW < 132) {
+        setSidebarOpen(false);
+      } else {
+        setSidebarOpen(true);
+        setSidebarWidth(Math.min(360, Math.max(228, nextW)));
+      }
     };
+
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      setIsResizingSidebar(false);
+      if (!didDrag) {
+        handleManualToggleSidebar();
+      }
     };
+
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
   };
@@ -1723,257 +1875,412 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
-  const navButtonClass = (active: boolean) =>
-    `w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
-      active
-        ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] border border-zinc-300/70 dark:border-[#272D36] shadow-xs'
-        : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]/75 hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:translate-x-0.5 border border-transparent'
-    }`;
+  // Smart 7-second desktop auto-collapse when workspace is ready and sidebar is untouched
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const isDesktop = window.matchMedia('(min-width: 1024px)').matches;
+    if (
+      !isDesktop ||
+      loading ||
+      !sidebarOpen ||
+      sidebarManualLock ||
+      sidebarHovered ||
+      sidebarFocused ||
+      isResizingSidebar ||
+      modelMenuOpen ||
+      chatSearchOpen ||
+      adminDrawerOpen ||
+      helpModalOpen ||
+      githubModalOpen ||
+      githubSyncModalOpen
+    ) {
+      return undefined;
+    }
 
-  const sidebarContent = (
-    <div className="flex flex-col h-full bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36] select-none">
-      {/* Top Row: PRISM AI Logo & Collapse */}
-      <div className="h-14 px-3 flex items-center justify-between shrink-0 border-b border-zinc-200/70 dark:border-[#272D36]">
+    const timer = window.setTimeout(() => {
+      setSidebarOpen(false);
+      try {
+        if (window.localStorage.getItem('prism_sidebar_autohint_seen') !== '1') {
+          window.localStorage.setItem('prism_sidebar_autohint_seen', '1');
+          setSidebarAutoHintVisible(true);
+        }
+      } catch {
+        setSidebarAutoHintVisible(true);
+      }
+    }, 7000);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    loading,
+    sidebarOpen,
+    sidebarManualLock,
+    sidebarHovered,
+    sidebarFocused,
+    isResizingSidebar,
+    modelMenuOpen,
+    chatSearchOpen,
+    adminDrawerOpen,
+    helpModalOpen,
+    githubModalOpen,
+    githubSyncModalOpen,
+  ]);
+
+  useEffect(() => {
+    if (!sidebarAutoHintVisible) return undefined;
+    const timer = window.setTimeout(() => setSidebarAutoHintVisible(false), 6500);
+    return () => window.clearTimeout(timer);
+  }, [sidebarAutoHintVisible]);
+
+  useEffect(() => {
+    if (sidebarOpen) {
+      setRailTooltip(null);
+    }
+  }, [sidebarOpen]);
+
+  const navButtonClass = (active: boolean, compact: boolean) =>
+    compact
+      ? `relative group w-10 h-9 mx-auto flex items-center justify-center rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+          active
+            ? 'bg-sky-500/[0.12] dark:bg-white/[0.09] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/25 dark:border-white/[0.12] shadow-xs'
+            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
+        }`
+      : `relative group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+          active
+            ? 'bg-sky-500/[0.09] dark:bg-white/[0.07] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/20 dark:border-white/[0.1] shadow-xs'
+            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-white/[0.05] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:translate-x-0.5 border border-transparent'
+        }`;
+
+  const renderNavItem = (opts: {
+    compact: boolean;
+    label: string;
+    active: boolean;
+    onClick: () => void;
+    icon: React.ReactNode;
+  }) => (
+    <button
+      type="button"
+      onClick={() => {
+        if (!opts.compact) {
+          setSidebarManualLock(true);
+        }
+        opts.onClick();
+      }}
+      onMouseEnter={(e) => showRailTooltip(e, opts.label, opts.compact)}
+      onMouseLeave={hideRailTooltip}
+      onFocus={(e) => showRailTooltip(e, opts.label, opts.compact)}
+      onBlur={hideRailTooltip}
+      aria-label={opts.label}
+      className={navButtonClass(opts.active, opts.compact)}
+    >
+      {opts.active && (
+        <span
+          aria-hidden="true"
+          className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-4 rounded-r-full bg-gradient-to-b from-sky-400 via-indigo-400 to-violet-400"
+        />
+      )}
+      {opts.icon}
+      {!opts.compact && <span className="truncate">{opts.label}</span>}
+    </button>
+  );
+
+  const renderSidebar = (compact: boolean, isMobile = false) => (
+    <div className="flex flex-col h-full bg-[#f4f5f7]/95 dark:bg-[#0d1016]/95 backdrop-blur-xl border-r border-zinc-200/80 dark:border-white/[0.08] select-none overflow-hidden">
+      {/* Top Row: PRISM AI Logo & Collapse / Expand */}
+      <div
+        className={`h-14 flex items-center shrink-0 border-b border-zinc-200/70 dark:border-white/[0.07] ${
+          compact ? 'justify-center px-2' : 'justify-between px-3'
+        }`}
+      >
         <button
           type="button"
-          onClick={() => setActiveTab('workspace')}
-          className="flex items-center gap-2 px-1.5 py-1 rounded-lg hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
+          onClick={() => {
+            setActiveTab('workspace');
+            if (compact) hideRailTooltip();
+          }}
+          onMouseEnter={(e) => showRailTooltip(e, 'PRISM AI Studio', compact)}
+          onMouseLeave={hideRailTooltip}
+          onFocus={(e) => showRailTooltip(e, 'PRISM AI Studio', compact)}
+          onBlur={hideRailTooltip}
+          aria-label="PRISM AI Studio"
+          className={`flex items-center rounded-lg hover:bg-zinc-200/60 dark:hover:bg-white/[0.06] transition-colors cursor-pointer ${
+            compact ? 'p-1.5 justify-center' : 'gap-2 px-1.5 py-1'
+          }`}
         >
           <PrismLogoMark className="w-5 h-5 shrink-0" />
-          <span className="font-display text-[13px] font-semibold tracking-[0.14em] text-zinc-950 dark:text-[#F4F6F8]">
-            PRISM AI
-          </span>
+          {!compact && (
+            <span className="font-display text-[13px] font-semibold tracking-[0.14em] text-zinc-950 dark:text-[#F4F6F8] whitespace-nowrap">
+              PRISM AI
+            </span>
+          )}
         </button>
 
-        <div className="flex items-center gap-0.5">
+        {!compact && (
+          <div className="flex items-center gap-0.5">
+            <button
+              type="button"
+              onClick={handleStartNewWorkspace}
+              title="New workspace / reset studio"
+              aria-label="New workspace"
+              className="p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+            >
+              <SquarePen className="w-4 h-4" strokeWidth={1.75} />
+            </button>
+
+            {!isMobile && (
+              <button
+                type="button"
+                onClick={handleManualToggleSidebar}
+                title="Collapse sidebar to icon rail"
+                aria-label="Collapse sidebar"
+                className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+              >
+                <PanelLeftClose className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+            )}
+
+            {isMobile && (
+              <button
+                type="button"
+                onClick={() => setMobileNavOpen(false)}
+                aria-label="Close navigation"
+                className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] cursor-pointer"
+              >
+                <X className="w-4 h-4" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Compact Quick Expand / New Workspace Strip */}
+      {compact ? (
+        <div className="px-2 py-2 border-b border-zinc-200/70 dark:border-white/[0.07] flex flex-col items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleManualToggleSidebar}
+            onMouseEnter={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
+            onMouseLeave={hideRailTooltip}
+            onFocus={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
+            onBlur={hideRailTooltip}
+            aria-label="Expand sidebar"
+            className="w-10 h-8 flex items-center justify-center rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+          >
+            <PanelLeftOpen className="w-4 h-4" strokeWidth={1.75} />
+          </button>
           <button
             type="button"
             onClick={handleStartNewWorkspace}
-            title="New workspace / reset studio"
+            onMouseEnter={(e) => showRailTooltip(e, 'New workspace', compact)}
+            onMouseLeave={hideRailTooltip}
+            onFocus={(e) => showRailTooltip(e, 'New workspace', compact)}
+            onBlur={hideRailTooltip}
             aria-label="New workspace"
-            className="p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
+            className="w-10 h-8 flex items-center justify-center rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
           >
-            <SquarePen className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(false)}
-            title="Collapse sidebar to icon rail"
-            aria-label="Collapse sidebar"
-            className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-          >
-            <PanelLeftClose className="w-4 h-4" />
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen(false)}
-            aria-label="Close navigation"
-            className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] cursor-pointer"
-          >
-            <X className="w-4 h-4" />
+            <SquarePen className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
-      </div>
+      ) : (
+        /* Expanded Workspace Selector + New Project CTA */
+        <div className="px-2.5 py-2.5 space-y-2 border-b border-zinc-200/70 dark:border-white/[0.07] shrink-0">
+          <div className="flex items-center gap-1.5">
+            <select
+              value={selectedProjectId || ''}
+              onChange={(e) => {
+                setSidebarManualLock(true);
+                const val = e.target.value;
+                if (!val) {
+                  setSelectedProjectId(null);
+                } else {
+                  handleOpenProjectInWorkspace(val);
+                }
+              }}
+              aria-label="Select workspace project"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141821] text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] focus:outline-none truncate"
+            >
+              <option value="">Active Studio Workspace</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </select>
 
-      {/* Workspace Selector + New Project CTA */}
-      <div className="px-2.5 py-2.5 space-y-2 border-b border-zinc-200/70 dark:border-[#272D36] shrink-0">
-        <div className="flex items-center gap-1.5">
-          <select
-            value={selectedProjectId || ''}
-            onChange={(e) => {
-              const val = e.target.value;
-              if (!val) {
-                setSelectedProjectId(null);
-              } else {
-                handleOpenProjectInWorkspace(val);
-              }
-            }}
-            aria-label="Select workspace project"
-            className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] focus:outline-none truncate"
-          >
-            <option value="">Active Studio Workspace</option>
-            {projects.map((p) => (
-              <option key={p.id} value={p.id}>
-                {p.name}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveTab('projects');
-              setMobileNavOpen(false);
-            }}
-            title="Create or manage projects"
-            aria-label="New project"
-            className="px-2.5 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer shrink-0"
-          >
-            + New
-          </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSidebarManualLock(true);
+                setActiveTab('projects');
+                setMobileNavOpen(false);
+              }}
+              title="Create or manage projects"
+              aria-label="New project"
+              className="px-2.5 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer shrink-0"
+            >
+              + New
+            </button>
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Scrollable Navigation + Explorers */}
-      <div className="flex-1 overflow-y-auto px-2 py-2.5 space-y-4">
+      {/* Scrollable Navigation + Explorers (Exact Navigation Order Preserved) */}
+      <div
+        onScroll={hideRailTooltip}
+        className={`flex-1 overflow-y-auto py-2.5 ${compact ? 'px-1.5 space-y-2.5' : 'px-2 space-y-4'}`}
+      >
         {/* Section 1: Workspace */}
         <div className="space-y-0.5">
-          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-            Workspace
-          </p>
-          <button
-            type="button"
-            onClick={() => {
+          {!compact && (
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              Workspace
+            </p>
+          )}
+          {renderNavItem({
+            compact,
+            label: 'Overview',
+            active: activeTab === 'home',
+            onClick: () => {
               setActiveTab('home');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'home')}
-          >
-            <LayoutGrid className="w-4 h-4 shrink-0" />
-            <span>Overview</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <LayoutDashboard className="w-4 h-4 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Code Workspace',
+            active: activeTab === 'workspace',
+            onClick: () => {
               setPreferredAgentFilter('all');
               setActiveTab('workspace');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'workspace')}
-          >
-            <Code2 className="w-4 h-4 shrink-0" />
-            <span>Code Workspace</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <Code2 className="w-4 h-4 shrink-0 text-blue-500 dark:text-blue-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Projects',
+            active: activeTab === 'projects',
+            onClick: () => {
               setActiveTab('projects');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'projects')}
-          >
-            <FolderKanban className="w-4 h-4 shrink-0" />
-            <span>Projects</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <Folder className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Repository',
+            active: activeTab === 'repository',
+            onClick: () => {
               setActiveTab('repository');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'repository')}
-          >
-            <GitBranch className="w-4 h-4 shrink-0" />
-            <span>Repository</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <GitBranch className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'File Explorer',
+            active: false,
+            onClick: () => {
               setActiveTab('workspace');
               setSidebarOpen(true);
+              setSidebarManualLock(true);
               setMobileNavOpen(false);
               if (codeFiles.length === 0) handleTriggerImport('files');
-            }}
-            className={navButtonClass(false)}
-          >
-            <FolderTree className="w-4 h-4 shrink-0" />
-            <span>File Explorer</span>
-          </button>
+            },
+            icon: <Files className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
         </div>
 
         {/* Section 2: AI Analysis */}
-        <div className="space-y-0.5">
-          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-            AI Analysis
-          </p>
-          <button
-            type="button"
-            onClick={() => handleSelectAgentFocus('all')}
-            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport))}
-          >
-            <Sparkles className="w-4 h-4 shrink-0 text-sky-400" />
-            <span>AI Code Review</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSelectAgentFocus('security')}
-            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'security')}
-          >
-            <ShieldAlert className="w-4 h-4 shrink-0 text-rose-400" />
-            <span>Security Analysis</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSelectAgentFocus('performance')}
-            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'performance')}
-          >
-            <Cpu className="w-4 h-4 shrink-0 text-amber-400" />
-            <span>Performance Analysis</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => handleSelectAgentFocus('quality')}
-            className={navButtonClass(activeTab === 'workspace' && preferredAgentFilter === 'quality')}
-          >
-            <Bug className="w-4 h-4 shrink-0 text-emerald-400" />
-            <span>Code Quality</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+        <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
+          {!compact && (
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              AI Analysis
+            </p>
+          )}
+          {renderNavItem({
+            compact,
+            label: 'AI Code Review',
+            active:
+              activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport),
+            onClick: () => handleSelectAgentFocus('all'),
+            icon: <Sparkles className="w-4 h-4 shrink-0 text-cyan-500 dark:text-cyan-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Security Analysis',
+            active: activeTab === 'workspace' && preferredAgentFilter === 'security',
+            onClick: () => handleSelectAgentFocus('security'),
+            icon: <ShieldCheck className="w-4 h-4 shrink-0 text-rose-500 dark:text-rose-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Performance Analysis',
+            active: activeTab === 'workspace' && preferredAgentFilter === 'performance',
+            onClick: () => handleSelectAgentFocus('performance'),
+            icon: <Gauge className="w-4 h-4 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Code Quality',
+            active: activeTab === 'workspace' && preferredAgentFilter === 'quality',
+            onClick: () => handleSelectAgentFocus('quality'),
+            icon: <Bug className="w-4 h-4 shrink-0 text-emerald-500 dark:text-emerald-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Analysis History',
+            active: activeTab === 'analysis_history',
+            onClick: () => {
               setActiveTab('analysis_history');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'analysis_history')}
-          >
-            <Activity className="w-4 h-4 shrink-0" />
-            <span>Analysis History</span>
-          </button>
+            },
+            icon: <History className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
         </div>
 
         {/* Section 3: Development */}
-        <div className="space-y-0.5">
-          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-            Development
-          </p>
-          <button
-            type="button"
-            onClick={() => {
+        <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
+          {!compact && (
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              Development
+            </p>
+          )}
+          {renderNavItem({
+            compact,
+            label: 'Pull Requests',
+            active: activeTab === 'pull_requests',
+            onClick: () => {
               setActiveTab('pull_requests');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'pull_requests')}
-          >
-            <GitPullRequest className="w-4 h-4 shrink-0" />
-            <span>Pull Requests</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <GitPullRequest className="w-4 h-4 shrink-0 text-violet-500 dark:text-violet-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'GitHub Integration',
+            active: activeTab === 'github_integration',
+            onClick: () => {
               setActiveTab('github_integration');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'github_integration')}
-          >
-            <FolderGit2 className="w-4 h-4 shrink-0 text-sky-400" />
-            <span>GitHub Integration</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <FolderGit2 className="w-4 h-4 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Tasks',
+            active: activeTab === 'team_tasks',
+            onClick: () => {
               setActiveTab(teamIdentity?.isTeamMember ? 'team_tasks' : 'projects');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'team_tasks')}
-          >
-            <CheckSquare className="w-4 h-4 shrink-0" />
-            <span>Tasks</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <CheckSquare className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Team Activity',
+            active: activeTab === 'team_reports' || activeTab === 'admin_prompt_archive',
+            onClick: () => {
               if (teamIdentity?.isSuperAdmin) {
                 setAdminTab('audit');
                 setAdminDrawerOpen(true);
@@ -1984,363 +2291,391 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 setActiveTab('analysis_history');
               }
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'team_reports' || activeTab === 'admin_prompt_archive')}
-          >
-            <BarChart3 className="w-4 h-4 shrink-0" />
-            <span>Team Activity</span>
-          </button>
+            },
+            icon: <BarChart3 className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
         </div>
 
         {/* Section 4: Personal */}
-        <div className="space-y-0.5">
-          <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-            Personal
-          </p>
-          <button
-            type="button"
-            onClick={() => {
+        <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
+          {!compact && (
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+              Personal
+            </p>
+          )}
+          {renderNavItem({
+            compact,
+            label: 'Saved Reports',
+            active: activeTab === 'saved',
+            onClick: () => {
               setActiveTab('saved');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'saved')}
-          >
-            <Bookmark className="w-4 h-4 shrink-0" />
-            <span>Saved Reports</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <Bookmark className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Documentation',
+            active: activeTab === 'team_docs' || activeTab === 'admin_team_docs',
+            onClick: () => {
               if (teamIdentity?.isTeamMember) {
                 setActiveTab('team_docs');
               } else {
                 setHelpModalOpen(true);
               }
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'team_docs' || activeTab === 'admin_team_docs')}
-          >
-            <FileText className="w-4 h-4 shrink-0" />
-            <span>Documentation</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <FileText className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Prompt History',
+            active: activeTab === 'history' || activeTab === 'team_prompts',
+            onClick: () => {
               setActiveTab(teamIdentity?.isTeamMember ? 'team_prompts' : 'history');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'history' || activeTab === 'team_prompts')}
-          >
-            <History className="w-4 h-4 shrink-0" />
-            <span>Prompt History</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <Clock className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Settings',
+            active: activeTab === 'settings',
+            onClick: () => {
               setActiveTab('settings');
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(activeTab === 'settings')}
-          >
-            <Settings className="w-4 h-4 shrink-0" />
-            <span>Settings</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <Settings className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Admin Controls',
+            active: adminDrawerOpen,
+            onClick: () => {
               setAdminDrawerOpen(true);
               setMobileNavOpen(false);
               void loadAdminDrawerData();
-            }}
-            className={navButtonClass(false)}
-          >
-            <SlidersHorizontal className="w-4 h-4 shrink-0" />
-            <span>Admin Controls</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
+            },
+            icon: <SlidersHorizontal className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
+          {renderNavItem({
+            compact,
+            label: 'Help',
+            active: helpModalOpen,
+            onClick: () => {
               setHelpModalOpen(true);
               setMobileNavOpen(false);
-            }}
-            className={navButtonClass(false)}
-          >
-            <HelpCircle className="w-4 h-4 shrink-0" />
-            <span>Help</span>
-          </button>
+            },
+            icon: <HelpCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+          })}
         </div>
 
         {/* Team Super Admin Extended Navigation */}
         {teamIdentity?.isSuperAdmin && (
-          <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36] space-y-0.5">
-            <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-              Team Admin
-            </p>
-            <button
-              type="button"
-              onClick={() => {
+          <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
+            {!compact && (
+              <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+                Team Admin
+              </p>
+            )}
+            {renderNavItem({
+              compact,
+              label: 'Team Documentation',
+              active: activeTab === 'admin_team_docs',
+              onClick: () => {
                 setActiveTab('admin_team_docs');
                 setMobileNavOpen(false);
-              }}
-              className={navButtonClass(activeTab === 'admin_team_docs')}
-            >
-              <Users className="w-4 h-4 shrink-0" />
-              <span>Team Documentation</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => {
+              },
+              icon: <Users className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            })}
+            {renderNavItem({
+              compact,
+              label: 'Complete Prompt Archive',
+              active: activeTab === 'admin_prompt_archive',
+              onClick: () => {
                 setActiveTab('admin_prompt_archive');
                 setMobileNavOpen(false);
-              }}
-              className={navButtonClass(activeTab === 'admin_prompt_archive')}
-            >
-              <ShieldCheck className="w-4 h-4 shrink-0" />
-              <span>Complete Prompt Archive</span>
-            </button>
+              },
+              icon: <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            })}
           </div>
         )}
 
-        {/* Hierarchical Project File Explorer */}
-        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
-          <div className="px-2 pb-1.5 flex items-center justify-between gap-2">
-            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-              Project Explorer
-            </p>
-            <div className="flex items-center gap-1.5">
-              {codeFiles.length > 0 && (
-                <>
-                  <span className="text-[10.5px] font-mono-dev text-zinc-400 dark:text-[#9BA4B0] tabular-nums">
-                    {codeFiles.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={handleStartNewWorkspace}
-                    title="Clear all workspace files"
-                    aria-label="Clear workspace files"
-                    className="p-0.5 rounded text-zinc-400 hover:text-rose-500 dark:hover:text-rose-400 cursor-pointer"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                  </button>
-                </>
-              )}
-            </div>
-          </div>
-          <FileExplorerTree
-            files={codeFiles}
-            activeFilePath={activeFilePath}
-            findings={codeReport?.findings || []}
-            onSelectFile={(fp) => openFileTab(fp)}
-            onRemoveFile={handleRemoveCodeFile}
-          />
-        </div>
-
-        {/* Previous Conversations */}
-        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
-          <div className="px-2 pb-1 flex items-center justify-between gap-2">
-            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-              Previous conversations
-            </p>
-            <button
-              type="button"
-              onClick={() => setChatSearchOpen((prev) => !prev)}
-              title="Search conversations"
-              aria-label="Search conversations"
-              className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
-            >
-              <Search className="w-3 h-3" />
-            </button>
-          </div>
-
-          {chatSearchOpen && (
-            <div className="px-1 pb-1.5">
-              <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-[#0B0D10] border border-zinc-200 dark:border-[#272D36]">
-                <input
-                  type="text"
-                  value={chatSearchQuery}
-                  onChange={(e) => setChatSearchQuery(e.target.value)}
-                  placeholder="Filter chats..."
-                  autoFocus
-                  className="w-full bg-transparent text-[11px] text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 focus:outline-none"
-                />
-                {chatSearchQuery && (
-                  <button
-                    type="button"
-                    onClick={() => setChatSearchQuery('')}
-                    aria-label="Clear filter"
-                    className="text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                  </button>
-                )}
+        {/* Expanded-only Secondary Explorers */}
+        {!compact && (
+          <>
+            {/* Hierarchical Project File Explorer */}
+            <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.07]">
+              <div className="px-2 pb-1.5 flex items-center justify-between gap-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+                  Project Explorer
+                </p>
+                <div className="flex items-center gap-1.5">
+                  {codeFiles.length > 0 && (
+                    <>
+                      <span className="text-[10.5px] font-mono-dev text-zinc-400 dark:text-[#9BA4B0] tabular-nums">
+                        {codeFiles.length}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleStartNewWorkspace}
+                        title="Clear all workspace files"
+                        aria-label="Clear workspace files"
+                        className="p-0.5 rounded text-zinc-400 hover:text-rose-500 dark:hover:text-rose-400 cursor-pointer"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
+              <FileExplorerTree
+                files={codeFiles}
+                activeFilePath={activeFilePath}
+                findings={codeReport?.findings || []}
+                onSelectFile={(fp) => openFileTab(fp)}
+                onRemoveFile={handleRemoveCodeFile}
+              />
             </div>
-          )}
 
-          {groupedConversations.length === 0 ? (
-            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
-              {chatSearchQuery.trim() ? 'No matching chats' : 'Your chats will appear here'}
-            </p>
-          ) : (
-            <div className="space-y-3">
-              {groupedConversations.map((group) => (
-                <div key={group.label}>
-                  <p className="px-2.5 pb-0.5 text-[10.5px] font-medium text-zinc-400 dark:text-[#9BA4B0]/70">
-                    {group.label}
-                  </p>
-                  <div className="space-y-0.5">
-                    {group.items.map((conv) => {
-                      const selected =
-                        activeTab === 'workspace' && conv.id === activeConversationId;
-                      return (
-                        <div
-                          key={conv.id}
-                          role="button"
-                          tabIndex={0}
-                          onClick={() => handleOpenConversation(conv.id)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              handleOpenConversation(conv.id);
-                            }
-                          }}
-                          className={`group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] transition-colors cursor-pointer ${
-                            selected
-                              ? 'bg-zinc-200/80 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] font-medium'
-                              : 'text-zinc-700 dark:text-[#9BA4B0] hover:bg-zinc-200/50 dark:hover:bg-[#171B22]/60'
-                          }`}
-                        >
-                          <span className="truncate flex-1">{conv.title}</span>
-                          <button
-                            type="button"
-                            onClick={(e) => handleSidebarDeleteChat(conv.id, e)}
-                            aria-label={`Delete ${conv.title}`}
-                            className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-md text-zinc-400 hover:text-rose-500 transition-opacity cursor-pointer shrink-0"
-                          >
-                            <Trash2 className="w-3 h-3" />
-                          </button>
-                        </div>
-                      );
-                    })}
+            {/* Previous Conversations */}
+            <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.07]">
+              <div className="px-2 pb-1 flex items-center justify-between gap-2">
+                <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+                  Previous conversations
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setChatSearchOpen((prev) => !prev)}
+                  title="Search conversations"
+                  aria-label="Search conversations"
+                  className="p-1 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
+                >
+                  <Search className="w-3 h-3" />
+                </button>
+              </div>
+
+              {chatSearchOpen && (
+                <div className="px-1 pb-1.5">
+                  <div className="flex items-center gap-1.5 px-2 py-1 rounded-lg bg-white dark:bg-[#0B0D10] border border-zinc-200 dark:border-white/[0.1]">
+                    <input
+                      type="text"
+                      value={chatSearchQuery}
+                      onChange={(e) => setChatSearchQuery(e.target.value)}
+                      placeholder="Filter chats..."
+                      autoFocus
+                      className="w-full bg-transparent text-[11px] text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 focus:outline-none"
+                    />
+                    {chatSearchQuery && (
+                      <button
+                        type="button"
+                        onClick={() => setChatSearchQuery('')}
+                        aria-label="Clear filter"
+                        className="text-zinc-400 hover:text-zinc-700 dark:hover:text-[#F4F6F8] cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
                   </div>
                 </div>
-              ))}
-            </div>
-          )}
-        </div>
+              )}
 
-        {/* Review History */}
-        <div className="pt-2 border-t border-zinc-200/70 dark:border-[#272D36]">
-          <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-            Review history
-          </p>
-          {reviewHistory.length === 0 ? (
-            <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
-              No code scans saved yet
-            </p>
-          ) : (
-            <div className="space-y-1">
-              {reviewHistory.slice(0, 6).map((rev) => {
-                const totalIssues =
-                  rev.summaryCounts.critical +
-                  rev.summaryCounts.high +
-                  rev.summaryCounts.medium +
-                  rev.summaryCounts.low;
-                return (
-                  <div
-                    key={rev.scanId}
-                    role="button"
-                    tabIndex={0}
-                    onClick={() => {
-                      setActiveTab('analysis_history');
-                      setMobileNavOpen(false);
-                    }}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        setActiveTab('analysis_history');
-                        setMobileNavOpen(false);
-                      }
-                    }}
-                    className="group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/60 dark:bg-[#171B22]/70 border border-zinc-200/60 dark:border-[#272D36] text-[11.5px] cursor-pointer hover:border-zinc-400 dark:hover:border-zinc-600"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-medium text-zinc-800 dark:text-[#F4F6F8] truncate">
-                        {rev.sourceLabel}
+              {groupedConversations.length === 0 ? (
+                <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
+                  {chatSearchQuery.trim() ? 'No matching chats' : 'Your chats will appear here'}
+                </p>
+              ) : (
+                <div className="space-y-3">
+                  {groupedConversations.map((group) => (
+                    <div key={group.label}>
+                      <p className="px-2.5 pb-0.5 text-[10.5px] font-medium text-zinc-400 dark:text-[#9BA4B0]/70">
+                        {group.label}
                       </p>
-                      <p className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
-                        {rev.filesScanned} files · {totalIssues} findings
-                      </p>
+                      <div className="space-y-0.5">
+                        {group.items.map((conv) => {
+                          const selected =
+                            activeTab === 'workspace' && conv.id === activeConversationId;
+                          return (
+                            <div
+                              key={conv.id}
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => handleOpenConversation(conv.id)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' || e.key === ' ') {
+                                  e.preventDefault();
+                                  handleOpenConversation(conv.id);
+                                }
+                              }}
+                              className={`group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg text-[12px] transition-colors cursor-pointer ${
+                                selected
+                                  ? 'bg-zinc-200/80 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8] font-medium'
+                                  : 'text-zinc-700 dark:text-[#9BA4B0] hover:bg-zinc-200/50 dark:hover:bg-[#171B22]/60'
+                              }`}
+                            >
+                              <span className="truncate flex-1">{conv.title}</span>
+                              <button
+                                type="button"
+                                onClick={(e) => handleSidebarDeleteChat(conv.id, e)}
+                                aria-label={`Delete ${conv.title}`}
+                                className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded-md text-zinc-400 hover:text-rose-500 transition-opacity cursor-pointer shrink-0"
+                              >
+                                <Trash2 className="w-3 h-3" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={(e) => handleDeleteReviewEntry(rev.scanId, e)}
-                      aria-label={`Delete review ${rev.sourceLabel}`}
-                      className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-zinc-400 hover:text-rose-500 cursor-pointer shrink-0"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  </div>
-                );
-              })}
+                  ))}
+                </div>
+              )}
             </div>
-          )}
-        </div>
+
+            {/* Review History */}
+            <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.07]">
+              <p className="px-2 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+                Review history
+              </p>
+              {reviewHistory.length === 0 ? (
+                <p className="px-2.5 py-1.5 text-[11.5px] text-zinc-400 dark:text-[#9BA4B0]">
+                  No code scans saved yet
+                </p>
+              ) : (
+                <div className="space-y-1">
+                  {reviewHistory.slice(0, 6).map((rev) => {
+                    const totalIssues =
+                      rev.summaryCounts.critical +
+                      rev.summaryCounts.high +
+                      rev.summaryCounts.medium +
+                      rev.summaryCounts.low;
+                    return (
+                      <div
+                        key={rev.scanId}
+                        role="button"
+                        tabIndex={0}
+                        onClick={() => {
+                          setActiveTab('analysis_history');
+                          setMobileNavOpen(false);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            setActiveTab('analysis_history');
+                            setMobileNavOpen(false);
+                          }
+                        }}
+                        className="group flex items-center justify-between gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/60 dark:bg-[#171B22]/70 border border-zinc-200/60 dark:border-white/[0.08] text-[11.5px] cursor-pointer hover:border-zinc-400 dark:hover:border-zinc-600"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-medium text-zinc-800 dark:text-[#F4F6F8] truncate">
+                            {rev.sourceLabel}
+                          </p>
+                          <p className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
+                            {rev.filesScanned} files · {totalIssues} findings
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => handleDeleteReviewEntry(rev.scanId, e)}
+                          aria-label={`Delete review ${rev.sourceLabel}`}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1 rounded text-zinc-400 hover:text-rose-500 cursor-pointer shrink-0"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
       {/* Bottom Profile Footer */}
-      <div className="p-2.5 border-t border-zinc-200/75 dark:border-[#272D36] space-y-2 shrink-0">
-        {user.isGuest && (
+      {compact ? (
+        <div className="py-2.5 px-1.5 border-t border-zinc-200/75 dark:border-white/[0.07] flex flex-col items-center gap-1.5 shrink-0">
           <button
             type="button"
-            onClick={onSwitchToAccountAuth}
-            className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] transition-colors cursor-pointer text-center"
+            onClick={() => setActiveTab('settings')}
+            onMouseEnter={(e) => showRailTooltip(e, `${user.name} · Settings`, compact)}
+            onMouseLeave={hideRailTooltip}
+            onFocus={(e) => showRailTooltip(e, `${user.name} · Settings`, compact)}
+            onBlur={hideRailTooltip}
+            aria-label={`${user.name} Settings`}
+            className="w-8 h-8 rounded-full bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold flex items-center justify-center cursor-pointer hover:opacity-90 transition-opacity"
           >
-            Sign in to save account
+            {initials || 'G'}
           </button>
-        )}
-
-        <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-200/50 dark:hover:bg-[#171B22] transition-colors">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-7 h-7 rounded-full bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold flex items-center justify-center shrink-0">
-              {initials || 'G'}
-            </div>
-            <div className="min-w-0">
-              <p className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] truncate">
-                {user.name}
-              </p>
-              <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
-                {teamIdentity?.isSuperAdmin
-                  ? `${teamIdentity.displayName} · Super Admin`
-                  : teamIdentity?.isTeamMember
-                    ? `${teamIdentity.displayName} · Team`
-                    : user.isGuest
-                      ? 'Guest session'
-                      : user.email}
-              </p>
-            </div>
-          </div>
-
           <button
             type="button"
             onClick={onSignOut}
             disabled={signingOut}
-            title="Sign Out"
+            onMouseEnter={(e) => showRailTooltip(e, 'Sign Out', compact)}
+            onMouseLeave={hideRailTooltip}
+            onFocus={(e) => showRailTooltip(e, 'Sign Out', compact)}
+            onBlur={hideRailTooltip}
             aria-label="Sign Out"
-            className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-[#9BA4B0] dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+            className="w-9 h-8 rounded-xl flex items-center justify-center text-zinc-500 hover:text-zinc-900 dark:text-[#9BA4B0] dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer disabled:opacity-50"
           >
-            <LogOut className="w-4 h-4" />
+            <LogOut className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
+      ) : (
+        <div className="p-2.5 border-t border-zinc-200/75 dark:border-white/[0.07] space-y-2 shrink-0">
+          {user.isGuest && (
+            <button
+              type="button"
+              onClick={onSwitchToAccountAuth}
+              className="w-full px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141821] hover:bg-zinc-100 dark:hover:bg-[#1b202c] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] transition-colors cursor-pointer text-center"
+            >
+              Sign in to save account
+            </button>
+          )}
 
-        <p className="px-2 text-[10px] text-zinc-400 dark:text-[#9BA4B0]/70 truncate">
-          Built by students, for students · CodeCatalysts
-        </p>
-      </div>
+          <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-xl hover:bg-zinc-200/50 dark:hover:bg-white/[0.05] transition-colors">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 rounded-full bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold flex items-center justify-center shrink-0">
+                {initials || 'G'}
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] truncate">
+                  {user.name}
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
+                  {teamIdentity?.isSuperAdmin
+                    ? `${teamIdentity.displayName} · Super Admin`
+                    : teamIdentity?.isTeamMember
+                      ? `${teamIdentity.displayName} · Team`
+                      : user.isGuest
+                        ? 'Guest session'
+                        : user.email}
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onSignOut}
+              disabled={signingOut}
+              title="Sign Out"
+              aria-label="Sign Out"
+              className="p-1.5 rounded-lg text-zinc-500 hover:text-zinc-900 dark:text-[#9BA4B0] dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <LogOut className="w-4 h-4" strokeWidth={1.75} />
+            </button>
+          </div>
+
+          <p className="px-2 text-[10px] text-zinc-400 dark:text-[#9BA4B0]/70 truncate">
+            Built by students, for students · CodeCatalysts
+          </p>
+        </div>
+      )}
     </div>
   );
 
   return (
-    <div className="h-[100dvh] w-full bg-white dark:bg-[#0B0D10] text-zinc-900 dark:text-[#F4F6F8] flex overflow-hidden">
+    <div className="h-[100dvh] w-full bg-white dark:bg-[#05060a] text-zinc-900 dark:text-[#F4F6F8] flex overflow-hidden">
       {/* Hidden File Inputs for ZIP & Individual File Uploads */}
       <input
         ref={zipInputRef}
@@ -2358,136 +2693,63 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         className="hidden"
       />
 
-      {/* Desktop Left Sidebar OR Compact Icon Rail with Tooltips */}
-      {sidebarOpen ? (
-        <>
-          <aside
-            style={{ width: `${sidebarWidth}px` }}
-            className="hidden lg:block shrink-0 h-full transition-[width] duration-200 ease-out"
-          >
-            {sidebarContent}
-          </aside>
-          <div
-            onPointerDown={startSidebarResize}
-            title="Drag to resize navigation sidebar"
-            className="hidden lg:block w-1 shrink-0 cursor-col-resize bg-transparent hover:bg-sky-500/40 transition-colors"
-          />
-        </>
-      ) : (
-        <aside
-          aria-label="Collapsed Navigation Rail"
-          className="hidden lg:flex w-16 shrink-0 h-full flex-col items-center justify-between py-3 bg-[#f4f5f7] dark:bg-[#111419] border-r border-zinc-200/80 dark:border-[#272D36] transition-[width] duration-200 ease-out"
-        >
-          <div className="flex flex-col items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(true)}
-              title="Expand sidebar"
-              aria-label="Expand sidebar"
-              className="prism-workspace-btn p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
-            >
-              <PanelLeftOpen className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={handleStartNewWorkspace}
-              title="New workspace"
-              aria-label="New workspace"
-              className="prism-workspace-btn p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
-            >
-              <SquarePen className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('home')}
-              title="Overview"
-              aria-label="Overview"
-              className={`p-2.5 rounded-xl cursor-pointer ${
-                activeTab === 'home'
-                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
-                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
-              }`}
-            >
-              <LayoutGrid className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('workspace')}
-              title="Code Workspace"
-              aria-label="Code Workspace"
-              className={`p-2.5 rounded-xl cursor-pointer ${
-                activeTab === 'workspace'
-                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
-                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
-              }`}
-            >
-              <Code2 className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectAgentFocus('security')}
-              title="Security Analysis"
-              aria-label="Security Analysis"
-              className="p-2.5 rounded-xl text-rose-400 hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
-            >
-              <ShieldAlert className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('analysis_history')}
-              title="Analysis History"
-              aria-label="Analysis History"
-              className={`p-2.5 rounded-xl cursor-pointer ${
-                activeTab === 'analysis_history'
-                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
-                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
-              }`}
-            >
-              <Activity className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab('repository')}
-              title="Repository"
-              aria-label="Repository"
-              className={`p-2.5 rounded-xl cursor-pointer ${
-                activeTab === 'repository'
-                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
-                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
-              }`}
-            >
-              <GitBranch className="w-4 h-4" />
-            </button>
-          </div>
+      {/* Unified Desktop Sidebar (Smoothly auto-collapses to 68px icon rail after 7s unless locked/hovered) */}
+      <aside
+        aria-label={sidebarOpen ? 'Primary Navigation Sidebar' : 'Compact Navigation Rail'}
+        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '68px' }}
+        onMouseEnter={() => setSidebarHovered(true)}
+        onMouseLeave={() => {
+          setSidebarHovered(false);
+          hideRailTooltip();
+        }}
+        onFocusCapture={() => setSidebarFocused(true)}
+        onBlurCapture={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node)) {
+            setSidebarFocused(false);
+            hideRailTooltip();
+          }
+        }}
+        className={`hidden lg:block shrink-0 h-full relative z-20 ${
+          isResizingSidebar
+            ? 'transition-none'
+            : 'transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
+        }`}
+      >
+        {renderSidebar(!sidebarOpen, false)}
+      </aside>
 
-          <div className="flex flex-col items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setActiveTab('settings')}
-              title="Settings"
-              aria-label="Settings"
-              className={`p-2.5 rounded-xl cursor-pointer ${
-                activeTab === 'settings'
-                  ? 'bg-zinc-200/85 dark:bg-[#171B22] text-zinc-950 dark:text-[#F4F6F8]'
-                  : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22]'
-              }`}
-            >
-              <Settings className="w-4 h-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setHelpModalOpen(true)}
-              title="Help & Documentation"
-              aria-label="Help"
-              className="p-2.5 rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] cursor-pointer"
-            >
-              <HelpCircle className="w-4 h-4" />
-            </button>
-          </div>
-        </aside>
+      {/* Permanently Visible Desktop Sidebar Expansion & Drag-Resize Handle */}
+      <div
+        onPointerDown={startSidebarResize}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label={sidebarOpen ? 'Collapse or drag to resize sidebar' : 'Expand or drag to resize sidebar'}
+        title={sidebarOpen ? 'Click to collapse · Drag to resize' : 'Click to expand · Drag to resize'}
+        className="hidden lg:flex relative z-30 w-0 shrink-0 items-center justify-center cursor-col-resize group select-none"
+      >
+        <div className="w-2.5 -ml-[5px] h-full flex items-center justify-center bg-transparent hover:bg-sky-500/20 transition-colors">
+          <span className="flex items-center justify-center w-4 h-10 rounded-full border border-zinc-300/90 dark:border-white/[0.15] bg-white/95 dark:bg-[#131722]/95 text-zinc-500 dark:text-zinc-300 shadow-md group-hover:border-sky-400/70 group-hover:text-sky-500 dark:group-hover:text-sky-300 group-hover:scale-105 transition-all">
+            {sidebarOpen ? (
+              <ChevronLeft className="w-3 h-3" strokeWidth={2} />
+            ) : (
+              <ChevronRight className="w-3 h-3" strokeWidth={2} />
+            )}
+          </span>
+        </div>
+      </div>
+
+      {/* Unclipped Floating Tooltip for Compact Rail */}
+      {!sidebarOpen && railTooltip && (
+        <div
+          role="tooltip"
+          style={{ left: `${railTooltip.left}px`, top: `${railTooltip.top}px` }}
+          className="hidden lg:flex fixed z-50 pointer-events-none prism-sidebar-tooltip items-center px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.14] bg-zinc-950/95 dark:bg-[#141822]/95 text-white dark:text-[#F4F6F8] text-[11.5px] font-medium shadow-xl whitespace-nowrap backdrop-blur-md"
+        >
+          {railTooltip.label}
+        </div>
       )}
 
-      {/* Mobile Left Drawer */}
+      {/* Mobile Left Drawer (Always expanded, never auto-collapsed) */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
@@ -2495,14 +2757,43 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onClick={() => setMobileNavOpen(false)}
             aria-hidden="true"
           />
-          <div className="relative z-10 w-[285px] max-w-[85vw] h-full">{sidebarContent}</div>
+          <div className="relative z-10 w-[285px] max-w-[85vw] h-full">
+            {renderSidebar(false, true)}
+          </div>
         </div>
       )}
 
-      {/* Main Content Area (Header + Central Studio + Right-Side Embedded AI Panel) */}
-      <div className="flex-1 min-w-0 flex flex-col h-full">
+      {/* Main Content Area with Persistent Multi-Page Aurora Background */}
+      <div className="flex-1 min-w-0 flex flex-col h-full relative overflow-hidden bg-[#f8fafc] dark:bg-[#05060a]">
+        <WorkspaceAuroraBackdrop />
+
+        {/* Subtle First-Time Auto-Collapse Hint */}
+        {sidebarAutoHintVisible && !sidebarOpen && (
+          <div
+            role="status"
+            className="hidden lg:flex fixed left-[82px] bottom-4 z-40 items-center gap-2.5 px-3.5 py-2 rounded-xl border border-zinc-200/90 dark:border-white/[0.12] bg-white/95 dark:bg-[#111520]/95 backdrop-blur-md text-xs text-zinc-700 dark:text-zinc-200 shadow-lg prism-message-enter"
+          >
+            <span>Your sidebar automatically minimizes to give you more workspace. Expand it anytime.</span>
+            <button
+              type="button"
+              onClick={handleManualToggleSidebar}
+              className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium hover:bg-sky-500/25 cursor-pointer shrink-0"
+            >
+              Expand
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarAutoHintVisible(false)}
+              aria-label="Dismiss sidebar tip"
+              className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Compact AI Studio Top Bar */}
-        <header className="h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-[#272D36] bg-white/95 dark:bg-[#111419]/95 backdrop-blur-md flex items-center justify-between gap-2">
+        <header className="relative z-10 h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#0B0D10]/75 backdrop-blur-md flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
@@ -2669,7 +2960,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         )}
 
         {/* Active View Area */}
-        <main className="flex-1 min-h-0 flex overflow-hidden">
+        <main className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
           {activeTab === 'workspace' ? (
             /* Full-Width Code Workspace (Assistant floats cleanly in bottom-right) */
             <div className="flex-1 min-w-0 min-h-0 flex">
@@ -2896,7 +3187,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         {/* Mobile Bottom Navigation Bar (>= 44px touch targets) */}
         <nav
           aria-label="Mobile workspace bar"
-          className="lg:hidden shrink-0 border-t border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] grid grid-cols-4"
+          className="relative z-10 lg:hidden shrink-0 border-t border-zinc-200 dark:border-[#272D36] bg-white/95 dark:bg-[#111419]/95 backdrop-blur-md grid grid-cols-4"
         >
           <button
             type="button"

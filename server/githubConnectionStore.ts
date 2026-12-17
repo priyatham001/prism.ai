@@ -492,11 +492,129 @@ export async function consumeGitHubConnectState(
 // GitHub OAuth & App Config Helpers
 // ---------------------------------------------------------------------------
 
+let cachedResolvedAppSlug = '';
+
+export function setResolvedGitHubAppSlug(slug: string): void {
+  const cleaned = slug.trim();
+  if (cleaned) {
+    cachedResolvedAppSlug = cleaned;
+  }
+}
+
+function normalizeOriginUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^(localhost|127\.0\.0\.1)(:\d+)?$/i.test(trimmed)) return `http://${trimmed}`;
+  return `https://${trimmed}`;
+}
+
+function isLocalhostUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1'
+    );
+  } catch {
+    return true;
+  }
+}
+
+function isVercelPreviewUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const currentPreviewHost = (process.env['VERCEL_URL'] || '').trim().toLowerCase();
+    const prodHost = (process.env['VERCEL_PROJECT_PRODUCTION_URL'] || '').trim().toLowerCase();
+    const host = parsed.hostname.toLowerCase();
+    if (prodHost && host === prodHost) return false;
+    if (currentPreviewHost && host === currentPreviewHost && currentPreviewHost !== prodHost) {
+      return true;
+    }
+    return /-git-[a-z0-9-]+\.vercel\.app$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
+export function resolveGitHubAppBaseUrl(req?: Parameters<typeof getAppUrl>[0]): string {
+  const isVercelProd = process.env['VERCEL_ENV'] === 'production';
+
+  if (isVercelProd) {
+    const vercelProd = normalizeOriginUrl(process.env['VERCEL_PROJECT_PRODUCTION_URL'] || '');
+    if (vercelProd && !isLocalhostUrl(vercelProd)) {
+      return vercelProd;
+    }
+
+    const configuredAppUrl = normalizeOriginUrl(process.env['APP_URL'] || '');
+    if (
+      configuredAppUrl &&
+      !isLocalhostUrl(configuredAppUrl) &&
+      !isVercelPreviewUrl(configuredAppUrl)
+    ) {
+      return configuredAppUrl;
+    }
+  }
+
+  const resolved = normalizeOriginUrl(getAppUrl(req));
+  if (isVercelProd && (isLocalhostUrl(resolved) || isVercelPreviewUrl(resolved))) {
+    const fallbackShared = normalizeOriginUrl(process.env['SHARED_APP_URL'] || '');
+    if (fallbackShared && !isLocalhostUrl(fallbackShared) && !isVercelPreviewUrl(fallbackShared)) {
+      return fallbackShared;
+    }
+  }
+  return resolved;
+}
+
+export function resolveGitHubAppCallbackUrl(req?: Parameters<typeof getAppUrl>[0]): string {
+  const explicit = (
+    process.env['GITHUB_REDIRECT_URI'] ||
+    process.env['GITHUB_CALLBACK_URL'] ||
+    ''
+  )
+    .trim()
+    .replace(/\/+$/, '');
+
+  if (explicit) {
+    try {
+      const parsed = new URL(explicit);
+      const isProd = process.env['VERCEL_ENV'] === 'production' || process.env['NODE_ENV'] === 'production';
+      if (!isProd || (!isLocalhostUrl(explicit) && !isVercelPreviewUrl(explicit))) {
+        return parsed.toString().replace(/\/+$/, '');
+      }
+    } catch {
+      // Fall through to centralized resolver if explicit override is malformed
+    }
+  }
+
+  const baseUrl = resolveGitHubAppBaseUrl(req);
+  return `${baseUrl}/api/integrations/github/callback`;
+}
+
+export function getGitHubAppPrivateKey(): string | null {
+  let raw = (process.env['GITHUB_PRIVATE_KEY'] || '').trim();
+  if (!raw) return null;
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1);
+  }
+  const normalized = raw.replace(/\\r\\n/g, '\n').replace(/\\n/g, '\n').trim();
+  if (!normalized.includes('BEGIN') || !normalized.includes('PRIVATE KEY')) {
+    return null;
+  }
+  return normalized;
+}
+
 export function getGitHubConnectConfig(req?: Parameters<typeof getAppUrl>[0]): {
   clientId: string;
   clientSecret: string;
   oauthConfigured: boolean;
+  appId: string;
   appSlug: string;
+  privateKeyConfigured: boolean;
   appConfigured: boolean;
   callbackUrl: string;
   installUrl: string | null;
@@ -504,12 +622,13 @@ export function getGitHubConnectConfig(req?: Parameters<typeof getAppUrl>[0]): {
 } {
   const clientId = (process.env['GITHUB_CLIENT_ID'] || '').trim();
   const clientSecret = (process.env['GITHUB_CLIENT_SECRET'] || '').trim();
-  const appSlug = (process.env['GITHUB_APP_SLUG'] || '').trim();
   const appId = (process.env['GITHUB_APP_ID'] || '').trim();
+  const appSlug = (process.env['GITHUB_APP_SLUG'] || cachedResolvedAppSlug || '').trim();
+  const privateKeyConfigured = Boolean(getGitHubAppPrivateKey());
   const oauthConfigured = Boolean(clientId && clientSecret);
-  const appConfigured = Boolean(appSlug);
+  const appConfigured = Boolean(appSlug || appId);
 
-  const callbackUrl = `${getAppUrl(req)}/auth/callback/github-connect`;
+  const callbackUrl = resolveGitHubAppCallbackUrl(req);
   const installUrl = appSlug
     ? `https://github.com/apps/${encodeURIComponent(appSlug)}/installations/new`
     : appId
@@ -526,7 +645,9 @@ export function getGitHubConnectConfig(req?: Parameters<typeof getAppUrl>[0]): {
     clientId,
     clientSecret,
     oauthConfigured,
+    appId,
     appSlug,
+    privateKeyConfigured,
     appConfigured,
     callbackUrl,
     installUrl,

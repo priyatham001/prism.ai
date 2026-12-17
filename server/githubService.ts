@@ -9,6 +9,7 @@ import type {
   GitHubErrorCode,
   GitHubImportMetadata,
   GitHubImportProgressEvent,
+  GitHubInstallationSummary,
   GitHubRepoDetails,
   GitHubRepoItem,
   GitHubRepoListResponse,
@@ -17,8 +18,10 @@ import type {
 } from '../src/types/contracts';
 import {
   deleteUserGitHubConnection,
+  getGitHubAppPrivateKey,
   getGitHubConnectConfig,
   getUserGitHubConnection,
+  setResolvedGitHubAppSlug,
   touchUserGitHubVerification,
 } from './githubConnectionStore';
 
@@ -737,6 +740,231 @@ function mapCommitItem(raw: GitHubCommitApi): GitHubCommitItem {
   };
 }
 
+interface GitHubInstallationApi {
+  id: number;
+  app_id?: number;
+  app_slug?: string;
+  repository_selection?: 'all' | 'selected';
+  suspended_at?: string | null;
+  account?: {
+    login?: string;
+    type?: string;
+  } | null;
+}
+
+interface CachedInstallationToken {
+  token: string;
+  expiresAtMs: number;
+}
+
+const installationTokenCache = new Map<number, CachedInstallationToken>();
+
+export function createGitHubAppJwt(appId: string, privateKeyPem: string, nowSec?: number): string {
+  const now = typeof nowSec === 'number' ? Math.floor(nowSec) : Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' }), 'utf8').toString(
+    'base64url',
+  );
+  const payload = Buffer.from(
+    JSON.stringify({
+      iat: now - 60,
+      exp: now + 9 * 60,
+      iss: appId,
+    }),
+    'utf8',
+  ).toString('base64url');
+  const signingInput = `${header}.${payload}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signingInput);
+  signer.end();
+  const signature = signer.sign(privateKeyPem).toString('base64url');
+  return `${signingInput}.${signature}`;
+}
+
+async function resolveAppSlugIfNeeded(fetchImpl?: FetchLike): Promise<void> {
+  const config = getGitHubConnectConfig();
+  if (config.appSlug || !config.appId) return;
+  const privateKey = getGitHubAppPrivateKey();
+  if (!privateKey) return;
+
+  try {
+    const jwt = createGitHubAppJwt(config.appId, privateKey);
+    const { data } = await githubRequest<{ slug?: string }>(jwt, '/app', {
+      fetchImpl,
+      context: 'user',
+    });
+    if (data?.slug) {
+      setResolvedGitHubAppSlug(data.slug);
+    }
+  } catch {
+    // Non-fatal: installUrl falls back to https://github.com/settings/installations
+  }
+}
+
+export async function listUserGitHubInstallations(
+  userToken: string,
+  fetchImpl?: FetchLike,
+): Promise<GitHubInstallationSummary[] | null> {
+  try {
+    const { data } = await githubRequest<{ installations?: GitHubInstallationApi[] }>(
+      userToken,
+      '/user/installations?per_page=100',
+      { fetchImpl, context: 'user' },
+    );
+    const raw = Array.isArray(data?.installations) ? data.installations : [];
+    const config = getGitHubConnectConfig();
+    const expectedAppId = config.appId ? Number(config.appId) : null;
+
+    const matching =
+      expectedAppId && Number.isFinite(expectedAppId)
+        ? raw.filter((inst) => !inst.app_id || inst.app_id === expectedAppId)
+        : raw;
+
+    for (const inst of matching) {
+      if (inst.app_slug) {
+        setResolvedGitHubAppSlug(inst.app_slug);
+        break;
+      }
+    }
+
+    return matching.map((inst) => ({
+      id: inst.id,
+      login: inst.account?.login || 'account',
+      type: inst.account?.type || 'User',
+      repositorySelection: inst.repository_selection === 'all' ? 'all' : 'selected',
+      suspended: Boolean(inst.suspended_at),
+    }));
+  } catch {
+    // Token may be a classic OAuth App token or lack installation visibility
+    return null;
+  }
+}
+
+export async function mintInstallationAccessToken(
+  installationId: number,
+  fetchImpl?: FetchLike,
+): Promise<string | null> {
+  const cached = installationTokenCache.get(installationId);
+  if (cached && cached.expiresAtMs - Date.now() > 5 * 60 * 1000) {
+    return cached.token;
+  }
+
+  const config = getGitHubConnectConfig();
+  const privateKey = getGitHubAppPrivateKey();
+  if (!config.appId || !privateKey) {
+    return null;
+  }
+
+  const jwt = createGitHubAppJwt(config.appId, privateKey);
+  const fetcher = fetchImpl || fetch;
+  const safeUrl = assertSafeGitHubApiUrl(
+    `${GITHUB_API_BASE}/app/installations/${encodeURIComponent(String(installationId))}/access_tokens`,
+  );
+
+  const resp = await fetcher(safeUrl.toString(), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${jwt}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'User-Agent': 'PRISM-AI-Studio/2.0',
+    },
+    signal: AbortSignal.timeout(12000),
+  });
+
+  if (!resp.ok) {
+    return null;
+  }
+
+  const json = (await resp.json().catch(() => null)) as {
+    token?: string;
+    expires_at?: string;
+  } | null;
+  if (!json?.token) {
+    return null;
+  }
+
+  const parsedExpiry = json.expires_at ? Date.parse(json.expires_at) : NaN;
+  const expiresAtMs = Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 45 * 60 * 1000;
+  installationTokenCache.set(installationId, { token: json.token, expiresAtMs });
+  return json.token;
+}
+
+async function resolveVerifiedInstallationTokenForOwner(
+  userToken: string,
+  owner: string,
+  fetchImpl?: FetchLike,
+): Promise<{ token: string | null; suspended: boolean }> {
+  const installations = await listUserGitHubInstallations(userToken, fetchImpl);
+  if (!installations || installations.length === 0) {
+    return { token: null, suspended: false };
+  }
+
+  const lowerOwner = owner.toLowerCase();
+  const match =
+    installations.find((inst) => inst.login.toLowerCase() === lowerOwner) ||
+    installations[0];
+
+  if (!match) return { token: null, suspended: false };
+  if (match.suspended) {
+    return { token: null, suspended: true };
+  }
+
+  const instToken = await mintInstallationAccessToken(match.id, fetchImpl);
+  return { token: instToken, suspended: false };
+}
+
+export function __clearInstallationTokenCacheForTests(): void {
+  installationTokenCache.clear();
+}
+
+async function githubRequestWithInstallationFallback<T>(params: {
+  userToken: string;
+  owner: string;
+  apiPath: string;
+  signal?: AbortSignal;
+  fetchImpl?: FetchLike;
+  grantAccessUrl?: string | null;
+  context?: 'repo' | 'branch' | 'user' | 'tree' | 'compare';
+}): Promise<{ data: T; meta: GitHubResponseMeta; activeToken: string }> {
+  const { userToken, owner, apiPath, signal, fetchImpl, grantAccessUrl, context } = params;
+  try {
+    const resp = await githubRequest<T>(userToken, apiPath, {
+      signal,
+      fetchImpl,
+      grantAccessUrl,
+      context,
+    });
+    return { ...resp, activeToken: userToken };
+  } catch (err) {
+    if (
+      err instanceof GitHubServiceError &&
+      (err.code === 'GITHUB_REPO_ACCESS_REQUIRED' ||
+        err.code === 'GITHUB_NOT_FOUND' ||
+        err.code === 'GITHUB_BRANCH_NOT_FOUND')
+    ) {
+      const inst = await resolveVerifiedInstallationTokenForOwner(userToken, owner, fetchImpl);
+      if (inst.suspended) {
+        throw new GitHubServiceError(
+          `GitHub App installation for ${owner} is suspended.`,
+          403,
+          'GITHUB_INSTALL_SUSPENDED',
+          grantAccessUrl ?? null,
+        );
+      }
+      if (inst.token) {
+        const retry = await githubRequest<T>(inst.token, apiPath, {
+          signal,
+          fetchImpl,
+          grantAccessUrl,
+          context,
+        });
+        return { ...retry, activeToken: inst.token };
+      }
+    }
+    throw err;
+  }
+}
+
 export async function verifyGitHubAccountWithToken(
   token: string,
   fetchImpl?: FetchLike,
@@ -763,6 +991,7 @@ export async function getGitHubConnectionStatus(
   reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0],
   fetchImpl?: FetchLike,
 ): Promise<GitHubConnectionStatus> {
+  await resolveAppSlugIfNeeded(fetchImpl);
   const config = getGitHubConnectConfig(reqForConfig);
   const conn = await getUserGitHubConnection(userId);
   if (!conn) {
@@ -771,6 +1000,11 @@ export async function getGitHubConnectionStatus(
       tokenValid: false,
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
+      appId: config.appId || null,
+      appSlug: config.appSlug || null,
+      hasInstallation: null,
+      installationCount: 0,
+      installationAccounts: [],
       account: null,
       scopes: [],
       connectedAt: null,
@@ -784,18 +1018,26 @@ export async function getGitHubConnectionStatus(
   try {
     const verified = await verifyGitHubAccountWithToken(conn.accessToken, fetchImpl);
     await touchUserGitHubVerification(userId, verified);
+    const installations = await listUserGitHubInstallations(conn.accessToken, fetchImpl);
+    const refreshedConfig = getGitHubConnectConfig(reqForConfig);
+
     return {
       connected: true,
       tokenValid: true,
-      githubOAuthConfigured: config.oauthConfigured,
-      githubAppConfigured: config.appConfigured,
+      githubOAuthConfigured: refreshedConfig.oauthConfigured,
+      githubAppConfigured: refreshedConfig.appConfigured,
+      appId: refreshedConfig.appId || null,
+      appSlug: refreshedConfig.appSlug || null,
+      hasInstallation: installations !== null ? installations.length > 0 : null,
+      installationCount: installations?.length ?? 0,
+      installationAccounts: installations ?? [],
       account: verified.account,
       scopes: verified.scopes.length > 0 ? verified.scopes : conn.scopes,
       connectedAt: conn.connectedAt,
       lastVerifiedAt: new Date().toISOString(),
-      callbackUrl: config.callbackUrl,
-      installUrl: config.installUrl,
-      grantAccessUrl: config.grantAccessUrl,
+      callbackUrl: refreshedConfig.callbackUrl,
+      installUrl: refreshedConfig.installUrl,
+      grantAccessUrl: refreshedConfig.grantAccessUrl,
     };
   } catch (err) {
     if (err instanceof GitHubServiceError && err.code === 'GITHUB_TOKEN_EXPIRED') {
@@ -805,6 +1047,11 @@ export async function getGitHubConnectionStatus(
         tokenValid: false,
         githubOAuthConfigured: config.oauthConfigured,
         githubAppConfigured: config.appConfigured,
+        appId: config.appId || null,
+        appSlug: config.appSlug || null,
+        hasInstallation: null,
+        installationCount: 0,
+        installationAccounts: [],
         account: null,
         scopes: [],
         connectedAt: null,
@@ -821,6 +1068,11 @@ export async function getGitHubConnectionStatus(
       tokenValid: false,
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
+      appId: config.appId || null,
+      appSlug: config.appSlug || null,
+      hasInstallation: null,
+      installationCount: 0,
+      installationAccounts: [],
       account: conn.account,
       scopes: conn.scopes,
       connectedAt: conn.connectedAt,
@@ -837,7 +1089,12 @@ export async function getGitHubConnectionStatus(
 async function requireUserGitHubToken(
   userId: string,
   reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0],
-): Promise<{ token: string; grantAccessUrl: string | null; login: string }> {
+): Promise<{
+  token: string;
+  grantAccessUrl: string | null;
+  installUrl: string | null;
+  login: string;
+}> {
   const config = getGitHubConnectConfig(reqForConfig);
   const conn = await getUserGitHubConnection(userId);
   if (!conn) {
@@ -850,6 +1107,7 @@ async function requireUserGitHubToken(
   return {
     token: conn.accessToken,
     grantAccessUrl: config.grantAccessUrl,
+    installUrl: config.installUrl,
     login: conn.account.login,
   };
 }
@@ -868,14 +1126,16 @@ export async function listAccessibleRepositories(
   reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0],
   fetchImpl?: FetchLike,
 ): Promise<GitHubRepoListResponse> {
-  const { token, grantAccessUrl, login } = await requireUserGitHubToken(userId, reqForConfig);
+  const { token, grantAccessUrl, installUrl, login } = await requireUserGitHubToken(
+    userId,
+    reqForConfig,
+  );
   const page = Math.max(1, Math.min(50, Math.floor(filters.page || 1)));
   const perPage = Math.max(5, Math.min(50, Math.floor(filters.perPage || 20)));
   const q = (filters.q || '').trim().toLowerCase();
   const visibility = filters.visibility || 'all';
   const ownerFilter = filters.ownerFilter || 'all';
 
-  // Fetch up to 100 per API page when searching/filtering client-side or use GitHub's native filters when direct
   const affiliation =
     ownerFilter === 'personal'
       ? 'owner,collaborator'
@@ -883,7 +1143,6 @@ export async function listAccessibleRepositories(
         ? 'organization_member'
         : 'owner,collaborator,organization_member';
 
-  // When searching by query or filtering ownerType=organization/personal strictly, pull page(s) so filtered results stay accurate
   const needsClientSearch = Boolean(q) || ownerFilter !== 'all';
   const apiPerPage = needsClientSearch ? 100 : perPage;
   const apiPage = needsClientSearch ? 1 : page;
@@ -903,10 +1162,12 @@ export async function listAccessibleRepositories(
     { fetchImpl, grantAccessUrl, context: 'repo' },
   );
 
-  let mapped = rawRepos.map(mapRepoItem);
+  const repoById = new Map<number, GitHubRepoItem>();
+  for (const r of rawRepos) {
+    repoById.set(r.id, mapRepoItem(r));
+  }
 
   if (needsClientSearch && meta.hasNextPage) {
-    // Pull page 2 cleanly if user has >100 repos and is searching
     const qs2 = new URLSearchParams(qs);
     qs2.set('page', '2');
     try {
@@ -915,11 +1176,55 @@ export async function listAccessibleRepositories(
         grantAccessUrl,
         context: 'repo',
       });
-      mapped = mapped.concat(page2.data.map(mapRepoItem));
+      for (const r of page2.data) {
+        repoById.set(r.id, mapRepoItem(r));
+      }
     } catch {
       // Partial second page failure should not break page 1
     }
   }
+
+  // Merge repositories authorized via the user's active GitHub App installations
+  let accessWarning: GitHubRepoListResponse['accessWarning'] = null;
+  const installations = await listUserGitHubInstallations(token, fetchImpl);
+  if (installations && installations.length > 0 && page === 1) {
+    const suspendedInstalls = installations.filter((inst) => inst.suspended);
+    const activeInstalls = installations.filter((inst) => !inst.suspended);
+    for (const inst of activeInstalls.slice(0, 8)) {
+      try {
+        const instResp = await githubRequest<{ repositories?: GitHubRepoApi[] }>(
+          token,
+          `/user/installations/${encodeURIComponent(String(inst.id))}/repositories?per_page=100`,
+          { fetchImpl, grantAccessUrl, context: 'repo' },
+        );
+        for (const r of instResp.data?.repositories || []) {
+          if (!repoById.has(r.id)) {
+            repoById.set(r.id, mapRepoItem(r));
+          }
+        }
+      } catch {
+        // Non-fatal: continue with /user/repos results
+      }
+    }
+    if (suspendedInstalls.length > 0 && activeInstalls.length === 0) {
+      accessWarning = {
+        code: 'GITHUB_INSTALL_SUSPENDED',
+        message: `GitHub App installation for ${suspendedInstalls.map((s) => s.login).join(', ')} is suspended.`,
+        actionUrl: installUrl || grantAccessUrl,
+      };
+    }
+  } else if (installations && installations.length === 0 && repoById.size === 0) {
+    accessWarning = {
+      code: 'GITHUB_REPO_ACCESS_REQUIRED',
+      message:
+        'No GitHub App repository installation was found for this account yet. Install PRISMAI001 on your account or repositories to access private projects.',
+      actionUrl: installUrl || grantAccessUrl,
+    };
+  }
+
+  let mapped = Array.from(repoById.values()).sort(
+    (a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || ''),
+  );
 
   if (ownerFilter === 'personal') {
     const lowerLogin = login.toLowerCase();
@@ -953,8 +1258,8 @@ export async function listAccessibleRepositories(
     pagedRepos = mapped.slice(start, start + perPage);
     hasNextPage = start + perPage < mapped.length;
   } else {
-    pagedRepos = mapped;
-    hasNextPage = meta.hasNextPage;
+    pagedRepos = mapped.slice(0, perPage);
+    hasNextPage = meta.hasNextPage || mapped.length > perPage;
   }
 
   return {
@@ -966,7 +1271,7 @@ export async function listAccessibleRepositories(
     totalReturned: needsClientSearch ? mapped.length : pagedRepos.length,
     rateLimitRemaining: meta.rateLimitRemaining,
     rateLimitResetAt: meta.rateLimitResetAt,
-    accessWarning: null,
+    accessWarning,
   };
 }
 
@@ -978,19 +1283,22 @@ export async function getRepositoryDetails(
   reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0],
   fetchImpl?: FetchLike,
 ): Promise<GitHubRepoDetails> {
-  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
   const owner = validateOwnerOrRepoSlug(ownerRaw, 'owner');
   const repo = validateOwnerOrRepoSlug(repoRaw, 'repo');
 
-  const { data: rawRepo } = await githubRequest<GitHubRepoApi>(
-    token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-    { fetchImpl, grantAccessUrl, context: 'repo' },
-  );
+  const { data: rawRepo, activeToken } = await githubRequestWithInstallationFallback<GitHubRepoApi>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'repo',
+  });
 
   const repoItem = mapRepoItem(rawRepo);
   const branchesResp = await githubRequest<GitHubBranchApi[]>(
-    token,
+    activeToken,
     `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
     { fetchImpl, grantAccessUrl, context: 'branch' },
   );
@@ -1027,7 +1335,7 @@ export async function getRepositoryDetails(
   let accessIssue: GitHubRepoDetails['accessIssue'] = null;
   try {
     const commitsResp = await githubRequest<GitHubCommitApi[]>(
-      token,
+      activeToken,
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(targetBranch)}&per_page=10`,
       { fetchImpl, grantAccessUrl, context: 'repo' },
     );
@@ -1063,11 +1371,14 @@ export async function listRepositoryBranches(
   const repo = validateOwnerOrRepoSlug(repoRaw, 'repo');
 
   const safePage = Math.max(1, Math.min(20, Math.floor(page)));
-  const resp = await githubRequest<GitHubBranchApi[]>(
-    token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100&page=${safePage}`,
-    { fetchImpl, grantAccessUrl, context: 'branch' },
-  );
+  const resp = await githubRequestWithInstallationFallback<GitHubBranchApi[]>({
+    userToken: token,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100&page=${safePage}`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'branch',
+  });
 
   return {
     branches: resp.data.map((b) => ({
@@ -1093,11 +1404,14 @@ export async function listRepositoryCommits(
   const repo = validateOwnerOrRepoSlug(repoRaw, 'repo');
   const branch = validateBranchRef(branchRaw);
 
-  const resp = await githubRequest<GitHubCommitApi[]>(
-    token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(30, perPage))}`,
-    { fetchImpl, grantAccessUrl, context: 'repo' },
-  );
+  const resp = await githubRequestWithInstallationFallback<GitHubCommitApi[]>({
+    userToken: token,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits?sha=${encodeURIComponent(branch)}&per_page=${Math.max(1, Math.min(30, perPage))}`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'repo',
+  });
   return resp.data.map(mapCommitItem);
 }
 
@@ -1248,8 +1562,8 @@ export async function streamImportGitHubRepository(params: {
 
   // Stage 1: Connecting to GitHub
   emitProgress('connecting', 1, 'Connecting to GitHub', 'Verifying your GitHub authorization...');
-  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
-  await verifyGitHubAccountWithToken(token, fetchImpl);
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  await verifyGitHubAccountWithToken(userToken, fetchImpl);
 
   // Stage 2: Fetching repository information
   emitProgress(
@@ -1258,11 +1572,15 @@ export async function streamImportGitHubRepository(params: {
     'Fetching repository information',
     `Loading metadata for ${owner}/${repo}...`,
   );
-  const { data: rawRepo } = await githubRequest<GitHubRepoApi>(
-    token,
-    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
-    { signal, fetchImpl, grantAccessUrl, context: 'repo' },
-  );
+  const { data: rawRepo, activeToken: token } = await githubRequestWithInstallationFallback<GitHubRepoApi>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    signal,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'repo',
+  });
   const repoItem = mapRepoItem(rawRepo);
 
   // Stage 3: Loading branches
@@ -1567,14 +1885,19 @@ export async function checkGitHubSyncStatus(params: {
   const branch = validateBranchRef(params.branch);
   const importedSha = params.importedCommitSha ? validateCommitSha(params.importedCommitSha) : null;
 
-  const { token, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
 
-  const [branchesResp, branchResp, commitsResp] = await Promise.all([
-    githubRequest<GitHubBranchApi[]>(
-      token,
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
-      { fetchImpl, grantAccessUrl, context: 'branch' },
-    ),
+  const branchesResp = await githubRequestWithInstallationFallback<GitHubBranchApi[]>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches?per_page=100`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'branch',
+  });
+  const token = branchesResp.activeToken;
+
+  const [branchResp, commitsResp] = await Promise.all([
     githubRequest<GitHubBranchApi>(
       token,
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/branches/${encodeURIComponent(branch)}`,

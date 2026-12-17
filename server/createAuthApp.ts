@@ -209,6 +209,7 @@ export function createAuthApp(): Express {
     } else if (
       req.path.startsWith('/api/code/') ||
       req.path.startsWith('/api/github/') ||
+      req.path.startsWith('/api/integrations/github/') ||
       req.path === '/api/ai/providers/orchestrate'
     ) {
       codeStudioJsonParser(req, res, next);
@@ -510,6 +511,8 @@ export function createAuthApp(): Express {
     }
   }
 
+  const GITHUB_CONNECT_STATE_COOKIE = 'prism_gh_connect_nonce';
+
   // Separate GitHub Repository Connection OAuth (independent of PRISM AI login account)
   app.get('/api/github/connection', requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
@@ -522,7 +525,7 @@ export function createAuthApp(): Express {
     }
   });
 
-  app.get('/api/github/connect/url', requireAuth, (req, res) => {
+  app.get(['/api/github/connect/url', '/api/integrations/github/connect'], requireAuth, (req, res) => {
     const user = res.locals['user'] as PublicUser;
     const config = getGitHubConnectConfig(req);
     if (!config.oauthConfigured) {
@@ -537,20 +540,23 @@ export function createAuthApp(): Express {
     }
 
     const { state, nonce } = createGitHubConnectState(user.id, config.callbackUrl);
-    res.cookie(STATE_COOKIE_NAME, nonce, {
-      ...getCookieOptions(req, '/auth/callback'),
+    res.cookie(GITHUB_CONNECT_STATE_COOKIE, nonce, {
+      ...getCookieOptions(req, '/'),
       maxAge: 10 * 60 * 1000,
     });
 
     const params = new URLSearchParams({
       client_id: config.clientId,
       redirect_uri: config.callbackUrl,
-      scope: 'repo read:user read:org',
       state,
     });
+    if (!config.appId) {
+      params.set('scope', 'repo read:user read:org');
+    }
     res.json({
       url: `https://github.com/login/oauth/authorize?${params.toString()}`,
       callbackUrl: config.callbackUrl,
+      installUrl: config.installUrl,
     });
   });
 
@@ -563,9 +569,9 @@ export function createAuthApp(): Express {
         : undefined;
     const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
     const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
-    const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+    const stateNonce = req.cookies?.[GITHUB_CONNECT_STATE_COOKIE] as string | undefined;
 
-    res.clearCookie(STATE_COOKIE_NAME, getCookieOptions(req, '/auth/callback'));
+    res.clearCookie(GITHUB_CONNECT_STATE_COOKIE, getCookieOptions(req, '/'));
 
     if (error) {
       const friendly =
@@ -676,13 +682,17 @@ export function createAuthApp(): Express {
       const msg =
         err instanceof Error ? err.message : 'Unable to complete GitHub connection right now.';
       console.error('GitHub connect callback error:', msg);
-      // Never return 502/503/504 on /auth/callback*
       res.status(500).type('html').send(renderGitHubConnectCallbackHtml(false, msg));
     }
   }
 
   app.get(
-    ['/auth/callback/github-connect', '/auth/callback/github-connect/'],
+    [
+      '/api/integrations/github/callback',
+      '/api/integrations/github/callback/',
+      '/auth/callback/github-connect',
+      '/auth/callback/github-connect/',
+    ],
     handleGitHubConnectCallback,
   );
 

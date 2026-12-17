@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,13 +12,18 @@ import {
   decryptSecretToken,
   deleteUserGitHubConnection,
   encryptSecretToken,
+  getGitHubConnectConfig,
   getUserGitHubConnection,
+  resolveGitHubAppCallbackUrl,
   saveUserGitHubConnection,
 } from '../server/githubConnectionStore';
 import {
+  __clearInstallationTokenCacheForTests,
   GitHubServiceError,
   assertSafeGitHubApiUrl,
   checkGitHubSyncStatus,
+  createGitHubAppJwt,
+  getGitHubConnectionStatus,
   getRepositoryDetails,
   listAccessibleRepositories,
   sanitizeAndClassifyRepoPath,
@@ -45,6 +51,7 @@ after(() => {
 beforeEach(() => {
   const freshDir = fs.mkdtempSync(path.join(tempRoot, 'run-'));
   __setGitHubStoreDataDirForTests(freshDir);
+  __clearInstallationTokenCacheForTests();
 });
 
 describe('GitHub Connection Store Security & Per-User Isolation', () => {
@@ -573,6 +580,372 @@ describe('Real GitHub API Workflows (A–G)', () => {
         }),
       (err: unknown) =>
         err instanceof GitHubServiceError && err.code === 'GITHUB_EMPTY_REPO',
+    );
+  });
+});
+
+function withEnv<T>(overrides: Record<string, string | undefined>, fn: () => Promise<T> | T): Promise<T> {
+  const previous = new Map<string, string | undefined>();
+  for (const [k, v] of Object.entries(overrides)) {
+    previous.set(k, process.env[k]);
+    if (v === undefined) {
+      delete process.env[k];
+    } else {
+      process.env[k] = v;
+    }
+  }
+  return Promise.resolve()
+    .then(() => fn())
+    .finally(() => {
+      for (const [k, v] of previous.entries()) {
+        if (v === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = v;
+        }
+      }
+    });
+}
+
+describe('GitHub App Callback URL Resolution & Installation Auth', () => {
+  it('enforces exact production callback URL and ignores preview/localhost/trailing slashes', async () => {
+    await withEnv(
+      {
+        VERCEL_ENV: 'production',
+        NODE_ENV: 'production',
+        VERCEL_PROJECT_PRODUCTION_URL: 'prismai001.vercel.app',
+        VERCEL_URL: 'prism-ai-git-feature-preview.vercel.app',
+        APP_URL: 'https://prism-ai-git-feature-preview.vercel.app/',
+        GITHUB_REDIRECT_URI: undefined,
+        GITHUB_CALLBACK_URL: undefined,
+      },
+      () => {
+        const fakePreviewReq = {
+          protocol: 'http',
+          headers: { host: 'localhost:3000', 'x-forwarded-host': 'prism-ai-git-feature-preview.vercel.app' },
+          get: (name: string) =>
+            name.toLowerCase() === 'host' ? 'localhost:3000' : undefined,
+        } as unknown as Parameters<typeof resolveGitHubAppCallbackUrl>[0];
+
+        const callback = resolveGitHubAppCallbackUrl(fakePreviewReq);
+        assert.equal(callback, 'https://prismai001.vercel.app/api/integrations/github/callback');
+        assert.equal(callback.endsWith('/'), false);
+      },
+    );
+
+    await withEnv(
+      {
+        VERCEL_ENV: 'production',
+        NODE_ENV: 'production',
+        GITHUB_REDIRECT_URI: 'https://prismai001.vercel.app/api/integrations/github/callback///',
+      },
+      () => {
+        assert.equal(
+          resolveGitHubAppCallbackUrl(),
+          'https://prismai001.vercel.app/api/integrations/github/callback',
+        );
+      },
+    );
+
+    await withEnv(
+      {
+        VERCEL_ENV: undefined,
+        NODE_ENV: 'development',
+        VERCEL_PROJECT_PRODUCTION_URL: undefined,
+        APP_URL: 'http://localhost:3000/',
+        GITHUB_REDIRECT_URI: undefined,
+        GITHUB_CALLBACK_URL: undefined,
+      },
+      () => {
+        assert.equal(
+          resolveGitHubAppCallbackUrl(),
+          'http://localhost:3000/api/integrations/github/callback',
+        );
+      },
+    );
+  });
+
+  it('signs valid RS256 GitHub App JWTs and exposes app install configuration safely', async () => {
+    const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+    const publicPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+
+    const fixedNow = 1765000000;
+    const token = createGitHubAppJwt('6267284', privatePem, fixedNow);
+    const parts = token.split('.');
+    assert.equal(parts.length, 3);
+
+    const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+      iss: string;
+      iat: number;
+      exp: number;
+    };
+    assert.equal(payload.iss, '6267284');
+    assert.equal(payload.iat, fixedNow - 60);
+    assert.equal(payload.exp, fixedNow + 9 * 60);
+
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+    assert.equal(verifier.verify(publicPem, Buffer.from(parts[2], 'base64url')), true);
+
+    await withEnv(
+      {
+        GITHUB_APP_ID: '6267284',
+        GITHUB_APP_SLUG: 'prismai001',
+        GITHUB_CLIENT_ID: 'Iv_test_client',
+        GITHUB_CLIENT_SECRET: 'secret_value',
+        GITHUB_PRIVATE_KEY: privatePem.replace(/\n/g, '\\n'),
+      },
+      () => {
+        const cfg = getGitHubConnectConfig();
+        assert.equal(cfg.appId, '6267284');
+        assert.equal(cfg.appSlug, 'prismai001');
+        assert.equal(cfg.appConfigured, true);
+        assert.equal(cfg.privateKeyConfigured, true);
+        assert.equal(cfg.installUrl, 'https://github.com/apps/prismai001/installations/new');
+      },
+    );
+  });
+
+  it('discovers installations, merges installation repos, and uses verified installation token fallback for private repos', async () => {
+    const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString();
+
+    await saveUserGitHubConnection({
+      userId: 'google-user-install',
+      accessToken: 'ghu_user_token_no_direct_org_repo',
+      scopes: [],
+      account: {
+        id: 505,
+        login: 'priyatham001',
+        name: 'Priyatham',
+        avatarUrl: 'https://avatars.githubusercontent.com/u/505',
+        htmlUrl: 'https://github.com/priyatham001',
+        email: null,
+      },
+    });
+
+    const installPrivateRepo = {
+      id: 901,
+      name: 'private-app-repo',
+      full_name: 'acme-org/private-app-repo',
+      private: true,
+      visibility: 'private',
+      description: 'Installation-scoped private repository',
+      language: 'TypeScript',
+      default_branch: 'main',
+      updated_at: '2026-12-16T10:00:00Z',
+      pushed_at: '2026-12-16T10:00:00Z',
+      stargazers_count: 2,
+      size: 120,
+      archived: false,
+      fork: false,
+      html_url: 'https://github.com/acme-org/private-app-repo',
+      owner: { login: 'acme-org', avatar_url: '', type: 'Organization' },
+      permissions: { admin: false, push: false, pull: true },
+    };
+
+    let mintedCount = 0;
+    const mockFetch = async (input: URL | RequestInfo, init?: RequestInit): Promise<Response> => {
+      const url = String(input);
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization || '';
+
+      if (url === 'https://api.github.com/user') {
+        return jsonResponse({ id: 505, login: 'priyatham001', avatar_url: '', html_url: 'https://github.com/priyatham001' });
+      }
+      if (url.startsWith('https://api.github.com/user/repos')) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith('https://api.github.com/user/installations/8888/repositories')) {
+        return jsonResponse({ repositories: [installPrivateRepo] });
+      }
+      if (url.startsWith('https://api.github.com/user/installations')) {
+        return jsonResponse({
+          installations: [
+            {
+              id: 8888,
+              app_id: 6267284,
+              app_slug: 'prismai001',
+              repository_selection: 'selected',
+              suspended_at: null,
+              account: { login: 'acme-org', type: 'Organization' },
+            },
+          ],
+        });
+      }
+      if (url === 'https://api.github.com/app/installations/8888/access_tokens') {
+        assert.ok(auth.startsWith('Bearer '), 'Minting installation token must authenticate with App JWT');
+        mintedCount += 1;
+        return jsonResponse({
+          token: 'ghs_installation_verified_token',
+          expires_at: new Date(Date.now() + 45 * 60 * 1000).toISOString(),
+        });
+      }
+      if (url === 'https://api.github.com/repos/acme-org/private-app-repo') {
+        if (auth === 'Bearer ghu_user_token_no_direct_org_repo') {
+          return jsonResponse({ message: 'Not Found' }, 404);
+        }
+        if (auth === 'Bearer ghs_installation_verified_token') {
+          return jsonResponse(installPrivateRepo);
+        }
+      }
+      if (url.includes('/repos/acme-org/private-app-repo/branches')) {
+        if (auth === 'Bearer ghu_user_token_no_direct_org_repo') {
+          return jsonResponse({ message: 'Not Found' }, 404);
+        }
+        assert.equal(auth, 'Bearer ghs_installation_verified_token');
+        return jsonResponse([
+          { name: 'main', protected: true, commit: { sha: 'abcdef1234567890abcdef1234567890abcdef12' } },
+        ]);
+      }
+      if (url.includes('/repos/acme-org/private-app-repo/commits')) {
+        if (auth === 'Bearer ghu_user_token_no_direct_org_repo') {
+          return jsonResponse({ message: 'Not Found' }, 404);
+        }
+        assert.equal(auth, 'Bearer ghs_installation_verified_token');
+        return jsonResponse([
+          {
+            sha: 'abcdef1234567890abcdef1234567890abcdef12',
+            html_url: 'https://github.com/acme-org/private-app-repo/commit/abcdef1',
+            commit: { message: 'Init private service', author: { name: 'Dev', date: '2026-12-16T10:00:00Z' } },
+            author: { login: 'priyatham001', avatar_url: '' },
+          },
+        ]);
+      }
+      return jsonResponse({ message: `Unexpected ${url}` }, 404);
+    };
+
+    await withEnv(
+      {
+        GITHUB_APP_ID: '6267284',
+        GITHUB_APP_SLUG: 'prismai001',
+        GITHUB_CLIENT_ID: 'Iv_test_client',
+        GITHUB_CLIENT_SECRET: 'secret_value',
+        GITHUB_PRIVATE_KEY: privatePem,
+      },
+      async () => {
+        const status = await getGitHubConnectionStatus(
+          'google-user-install',
+          undefined,
+          mockFetch as typeof fetch,
+        );
+        assert.equal(status.connected, true);
+        assert.equal(status.hasInstallation, true);
+        assert.equal(status.installationCount, 1);
+        assert.equal(status.installationAccounts?.[0]?.login, 'acme-org');
+
+        const listed = await listAccessibleRepositories(
+          'google-user-install',
+          {},
+          undefined,
+          mockFetch as typeof fetch,
+        );
+        assert.equal(listed.repos.length, 1);
+        assert.equal(listed.repos[0].fullName, 'acme-org/private-app-repo');
+
+        const details = await getRepositoryDetails(
+          'google-user-install',
+          'acme-org',
+          'private-app-repo',
+          undefined,
+          undefined,
+          mockFetch as typeof fetch,
+        );
+        assert.equal(details.repo.private, true);
+        assert.equal(details.latestCommit?.shortSha, 'abcdef1');
+        assert.equal(mintedCount, 1, 'Cached verified installation token should be reused');
+
+        const syncStatus = await checkGitHubSyncStatus({
+          userId: 'google-user-install',
+          owner: 'acme-org',
+          repo: 'private-app-repo',
+          branch: 'main',
+          importedCommitSha: 'abcdef1234567890abcdef1234567890abcdef12',
+          fetchImpl: mockFetch as typeof fetch,
+        });
+        assert.equal(syncStatus.upToDate, true);
+      },
+    );
+  });
+
+  it('surfaces missing and suspended GitHub App installations clearly', async () => {
+    await saveUserGitHubConnection({
+      userId: 'email-user-no-install',
+      accessToken: 'ghu_no_installs',
+      scopes: [],
+      account: {
+        id: 606,
+        login: 'email-dev',
+        name: 'Email Dev',
+        avatarUrl: '',
+        htmlUrl: 'https://github.com/email-dev',
+        email: null,
+      },
+    });
+
+    const missingInstallFetch = async (input: URL | RequestInfo): Promise<Response> => {
+      const url = String(input);
+      if (url === 'https://api.github.com/user') {
+        return jsonResponse({ id: 606, login: 'email-dev', avatar_url: '', html_url: 'https://github.com/email-dev' });
+      }
+      if (url.startsWith('https://api.github.com/user/repos')) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith('https://api.github.com/user/installations')) {
+        return jsonResponse({ installations: [] });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    };
+
+    const statusMissing = await getGitHubConnectionStatus(
+      'email-user-no-install',
+      undefined,
+      missingInstallFetch as typeof fetch,
+    );
+    assert.equal(statusMissing.hasInstallation, false);
+    assert.equal(statusMissing.installationCount, 0);
+
+    const listMissing = await listAccessibleRepositories(
+      'email-user-no-install',
+      {},
+      undefined,
+      missingInstallFetch as typeof fetch,
+    );
+    assert.equal(listMissing.accessWarning?.code, 'GITHUB_REPO_ACCESS_REQUIRED');
+
+    const suspendedInstallFetch = async (input: URL | RequestInfo): Promise<Response> => {
+      const url = String(input);
+      if (url.startsWith('https://api.github.com/user/repos')) {
+        return jsonResponse([]);
+      }
+      if (url.startsWith('https://api.github.com/user/installations')) {
+        return jsonResponse({
+          installations: [
+            {
+              id: 7777,
+              repository_selection: 'selected',
+              suspended_at: '2026-12-15T00:00:00Z',
+              account: { login: 'locked-org', type: 'Organization' },
+            },
+          ],
+        });
+      }
+      return jsonResponse({ message: 'Not Found' }, 404);
+    };
+
+    await assert.rejects(
+      () =>
+        getRepositoryDetails(
+          'email-user-no-install',
+          'locked-org',
+          'secret-repo',
+          undefined,
+          undefined,
+          suspendedInstallFetch as typeof fetch,
+        ),
+      (err: unknown) =>
+        err instanceof GitHubServiceError && err.code === 'GITHUB_INSTALL_SUSPENDED',
     );
   });
 });

@@ -932,7 +932,74 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
             </div>
           ) : (
             /* State B: Connected Repository Browser + Detail & Branch Selection */
-            <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] min-h-[460px]">
+            <div className="flex flex-col">
+              {connection?.githubAppConfigured && connection.hasInstallation === false && (
+                <div className="px-4 py-3 border-b border-amber-500/25 bg-amber-500/10 flex flex-wrap items-center justify-between gap-2.5 text-xs text-amber-800 dark:text-amber-200">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                    <div>
+                      <p className="font-semibold">
+                        GitHub App installation required for repository access
+                      </p>
+                      <p className="text-[11px] opacity-90">
+                        Install {connection.appSlug ? `@${connection.appSlug}` : 'PRISMAI001'} on your GitHub account or organization to authorize private & selected repositories, then click Refresh.
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {connection.installUrl && (
+                      <a
+                        href={connection.installUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 font-medium hover:opacity-90"
+                      >
+                        <span>Install GitHub App</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void loadConnection().then(() => void loadRepos());
+                      }}
+                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/35 hover:bg-amber-500/15 font-medium cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      <span>Refresh</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {connection?.installationAccounts &&
+                connection.installationAccounts.length > 0 &&
+                connection.installationAccounts.every((inst) => inst.suspended) && (
+                  <div className="px-4 py-3 border-b border-rose-500/25 bg-rose-500/10 flex flex-wrap items-center justify-between gap-2.5 text-xs text-rose-700 dark:text-rose-200">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-rose-500" />
+                      <div>
+                        <p className="font-semibold">GitHub App installation is suspended</p>
+                        <p className="text-[11px] opacity-90">
+                          Unsuspend the GitHub App installation in your GitHub settings to restore repository access.
+                        </p>
+                      </div>
+                    </div>
+                    {connection.installUrl && (
+                      <a
+                        href={connection.installUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 font-medium"
+                      >
+                        <span>Manage Installation</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                )}
+
+              <div className="grid grid-cols-1 lg:grid-cols-[1.15fr_1fr] min-h-[460px]">
               {/* Left: Repository Picker */}
               <div
                 className={`flex flex-col border-b lg:border-b-0 lg:border-r border-zinc-200 dark:border-[#272D36] ${
@@ -1406,6 +1473,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                   </div>
                 )}
               </div>
+            </div>
             </div>
           )}
         </div>

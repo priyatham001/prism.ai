@@ -502,7 +502,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
 
   if (files.length === 0) {
     return (
-      <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-[#f8fafc] dark:bg-[#05060a]">
+      <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-transparent">
         <InitialWorkspaceHero
           onImportGitHub={() => onTriggerImport('github')}
           onUploadFiles={(fileList) => {

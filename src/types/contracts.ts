@@ -392,11 +392,24 @@ export interface GitHubAccountSummary {
   email: string | null;
 }
 
+export interface GitHubInstallationSummary {
+  id: number;
+  login: string;
+  type: string;
+  repositorySelection: 'all' | 'selected';
+  suspended: boolean;
+}
+
 export interface GitHubConnectionStatus {
   connected: boolean;
   tokenValid: boolean;
   githubOAuthConfigured: boolean;
   githubAppConfigured: boolean;
+  appId?: string | null;
+  appSlug?: string | null;
+  hasInstallation?: boolean | null;
+  installationCount?: number;
+  installationAccounts?: GitHubInstallationSummary[];
   account: GitHubAccountSummary | null;
   scopes: string[];
   connectedAt: string | null;

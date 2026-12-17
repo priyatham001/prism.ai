@@ -73,26 +73,6 @@ interface InitialWorkspaceHeroProps {
   onSubmitPromptOrCode: (text: string, mode: 'ask' | 'review_code') => void;
 }
 
-const STUDIO_PARTICLES: Array<{
-  left: string;
-  top: string;
-  size: string;
-  dur: string;
-  delay: string;
-  hideOnMobile?: boolean;
-}> = [
-  { left: '12%', top: '24%', size: '2px', dur: '11s', delay: '0s' },
-  { left: '24%', top: '68%', size: '2.5px', dur: '14s', delay: '-3s' },
-  { left: '38%', top: '18%', size: '1.5px', dur: '12s', delay: '-6s', hideOnMobile: true },
-  { left: '52%', top: '76%', size: '2px', dur: '13s', delay: '-2s' },
-  { left: '66%', top: '22%', size: '2.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
-  { left: '78%', top: '62%', size: '2px', dur: '10s', delay: '-4s' },
-  { left: '86%', top: '34%', size: '1.5px', dur: '13s', delay: '-7s', hideOnMobile: true },
-  { left: '18%', top: '46%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
-  { left: '71%', top: '82%', size: '2px', dur: '12s', delay: '-1s', hideOnMobile: true },
-  { left: '45%', top: '32%', size: '2px', dur: '14s', delay: '-9s' },
-];
-
 function looksLikeCodeSnippet(value: string): boolean {
   const trimmed = value.trim();
   if (!trimmed) return false;
@@ -361,69 +341,8 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
           }
         });
       }}
-      className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-[#f8fafc] dark:bg-[#05060a]"
+      className="relative flex-1 min-h-0 flex flex-col overflow-hidden bg-transparent"
     >
-      {/* Stripe-Style Liquid Aurora Background (Strictly Behind Workspace Content) */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 overflow-hidden select-none z-0"
-      >
-        {/* Subtle base vignette */}
-        <div
-          className="absolute inset-0 opacity-35 dark:opacity-100"
-          style={{
-            background:
-              'radial-gradient(ellipse 85% 70% at 50% 42%, rgba(15, 23, 42, 0.25) 0%, transparent 72%)',
-          }}
-        />
-
-        {/* Aurora Wave A — Royal Blue & Indigo */}
-        <div
-          className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[78vw] max-w-[920px] h-[66vh] rounded-full opacity-25 dark:opacity-85 blur-[80px] sm:blur-[115px]"
-          style={{
-            background:
-              'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.36) 0%, rgba(99, 102, 241, 0.24) 42%, transparent 74%)',
-          }}
-        />
-
-        {/* Aurora Wave B — Violet & Deep Purple */}
-        <div
-          className="prism-aurora-layer-b absolute -top-[14%] -right-[14%] w-[74vw] max-w-[880px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[85px] sm:blur-[125px]"
-          style={{
-            background:
-              'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.34) 0%, rgba(168, 85, 247, 0.2) 44%, transparent 74%)',
-          }}
-        />
-
-        {/* Aurora Wave C — Soft Cyan & Indigo Mist */}
-        <div
-          className="prism-aurora-layer-c absolute -bottom-[26%] left-[18%] w-[72vw] max-w-[820px] h-[56vh] rounded-full opacity-20 dark:opacity-75 blur-[85px] sm:blur-[120px]"
-          style={{
-            background:
-              'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.24) 0%, rgba(79, 70, 229, 0.18) 46%, transparent 76%)',
-          }}
-        />
-
-        {/* Subtle Atmospheric Floating Light Particles */}
-        {STUDIO_PARTICLES.map((p, idx) => (
-          <span
-            key={idx}
-            className={`prism-studio-particle absolute rounded-full bg-indigo-400/50 dark:bg-sky-200/75 shadow-[0_0_8px_rgba(129,140,248,0.65)] ${
-              p.hideOnMobile ? 'hidden sm:block' : ''
-            }`}
-            style={
-              {
-                left: p.left,
-                top: p.top,
-                width: p.size,
-                height: p.size,
-                '--p-dur': p.dur,
-                '--p-delay': p.delay,
-              } as React.CSSProperties
-            }
-          />
-        ))}
-      </div>
 
       {/* Scrollable Centered Studio Landing Canvas */}
       <div className="relative z-10 flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
