@@ -20,7 +20,7 @@ const API_BASE = ((import.meta.env.VITE_API_BASE_URL as string | undefined) || '
   .trim()
   .replace(/\/+$/, '');
 
-function apiUrl(path: string): string {
+export function apiUrl(path: string): string {
   return `${API_BASE}${path}`;
 }
 
@@ -36,7 +36,7 @@ export class WorkspaceApiError extends Error {
   }
 }
 
-async function resolveAuthHeader(): Promise<string | null> {
+export async function resolveAuthHeader(): Promise<string | null> {
   if (auth.currentUser) {
     try {
       const idToken = await auth.currentUser.getIdToken();
@@ -169,6 +169,8 @@ export async function streamAiChatMessage(
     conversationId?: string | null;
     projectId?: string | null;
     attachments?: AiAttachment[];
+    importId?: string | null;
+    selectedPaths?: string[];
   },
   callbacks: StreamAiChatCallbacks = {},
 ): Promise<StreamAiChatResult> {

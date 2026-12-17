@@ -1,4 +1,4 @@
-import { OAuthProviderId, RequestLike, getRedirectUri } from './authStore.ts';
+import { type OAuthProviderId, type RequestLike, getRedirectUri } from './authStore.ts';
 
 export interface ProviderStatusInfo {
   id: OAuthProviderId;

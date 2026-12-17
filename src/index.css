@@ -266,6 +266,29 @@
   animation: prismVoiceSpin 7s linear infinite;
 }
 
+/* Lightweight compositor-only keyframes for constrained mobile intro fallback */
+@keyframes prismMobileRain {
+  0% {
+    transform: translate3d(0, -12vh, 0);
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.45;
+  }
+  85% {
+    opacity: 0.45;
+  }
+  100% {
+    transform: translate3d(0, 108vh, 0);
+    opacity: 0;
+  }
+}
+
+.prism-mobile-drop {
+  will-change: transform, opacity;
+  animation: prismMobileRain var(--drop-dur, 1.9s) linear var(--drop-delay, 0s) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
   .prism-cloud-drift-slow,
@@ -273,7 +296,8 @@
   .prism-terminal-cursor,
   .prism-stream-caret,
   .prism-process-shimmer,
-  .prism-voice-ring {
+  .prism-voice-ring,
+  .prism-mobile-drop {
     animation: none;
   }
 }

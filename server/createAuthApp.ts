@@ -1,8 +1,8 @@
 import 'dotenv/config';
-import express, { Express, NextFunction, Request, Response } from 'express';
+import express, { type Express, type NextFunction, type Request, type Response } from 'express';
 import cookieParser from 'cookie-parser';
 import {
-  PublicUser,
+  type PublicUser,
   SESSION_COOKIE_NAME,
   STATE_COOKIE_NAME,
   checkRateLimit,
@@ -47,14 +47,47 @@ import {
   sendAuthEmail,
 } from './emailDelivery.ts';
 import {
-  AiAttachmentInput,
+  type AiAttachmentInput,
   AiServiceError,
+  explainReviewFindingWithAi,
   generatePrismReply,
   getAiEngineStatus,
   isValidSpeedMode,
   isValidWorkspaceMode,
   streamPrismReply,
 } from './aiService.ts';
+import {
+  GITHUB_STATE_COOKIE,
+  buildGitHubConnectUrl,
+  completeGitHubConnectCallback,
+  disconnectGitHubAccount,
+  getGitHubConnectionStatus,
+  importFromGitHub,
+  listRepoBranches,
+  listRepoCommits,
+  listRepoPullRequests,
+  listRepositoriesForUser,
+  publishPullRequestComment,
+} from './githubService.ts';
+import {
+  deleteUserImport,
+  getUserImport,
+  getUserReview,
+  listUserImports,
+  listUserReviews,
+  recordPublishedPrComment,
+  saveImportedWorkspace,
+  saveReviewReport,
+  toImportSummary,
+  updateReviewFindingDecision,
+} from './importStore.ts';
+import { runMultiAgentCoordinator } from './reviewCoordinator.ts';
+import {
+  ImportValidationError,
+  buildIndividualFilesImport,
+  extractZipImport,
+  parseUnifiedDiffImport,
+} from './zipImportService.ts';
 import {
   appendConversationExchange,
   clearUserConversations,
@@ -146,13 +179,18 @@ export function createAuthApp(): Express {
   app.set('trust proxy', 1);
   app.disable('x-powered-by');
   const smallJsonParser = express.json({ limit: '16kb' });
-  const workspaceJsonParser = express.json({ limit: '512kb' });
+  const workspaceJsonParser = express.json({ limit: '1mb' });
+  const largeImportJsonParser = express.json({ limit: '24mb' });
   app.use((req, res, next) => {
-    if (
+    if (req.path.startsWith('/api/imports')) {
+      largeImportJsonParser(req, res, next);
+    } else if (
       req.path === '/api/ai/chat' ||
       req.path === '/api/ai/chat/stream' ||
       req.path === '/api/saved' ||
-      req.path.startsWith('/api/projects')
+      req.path.startsWith('/api/projects') ||
+      req.path.startsWith('/api/github') ||
+      req.path.startsWith('/api/reviews')
     ) {
       workspaceJsonParser(req, res, next);
     } else {
@@ -958,21 +996,8 @@ export function createAuthApp(): Express {
       return;
     }
 
-    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
-    const attachments: AiAttachmentInput[] = [];
-    for (const raw of rawAttachments.slice(0, 4)) {
-      if (typeof raw !== 'object' || raw === null) continue;
-      const rec = raw as Record<string, unknown>;
-      const name = typeof rec['name'] === 'string' ? rec['name'].trim().slice(0, 120) : '';
-      const content = typeof rec['content'] === 'string' ? rec['content'] : '';
-      const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'].slice(0, 80) : 'text/plain';
-      if (!name || !content) continue;
-      if (content.length > 100_000) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
-        return;
-      }
-      attachments.push({ name, mimeType, size: content.length, content });
-    }
+    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res);
+    if (!attachments) return;
 
     const history = existingConv
       ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
@@ -1100,21 +1125,8 @@ export function createAuthApp(): Express {
       return;
     }
 
-    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
-    const attachments: AiAttachmentInput[] = [];
-    for (const raw of rawAttachments.slice(0, 4)) {
-      if (typeof raw !== 'object' || raw === null) continue;
-      const rec = raw as Record<string, unknown>;
-      const name = typeof rec['name'] === 'string' ? rec['name'].trim().slice(0, 120) : '';
-      const content = typeof rec['content'] === 'string' ? rec['content'] : '';
-      const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'].slice(0, 80) : 'text/plain';
-      if (!name || !content) continue;
-      if (content.length > 100_000) {
-        res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
-        return;
-      }
-      attachments.push({ name, mimeType, size: content.length, content });
-    }
+    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res);
+    if (!attachments) return;
 
     const history = existingConv
       ? existingConv.messages.map((m) => ({ role: m.role, content: m.content }))
@@ -1553,6 +1565,525 @@ export function createAuthApp(): Express {
     }
   });
 
+  // -------------------------------------------------------------------------
+  // GitHub OAuth & Repository/PR Integration (Server-Side Token Isolation)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/github/status', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const status = await getGitHubConnectionStatus(user.id, req);
+      res.json(status);
+    } catch (err) {
+      console.error('GitHub status error:', err);
+      res.status(500).json({ error: 'Failed to inspect GitHub connection status.' });
+    }
+  });
+
+  app.get('/api/github/oauth/url', requireAuth, (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const { url, stateNonce, callbackUrl } = buildGitHubConnectUrl(req, user.id);
+      res.cookie(GITHUB_STATE_COOKIE, stateNonce, {
+        ...getCookieOptions(req, '/api/github'),
+        maxAge: 10 * 60 * 1000,
+      });
+      res.json({ url, callbackUrl });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Unable to initialize GitHub connection.' });
+    }
+  });
+
+  app.get('/api/github/callback', async (req, res) => {
+    const code = typeof req.query['code'] === 'string' ? req.query['code'].trim() : '';
+    const stateToken = typeof req.query['state'] === 'string' ? req.query['state'].trim() : '';
+    const oauthErr = typeof req.query['error'] === 'string' ? req.query['error'] : '';
+    const cookieNonce = req.cookies?.[GITHUB_STATE_COOKIE] as string | undefined;
+
+    res.clearCookie(GITHUB_STATE_COOKIE, getCookieOptions(req, '/api/github'));
+
+    if (oauthErr || !code || !stateToken) {
+      res.status(400).send(
+        renderOAuthCallbackHtml(
+          false,
+          'github',
+          oauthErr || 'GitHub authorization was cancelled or incomplete.',
+        ),
+      );
+      return;
+    }
+
+    try {
+      await completeGitHubConnectCallback({
+        req,
+        code,
+        stateToken,
+        cookieNonce,
+      });
+      res.status(200).send(renderOAuthCallbackHtml(true, 'github'));
+    } catch (err) {
+      const msg = err instanceof ImportValidationError ? err.message : 'GitHub connection failed.';
+      res.status(400).send(renderOAuthCallbackHtml(false, 'github', msg));
+    }
+  });
+
+  app.post('/api/github/disconnect', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      await disconnectGitHubAccount(user.id);
+      const status = await getGitHubConnectionStatus(user.id, req);
+      res.json({ ok: true, status });
+    } catch (err) {
+      console.error('GitHub disconnect error:', err);
+      res.status(500).json({ error: 'Unable to disconnect GitHub account.' });
+    }
+  });
+
+  app.get('/api/github/repos', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const query = typeof req.query['q'] === 'string' ? req.query['q'] : '';
+      const page = Number(req.query['page'] || 1);
+      const perPage = Number(req.query['perPage'] || 20);
+      const data = await listRepositoriesForUser({
+        userId: user.id,
+        query,
+        page: Number.isFinite(page) ? page : 1,
+        perPage: Number.isFinite(perPage) ? perPage : 20,
+      });
+      res.json(data);
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('GitHub repo list error:', err);
+      res.status(500).json({ error: 'Failed to load GitHub repositories.' });
+    }
+  });
+
+  app.get('/api/github/branches', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const repo = typeof req.query['repo'] === 'string' ? req.query['repo'] : '';
+    const page = Number(req.query['page'] || 1);
+    try {
+      const branches = await listRepoBranches(user.id, repo, Number.isFinite(page) ? page : 1);
+      res.json({ branches });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to fetch repository branches.' });
+    }
+  });
+
+  app.get('/api/github/commits', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const repo = typeof req.query['repo'] === 'string' ? req.query['repo'] : '';
+    const branch = typeof req.query['branch'] === 'string' ? req.query['branch'] : undefined;
+    const page = Number(req.query['page'] || 1);
+    try {
+      const commits = await listRepoCommits(user.id, repo, branch, Number.isFinite(page) ? page : 1);
+      res.json({ commits });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to fetch repository commits.' });
+    }
+  });
+
+  app.get('/api/github/pulls', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const repo = typeof req.query['repo'] === 'string' ? req.query['repo'] : '';
+    const rawState = typeof req.query['state'] === 'string' ? req.query['state'] : 'open';
+    const state = rawState === 'closed' || rawState === 'all' ? rawState : 'open';
+    const page = Number(req.query['page'] || 1);
+    try {
+      const pulls = await listRepoPullRequests(user.id, repo, state, Number.isFinite(page) ? page : 1);
+      res.json({ pulls });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to fetch pull requests.' });
+    }
+  });
+
+  app.post('/api/github/import', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`github_import:${user.id}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many repository imports. Please wait a moment.' });
+      return;
+    }
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const branch = typeof req.body?.branch === 'string' ? req.body.branch.trim() || undefined : undefined;
+    const commitSha = typeof req.body?.commitSha === 'string' ? req.body.commitSha.trim() || undefined : undefined;
+    const prNumber = typeof req.body?.prNumber === 'number' ? req.body.prNumber : undefined;
+    const selectedPaths = Array.isArray(req.body?.selectedPaths)
+      ? req.body.selectedPaths.filter((p: unknown): p is string => typeof p === 'string')
+      : undefined;
+
+    try {
+      const imported = await importFromGitHub({
+        userId: user.id,
+        repo,
+        branch,
+        commitSha,
+        prNumber,
+        selectedPaths,
+      });
+      await saveImportedWorkspace(imported);
+      res.status(201).json({ ok: true, importDetail: imported });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('GitHub import error:', err);
+      res.status(500).json({ error: 'Unable to import from GitHub right now.' });
+    }
+  });
+
+  app.post('/api/github/pulls/:number/comment', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const prNumber = Number(req.params['number']);
+    const repoFullName = typeof req.body?.repoFullName === 'string' ? req.body.repoFullName : '';
+    const reviewId = typeof req.body?.reviewId === 'string' ? req.body.reviewId : '';
+    const commentBody = typeof req.body?.body === 'string' ? req.body.body : '';
+    const confirmed = req.body?.confirmed === true;
+
+    if (!Number.isFinite(prNumber) || prNumber <= 0) {
+      res.status(400).json({ error: 'Valid Pull Request number required.' });
+      return;
+    }
+
+    try {
+      const posted = await publishPullRequestComment({
+        userId: user.id,
+        repoFullName,
+        prNumber,
+        body: commentBody,
+        confirmed,
+      });
+      let updatedReport = null;
+      if (reviewId) {
+        updatedReport = await recordPublishedPrComment(user.id, reviewId, {
+          id: posted.id,
+          repoFullName,
+          prNumber,
+          commentUrl: posted.htmlUrl,
+          bodyPreview: commentBody.slice(0, 220),
+          createdAt: new Date().toISOString(),
+        });
+      }
+      res.status(201).json({
+        ok: true,
+        commentId: posted.id,
+        commentUrl: posted.htmlUrl,
+        report: updatedReport,
+      });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('GitHub PR comment publish error:', err);
+      res.status(500).json({ error: 'Failed to publish PR comment.' });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Safe Codebase Imports (ZIP, Individual Files, Diff, Paste)
+  // -------------------------------------------------------------------------
+
+  app.get('/api/imports', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const list = await listUserImports(user.id);
+      res.json({ imports: list.map(toImportSummary) });
+    } catch (err) {
+      console.error('List imports error:', err);
+      res.status(500).json({ error: 'Failed to load imported workspaces.' });
+    }
+  });
+
+  app.get('/api/imports/:id', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const importId = String(req.params['id'] || '');
+    const found = await getUserImport(user.id, importId);
+    if (!found) {
+      res.status(404).json({ error: 'Imported workspace not found.' });
+      return;
+    }
+    res.json({ importDetail: found });
+  });
+
+  app.post('/api/imports/zip', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`zip_import:${user.id}`, 20, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many ZIP uploads in a short period.' });
+      return;
+    }
+    try {
+      const archiveName = typeof req.body?.archiveName === 'string' ? req.body.archiveName : 'project.zip';
+      const base64Zip = typeof req.body?.base64Zip === 'string' ? req.body.base64Zip : '';
+      const imported = extractZipImport({ userId: user.id, archiveName, base64Zip });
+      await saveImportedWorkspace(imported);
+      res.status(201).json({ ok: true, importDetail: imported });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      console.error('ZIP import error:', err);
+      res.status(500).json({ error: 'Failed to extract ZIP archive.' });
+    }
+  });
+
+  app.post('/api/imports/files', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+      const files = rawFiles.map((f: Record<string, unknown>) => ({
+        name: typeof f['name'] === 'string' ? f['name'] : 'file.txt',
+        content: typeof f['content'] === 'string' ? f['content'] : '',
+      }));
+      const imported = buildIndividualFilesImport({
+        userId: user.id,
+        label,
+        sourceType: 'files',
+        files,
+      });
+      await saveImportedWorkspace(imported);
+      res.status(201).json({ ok: true, importDetail: imported });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to import uploaded files.' });
+    }
+  });
+
+  app.post('/api/imports/diff', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const label = typeof req.body?.label === 'string' ? req.body.label : undefined;
+      const rawDiff = typeof req.body?.rawDiff === 'string' ? req.body.rawDiff : '';
+      const imported = parseUnifiedDiffImport({
+        userId: user.id,
+        label,
+        rawDiff,
+      });
+      await saveImportedWorkspace(imported);
+      res.status(201).json({ ok: true, importDetail: imported });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to parse attached diff.' });
+    }
+  });
+
+  app.post('/api/imports/paste', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    try {
+      const filename = typeof req.body?.filename === 'string' ? req.body.filename.trim() || 'snippet.ts' : 'snippet.ts';
+      const content = typeof req.body?.content === 'string' ? req.body.content : '';
+      const label = typeof req.body?.label === 'string' ? req.body.label : filename;
+      if (!content.trim()) {
+        res.status(400).json({ error: 'Pasted code cannot be empty.' });
+        return;
+      }
+      const imported = buildIndividualFilesImport({
+        userId: user.id,
+        label,
+        sourceType: 'paste',
+        files: [{ name: filename, content }],
+      });
+      await saveImportedWorkspace(imported);
+      res.status(201).json({ ok: true, importDetail: imported });
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(500).json({ error: 'Failed to save pasted code.' });
+    }
+  });
+
+  app.delete('/api/imports/:id', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const deleted = await deleteUserImport(user.id, String(req.params['id'] || ''));
+    if (!deleted) {
+      res.status(404).json({ error: 'Imported workspace not found.' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // -------------------------------------------------------------------------
+  // Multi-Agent Code Review Coordinator & Human Review Controls
+  // -------------------------------------------------------------------------
+
+  app.post('/api/reviews/run', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_review:${user.id}`, 25, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many review runs in a short window. Please wait a moment.' });
+      return;
+    }
+    const importId = typeof req.body?.importId === 'string' ? req.body.importId.trim() : '';
+    if (!importId) {
+      res.status(400).json({ error: 'importId is required to run multi-agent code review.' });
+      return;
+    }
+    const importDetail = await getUserImport(user.id, importId);
+    if (!importDetail) {
+      res.status(404).json({ error: 'Imported codebase not found.' });
+      return;
+    }
+    const selectedPaths = Array.isArray(req.body?.selectedPaths)
+      ? req.body.selectedPaths.filter((p: unknown): p is string => typeof p === 'string')
+      : undefined;
+    const requestedAgents = Array.isArray(req.body?.agents)
+      ? req.body.agents.filter(
+          (a: unknown): a is 'security' | 'performance' | 'quality' =>
+            a === 'security' || a === 'performance' || a === 'quality',
+        )
+      : undefined;
+
+    try {
+      const report = await runMultiAgentCoordinator({
+        userId: user.id,
+        importDetail,
+        selectedPaths,
+        requestedAgents,
+      });
+      await saveReviewReport(report);
+      res.status(201).json({ ok: true, report });
+    } catch (err) {
+      console.error('Multi-agent review run error:', err);
+      res.status(500).json({ error: 'Multi-agent review coordinator failed.' });
+    }
+  });
+
+  app.get('/api/reviews', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const reviews = await listUserReviews(user.id);
+    res.json({ reviews });
+  });
+
+  app.get('/api/reviews/:id', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const report = await getUserReview(user.id, String(req.params['id'] || ''));
+    if (!report) {
+      res.status(404).json({ error: 'Review report not found.' });
+      return;
+    }
+    res.json({ report });
+  });
+
+  app.patch('/api/reviews/:id/findings/:findingId', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const reviewId = String(req.params['id'] || '');
+    const findingId = String(req.params['findingId'] || '');
+    const rawDecision = req.body?.humanDecision;
+    const validDecision =
+      rawDecision === 'pending' ||
+      rawDecision === 'accepted' ||
+      rawDecision === 'rejected' ||
+      rawDecision === 'reviewed' ||
+      rawDecision === 'false_positive'
+        ? rawDecision
+        : undefined;
+    const reviewerNotes =
+      typeof req.body?.reviewerNotes === 'string' ? req.body.reviewerNotes : undefined;
+
+    const updated = await updateReviewFindingDecision({
+      userId: user.id,
+      reviewId,
+      findingId,
+      decision: validDecision,
+      reviewerNotes,
+    });
+    if (!updated) {
+      res.status(404).json({ error: 'Review report or finding not found.' });
+      return;
+    }
+    res.json({ ok: true, report: updated });
+  });
+
+  app.post('/api/reviews/:id/findings/:findingId/explain', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const reviewId = String(req.params['id'] || '');
+    const findingId = String(req.params['findingId'] || '');
+    const reviewerQuestion =
+      typeof req.body?.question === 'string' ? req.body.question.trim().slice(0, 500) : undefined;
+
+    const report = await getUserReview(user.id, reviewId);
+    if (!report) {
+      res.status(404).json({ error: 'Review report not found.' });
+      return;
+    }
+    const finding = report.findings.find((f) => f.id === findingId);
+    if (!finding) {
+      res.status(404).json({ error: 'Finding not found.' });
+      return;
+    }
+
+    const importDetail = await getUserImport(user.id, report.importId);
+    const fileEntry = importDetail?.files.find((f) => f.path === finding.file);
+    let snippet = finding.evidence;
+    if (fileEntry) {
+      const lines = fileEntry.content.split('\n');
+      const startIdx = Math.max(0, finding.lineStart - 10);
+      const endIdx = Math.min(lines.length, finding.lineEnd + 10);
+      snippet = lines
+        .slice(startIdx, endIdx)
+        .map((line, i) => `${startIdx + i + 1}: ${line}`)
+        .join('\n');
+    }
+
+    try {
+      const aiExplanation = await explainReviewFindingWithAi({
+        filePath: finding.file,
+        lineStart: finding.lineStart,
+        lineEnd: finding.lineEnd,
+        title: finding.title,
+        evidence: finding.evidence,
+        explanation: finding.explanation,
+        suggestedFix: finding.suggestedFix,
+        fileSnippet: snippet,
+        reviewerQuestion,
+      });
+
+      const updated = await updateReviewFindingDecision({
+        userId: user.id,
+        reviewId,
+        findingId,
+        aiExplanation,
+      });
+      res.json({ ok: true, explanation: aiExplanation, report: updated });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error('Finding explanation error:', err);
+      res.status(500).json({ error: 'Unable to generate AI finding explanation.' });
+    }
+  });
+
   // Guarantee JSON responses for unknown /api/* routes (never HTML or text/plain)
   app.use('/api', (_req, res) => {
     res.status(404).json({ error: 'API endpoint not found.' });
@@ -1580,4 +2111,66 @@ export function createAuthApp(): Express {
   });
 
   return app;
+}
+
+async function resolveChatAttachmentsWithImport(
+  userId: string,
+  body: Record<string, unknown> | undefined,
+  res: Response,
+): Promise<AiAttachmentInput[] | null> {
+  const rawAttachments = Array.isArray(body?.['attachments']) ? body!['attachments'] : [];
+  const attachments: AiAttachmentInput[] = [];
+
+  for (const raw of rawAttachments.slice(0, 4)) {
+    if (typeof raw !== 'object' || raw === null) continue;
+    const rec = raw as Record<string, unknown>;
+    const name = typeof rec['name'] === 'string' ? rec['name'].trim().slice(0, 120) : '';
+    const content = typeof rec['content'] === 'string' ? rec['content'] : '';
+    const mimeType = typeof rec['mimeType'] === 'string' ? rec['mimeType'].slice(0, 80) : 'text/plain';
+    if (!name || !content) continue;
+    if (content.length > 100_000) {
+      res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+      return null;
+    }
+    attachments.push({ name, mimeType, size: content.length, content });
+  }
+
+  const importId = typeof body?.['importId'] === 'string' ? body['importId'].trim() : '';
+  if (importId) {
+    const imp = await getUserImport(userId, importId);
+    if (imp) {
+      const selectedPaths = Array.isArray(body?.['selectedPaths'])
+        ? body['selectedPaths'].filter((p: unknown): p is string => typeof p === 'string')
+        : null;
+      const chosenFiles = selectedPaths?.length
+        ? imp.files.filter((f) => selectedPaths.includes(f.path))
+        : imp.files;
+
+      const summaryBundle = chosenFiles
+        .slice(0, 10)
+        .map((f) => {
+          const numbered = f.content
+            .split('\n')
+            .slice(0, 180)
+            .map((line, i) => `${i + 1}: ${line}`)
+            .join('\n');
+          return `=== ${f.path} (${f.language}, status=${f.status || 'unchanged'}) ===\n${
+            f.patch ? `--- Patch ---\n${f.patch.slice(0, 2000)}\n--- Source ---\n` : ''
+          }${numbered}`;
+        })
+        .join('\n\n')
+        .slice(0, 90_000);
+
+      if (summaryBundle) {
+        attachments.push({
+          name: `Imported Context: ${imp.label}`,
+          mimeType: 'text/plain',
+          size: summaryBundle.length,
+          content: summaryBundle,
+        });
+      }
+    }
+  }
+
+  return attachments;
 }

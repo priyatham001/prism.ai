@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowUp,
@@ -8,16 +8,23 @@ import {
   Check,
   Code2,
   Copy,
+  FileArchive,
+  FileCode2,
+  FileDiff,
   FileText,
+  FolderGit2,
   FolderKanban,
   Lightbulb,
+  Loader2,
   Mic,
   MicOff,
   Paperclip,
   PenLine,
   Plus,
   RotateCcw,
+  ShieldCheck,
   Square,
+  Upload,
   Volume2,
   VolumeX,
   X,
@@ -30,8 +37,14 @@ import type {
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
+  ImportedWorkspaceDetail,
   PrismProject,
 } from '../../types/contracts';
+import type { PlusImportTab } from './PlusImportModal';
+
+const PlusImportModal = lazy(() =>
+  import('./PlusImportModal').then((m) => ({ default: m.PlusImportModal })),
+);
 import {
   saveItem,
   streamAiChatMessage,
@@ -66,6 +79,10 @@ interface AiWorkspaceViewProps {
   onSelectProject: (projectId: string | null) => void;
   onWorkspaceMutated: () => void;
   onConversationUpdated: (conversation: AiConversation) => void;
+  activeImport?: ImportedWorkspaceDetail | null;
+  selectedImportPaths?: string[];
+  onSetImportContext?: (detail: ImportedWorkspaceDetail | null, paths: string[]) => void;
+  onRunCodeReviewForImport?: (detail: ImportedWorkspaceDetail, paths: string[]) => void;
 }
 
 const QUICK_STARTERS: Array<{
@@ -146,6 +163,10 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   onSelectProject,
   onWorkspaceMutated,
   onConversationUpdated,
+  activeImport = null,
+  selectedImportPaths = [],
+  onSetImportContext,
+  onRunCodeReviewForImport,
 }) => {
   const activeConversation =
     conversations.find((c) => c.id === activeConversationId) || null;
@@ -160,6 +181,10 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const [speakingMsgId, setSpeakingMsgId] = useState<string | null>(null);
   const [dictating, setDictating] = useState(false);
   const [toolsPopoverOpen, setToolsPopoverOpen] = useState(false);
+  const [importModalState, setImportModalState] = useState<{ open: boolean; tab: PlusImportTab }>({
+    open: false,
+    tab: 'github',
+  });
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -341,6 +366,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             conversationId: convId,
             projectId: selectedProjectId,
             attachments: chosenAttachments,
+            ...(activeImport
+              ? { importId: activeImport.id, selectedPaths: selectedImportPaths }
+              : {}),
           },
           {
             signal: controller.signal,
@@ -384,9 +412,11 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
       }
     },
     [
+      activeImport,
       onConversationUpdated,
       onSelectConversation,
       onWorkspaceMutated,
+      selectedImportPaths,
       selectedProjectId,
       stopDictation,
     ],
@@ -559,9 +589,34 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           className="hidden"
         />
 
-        {/* Attached files preview row */}
-        {attachments.length > 0 && (
+        {/* Attached files + Imported Codebase context preview row */}
+        {(attachments.length > 0 || activeImport) && (
           <div className="flex flex-wrap gap-1.5 px-1.5 pb-2.5">
+            {activeImport && (
+              <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl border border-sky-500/35 bg-sky-500/10 text-xs text-sky-700 dark:text-sky-200">
+                <FolderGit2 className="w-3.5 h-3.5 shrink-0" />
+                <span className="max-w-[200px] truncate font-medium">
+                  {activeImport.label} ({selectedImportPaths.length || activeImport.includedFiles} files)
+                </span>
+                {onRunCodeReviewForImport && (
+                  <button
+                    type="button"
+                    onClick={() => onRunCodeReviewForImport(activeImport, selectedImportPaths)}
+                    className="ml-1 px-2 py-0.5 rounded-md bg-sky-600 text-white text-[10px] font-semibold hover:bg-sky-500 cursor-pointer"
+                  >
+                    Run Review
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => onSetImportContext?.(null, [])}
+                  aria-label="Detach imported codebase"
+                  className="text-sky-600/80 hover:text-sky-900 dark:text-sky-300 dark:hover:text-white cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
             {attachments.map((file, idx) => (
               <div
                 key={`${file.name}-${idx}`}
@@ -617,18 +672,62 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               </button>
 
               {toolsPopoverOpen && (
-                <div className="absolute left-0 bottom-11 z-40 w-64 rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#2a2a2e] shadow-xl p-2 space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setToolsPopoverOpen(false);
-                      fileInputRef.current?.click();
-                    }}
-                    className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
-                  >
-                    <Paperclip className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
-                    <span>Add text or code file</span>
-                  </button>
+                <div className="absolute left-0 bottom-11 z-40 w-72 rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#2a2a2e] shadow-xl p-2 space-y-1">
+                  <p className="px-2 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                    Import & Attach Code Context
+                  </p>
+
+                  {(
+                    [
+                      { tab: 'github', label: 'Import from GitHub', Icon: FolderGit2 },
+                      { tab: 'zip', label: 'Upload project ZIP', Icon: FileArchive },
+                      { tab: 'files', label: 'Upload source files', Icon: Upload },
+                      { tab: 'diff', label: 'Attach code diff', Icon: FileDiff },
+                      { tab: 'paste', label: 'Paste code snippet', Icon: Code2 },
+                      { tab: 'existing', label: 'Select from imported files', Icon: FileCode2 },
+                    ] as Array<{ tab: PlusImportTab; label: string; Icon: React.FC<{ className?: string }> }>
+                  ).map(({ tab, label, Icon }) => (
+                    <button
+                      key={tab}
+                      type="button"
+                      onClick={() => {
+                        setToolsPopoverOpen(false);
+                        setImportModalState({ open: true, tab });
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer"
+                    >
+                      <Icon className="w-4 h-4 text-zinc-500 dark:text-zinc-400 shrink-0" />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+
+                  {activeImport && onRunCodeReviewForImport && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolsPopoverOpen(false);
+                        onRunCodeReviewForImport(activeImport, selectedImportPaths);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-2 rounded-xl bg-sky-500/12 text-sky-700 dark:text-sky-300 hover:bg-sky-500/20 text-xs font-semibold transition-colors cursor-pointer"
+                    >
+                      <ShieldCheck className="w-4 h-4 shrink-0" />
+                      <span>Run Multi-Agent Code Review</span>
+                    </button>
+                  )}
+
+                  <div className="border-t border-zinc-100 dark:border-white/[0.08] pt-1.5 mt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolsPopoverOpen(false);
+                        fileInputRef.current?.click();
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs text-zinc-600 dark:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      <Paperclip className="w-3.5 h-3.5 text-zinc-400" />
+                      <span>Quick inline text file</span>
+                    </button>
+                  </div>
 
                   <div className="border-t border-zinc-100 dark:border-white/[0.08] pt-2 px-1">
                     <p className="px-2 pb-1.5 text-[11px] font-medium text-zinc-400">Mode</p>
@@ -1010,6 +1109,30 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
         onSelectConversation={(id) => onSelectConversation(id)}
         onWorkspaceMutated={onWorkspaceMutated}
       />
+
+      {/* Lazy-Loaded Plus (+) Importer Modal */}
+      {importModalState.open && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+              <Loader2 className="w-6 h-6 animate-spin text-white" />
+            </div>
+          }
+        >
+          <PlusImportModal
+            open={importModalState.open}
+            initialTab={importModalState.tab}
+            onClose={() => setImportModalState((s) => ({ ...s, open: false }))}
+            onAttachToChat={(detail, paths) => {
+              onSetImportContext?.(detail, paths);
+            }}
+            onRunCodeReview={(detail, paths) => {
+              onSetImportContext?.(detail, paths);
+              onRunCodeReviewForImport?.(detail, paths);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

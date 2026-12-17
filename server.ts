@@ -21,9 +21,15 @@ async function startServer() {
     });
   }
 
-  app.listen(port, '0.0.0.0', () => {
-    console.log(`PRISM AI server listening on http://0.0.0.0:${port}`);
-  });
+  const host = process.env['HOST']?.trim();
+  const onListening = () => {
+    console.log(`PRISM AI server listening on http://${host || 'localhost'}:${port}`);
+  };
+  if (host) {
+    app.listen(port, host, onListening);
+  } else {
+    app.listen(port, onListening);
+  }
 }
 
 startServer();

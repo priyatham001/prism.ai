@@ -1,0 +1,235 @@
+import type {
+  GitHubBranchSummary,
+  GitHubCommitSummary,
+  GitHubConnectionStatus,
+  GitHubPullRequestSummary,
+  GitHubRepoSummary,
+  HumanDecisionStatus,
+  ImportedWorkspaceDetail,
+  ImportedWorkspaceSummary,
+  ReviewAgentId,
+  ReviewReport,
+} from '../types/contracts';
+import { apiUrl, resolveAuthHeader } from './workspaceService';
+
+async function apiRequest<T>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const authHeader = await resolveAuthHeader();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(authHeader ? { Authorization: authHeader } : {}),
+    ...(options.headers as Record<string, string> | undefined),
+  };
+
+  const res = await fetch(apiUrl(path), {
+    credentials: 'include',
+    ...options,
+    headers,
+  });
+
+  const data = (await res.json().catch(() => ({}))) as { error?: string; code?: string };
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+/* -------------------------------------------------------------------------- */
+/* GitHub OAuth & Repository Operations                                       */
+/* -------------------------------------------------------------------------- */
+
+export function getGitHubStatus(): Promise<GitHubConnectionStatus> {
+  return apiRequest<GitHubConnectionStatus>('/api/github/status');
+}
+
+export function getGitHubConnectUrl(): Promise<{ url: string; callbackUrl: string }> {
+  return apiRequest<{ url: string; callbackUrl: string }>('/api/github/oauth/url');
+}
+
+export function disconnectGitHub(): Promise<{ ok: boolean; status: GitHubConnectionStatus }> {
+  return apiRequest('/api/github/disconnect', { method: 'POST', body: '{}' });
+}
+
+export function fetchGitHubRepos(
+  query: string,
+  page = 1,
+  signal?: AbortSignal,
+): Promise<{ connected: boolean; repos: GitHubRepoSummary[]; hasMore: boolean }> {
+  const params = new URLSearchParams();
+  if (query.trim()) params.set('q', query.trim());
+  params.set('page', String(page));
+  return apiRequest(`/api/github/repos?${params.toString()}`, { signal });
+}
+
+export function fetchGitHubBranches(
+  repo: string,
+  signal?: AbortSignal,
+): Promise<{ branches: GitHubBranchSummary[] }> {
+  return apiRequest(`/api/github/branches?repo=${encodeURIComponent(repo)}`, { signal });
+}
+
+export function fetchGitHubCommits(
+  repo: string,
+  branch?: string,
+  signal?: AbortSignal,
+): Promise<{ commits: GitHubCommitSummary[] }> {
+  const params = new URLSearchParams({ repo });
+  if (branch) params.set('branch', branch);
+  return apiRequest(`/api/github/commits?${params.toString()}`, { signal });
+}
+
+export function fetchGitHubPulls(
+  repo: string,
+  state: 'open' | 'closed' | 'all' = 'open',
+  signal?: AbortSignal,
+): Promise<{ pulls: GitHubPullRequestSummary[] }> {
+  const params = new URLSearchParams({ repo, state });
+  return apiRequest(`/api/github/pulls?${params.toString()}`, { signal });
+}
+
+export function importGitHubSource(payload: {
+  repo: string;
+  branch?: string;
+  commitSha?: string;
+  prNumber?: number;
+  selectedPaths?: string[];
+}): Promise<{ ok: boolean; importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest('/api/github/import', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function publishGitHubPrComment(payload: {
+  repoFullName: string;
+  prNumber: number;
+  reviewId: string;
+  body: string;
+  confirmed: boolean;
+}): Promise<{ ok: boolean; commentId: string; commentUrl: string; report: ReviewReport | null }> {
+  return apiRequest(`/api/github/pulls/${payload.prNumber}/comment`, {
+    method: 'POST',
+    body: JSON.stringify({
+      repoFullName: payload.repoFullName,
+      reviewId: payload.reviewId,
+      body: payload.body,
+      confirmed: payload.confirmed,
+    }),
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Safe ZIP, Individual Files, Diff & Paste Imports                           */
+/* -------------------------------------------------------------------------- */
+
+export function listImports(): Promise<{ imports: ImportedWorkspaceSummary[] }> {
+  return apiRequest('/api/imports');
+}
+
+export function getImportDetail(id: string): Promise<{ importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest(`/api/imports/${encodeURIComponent(id)}`);
+}
+
+export function uploadZipImport(payload: {
+  archiveName: string;
+  base64Zip: string;
+}): Promise<{ ok: boolean; importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest('/api/imports/zip', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function uploadFilesImport(payload: {
+  label?: string;
+  files: Array<{ name: string; content: string }>;
+}): Promise<{ ok: boolean; importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest('/api/imports/files', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function attachDiffImport(payload: {
+  label?: string;
+  rawDiff: string;
+}): Promise<{ ok: boolean; importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest('/api/imports/diff', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function pasteCodeImport(payload: {
+  filename: string;
+  label?: string;
+  content: string;
+}): Promise<{ ok: boolean; importDetail: ImportedWorkspaceDetail }> {
+  return apiRequest('/api/imports/paste', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function deleteImport(id: string): Promise<{ ok: boolean }> {
+  return apiRequest(`/api/imports/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Agent Code Review & Human Controls                                   */
+/* -------------------------------------------------------------------------- */
+
+export function runMultiAgentReview(payload: {
+  importId: string;
+  selectedPaths?: string[];
+  agents?: ReviewAgentId[];
+}): Promise<{ ok: boolean; report: ReviewReport }> {
+  return apiRequest('/api/reviews/run', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function listReviews(): Promise<{ reviews: ReviewReport[] }> {
+  return apiRequest('/api/reviews');
+}
+
+export function getReviewReport(id: string): Promise<{ report: ReviewReport }> {
+  return apiRequest(`/api/reviews/${encodeURIComponent(id)}`);
+}
+
+export function updateFindingDecision(payload: {
+  reviewId: string;
+  findingId: string;
+  humanDecision?: HumanDecisionStatus;
+  reviewerNotes?: string;
+}): Promise<{ ok: boolean; report: ReviewReport }> {
+  return apiRequest(
+    `/api/reviews/${encodeURIComponent(payload.reviewId)}/findings/${encodeURIComponent(payload.findingId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify({
+        ...(payload.humanDecision ? { humanDecision: payload.humanDecision } : {}),
+        ...(typeof payload.reviewerNotes === 'string' ? { reviewerNotes: payload.reviewerNotes } : {}),
+      }),
+    },
+  );
+}
+
+export function requestFindingExplanation(payload: {
+  reviewId: string;
+  findingId: string;
+  question?: string;
+}): Promise<{ ok: boolean; explanation: string; report: ReviewReport | null }> {
+  return apiRequest(
+    `/api/reviews/${encodeURIComponent(payload.reviewId)}/findings/${encodeURIComponent(payload.findingId)}/explain`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ question: payload.question || '' }),
+    },
+  );
+}

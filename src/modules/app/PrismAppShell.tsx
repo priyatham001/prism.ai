@@ -1,5 +1,6 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AudioLines,
   Bookmark,
   Brain,
@@ -9,6 +10,7 @@ import {
   FolderKanban,
   History,
   LayoutGrid,
+  Loader2,
   LogOut,
   Menu,
   Moon,
@@ -16,6 +18,7 @@ import {
   PanelLeftOpen,
   Search,
   Settings,
+  ShieldCheck,
   SquarePen,
   Sun,
   Trash2,
@@ -28,10 +31,13 @@ import type {
   AiWorkspaceMode,
   AuthUser,
   DashboardSummary,
+  ImportedWorkspaceDetail,
   PrismProject,
+  ReviewReport,
   SavedItem,
 } from '../../types/contracts';
 import { useTheme } from '../../contexts/ThemeContext';
+import { continueAsGuest } from '../../auth/authClient';
 import {
   WorkspaceApiError,
   deleteConversation,
@@ -42,6 +48,7 @@ import {
   fetchSettings,
   updateSettings,
 } from '../../services/workspaceService';
+import { runMultiAgentReview } from '../../services/reviewService';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { DashboardView } from '../dashboard/DashboardView';
 import { AiWorkspaceView } from '../workspace/AiWorkspaceView';
@@ -49,7 +56,15 @@ import { ProjectsView } from '../projects/ProjectsView';
 import { HistoryView } from '../history/HistoryView';
 import { SettingsView } from '../settings/SettingsView';
 
-type ActiveTab = 'home' | 'workspace' | 'projects' | 'history' | 'saved' | 'settings';
+const CodeReviewDashboard = lazy(() =>
+  import('../review/CodeReviewDashboard').then((m) => ({ default: m.CodeReviewDashboard })),
+);
+
+const PlusImportModal = lazy(() =>
+  import('../workspace/PlusImportModal').then((m) => ({ default: m.PlusImportModal })),
+);
+
+type ActiveTab = 'home' | 'workspace' | 'review' | 'projects' | 'history' | 'saved' | 'settings';
 
 interface PrismAppShellProps {
   user: AuthUser;
@@ -91,6 +106,7 @@ function groupConversationsByRecency(conversations: AiConversation[]): Array<{
 
 const SECTION_TITLES: Record<ActiveTab, string> = {
   workspace: 'PRISM AI',
+  review: 'Multi-Agent Code Review',
   home: 'Overview',
   projects: 'Projects',
   history: 'History',
@@ -121,6 +137,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [loading, setLoading] = useState(true);
 
   const [activeConversationId, setActiveConversationId] = useState<string | null>(null);
+  const [activeImport, setActiveImport] = useState<ImportedWorkspaceDetail | null>(null);
+  const [selectedImportPaths, setSelectedImportPaths] = useState<string[]>([]);
+  const [activeReviewReport, setActiveReviewReport] = useState<ReviewReport | null>(null);
+  const [reviewImportModalOpen, setReviewImportModalOpen] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [projectViewFocusId, setProjectViewFocusId] = useState<string | null>(null);
   const [speed, setSpeed] = useState<AiSpeedMode>('fast');
@@ -130,8 +150,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     prompt: string;
     mode: AiWorkspaceMode;
   } | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [restoringSession, setRestoringSession] = useState(false);
 
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
+  const guestRecoveryAttemptedRef = useRef(false);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -142,6 +165,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         fetchSavedItems(),
         fetchSettings(),
       ]);
+      setSessionError(null);
       setSummary(sum);
       setProjects(proj);
       setConversations(convs);
@@ -151,12 +175,53 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       }
     } catch (err) {
       if (err instanceof WorkspaceApiError && err.status === 401) {
-        onSignOut();
+        if (user.isGuest && !guestRecoveryAttemptedRef.current) {
+          guestRecoveryAttemptedRef.current = true;
+          const recovered = await continueAsGuest().catch(() => null);
+          if (recovered?.ok && recovered.user) {
+            onUserUpdated(recovered.user);
+            setSessionError(null);
+            return;
+          }
+        }
+        setSessionError(
+          user.isGuest
+            ? 'Your guest session expired or session cookies were cleared.'
+            : 'Your session expired. Restore a guest session or sign in again.',
+        );
+      } else {
+        setSessionError(
+          err instanceof Error
+            ? err.message
+            : 'Unable to sync workspace data. Check your connection and retry.',
+        );
       }
     } finally {
       setLoading(false);
     }
-  }, [onSignOut, setTheme]);
+  }, [onUserUpdated, setTheme, user.isGuest]);
+
+  const handleRestoreGuestSession = async () => {
+    if (restoringSession) return;
+    setRestoringSession(true);
+    try {
+      const res = await continueAsGuest();
+      if (res.ok && res.user) {
+        guestRecoveryAttemptedRef.current = false;
+        setSessionError(null);
+        onUserUpdated(res.user);
+        await loadWorkspaceData();
+      } else {
+        setSessionError(res.error || 'Unable to restore guest session right now.');
+      }
+    } catch (err) {
+      setSessionError(
+        err instanceof Error ? err.message : 'Unable to reach authentication server.',
+      );
+    } finally {
+      setRestoringSession(false);
+    }
+  };
 
   useEffect(() => {
     void loadWorkspaceData();
@@ -424,6 +489,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         <div className="pt-1.5 mt-1.5 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
           {(
             [
+              { id: 'review', label: 'Code Review', Icon: ShieldCheck },
               { id: 'projects', label: 'Projects', Icon: FolderKanban },
               { id: 'home', label: 'Overview', Icon: LayoutGrid },
               { id: 'saved', label: 'Saved', Icon: Bookmark },
@@ -716,8 +782,38 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           </div>
         </header>
 
+        {/* Recoverable session/network banner (never silently redirects away from workspace) */}
+        {sessionError && (
+          <div
+            role="alert"
+            className="mx-3 sm:mx-5 mt-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertCircle className="w-4 h-4 shrink-0" aria-hidden="true" />
+              <span>{sessionError}</span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleRestoreGuestSession}
+                disabled={restoringSession}
+                className="px-3 py-1.5 rounded-lg bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950 font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+              >
+                {restoringSession ? 'Restoring...' : 'Resume Guest Session'}
+              </button>
+              <button
+                type="button"
+                onClick={onSwitchToAccountAuth}
+                className="px-3 py-1.5 rounded-lg border border-current/25 font-medium hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              >
+                Sign In
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* Active View */}
-        <main className="flex-1 min-w-0">
+        <main className="flex-1 min-w-0 overflow-x-hidden">
           {activeTab === 'workspace' && (
             <AiWorkspaceView
               user={user}
@@ -737,7 +833,52 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               onSelectProject={setSelectedProjectId}
               onWorkspaceMutated={refreshSummaryAndLists}
               onConversationUpdated={handleConversationUpdated}
+              activeImport={activeImport}
+              selectedImportPaths={selectedImportPaths}
+              onSetImportContext={(detail, paths) => {
+                setActiveImport(detail);
+                setSelectedImportPaths(paths);
+              }}
+              onRunCodeReviewForImport={async (detail, paths) => {
+                setActiveImport(detail);
+                setSelectedImportPaths(paths);
+                setActiveTab('review');
+                try {
+                  const res = await runMultiAgentReview({
+                    importId: detail.id,
+                    selectedPaths: paths.length ? paths : undefined,
+                  });
+                  setActiveReviewReport(res.report);
+                } catch {
+                  // CodeReviewDashboard will display any error or allow manual re-run
+                }
+              }}
             />
+          )}
+
+          {activeTab === 'review' && (
+            <Suspense
+              fallback={
+                <div className="py-16 flex items-center justify-center gap-2 text-xs text-zinc-500">
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                  <span>Loading Code Review Dashboard...</span>
+                </div>
+              }
+            >
+              <CodeReviewDashboard
+                initialImport={activeImport}
+                initialReport={activeReviewReport}
+                onOpenImporter={() => setReviewImportModalOpen(true)}
+                onAskAiAboutImport={(detail, prefill) => {
+                  setActiveImport(detail);
+                  setSelectedImportPaths(detail.files.map((f) => f.path));
+                  if (prefill) {
+                    setPendingQuickPrompt({ prompt: prefill, mode: 'analyze' });
+                  }
+                  setActiveTab('workspace');
+                }}
+              />
+            </Suspense>
           )}
 
           {activeTab === 'home' && (
@@ -803,6 +944,40 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           )}
         </main>
       </div>
+      {reviewImportModalOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+              <Loader2 className="w-6 h-6 animate-spin text-white" />
+            </div>
+          }
+        >
+          <PlusImportModal
+            open={reviewImportModalOpen}
+            initialTab="github"
+            onClose={() => setReviewImportModalOpen(false)}
+            onAttachToChat={(detail, paths) => {
+              setActiveImport(detail);
+              setSelectedImportPaths(paths);
+              setActiveTab('workspace');
+            }}
+            onRunCodeReview={async (detail, paths) => {
+              setActiveImport(detail);
+              setSelectedImportPaths(paths);
+              setActiveTab('review');
+              try {
+                const res = await runMultiAgentReview({
+                  importId: detail.id,
+                  selectedPaths: paths.length ? paths : undefined,
+                });
+                setActiveReviewReport(res.report);
+              } catch {
+                // CodeReviewDashboard shows clean state & controls
+              }
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };

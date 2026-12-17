@@ -684,7 +684,8 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       type="button"
                       onClick={handleSkipSignIn}
                       disabled={activeOAuthProvider !== null || skippingSignIn}
-                      className="prism-provider-btn w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-slate-200 hover:text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
+                      aria-busy={skippingSignIn}
+                      className="prism-provider-btn w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/[0.1] text-sm font-medium text-slate-200 hover:text-white flex items-center justify-center gap-2 cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400 whitespace-nowrap"
                     >
                       {skippingSignIn ? (
                         <Loader2 className="w-[16px] h-[16px] animate-spin text-indigo-300 shrink-0" />

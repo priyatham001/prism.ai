@@ -1,4 +1,4 @@
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, type Schema } from '@google/genai';
 
 export type AiWorkspaceMode = 'general' | 'code' | 'writing' | 'analyze';
 export type AiSpeedMode = 'fast' | 'deep';
@@ -58,13 +58,13 @@ export const PRISM_AI_MODEL = 'gemini-3.5-flash-lite';
 
 const MODE_INSTRUCTIONS: Record<AiWorkspaceMode, string> = {
   general:
-    'You are PRISM AI, a clear, sharp, and fast assistant. Give direct, well-structured answers using clean Markdown formatting when helpful.',
+    'You are PRISM AI, a principal software architect, security engineer, and AI developer assistant. You understand general programming questions, repository architectures, Git commits, pull requests, unified diffs, security vulnerabilities, performance bottlenecks, code quality, and debugging. Give direct, evidence-based answers referencing exact file paths and lines when repository context is provided.',
   code:
-    'You are PRISM AI in Code mode. Provide accurate, production-ready code with concise explanations, edge-case awareness, and properly labeled Markdown code fences.',
+    'You are PRISM AI in Code & Architecture mode. Provide production-ready fixes, security remediations, performance optimizations, and clear explanations referencing exact files, symbols, and line numbers from attached repositories, PRs, or diffs.',
   writing:
-    'You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate prose, outlines, or edits with strong clarity and flow.',
+    'You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate technical documentation, PR summaries, or edits with strong clarity and flow.',
   analyze:
-    'You are PRISM AI in Analyze mode. Break down complex questions, documents, or data into clear insights, key trade-offs, and actionable next steps.',
+    'You are PRISM AI in Deep Analysis mode. Audit codebases, pull requests, unified diffs, and logs thoroughly for bugs, security risks, performance bottlenecks, and architectural trade-offs with concrete evidence.',
 };
 
 const VOICE_ADDENDUM =
@@ -73,13 +73,13 @@ const VOICE_ADDENDUM =
 // Reuse a single SDK client per API key to avoid per-request instantiation overhead
 let cachedClient: { apiKey: string; ai: GoogleGenAI } | null = null;
 
-function getConfiguredApiKey(): string | null {
+export function getConfiguredApiKey(): string | null {
   const key = (process.env['GEMINI_API_KEY'] || '').trim();
   if (!key || key === 'MY_GEMINI_API_KEY') return null;
   return key;
 }
 
-function getGenAiClient(): GoogleGenAI {
+export function getGenAiClient(): GoogleGenAI {
   const apiKey = getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
@@ -492,6 +492,91 @@ export async function streamPrismReply(params: {
         aborted: true,
       };
     }
+    throw mapProviderError(err);
+  }
+}
+
+/**
+ * Runs a structured JSON Gemini call for specialized code-review agents.
+ */
+export async function generateStructuredAiJson<T>(params: {
+  systemInstruction: string;
+  prompt: string;
+  responseSchema: Schema;
+}): Promise<T> {
+  const ai = getGenAiClient();
+  try {
+    const response = await ai.models.generateContent({
+      model: PRISM_AI_MODEL,
+      contents: params.prompt,
+      config: {
+        systemInstruction: params.systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: params.responseSchema,
+        temperature: 0.15,
+        thinkingConfig: {
+          thinkingLevel: ThinkingLevel.LOW,
+        },
+      },
+    });
+    const raw = (response.text || '').trim();
+    if (!raw) {
+      throw new AiServiceError('Empty structured AI output.', 500, 'EMPTY_RESPONSE');
+    }
+    return JSON.parse(raw) as T;
+  } catch (err) {
+    throw mapProviderError(err);
+  }
+}
+
+/**
+ * Explains a single validated finding and proposes a clean patch using Gemini.
+ */
+export async function explainReviewFindingWithAi(params: {
+  filePath: string;
+  lineStart: number;
+  lineEnd: number;
+  title: string;
+  evidence: string;
+  explanation: string;
+  suggestedFix: string;
+  fileSnippet: string;
+  reviewerQuestion?: string;
+}): Promise<string> {
+  const ai = getGenAiClient();
+  const prompt = [
+    `Finding: ${params.title}`,
+    `Location: ${params.filePath} lines ${params.lineStart}-${params.lineEnd}`,
+    `Current summary: ${params.explanation}`,
+    `Current fix hint: ${params.suggestedFix}`,
+    params.reviewerQuestion ? `Reviewer question: ${params.reviewerQuestion}` : '',
+    '',
+    'Relevant code context:',
+    '```',
+    params.fileSnippet.slice(0, 6000),
+    '```',
+    '',
+    'Provide a concise engineering explanation of why this issue matters, edge cases, and a concrete corrected code snippet.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const response = await ai.models.generateContent({
+      model: PRISM_AI_MODEL,
+      contents: prompt,
+      config: {
+        systemInstruction:
+          'You are PRISM AI Principal Reviewer. Explain code findings clearly using verified context only, and provide an actionable minimal fix.',
+        temperature: 0.25,
+      },
+    });
+    const text = (response.text || '').trim();
+    if (!text) {
+      throw new AiServiceError('AI did not generate an explanation.', 500, 'EMPTY_RESPONSE');
+    }
+    return text;
+  } catch (err) {
     throw mapProviderError(err);
   }
 }

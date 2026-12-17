@@ -9,7 +9,11 @@ import {
   easeOutCubic,
   smoothstep,
 } from '../prism/constants';
-import { PrismSceneEngine, isWebGLAvailable } from '../prism/PrismSceneEngine';
+import { PrismSceneEngine } from '../prism/PrismSceneEngine';
+import {
+  IntroCapabilityTier,
+  detectIntroCapabilities,
+} from '../prism/deviceCapabilities';
 
 export interface PrismIntroPageProps {
   onGetStarted?: () => void;
@@ -38,21 +42,72 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
   const cmdCursorRefs = useRef<(HTMLSpanElement | null)[]>([]);
   const beamPathRefs = useRef<(SVGPathElement | null)[]>([]);
 
-  const [reducedMotion] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  });
-  const [webglFailed, setWebglFailed] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return !isWebGLAvailable();
-  });
-  const [isComplete, setIsComplete] = useState<boolean>(reducedMotion || webglFailed);
+  // Cached overlay geometry anchors (eliminates per-frame getBoundingClientRect layout thrashing)
+  const cachedLetterCentersRef = useRef<Array<{ x: number; y: number } | null>>(
+    SPECTRAL_LETTERS.map(() => null),
+  );
+  const cachedRowStartsRef = useRef<Array<{ x: number; y: number } | null>>(
+    SPECTRAL_LETTERS.map(() => null),
+  );
+
+  const [capabilities] = useState(() => detectIntroCapabilities());
+  const [reducedMotion] = useState<boolean>(() => capabilities.prefersReducedMotion);
+  const [autoDowngraded, setAutoDowngraded] = useState<boolean>(false);
+  const [webglFailed, setWebglFailed] = useState<boolean>(
+    () => !capabilities.webglAvailable,
+  );
+
+  const effectiveTier: IntroCapabilityTier = reducedMotion
+    ? 'reduced-motion'
+    : autoDowngraded || webglFailed
+      ? 'mobile-lightweight'
+      : capabilities.tier;
+  const useLightweightScene = effectiveTier === 'mobile-lightweight';
+  const useWebGLScene = !useLightweightScene && !webglFailed;
+
+  const [isComplete, setIsComplete] = useState<boolean>(reducedMotion);
   const [isEntering, setIsEntering] = useState<boolean>(false);
+
+  const measureOverlayAnchors = useCallback(() => {
+    for (let i = 0; i < SPECTRAL_LETTERS.length; i++) {
+      const slot = targetSlotRefs.current[i];
+      if (slot) {
+        const rect = slot.getBoundingClientRect();
+        cachedLetterCentersRef.current[i] = {
+          x: rect.left + rect.width * 0.5,
+          y: rect.top + rect.height * 0.25,
+        };
+      }
+      const row = cmdRowRefs.current[i];
+      if (row) {
+        const rect = row.getBoundingClientRect();
+        cachedRowStartsRef.current[i] = {
+          x: rect.left - 8,
+          y: rect.top + rect.height * 0.5,
+        };
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    measureOverlayAnchors();
+    let timerId = 0;
+    const onResize = () => {
+      window.clearTimeout(timerId);
+      timerId = window.setTimeout(measureOverlayAnchors, 90);
+    };
+    window.addEventListener('resize', onResize, { passive: true });
+    return () => {
+      window.clearTimeout(timerId);
+      window.removeEventListener('resize', onResize);
+    };
+  }, [measureOverlayAnchors, effectiveTier]);
 
   const syncOverlayToFrame = useCallback(
     (frame: SceneHUDFrame) => {
       const t = frame.time;
-      const instant = reducedMotion || webglFailed;
+      const instant = reducedMotion || useLightweightScene || webglFailed;
+      const skipExpensiveFilters = frame.isMobile || effectiveTier !== 'desktop-high';
 
       const nowComplete = t >= TIMELINE.COMPLETE;
       setIsComplete((prev) => (prev !== nowComplete ? nowComplete : prev));
@@ -70,8 +125,8 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
 
       for (let i = 0; i < SPECTRAL_LETTERS.length; i++) {
         const el = flyingLetterRefs.current[i];
-        const slot = targetSlotRefs.current[i];
-        if (!el || !slot) continue;
+        const cachedSlot = cachedLetterCentersRef.current[i];
+        if (!el || !cachedSlot) continue;
 
         const spec = SPECTRAL_LETTERS[i];
         const track = frame.beamTracks[i];
@@ -84,9 +139,8 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         const totalDur = spec.settleEnd - spec.emergeStart;
         const p = clamp01((t - spec.emergeStart) / totalDur);
 
-        const rect = slot.getBoundingClientRect();
-        const targetX = rect.left + rect.width * 0.5;
-        const targetY = rect.top + rect.height * 0.5;
+        const targetX = cachedSlot.x;
+        const targetY = cachedSlot.y;
 
         let curX: number;
         let curY: number;
@@ -109,12 +163,16 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         }
 
         const fadeIn = smoothstep(0.0, 0.24, p);
-        const focusBlur = (1.0 - smoothstep(0.0, 0.42, p)) * 6.5;
-        const glowStrength = (1.0 - smoothstep(0.62, 1.0, p)) * 18 + 6;
         const opacity = fadeIn * (1.0 - unifyProgress);
         el.style.opacity = String(opacity);
-        el.style.filter = focusBlur > 0.15 ? `blur(${focusBlur.toFixed(1)}px)` : 'none';
-        el.style.textShadow = `0 0 ${glowStrength.toFixed(0)}px ${spec.hex}, 0 2px 18px rgba(0, 0, 0, 0.75)`;
+        if (!skipExpensiveFilters) {
+          const focusBlur = (1.0 - smoothstep(0.0, 0.42, p)) * 6.5;
+          const glowStrength = (1.0 - smoothstep(0.62, 1.0, p)) * 18 + 6;
+          el.style.filter = focusBlur > 0.15 ? `blur(${focusBlur.toFixed(1)}px)` : 'none';
+          el.style.textShadow = `0 0 ${glowStrength.toFixed(0)}px ${spec.hex}, 0 2px 18px rgba(0, 0, 0, 0.75)`;
+        } else if (el.style.filter !== 'none') {
+          el.style.filter = 'none';
+        }
         el.style.transform = `translate3d(${curX}px, ${curY}px, 0) translate(-50%, -50%) scale(${curScale})`;
       }
 
@@ -155,7 +213,8 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         const txtEl = cmdTextRefs.current[i];
         const cursorEl = cmdCursorRefs.current[i];
         const pathEl = beamPathRefs.current[i];
-        const letterSlot = targetSlotRefs.current[i];
+        const cachedSlot = cachedLetterCentersRef.current[i];
+        const cachedRow = cachedRowStartsRef.current[i];
 
         // 1. Sequential typing effect for each exact Git command
         const typeP = instant
@@ -179,24 +238,22 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
           cursorEl.style.display = activeCursorIndex === i ? 'inline-block' : 'none';
         }
 
-        // 2. Separating optical light ribbon traveling from PRISM AI letter slot i -> command line i
-        if (pathEl && rowEl && letterSlot) {
-          if (instant || t < spec.cmdBeamStart) {
+        // 2. Separating optical light ribbon traveling from PRISM AI letter slot i -> command line i (desktop only)
+        if (pathEl && cachedSlot && cachedRow) {
+          if (instant || skipExpensiveFilters || t < spec.cmdBeamStart) {
             pathEl.style.opacity = '0';
           } else {
             const beamTravel = easeOutCubic(
               clamp01((t - spec.cmdBeamStart) / (spec.cmdTypeStart - spec.cmdBeamStart + 0.2)),
             );
             const beamSettleFade = 1.0 - smoothstep(spec.cmdTypeEnd + 0.1, spec.cmdTypeEnd + 0.8, t) * 0.78;
-            const slotRect = letterSlot.getBoundingClientRect();
-            const rowRect = rowEl.getBoundingClientRect();
 
-            const x1 = slotRect.left + slotRect.width * 0.5;
-            const y1 = slotRect.top + slotRect.height * 0.25;
-            const x2 = rowRect.left - 8;
-            const y2 = rowRect.top + rowRect.height * 0.5;
+            const x1 = cachedSlot.x;
+            const y1 = cachedSlot.y;
+            const x2 = cachedRow.x;
+            const y2 = cachedRow.y;
             const cx = (x1 + x2) * 0.5;
-            const cy = Math.min(y1, y2) - (frame.isMobile ? 16 : 26);
+            const cy = Math.min(y1, y2) - 26;
 
             const curX =
               (1 - beamTravel) * (1 - beamTravel) * x1 +
@@ -221,11 +278,12 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         ctaWrapRef.current.style.pointerEvents = p > 0.45 ? 'auto' : 'none';
       }
     },
-    [reducedMotion, webglFailed],
+    [effectiveTier, reducedMotion, useLightweightScene, webglFailed],
   );
 
+  // WebGL engine lifecycle (desktop-high and mobile-optimized)
   useEffect(() => {
-    if (webglFailed) return;
+    if (!useWebGLScene) return;
     const mountEl = canvasMountRef.current;
     if (!mountEl) return;
 
@@ -234,8 +292,12 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
       engine = new PrismSceneEngine({
         container: mountEl,
         reducedMotion,
+        tier: effectiveTier,
         onFrame: syncOverlayToFrame,
         onContextLost: () => setWebglFailed(true),
+        onPerformanceDegrade: () => {
+          setAutoDowngraded(true);
+        },
       });
       engineRef.current = engine;
     } catch {
@@ -247,18 +309,73 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
       engine?.dispose();
       engineRef.current = null;
     };
-  }, [reducedMotion, syncOverlayToFrame, webglFailed]);
+  }, [effectiveTier, reducedMotion, syncOverlayToFrame, useWebGLScene]);
+
+  // Lightweight compositor-only timeline driver when mobile-lightweight or WebGL fallback is active
+  const [liteStage, setLiteStage] = useState<'clouds' | 'prism' | 'complete'>(() =>
+    reducedMotion ? 'complete' : 'clouds',
+  );
+  const liteReplayTokenRef = useRef(0);
+
+  useEffect(() => {
+    if (!useLightweightScene) return;
+    if (reducedMotion) {
+      setLiteStage('complete');
+      setIsComplete(true);
+      return;
+    }
+
+    const token = ++liteReplayTokenRef.current;
+    setLiteStage('clouds');
+    setIsComplete(false);
+
+    const tPrism = window.setTimeout(() => {
+      if (liteReplayTokenRef.current === token) setLiteStage('prism');
+    }, 650);
+
+    const tComplete = window.setTimeout(() => {
+      if (liteReplayTokenRef.current === token) {
+        setLiteStage('complete');
+        setIsComplete(true);
+      }
+    }, 2400);
+
+    return () => {
+      window.clearTimeout(tPrism);
+      window.clearTimeout(tComplete);
+    };
+  }, [reducedMotion, useLightweightScene]);
 
   const handleSkip = useCallback(() => {
+    if (useLightweightScene) {
+      liteReplayTokenRef.current += 1;
+      setLiteStage('complete');
+      setIsComplete(true);
+      return;
+    }
     engineRef.current?.skipToEnd();
     setIsComplete(true);
-  }, []);
+  }, [useLightweightScene]);
 
   const handleReplay = useCallback(() => {
     setIsEntering(false);
     setIsComplete(false);
+    if (useLightweightScene) {
+      const token = ++liteReplayTokenRef.current;
+      setLiteStage('clouds');
+      window.setTimeout(() => {
+        if (liteReplayTokenRef.current === token) setLiteStage('prism');
+      }, 650);
+      window.setTimeout(() => {
+        if (liteReplayTokenRef.current === token) {
+          setLiteStage('complete');
+          setIsComplete(true);
+        }
+      }, 2400);
+      return;
+    }
     engineRef.current?.replay();
-  }, []);
+  }, [useLightweightScene]);
 
   const handleGetStartedClick = useCallback(() => {
     if (isEntering) return;
@@ -273,20 +390,29 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
     }, 280);
   }, [destinationHref, isEntering, onGetStarted]);
 
+  const showFinalOverlayImmediately =
+    reducedMotion || (useLightweightScene && liteStage === 'complete') || webglFailed;
+  const showLightweightRain = useLightweightScene && !reducedMotion && !isComplete;
+
   return (
     <main
       className="relative w-full h-[100dvh] min-h-[600px] overflow-hidden bg-[#060708] select-none"
+      data-intro-mode={effectiveTier}
       aria-label="PRISM AI Introduction"
     >
-      {/* Isolated WebGL Canvas Container */}
-      {!webglFailed ? (
+      {/* WebGL Canvas (Desktop & Capable Mobile) OR Zero-Jank Lightweight SVG/CSS Scene */}
+      {useWebGLScene ? (
         <div
           ref={canvasMountRef}
           className="absolute inset-0 w-full h-full"
           aria-hidden="true"
         />
       ) : (
-        <StaticPrismFallback />
+        <LightweightMobileIntro
+          stage={liteStage}
+          animateRain={showLightweightRain}
+          reducedMotion={reducedMotion}
+        />
       )}
 
       {/* Always-accessible quick Get Started action so visitors never have to wait */}
@@ -308,35 +434,37 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         ref={scrimRef}
         className="pointer-events-none absolute inset-x-0 bottom-0 h-[48%] z-10"
         style={{
-          opacity: reducedMotion || webglFailed ? 1 : 0,
+          opacity: showFinalOverlayImmediately ? 1 : 0,
           background:
             'linear-gradient(180deg, rgba(6, 7, 8, 0) 0%, rgba(6, 7, 8, 0.72) 50%, rgba(6, 7, 8, 0.94) 100%)',
         }}
         aria-hidden="true"
       />
 
-      {/* Scene 7: Optical Light Beams Separating From PRISM AI Letters Into Git Commands */}
-      <svg
-        className="pointer-events-none fixed inset-0 w-full h-full z-20"
-        aria-hidden="true"
-      >
-        {SPECTRAL_LETTERS.map((spec, idx) => (
-          <path
-            key={`cmd-beam-${idx}`}
-            ref={(node) => {
-              beamPathRefs.current[idx] = node;
-            }}
-            fill="none"
-            stroke={spec.hex}
-            strokeWidth="1.35"
-            strokeLinecap="round"
-            style={{ opacity: 0 }}
-          />
-        ))}
-      </svg>
+      {/* Scene 7: Optical Light Beams Separating From PRISM AI Letters Into Git Commands (Desktop WebGL only) */}
+      {useWebGLScene && effectiveTier === 'desktop-high' && (
+        <svg
+          className="pointer-events-none fixed inset-0 w-full h-full z-20"
+          aria-hidden="true"
+        >
+          {SPECTRAL_LETTERS.map((spec, idx) => (
+            <path
+              key={`cmd-beam-${idx}`}
+              ref={(node) => {
+                beamPathRefs.current[idx] = node;
+              }}
+              fill="none"
+              stroke={spec.hex}
+              strokeWidth="1.35"
+              strokeLinecap="round"
+              style={{ opacity: 0 }}
+            />
+          ))}
+        </svg>
+      )}
 
       {/* Scene 6: Seven Spectral Letters Emerging From Their Exact Optical Rainbow Beams */}
-      {!webglFailed && !reducedMotion && (
+      {useWebGLScene && !reducedMotion && (
         <div
           className="pointer-events-none fixed inset-0 z-20 overflow-hidden"
           aria-hidden="true"
@@ -363,9 +491,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
       {/* Scene 7: Developer Git Command Reveal (Right-aligned on Desktop, Centered Mid-band on Mobile) */}
       <aside
         ref={terminalWrapRef}
-        className="pointer-events-none fixed z-30 left-1/2 -translate-x-1/2 top-[35%] w-[min(92vw,370px)] md:left-auto md:translate-x-0 md:right-[6%] lg:right-[8%] md:top-[18%] md:w-[410px]"
+        className="pointer-events-none fixed z-30 left-1/2 -translate-x-1/2 top-[35%] w-[min(92vw,370px)] md:left-auto md:translate-x-0 md:right-[6%] lg:right-[8%] md:top-[18%] md:w-[410px] transition-opacity duration-500"
         style={{
-          opacity: reducedMotion || webglFailed ? 1 : 0,
+          opacity: showFinalOverlayImmediately ? 1 : 0,
         }}
         aria-label="PRISM AI Developer Git Sequence"
       >
@@ -378,9 +506,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
                 ref={(node) => {
                   cmdRowRefs.current[idx] = node;
                 }}
-                className="flex items-center whitespace-nowrap overflow-hidden"
+                className="flex items-center whitespace-nowrap overflow-hidden transition-opacity duration-300"
                 style={{
-                  opacity: reducedMotion || webglFailed ? 1 : 0,
+                  opacity: showFinalOverlayImmediately ? 1 : 0,
                   color: spec.textHex,
                 }}
               >
@@ -389,7 +517,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
                     cmdTextRefs.current[idx] = node;
                   }}
                 >
-                  {reducedMotion || webglFailed ? spec.gitCommand : ''}
+                  {showFinalOverlayImmediately ? spec.gitCommand : ''}
                 </span>
                 <span
                   ref={(node) => {
@@ -398,7 +526,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
                   className="prism-terminal-cursor"
                   style={{
                     display:
-                      (reducedMotion || webglFailed) && idx === SPECTRAL_LETTERS.length - 1
+                      showFinalOverlayImmediately && idx === SPECTRAL_LETTERS.length - 1
                         ? 'inline-block'
                         : 'none',
                     backgroundColor: spec.textHex,
@@ -419,9 +547,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
         <div className="flex flex-col items-center text-center max-w-2xl w-full">
           <h1
             ref={brandWordmarkRef}
-            className="font-display font-semibold tracking-[0.18em] leading-none prism-brand-wordmark"
+            className="font-display font-semibold tracking-[0.18em] leading-none prism-brand-wordmark transition-opacity duration-500"
             style={{
-              opacity: reducedMotion || webglFailed ? 1 : 0,
+              opacity: showFinalOverlayImmediately ? 1 : 0,
               fontSize: 'clamp(2.35rem, 4.8vw, 4.35rem)',
             }}
           >
@@ -459,9 +587,9 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
 
           <p
             ref={taglineRef}
-            className="font-display mt-3.5 sm:mt-4 text-xs sm:text-sm md:text-base font-medium tracking-[0.24em] text-zinc-200/90 [text-wrap:balance]"
+            className="font-display mt-3.5 sm:mt-4 text-xs sm:text-sm md:text-base font-medium tracking-[0.24em] text-zinc-200/90 [text-wrap:balance] transition-opacity duration-500"
             style={{
-              opacity: reducedMotion || webglFailed ? 1 : 0,
+              opacity: showFinalOverlayImmediately ? 1 : 0,
             }}
           >
             ONE LIGHT. INFINITE POSSIBILITIES.
@@ -469,10 +597,10 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
 
           <div
             ref={ctaWrapRef}
-            className="mt-6 sm:mt-7 w-full sm:w-auto flex justify-center"
+            className="mt-6 sm:mt-7 w-full sm:w-auto flex justify-center transition-opacity duration-300"
             style={{
-              opacity: reducedMotion || webglFailed ? 1 : 0,
-              pointerEvents: reducedMotion || webglFailed ? 'auto' : 'none',
+              opacity: showFinalOverlayImmediately ? 1 : 0,
+              pointerEvents: showFinalOverlayImmediately ? 'auto' : 'none',
             }}
           >
             <button
@@ -494,7 +622,7 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
       </section>
 
       {/* Discreet Playback Utility: Skip intro / Replay */}
-      {!webglFailed && !reducedMotion && (
+      {!reducedMotion && (
         <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-40">
           {!isComplete ? (
             <button
@@ -532,18 +660,64 @@ export const PrismIntroPage: React.FC<PrismIntroPageProps> = ({
   );
 };
 
+const LIGHTWEIGHT_DROPS = [
+  { left: '14%', dur: '1.75s', delay: '0s' },
+  { left: '31%', dur: '2.05s', delay: '0.35s' },
+  { left: '52%', dur: '1.65s', delay: '0.18s' },
+  { left: '68%', dur: '2.15s', delay: '0.52s' },
+  { left: '84%', dur: '1.85s', delay: '0.25s' },
+];
+
 /**
- * Clean monochrome + optical glass SVG fallback when WebGL is unavailable.
+ * Lightweight GPU-composited fallback intro for low-end mobile devices,
+ * Save-Data/reduced-motion users, software WebGL environments, or runtime FPS downgrades.
  */
-const StaticPrismFallback: React.FC = () => {
+const LightweightMobileIntro: React.FC<{
+  stage: 'clouds' | 'prism' | 'complete';
+  animateRain: boolean;
+  reducedMotion: boolean;
+}> = ({ stage, animateRain, reducedMotion }) => {
+  const showPrism = stage === 'prism' || stage === 'complete';
+  const showSpectrum = stage === 'complete';
+
   return (
     <div
       className="absolute inset-0 w-full h-full overflow-hidden"
       style={{
-        background: 'linear-gradient(180deg, #101215 0%, #07080a 55%, #050607 100%)',
+        background:
+          'radial-gradient(ellipse 110% 55% at 50% 8%, rgba(56, 62, 72, 0.42) 0%, rgba(15, 17, 21, 0.86) 45%, #060708 100%)',
       }}
       aria-hidden="true"
     >
+      {/* Subtle monochrome overcast cloud bands (pure CSS gradients, no expensive blur filter) */}
+      <div
+        className="pointer-events-none absolute inset-x-0 top-0 h-[44%]"
+        style={{
+          background:
+            'radial-gradient(circle at 24% 28%, rgba(82, 88, 98, 0.24), transparent 60%), radial-gradient(circle at 76% 24%, rgba(68, 74, 84, 0.22), transparent 58%)',
+        }}
+      />
+
+      {/* Minimal compositor-only falling raindrops while intro plays */}
+      {animateRain && !reducedMotion && (
+        <div className="pointer-events-none absolute inset-0 overflow-hidden">
+          {LIGHTWEIGHT_DROPS.map((drop, i) => (
+            <span
+              key={i}
+              className="prism-mobile-drop absolute top-0 w-[1.5px] h-9 rounded-full bg-gradient-to-b from-transparent via-zinc-300/60 to-zinc-100/80"
+              style={
+                {
+                  left: drop.left,
+                  '--drop-dur': drop.dur,
+                  '--drop-delay': drop.delay,
+                } as React.CSSProperties
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      {/* Droplet -> Triangular Optical Prism -> Seven-Colour Dispersion */}
       <svg
         viewBox="0 0 1440 900"
         preserveAspectRatio="xMidYMid slice"
@@ -555,53 +729,88 @@ const StaticPrismFallback: React.FC = () => {
             <stop offset="100%" stopColor="#ffffff" stopOpacity="0.95" />
           </linearGradient>
           <linearGradient id="fbPrismFill" x1="0%" y1="0%" x2="100%" y2="100%">
-            <stop offset="0%" stopColor="#e4e4e7" stopOpacity="0.22" />
-            <stop offset="55%" stopColor="#09090b" stopOpacity="0.28" />
+            <stop offset="0%" stopColor="#e4e4e7" stopOpacity="0.24" />
+            <stop offset="55%" stopColor="#09090b" stopOpacity="0.32" />
             <stop offset="100%" stopColor="#d4d4d8" stopOpacity="0.22" />
           </linearGradient>
         </defs>
 
-        <line
-          x1="0"
-          y1="445"
-          x2="425"
-          y2="345"
-          stroke="url(#fbWhiteBeam)"
-          strokeWidth="8"
+        {/* Central water droplet prior to prism crystallization */}
+        <path
+          d="M720,175 C746,216 762,244 762,268 A42,42 0 1 1 678,268 C678,244 694,216 720,175 Z"
+          fill="rgba(228, 228, 231, 0.22)"
+          stroke="rgba(244, 244, 245, 0.72)"
+          strokeWidth="2"
+          style={{
+            opacity: showPrism ? 0 : 1,
+            transition: reducedMotion ? 'none' : 'opacity 420ms ease-out',
+          }}
         />
 
+        {/* White beam entering prism */}
+        <line
+          x1="0"
+          y1="380"
+          x2="430"
+          y2="292"
+          stroke="url(#fbWhiteBeam)"
+          strokeWidth="8"
+          style={{
+            opacity: showSpectrum ? 1 : 0,
+            transition: reducedMotion ? 'none' : 'opacity 450ms ease-out',
+          }}
+        />
+
+        {/* Seven spectral dispersion beams */}
         {SPECTRAL_LETTERS.map((spec, idx) => {
-          const startY = 312 + idx * 11;
-          const endY = 175 + idx * 52;
+          const startY = 266 + idx * 10;
+          const endY = 148 + idx * 46;
           return (
             <line
               key={spec.colorName}
               x1="548"
               y1={startY}
-              x2="1120"
+              x2="1180"
               y2={endY}
               stroke={spec.hex}
-              strokeOpacity="0.65"
+              strokeOpacity={showSpectrum ? 0.68 : 0}
               strokeWidth="12"
+              style={{
+                transition: reducedMotion
+                  ? 'none'
+                  : `stroke-opacity 420ms ease-out ${idx * 45}ms`,
+              }}
             />
           );
         })}
 
-        <polygon
-          points="490,205 374,432 606,432"
-          fill="url(#fbPrismFill)"
-          stroke="rgba(244, 244, 245, 0.85)"
-          strokeWidth="2"
-        />
-        <line
-          x1="425"
-          y1="345"
-          x2="548"
-          y2="342"
-          stroke="#ffffff"
-          strokeOpacity="0.72"
-          strokeWidth="4.5"
-        />
+        {/* Optical triangular glass prism */}
+        <g
+          style={{
+            opacity: showPrism ? 1 : 0,
+            transformOrigin: '490px 300px',
+            transform: showPrism ? 'scale(1)' : 'scale(0.84)',
+            transition: reducedMotion
+              ? 'none'
+              : 'opacity 480ms ease-out, transform 520ms cubic-bezier(0.16, 1, 0.3, 1)',
+          }}
+        >
+          <polygon
+            points="490,170 374,376 606,376"
+            fill="url(#fbPrismFill)"
+            stroke="rgba(244, 244, 245, 0.85)"
+            strokeWidth="2"
+          />
+          <line
+            x1="425"
+            y1="292"
+            x2="548"
+            y2="290"
+            stroke="#ffffff"
+            strokeOpacity={showSpectrum ? 0.72 : 0}
+            strokeWidth="4.5"
+          />
+        </g>
       </svg>
     </div>
   );

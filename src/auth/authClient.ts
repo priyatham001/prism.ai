@@ -586,10 +586,18 @@ export async function continueAsGuest(): Promise<{
     };
   }
 
+  const guestUser = result.data.user;
+  if (!guestUser.isGuest && !guestUser.providers.includes('guest')) {
+    return {
+      ok: false,
+      error: 'Received an invalid guest session response from the server.',
+    };
+  }
+
   if (typeof result.data.sessionToken === 'string') {
     setInMemorySessionToken(result.data.sessionToken);
   }
-  return { ok: true, user: result.data.user };
+  return { ok: true, user: guestUser };
 }
 
 export async function exchangeFirebaseIdToken(idToken: string): Promise<{
@@ -658,10 +666,13 @@ export async function signInWithFirebaseGoogle(): Promise<{
       };
     }
     if (code === 'auth/unauthorized-domain') {
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      const isAiStudioPreview = host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
       return {
         ok: false,
-        error:
-          'This preview domain is not yet authorized in Firebase Auth. Please try again from the primary app URL.',
+        error: isAiStudioPreview
+          ? 'This preview domain is not yet authorized in Firebase Auth. Please try again from the primary app URL.'
+          : `Domain "${host || 'current host'}" is not yet authorized in Firebase Auth. Add it under Firebase Console -> Authentication -> Settings -> Authorized domains.`,
       };
     }
     return {

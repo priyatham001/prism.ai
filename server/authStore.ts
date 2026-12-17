@@ -101,6 +101,27 @@ export const SESSION_COOKIE_NAME = 'prism_session';
 const isVercel = process.env['VERCEL'] === '1' || Boolean(process.env['VERCEL_ENV']);
 const DATA_DIR = isVercel ? '/tmp/prism-ai-data' : path.resolve(process.cwd(), '.data');
 const DB_FILE = path.join(DATA_DIR, 'prism-auth-db.json');
+const LOCAL_SECRET_FILE = path.join(DATA_DIR, '.auth-secret');
+
+function loadOrCreateLocalFallbackSecret(): Buffer {
+  if (isVercel) {
+    return crypto.randomBytes(32);
+  }
+  try {
+    if (fs.existsSync(LOCAL_SECRET_FILE)) {
+      const hex = fs.readFileSync(LOCAL_SECRET_FILE, 'utf8').trim();
+      if (/^[0-9a-f]{64}$/i.test(hex)) {
+        return Buffer.from(hex, 'hex');
+      }
+    }
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    const secret = crypto.randomBytes(32);
+    fs.writeFileSync(LOCAL_SECRET_FILE, secret.toString('hex'), { mode: 0o600 });
+    return secret;
+  } catch {
+    return crypto.randomBytes(32);
+  }
+}
 
 interface GlobalAuthStore {
   usersById: Map<string, StoredUser>;
@@ -133,7 +154,7 @@ function getStore(): GlobalAuthStore {
       pendingOAuthStates: new Map(),
       consumedOAuthJtis: new Map(),
       rateLimits: new Map(),
-      fallbackSecret: crypto.randomBytes(32),
+      fallbackSecret: loadOrCreateLocalFallbackSecret(),
       initialized: false,
       lastKvSyncAt: 0,
     };
@@ -171,6 +192,60 @@ function getEncryptionKey(): Buffer {
   }
   const store = getStore();
   return crypto.createHash('sha256').update(store.fallbackSecret).update('enc').digest();
+}
+
+export function encryptSensitiveValue(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', getEncryptionKey(), iv);
+  const ciphertext = Buffer.concat([cipher.update(plaintext, 'utf8'), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `ev1.${iv.toString('base64url')}.${authTag.toString('base64url')}.${ciphertext.toString('base64url')}`;
+}
+
+export function decryptSensitiveValue(sealed: string): string | null {
+  if (!sealed || !sealed.startsWith('ev1.')) return null;
+  const parts = sealed.split('.');
+  if (parts.length !== 4) return null;
+  try {
+    const iv = Buffer.from(parts[1], 'base64url');
+    const authTag = Buffer.from(parts[2], 'base64url');
+    const ciphertext = Buffer.from(parts[3], 'base64url');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', getEncryptionKey(), iv);
+    decipher.setAuthTag(authTag);
+    return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+  } catch {
+    return null;
+  }
+}
+
+export function signEphemeralPayload(payload: unknown): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getSigningKey())
+    .update(encoded)
+    .digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyEphemeralPayload<T>(token: string): T | null {
+  const dot = token.indexOf('.');
+  if (dot <= 0) return null;
+  const encoded = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = crypto
+    .createHmac('sha256', getSigningKey())
+    .update(encoded)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8')) as T;
+  } catch {
+    return null;
+  }
 }
 
 // ---------------------------------------------------------------------------
