@@ -1391,10 +1391,10 @@ async function getGenAiClient() {
     );
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
-    const { GoogleGenAI, ThinkingLevel } = await import("@google/genai");
+    const { GoogleGenAI: GoogleGenAI2, ThinkingLevel } = await import("@google/genai");
     cachedClient = {
       apiKey,
-      ai: new GoogleGenAI({
+      ai: new GoogleGenAI2({
         apiKey,
         httpOptions: {
           headers: { "User-Agent": "aistudio-build" }
@@ -11822,6 +11822,395 @@ var init_frameworkAnalyzer = __esm({
   }
 });
 
+// server/documentAnalyzer.ts
+import path9 from "node:path";
+import { unzipSync as unzipSync3 } from "fflate";
+function decodeXmlEntities(text2) {
+  return text2.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_m, dec) => {
+    const n = Number.parseInt(dec, 10);
+    return Number.isFinite(n) && n > 0 && n < 1114111 ? String.fromCodePoint(n) : "";
+  });
+}
+function stripXmlTags(xml, paragraphCloseTag) {
+  const withBreaks = paragraphCloseTag ? xml.replace(paragraphCloseTag, "\n") : xml;
+  return decodeXmlEntities(withBreaks.replace(/<[^>]+>/g, "")).replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
+}
+function safeUnzipOfficeArchive(buffer) {
+  if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
+    throw new ImportValidationError("Invalid Office OpenXML archive header.");
+  }
+  const unzipped = unzipSync3(new Uint8Array(buffer));
+  const entries = Object.keys(unzipped);
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new ImportValidationError("Archive contains too many internal XML entries.");
+  }
+  return unzipped;
+}
+function extractWordSections(buffer) {
+  const files = safeUnzipOfficeArchive(buffer);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const sections = [];
+  const mainDoc = files["word/document.xml"];
+  if (mainDoc) {
+    const text2 = stripXmlTags(decoder.decode(mainDoc), /<\/w:(?:p|tr)>/g);
+    if (text2) sections.push({ title: "Document Body", content: text2 });
+  }
+  for (const key of Object.keys(files).sort()) {
+    if (/^word\/(?:header|footer)\d*\.xml$/i.test(key)) {
+      const partText = stripXmlTags(decoder.decode(files[key]), /<\/w:p>/g);
+      if (partText) {
+        sections.push({
+          title: key.replace(/^word\//, "").replace(/\.xml$/i, ""),
+          content: partText
+        });
+      }
+    }
+  }
+  if (sections.length === 0) {
+    throw new ImportValidationError("No readable text content found in Word (.docx) document.");
+  }
+  return sections;
+}
+function colRefToIndex(ref) {
+  const letters = ref.replace(/\d+$/g, "").toUpperCase();
+  let col = 0;
+  for (let i = 0; i < letters.length; i += 1) {
+    col = col * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return Math.max(0, col - 1);
+}
+function extractExcelSections(buffer) {
+  const files = safeUnzipOfficeArchive(buffer);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const sharedStrings = [];
+  const ssBytes = files["xl/sharedStrings.xml"];
+  if (ssBytes) {
+    const ssXml = decoder.decode(ssBytes);
+    for (const siMatch of ssXml.matchAll(/<si\b[^>]*>([\s\S]*?)<\/si>/gi)) {
+      sharedStrings.push(stripXmlTags(siMatch[1] || ""));
+    }
+  }
+  const sheetNames = [];
+  const wbBytes = files["xl/workbook.xml"];
+  if (wbBytes) {
+    const wbXml = decoder.decode(wbBytes);
+    for (const sMatch of wbXml.matchAll(/<sheet\b[^>]*\bname=["']([^"']+)["']/gi)) {
+      sheetNames.push(decodeXmlEntities(sMatch[1] || "Sheet"));
+    }
+  }
+  const sheetFiles = Object.keys(files).filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/i.test(k)).sort((a, b) => {
+    const na = Number.parseInt(a.match(/(\d+)/)?.[1] || "0", 10);
+    const nb = Number.parseInt(b.match(/(\d+)/)?.[1] || "0", 10);
+    return na - nb;
+  });
+  const sections = [];
+  for (let idx = 0; idx < sheetFiles.length; idx += 1) {
+    const sheetXml = decoder.decode(files[sheetFiles[idx]]);
+    const title = sheetNames[idx] || `Sheet ${idx + 1}`;
+    const rows = [];
+    for (const rowMatch of sheetXml.matchAll(/<row\b[^>]*>([\s\S]*?)<\/row>/gi)) {
+      const rowXml = rowMatch[1] || "";
+      const cells = [];
+      for (const cellMatch of rowXml.matchAll(/<c\b([^>]*)>([\s\S]*?)<\/c>/gi)) {
+        const attrs = cellMatch[1] || "";
+        const body = cellMatch[2] || "";
+        const refMatch = attrs.match(/\br=["']([A-Z]+\d+)["']/i);
+        const typeMatch = attrs.match(/\bt=["']([^"']+)["']/i);
+        const colIdx = refMatch ? colRefToIndex(refMatch[1]) : cells.length;
+        const cellType = typeMatch?.[1] || "";
+        let val = "";
+        if (cellType === "inlineStr") {
+          val = stripXmlTags(body);
+        } else {
+          const vMatch = body.match(/<v\b[^>]*>([\s\S]*?)<\/v>/i);
+          const rawVal = vMatch ? vMatch[1].trim() : "";
+          if (cellType === "s") {
+            const sIdx = Number.parseInt(rawVal, 10);
+            val = Number.isFinite(sIdx) && sharedStrings[sIdx] !== void 0 ? sharedStrings[sIdx] : rawVal;
+          } else {
+            val = decodeXmlEntities(rawVal);
+          }
+        }
+        cells[colIdx] = val.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+      }
+      if (cells.some((c) => c && c.length > 0)) {
+        rows.push(cells.map((c) => c ?? ""));
+      }
+      if (rows.length >= 250) break;
+    }
+    if (rows.length > 0) {
+      const colCount = Math.max(...rows.map((r) => r.length));
+      const pad = (r) => Array.from({ length: colCount }, (_, i) => r[i] ?? "");
+      const header = pad(rows[0]);
+      const mdLines = [
+        `| ${header.join(" | ")} |`,
+        `| ${header.map(() => "---").join(" | ")} |`,
+        ...rows.slice(1).map((r) => `| ${pad(r).join(" | ")} |`)
+      ];
+      sections.push({ title, content: mdLines.join("\n") });
+    }
+  }
+  if (sections.length === 0) {
+    throw new ImportValidationError("No populated worksheets found in Excel (.xlsx) workbook.");
+  }
+  return sections;
+}
+function extractSlidesSections(buffer) {
+  const files = safeUnzipOfficeArchive(buffer);
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const slideKeys = Object.keys(files).filter((k) => /^ppt\/slides\/slide\d+\.xml$/i.test(k)).sort((a, b) => {
+    const na = Number.parseInt(a.match(/(\d+)/)?.[1] || "0", 10);
+    const nb = Number.parseInt(b.match(/(\d+)/)?.[1] || "0", 10);
+    return na - nb;
+  });
+  const sections = [];
+  for (const key of slideKeys) {
+    const num = key.match(/(\d+)/)?.[1] || String(sections.length + 1);
+    const slideText = stripXmlTags(decoder.decode(files[key]), /<\/a:p>/g);
+    const notesKey = `ppt/notesSlides/notesSlide${num}.xml`;
+    const notesText = files[notesKey] ? stripXmlTags(decoder.decode(files[notesKey]), /<\/a:p>/g) : "";
+    const combined = [
+      slideText || "(Empty slide text)",
+      ...notesText ? [`
+[Speaker Notes]
+${notesText}`] : []
+    ].join("\n");
+    sections.push({ title: `Slide ${num}`, content: combined });
+  }
+  if (sections.length === 0) {
+    throw new ImportValidationError("No slides found in PowerPoint (.pptx) presentation.");
+  }
+  return sections;
+}
+function extractCsvSections(fileName, buffer) {
+  const raw = buffer.toString("utf8").trim();
+  if (!raw) throw new ImportValidationError("Spreadsheet CSV file is empty.");
+  const lines = raw.split(/\r?\n/).slice(0, 250);
+  const rows = lines.map(
+    (line) => line.split(",").map((cell) => cell.trim().replace(/^"(.*)"$/, "$1").replace(/\|/g, "\\|"))
+  );
+  const cols = Math.max(...rows.map((r) => r.length));
+  const pad = (r) => Array.from({ length: cols }, (_, i) => r[i] ?? "");
+  const header = pad(rows[0]);
+  const md = [
+    `| ${header.join(" | ")} |`,
+    `| ${header.map(() => "---").join(" | ")} |`,
+    ...rows.slice(1).map((r) => `| ${pad(r).join(" | ")} |`)
+  ].join("\n");
+  return [{ title: path9.basename(fileName), content: md }];
+}
+async function analyzeUploadedDocument(params) {
+  const startedAt = Date.now();
+  const cleanName = path9.basename(params.fileName.trim() || "document");
+  const ext = path9.extname(cleanName).toLowerCase();
+  let buffer;
+  try {
+    buffer = Buffer.from(params.base64Data, "base64");
+  } catch {
+    throw new ImportValidationError("Invalid base64 document payload.");
+  }
+  if (buffer.length === 0) {
+    throw new ImportValidationError("Uploaded file is empty.");
+  }
+  if (buffer.length > MAX_DOC_BYTES) {
+    throw new ImportValidationError("Document exceeds 10 MB size limit.");
+  }
+  const userGoal = (params.prompt || "").trim() || "Read this document thoroughly and provide: (1) an Executive Summary, (2) Key Insights / Data Points / Decisions, and (3) Action Items or Risks.";
+  let docKind;
+  let mimeType;
+  let sections = [];
+  let extractedText = "";
+  if (ext === ".pdf") {
+    if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+      throw new ImportValidationError("Invalid PDF file header (%PDF signature missing).");
+    }
+    docKind = "pdf";
+    mimeType = "application/pdf";
+  } else if (ext === ".docx") {
+    docKind = "word";
+    mimeType = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    sections = extractWordSections(buffer);
+    extractedText = sections.map((s) => `## ${s.title}
+${s.content}`).join("\n\n").slice(0, 11e4);
+  } else if (ext === ".xlsx") {
+    docKind = "excel";
+    mimeType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+    sections = extractExcelSections(buffer);
+    extractedText = sections.map((s) => `## ${s.title}
+${s.content}`).join("\n\n").slice(0, 11e4);
+  } else if (ext === ".pptx") {
+    docKind = "slides";
+    mimeType = "application/vnd.openxmlformats-officedocument.presentationml.presentation";
+    sections = extractSlidesSections(buffer);
+    extractedText = sections.map((s) => `## ${s.title}
+${s.content}`).join("\n\n").slice(0, 11e4);
+  } else if (ext === ".csv") {
+    docKind = "csv";
+    mimeType = "text/csv";
+    sections = extractCsvSections(cleanName, buffer);
+    extractedText = sections[0]?.content.slice(0, 11e4) || "";
+  } else if (ext === ".txt" || ext === ".md" || ext === ".markdown") {
+    docKind = "text";
+    mimeType = ext === ".md" || ext === ".markdown" ? "text/markdown" : "text/plain";
+    extractedText = buffer.toString("utf8").slice(0, 11e4);
+    sections = [{ title: cleanName, content: extractedText }];
+  } else {
+    throw new ImportValidationError(
+      "Unsupported file format. Upload PDF (.pdf), Word (.docx), Excel (.xlsx / .csv), PowerPoint Slides (.pptx), Markdown (.md), or Text (.txt)."
+    );
+  }
+  const apiKey = getConfiguredApiKey();
+  if (!apiKey) {
+    if (docKind === "pdf") {
+      throw new AiServiceError(
+        "PDF multimodal reading & summarization requires GEMINI_API_KEY configured on the server.",
+        422,
+        "MISSING_API_KEY"
+      );
+    }
+    return {
+      ok: true,
+      fileName: cleanName,
+      docKind,
+      mimeType,
+      charCount: extractedText.length,
+      extractedText,
+      sections,
+      aiSummary: null,
+      aiConfigured: false,
+      aiNotice: "GEMINI_API_KEY is not configured on the server. Extracted document content is ready to inspect or attach to chat once configured.",
+      durationMs: Date.now() - startedAt
+    };
+  }
+  try {
+    const { ai } = await getGenAiClient();
+    const contents = docKind === "pdf" ? [
+      {
+        inlineData: {
+          data: buffer.toString("base64"),
+          mimeType: "application/pdf"
+        }
+      },
+      `Analyze the attached PDF "${cleanName}".
+
+Instruction: ${userGoal}`
+    ] : `Analyze the following ${docKind.toUpperCase()} document "${cleanName}".
+
+Instruction: ${userGoal}
+
+Document Content:
+${extractedText}`;
+    const resp = await ai.models.generateContent({
+      model: PRISM_AI_MODEL,
+      contents,
+      config: {
+        systemInstruction: "You are PRISM AI Document Analyst. Summarize PDFs, Word documents, Excel spreadsheets, and PowerPoint presentations with crisp headings, exact metrics, and zero hallucinated facts.",
+        temperature: 0.2
+      }
+    });
+    const summary = (resp.text || "").trim();
+    if (docKind === "pdf") {
+      extractedText = summary;
+      sections = [{ title: "Gemini PDF Analysis", content: summary }];
+    }
+    return {
+      ok: true,
+      fileName: cleanName,
+      docKind,
+      mimeType,
+      charCount: extractedText.length,
+      extractedText,
+      sections,
+      aiSummary: summary || null,
+      aiConfigured: true,
+      model: PRISM_AI_MODEL,
+      durationMs: Date.now() - startedAt
+    };
+  } catch (err) {
+    throw mapProviderError(err);
+  }
+}
+var MAX_DOC_BYTES, MAX_ZIP_ENTRIES;
+var init_documentAnalyzer = __esm({
+  "server/documentAnalyzer.ts"() {
+    init_aiService();
+    init_zipImportService();
+    MAX_DOC_BYTES = 10 * 1024 * 1024;
+    MAX_ZIP_ENTRIES = 1200;
+  }
+});
+
+// server/liveVoiceService.ts
+import { GoogleGenAI, Modality } from "@google/genai";
+async function createLiveVoiceEphemeralToken(params) {
+  const apiKey = getConfiguredApiKey();
+  if (!apiKey) {
+    throw new AiServiceError(
+      "Real-time Gemini Live voice requires GEMINI_API_KEY on the server.",
+      422,
+      "MISSING_API_KEY"
+    );
+  }
+  const contextHint = params?.studioContextSummary?.trim().slice(0, 2e3) || "";
+  const systemText = [
+    "You are PRISM AI in real-time voice conversation mode. Speak naturally, warmly, and concisely in 2 to 4 sentences per turn unless asked for deeper technical analysis.",
+    contextHint ? `
+Active Workspace Context:
+${contextHint}` : ""
+  ].join("");
+  const expireTime = new Date(Date.now() + 30 * 60 * 1e3).toISOString();
+  const newSessionExpireTime = new Date(Date.now() + 2 * 60 * 1e3).toISOString();
+  try {
+    const client = new GoogleGenAI({
+      apiKey,
+      httpOptions: { apiVersion: "v1beta" }
+    });
+    const authToken = await client.authTokens.create({
+      config: {
+        uses: 1,
+        expireTime,
+        newSessionExpireTime,
+        liveConnectConstraints: {
+          model: GEMINI_LIVE_MODEL,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            sessionResumption: {},
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            systemInstruction: {
+              parts: [{ text: systemText }]
+            }
+          }
+        }
+      }
+    });
+    const tokenValue = (authToken.name || "").trim();
+    if (!tokenValue) {
+      throw new AiServiceError(
+        "Gemini Live provisioning did not return an ephemeral token.",
+        502,
+        "LIVE_TOKEN_ERROR"
+      );
+    }
+    return {
+      ok: true,
+      token: tokenValue,
+      model: GEMINI_LIVE_MODEL,
+      expiresAt: expireTime
+    };
+  } catch (err) {
+    if (err instanceof AiServiceError) throw err;
+    throw mapProviderError(err);
+  }
+}
+var GEMINI_LIVE_MODEL;
+var init_liveVoiceService = __esm({
+  "server/liveVoiceService.ts"() {
+    init_aiService();
+    GEMINI_LIVE_MODEL = "gemini-3.1-flash-live-preview";
+  }
+});
+
 // server/workspaceGitRoutes.ts
 import { Type as Type2 } from "@google/genai";
 function normalizeOps(rawOps) {
@@ -12143,6 +12532,54 @@ ${contextBlocks}`,
       res.status(500).json({ error: "Unable to generate multi-file patch plan right now." });
     }
   });
+  app.post("/api/docs/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`docs_analyze:${user.id}`, 25, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many document analysis requests. Please wait a moment." });
+      return;
+    }
+    const fileName = typeof req.body?.fileName === "string" ? req.body.fileName.trim() : "";
+    const base64Data = typeof req.body?.base64Data === "string" ? req.body.base64Data.trim() : "";
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt : void 0;
+    if (!fileName || !base64Data) {
+      res.status(400).json({ error: "fileName and base64Data are required." });
+      return;
+    }
+    try {
+      const result = await analyzeUploadedDocument({ fileName, base64Data, prompt });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error("Document analyzer error:", err);
+      res.status(500).json({ error: "Unable to analyze document right now." });
+    }
+  });
+  app.post("/api/ai/live/token", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`live_token:${user.id}`, 20, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many Live Voice session requests. Please wait a moment." });
+      return;
+    }
+    const studioContextSummary = typeof req.body?.studioContextSummary === "string" ? req.body.studioContextSummary : void 0;
+    try {
+      const result = await createLiveVoiceEphemeralToken({ studioContextSummary });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error("Gemini Live ephemeral token error:", err);
+      res.status(500).json({ error: "Unable to provision Gemini Live session token." });
+    }
+  });
 }
 var MULTI_FILE_PATCH_SCHEMA;
 var init_workspaceGitRoutes = __esm({
@@ -12153,6 +12590,8 @@ var init_workspaceGitRoutes = __esm({
     init_importStore();
     init_zipImportService();
     init_frameworkAnalyzer();
+    init_documentAnalyzer();
+    init_liveVoiceService();
     MULTI_FILE_PATCH_SCHEMA = {
       type: Type2.OBJECT,
       properties: {

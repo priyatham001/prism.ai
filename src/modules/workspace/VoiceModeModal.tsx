@@ -6,6 +6,7 @@ import {
   MicOff,
   Pause,
   Play,
+  Radio,
   Send,
   Volume2,
   VolumeX,
@@ -14,7 +15,9 @@ import {
 import type { AiConversation, AiWorkspaceMode } from '../../types/contracts';
 import type { StudioSharedContext } from './AiWorkspaceView';
 import { streamAiChatMessage } from '../../services/workspaceService';
+import { requestGeminiLiveToken } from '../../services/reviewService';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
+import { GeminiLiveVoiceSession } from './geminiLiveClient';
 import {
   SpeechRecognitionInstance,
   getSpeechRecognitionCtor,
@@ -58,6 +61,8 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const [phase, setPhase] = useState<VoicePhase>('idle');
   const [mutedOutput, setMutedOutput] = useState(false);
   const [speechPaused, setSpeechPaused] = useState(false);
+  const [voiceEngine, setVoiceEngine] = useState<'browser' | 'gemini_live'>('browser');
+  const [liveConnected, setLiveConnected] = useState(false);
   const [userTranscript, setUserTranscript] = useState('');
   const [assistantSubtitle, setAssistantSubtitle] = useState('');
   const [error, setError] = useState<string | null>(null);
@@ -65,6 +70,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const [fallbackInput, setFallbackInput] = useState('');
   const [speechSupported] = useState(() => Boolean(getSpeechRecognitionCtor()));
 
+  const liveSessionRef = useRef<GeminiLiveVoiceSession | null>(null);
   const activeConvIdRef = useRef<string | null>(conversationId);
   const voiceHistoryRef = useRef<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
@@ -91,12 +97,21 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
 
   useEffect(() => {
     mutedRef.current = mutedOutput;
+    liveSessionRef.current?.setMutedOutput(mutedOutput);
     if (mutedOutput && isSpeechSynthesisSupported()) {
       window.speechSynthesis.cancel();
       speechQueueCountRef.current = 0;
       setSpeechPaused(false);
     }
   }, [mutedOutput]);
+
+  const stopGeminiLive = useCallback(() => {
+    if (liveSessionRef.current) {
+      liveSessionRef.current.close();
+      liveSessionRef.current = null;
+    }
+    setLiveConnected(false);
+  }, []);
 
   useEffect(() => {
     openRef.current = open;
@@ -400,6 +415,75 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     }
   }, [cancelAllSpeech, startAudioMeter, stopRecognition, submitVoicePrompt]);
 
+  const startGeminiLive = useCallback(async () => {
+    stopRecognition();
+    cancelAllSpeech();
+    stopAudioMeter();
+    stopGeminiLive();
+
+    setError(null);
+    setUserTranscript('');
+    setAssistantSubtitle('');
+    setPhase('thinking');
+
+    const contextSummary =
+      studioContext && studioContext.filesCount > 0
+        ? `Workspace: ${studioContext.sourceLabel} (${studioContext.filesCount} files). Active file: ${
+            studioContext.activeFile?.path || 'none'
+          }.${
+            studioContext.selectedFinding
+              ? ` Selected finding L${studioContext.selectedFinding.startLine}: ${studioContext.selectedFinding.title}`
+              : ''
+          }`
+        : '';
+
+    try {
+      const tokenRes = await requestGeminiLiveToken(contextSummary);
+      if (!openRef.current) return;
+
+      const live = new GeminiLiveVoiceSession({
+        onStatus: (state) => {
+          if (!openRef.current) return;
+          if (state === 'connecting') setPhase('thinking');
+          else if (state === 'listening') {
+            setLiveConnected(true);
+            setPhase('listening');
+          } else if (state === 'speaking') {
+            setPhase('speaking');
+          } else {
+            setLiveConnected(false);
+            setPhase('idle');
+          }
+        },
+        onInputTranscript: (txt) => {
+          setUserTranscript((prev) => `${prev}${txt}`.trim());
+        },
+        onOutputTranscript: (txt) => {
+          setAssistantSubtitle((prev) => `${prev}${txt}`);
+        },
+        onAudioLevel: (lvl) => {
+          setAudioLevel(lvl);
+        },
+        onError: (msg) => {
+          setError(msg);
+          setPhase('idle');
+          setLiveConnected(false);
+        },
+      });
+      live.setMutedOutput(mutedRef.current);
+      liveSessionRef.current = live;
+      await live.connect(tokenRes.token, tokenRes.model);
+    } catch (err) {
+      setLiveConnected(false);
+      setPhase('idle');
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Unable to start Gemini Live real-time audio session.',
+      );
+    }
+  }, [cancelAllSpeech, stopAudioMeter, stopGeminiLive, stopRecognition, studioContext]);
+
   useEffect(() => {
     startListeningRef.current = startListening;
   }, [startListening]);
@@ -421,6 +505,8 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       stopRecognition();
       cancelAllSpeech();
       stopAudioMeter();
+      stopGeminiLive();
+      setVoiceEngine('browser');
       setPhase('idle');
     }
 
@@ -429,8 +515,17 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
       stopRecognition();
       cancelAllSpeech();
       stopAudioMeter();
+      stopGeminiLive();
     };
-  }, [open, speechSupported, startListening, stopRecognition, cancelAllSpeech, stopAudioMeter]);
+  }, [
+    open,
+    speechSupported,
+    startListening,
+    stopRecognition,
+    cancelAllSpeech,
+    stopAudioMeter,
+    stopGeminiLive,
+  ]);
 
   if (!open) return null;
 
@@ -457,6 +552,14 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
             : 'Type below — PRISM AI will reply aloud';
 
   const handleOrbClick = () => {
+    if (voiceEngine === 'gemini_live') {
+      if (liveConnected) {
+        stopGeminiLive();
+      } else {
+        void startGeminiLive();
+      }
+      return;
+    }
     if (phase === 'listening') {
       stopRecognition();
       setPhase('idle');
@@ -485,6 +588,12 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
     if (!fallbackInput.trim()) return;
     const text = fallbackInput;
     setFallbackInput('');
+    if (voiceEngine === 'gemini_live' && liveSessionRef.current && liveConnected) {
+      setUserTranscript(text);
+      setAssistantSubtitle('');
+      liveSessionRef.current.sendText(text);
+      return;
+    }
     void submitVoicePrompt(text);
   };
 
@@ -527,15 +636,50 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          title="Close Voice Mode"
-          aria-label="Close Voice Mode"
-          className="p-2.5 rounded-full border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] transition-colors cursor-pointer"
-        >
-          <X className="w-4 h-4" />
-        </button>
+        <div className="flex items-center gap-2">
+          <div className="inline-flex items-center rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] p-0.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => {
+                setVoiceEngine('browser');
+                stopGeminiLive();
+                if (speechSupported) startListening();
+              }}
+              className={`px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                voiceEngine === 'browser'
+                  ? 'bg-zinc-900 text-white dark:bg-[#F4F6F8] dark:text-[#0B0D10]'
+                  : 'text-zinc-500 dark:text-[#9BA4B0]'
+              }`}
+            >
+              Browser Speech
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setVoiceEngine('gemini_live');
+                void startGeminiLive();
+              }}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-medium transition-colors cursor-pointer ${
+                voiceEngine === 'gemini_live'
+                  ? 'bg-sky-600 text-white'
+                  : 'text-zinc-500 dark:text-[#9BA4B0]'
+              }`}
+            >
+              <Radio className="w-3 h-3" />
+              <span>Gemini Live API</span>
+            </button>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            title="Close Voice Mode"
+            aria-label="Close Voice Mode"
+            className="p-2.5 rounded-full border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] hover:bg-zinc-100 dark:hover:bg-[#1f252e] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] transition-colors cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
       </div>
 
       {/* Center Reactive Prism Orb + Live Captions */}

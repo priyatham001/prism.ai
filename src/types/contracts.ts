@@ -534,6 +534,35 @@ export interface MultiFilePatchPlan {
   patches: MultiFilePatchItem[];
 }
 
+export type AnalyzedDocKind = 'pdf' | 'word' | 'excel' | 'slides' | 'csv' | 'text';
+
+export interface AnalyzedDocSection {
+  title: string;
+  content: string;
+}
+
+export interface DocumentAnalysisResult {
+  ok: true;
+  fileName: string;
+  docKind: AnalyzedDocKind;
+  mimeType: string;
+  charCount: number;
+  extractedText: string;
+  sections: AnalyzedDocSection[];
+  aiSummary: string | null;
+  aiConfigured: boolean;
+  aiNotice?: string;
+  model?: string;
+  durationMs: number;
+}
+
+export interface GeminiLiveTokenResponse {
+  ok: true;
+  token: string;
+  model: string;
+  expiresAt: string;
+}
+
 export interface GitHubConnectionStatus {
   oauthConfigured: boolean;
   connected: boolean;

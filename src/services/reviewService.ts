@@ -1,5 +1,7 @@
 import type {
+  DocumentAnalysisResult,
   FrameworkAnalysisResult,
+  GeminiLiveTokenResponse,
   GitCommitResult,
   GitHubBranchSummary,
   GitHubCommitSummary,
@@ -315,5 +317,25 @@ export function generateAiPatchPlan(payload: {
   return apiRequest('/api/code/patch-plan', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export function analyzeDocumentFile(payload: {
+  fileName: string;
+  base64Data: string;
+  prompt?: string;
+}): Promise<DocumentAnalysisResult> {
+  return apiRequest('/api/docs/analyze', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function requestGeminiLiveToken(
+  studioContextSummary?: string,
+): Promise<GeminiLiveTokenResponse> {
+  return apiRequest('/api/ai/live/token', {
+    method: 'POST',
+    body: JSON.stringify({ studioContextSummary: studioContextSummary || '' }),
   });
 }

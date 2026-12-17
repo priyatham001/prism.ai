@@ -23,6 +23,8 @@ import {
   sanitizeArchivePath,
 } from './zipImportService.ts';
 import { analyzeImportedFramework } from './frameworkAnalyzer.ts';
+import { analyzeUploadedDocument } from './documentAnalyzer.ts';
+import { createLiveVoiceEphemeralToken } from './liveVoiceService.ts';
 import type {
   MultiFilePatchItem,
   MultiFilePatchPlan,
@@ -438,6 +440,64 @@ export function registerWorkspaceGitRoutes(app: Express, deps: WorkspaceGitRoute
       }
       console.error('Multi-file patch plan error:', err);
       res.status(500).json({ error: 'Unable to generate multi-file patch plan right now.' });
+    }
+  });
+
+  // Document & Office Analyzer (PDF, Word .docx, Excel .xlsx/.csv, PowerPoint .pptx)
+  app.post('/api/docs/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`docs_analyze:${user.id}`, 25, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many document analysis requests. Please wait a moment.' });
+      return;
+    }
+
+    const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName.trim() : '';
+    const base64Data = typeof req.body?.base64Data === 'string' ? req.body.base64Data.trim() : '';
+    const prompt = typeof req.body?.prompt === 'string' ? req.body.prompt : undefined;
+
+    if (!fileName || !base64Data) {
+      res.status(400).json({ error: 'fileName and base64Data are required.' });
+      return;
+    }
+
+    try {
+      const result = await analyzeUploadedDocument({ fileName, base64Data, prompt });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof ImportValidationError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error('Document analyzer error:', err);
+      res.status(500).json({ error: 'Unable to analyze document right now.' });
+    }
+  });
+
+  // Real-time Gemini Live API Ephemeral Token minting (never exposes GEMINI_API_KEY)
+  app.post('/api/ai/live/token', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`live_token:${user.id}`, 20, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many Live Voice session requests. Please wait a moment.' });
+      return;
+    }
+
+    const studioContextSummary =
+      typeof req.body?.studioContextSummary === 'string' ? req.body.studioContextSummary : undefined;
+
+    try {
+      const result = await createLiveVoiceEphemeralToken({ studioContextSummary });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error('Gemini Live ephemeral token error:', err);
+      res.status(500).json({ error: 'Unable to provision Gemini Live session token.' });
     }
   });
 }

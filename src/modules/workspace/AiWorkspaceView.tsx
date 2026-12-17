@@ -59,6 +59,9 @@ import type { PlusImportTab } from './PlusImportModal';
 const PlusImportModal = lazy(() =>
   import('./PlusImportModal').then((m) => ({ default: m.PlusImportModal })),
 );
+const DocumentAnalyzerModal = lazy(() =>
+  import('./DocumentAnalyzerModal').then((m) => ({ default: m.DocumentAnalyzerModal })),
+);
 import {
   WorkspaceApiError,
   fetchAiHealthStatus,
@@ -278,6 +281,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     open: false,
     tab: 'github',
   });
+  const [docAnalyzerOpen, setDocAnalyzerOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
@@ -1235,7 +1239,18 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                     </button>
                   )}
 
-                  <div className="border-t border-zinc-100 dark:border-white/[0.08] pt-1.5 mt-1">
+                  <div className="border-t border-zinc-100 dark:border-white/[0.08] pt-1.5 mt-1 space-y-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setToolsPopoverOpen(false);
+                        setDocAnalyzerOpen(true);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-1.5 rounded-xl bg-sky-500/10 text-sky-700 dark:text-sky-300 hover:bg-sky-500/18 text-xs font-medium transition-colors cursor-pointer"
+                    >
+                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <span>Analyze Docs (PDF, Word, Excel, Slides)</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2023,6 +2038,28 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             onRunCodeReview={(detail, paths) => {
               onSetImportContext?.(detail, paths);
               onRunCodeReviewForImport?.(detail, paths);
+            }}
+          />
+        </Suspense>
+      )}
+
+      {docAnalyzerOpen && (
+        <Suspense
+          fallback={
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
+              <Loader2 className="w-6 h-6 animate-spin text-white" />
+            </div>
+          }
+        >
+          <DocumentAnalyzerModal
+            open={docAnalyzerOpen}
+            onClose={() => setDocAnalyzerOpen(false)}
+            onAttachToChat={(attachment, suggestedPrompt) => {
+              setAttachments((prev) => [...prev.slice(-3), attachment]);
+              if (suggestedPrompt && !prompt.trim()) {
+                setPrompt(suggestedPrompt);
+              }
+              textareaRef.current?.focus();
             }}
           />
         </Suspense>
