@@ -1311,8 +1311,8 @@ function getConfiguredApiKey() {
   }
   return key;
 }
-async function getGenAiClient() {
-  const apiKey = getConfiguredApiKey();
+async function getGenAiClient(apiKeyOverride) {
+  const apiKey = apiKeyOverride && apiKeyOverride.trim() || getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
       "AI configuration is missing.",
@@ -2051,7 +2051,7 @@ async function streamPrismReply(params) {
     params.onEvent({ type: "step", step });
   };
   try {
-    const { ai, ThinkingLevel } = await getGenAiClient();
+    const { ai, ThinkingLevel } = await getGenAiClient(params.apiKeyOverride);
     const prepStart = Date.now();
     const { contents, systemInstruction, includedHistoryCount, truncatedHistory } = prepareConversationContents({
       history: params.history,
@@ -2363,18 +2363,18 @@ var init_aiService = __esm({
         this.retryAfterMs = options?.retryAfterMs;
       }
     };
-    PRISM_AI_MODEL = "gemini-3.5-flash-lite";
-    MAX_TOTAL_REQUEST_BUDGET_MS = 52e3;
-    FAST_ATTEMPT_TIMEOUT_MS = 22e3;
-    DEEP_ATTEMPT_TIMEOUT_MS = 32e3;
-    STREAM_CHUNK_IDLE_TIMEOUT_MS = 24e3;
-    HEALTH_CHECK_TIMEOUT_MS = 7e3;
+    PRISM_AI_MODEL = "gemini-2.0-flash";
+    MAX_TOTAL_REQUEST_BUDGET_MS = 28e3;
+    FAST_ATTEMPT_TIMEOUT_MS = 14e3;
+    DEEP_ATTEMPT_TIMEOUT_MS = 2e4;
+    STREAM_CHUNK_IDLE_TIMEOUT_MS = 14e3;
+    HEALTH_CHECK_TIMEOUT_MS = 6e3;
     HEALTH_CACHE_TTL_MS = 6e4;
     HEALTH_UNAVAILABLE_TTL_MS = 2e4;
     HEALTH_FORCE_COOLDOWN_MS = 1e4;
-    MAX_RETRIES = 4;
-    BASE_RETRY_DELAY_MS = 550;
-    MAX_RETRY_DELAY_MS = 4500;
+    MAX_RETRIES = 1;
+    BASE_RETRY_DELAY_MS = 350;
+    MAX_RETRY_DELAY_MS = 1500;
     MAX_HISTORY_TURNS = 24;
     MAX_HISTORY_CHARS = 64e3;
     MAX_TOTAL_PAYLOAD_CHARS = 165e3;
@@ -2388,482 +2388,6 @@ var init_aiService = __esm({
     cachedClient = null;
     cachedHealthReport = null;
     inFlightHealthCheck = null;
-  }
-});
-
-// server/workspaceStore.ts
-import crypto3 from "node:crypto";
-import fs2 from "node:fs";
-import path2 from "node:path";
-function getStore2() {
-  if (!globalRef2.__prismWorkspaceStore) {
-    globalRef2.__prismWorkspaceStore = {
-      projectsById: /* @__PURE__ */ new Map(),
-      conversationsById: /* @__PURE__ */ new Map(),
-      savedById: /* @__PURE__ */ new Map(),
-      prefsByUserId: /* @__PURE__ */ new Map(),
-      codeReviewsById: /* @__PURE__ */ new Map(),
-      initialized: false,
-      lastKvSyncAt: 0
-    };
-  }
-  const store = globalRef2.__prismWorkspaceStore;
-  if (!store.codeReviewsById) {
-    store.codeReviewsById = /* @__PURE__ */ new Map();
-  }
-  if (!store.initialized) {
-    store.initialized = true;
-    loadFromDisk2(store);
-  }
-  return store;
-}
-function getKvConfig2() {
-  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
-  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
-  if (!url || !token) return null;
-  return { url, token };
-}
-function serializeStore2(store) {
-  return {
-    projects: Array.from(store.projectsById.values()),
-    conversations: Array.from(store.conversationsById.values()),
-    savedItems: Array.from(store.savedById.values()),
-    preferences: Array.from(store.prefsByUserId.entries()).map(([userId, prefs]) => ({
-      userId,
-      prefs
-    })),
-    codeReviews: Array.from(store.codeReviewsById.values())
-  };
-}
-function hydrateStore2(store, parsed) {
-  if (Array.isArray(parsed.projects)) {
-    for (const p of parsed.projects) {
-      if (p?.id && p?.userId) store.projectsById.set(p.id, p);
-    }
-  }
-  if (Array.isArray(parsed.conversations)) {
-    for (const c of parsed.conversations) {
-      if (c?.id && c?.userId) {
-        store.conversationsById.set(c.id, {
-          ...c,
-          mode: c.mode || "general",
-          messages: Array.isArray(c.messages) ? c.messages : []
-        });
-      }
-    }
-  }
-  if (Array.isArray(parsed.savedItems)) {
-    for (const s of parsed.savedItems) {
-      if (s?.id && s?.userId) store.savedById.set(s.id, s);
-    }
-  }
-  if (Array.isArray(parsed.preferences)) {
-    for (const entry of parsed.preferences) {
-      if (entry?.userId && entry?.prefs) {
-        store.prefsByUserId.set(entry.userId, entry.prefs);
-      }
-    }
-  }
-  if (Array.isArray(parsed.codeReviews)) {
-    for (const rev of parsed.codeReviews) {
-      if (rev?.scanId && rev?.userId) {
-        store.codeReviewsById.set(rev.scanId, rev);
-      }
-    }
-  }
-}
-function loadFromDisk2(store) {
-  try {
-    if (!fs2.existsSync(DB_FILE2)) return;
-    const raw = fs2.readFileSync(DB_FILE2, "utf8");
-    const parsed = JSON.parse(raw);
-    hydrateStore2(store, parsed);
-  } catch {
-  }
-}
-function persistToDisk2(store) {
-  try {
-    const resolvedDb = path2.resolve(DB_FILE2);
-    if (!resolvedDb.startsWith(DATA_DIR2 + path2.sep)) return;
-    if (!fs2.existsSync(DATA_DIR2)) {
-      fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
-    }
-    const payload = serializeStore2(store);
-    const tmpFile = `${resolvedDb}.${crypto3.randomBytes(6).toString("hex")}.tmp`;
-    fs2.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs2.renameSync(tmpFile, resolvedDb);
-  } catch {
-  }
-}
-async function syncWorkspaceFromRemote(force = false) {
-  const kv = getKvConfig2();
-  if (!kv) return;
-  const store = getStore2();
-  const now = Date.now();
-  if (!force && now - store.lastKvSyncAt < 500) return;
-  try {
-    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_WORKSPACE_KEY)}`, {
-      headers: { Authorization: `Bearer ${kv.token}` }
-    });
-    if (!resp.ok) return;
-    const data = await resp.json();
-    if (typeof data.result === "string" && data.result.length > 0) {
-      const parsed = JSON.parse(data.result);
-      hydrateStore2(store, parsed);
-    }
-    store.lastKvSyncAt = Date.now();
-  } catch {
-  }
-}
-async function flushWorkspaceStore() {
-  const store = getStore2();
-  persistToDisk2(store);
-  const kv = getKvConfig2();
-  if (!kv) return;
-  try {
-    const payload = JSON.stringify(serializeStore2(store));
-    await fetch(`${kv.url}/set/${encodeURIComponent(KV_WORKSPACE_KEY)}`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${kv.token}`,
-        "Content-Type": "application/json"
-      },
-      body: payload
-    });
-    store.lastKvSyncAt = Date.now();
-  } catch {
-  }
-}
-function byNewest(a, b) {
-  const tsA = Date.parse(a.updatedAt || a.createdAt) || 0;
-  const tsB = Date.parse(b.updatedAt || b.createdAt) || 0;
-  return tsB - tsA;
-}
-function buildConversationTitle(prompt) {
-  const singleLine = prompt.replace(/\s+/g, " ").trim();
-  if (singleLine.length <= 58) return singleLine || "New conversation";
-  return `${singleLine.slice(0, 55).trimEnd()}...`;
-}
-function listUserProjects(userId) {
-  const store = getStore2();
-  return Array.from(store.projectsById.values()).filter((p) => p.userId === userId).sort(byNewest);
-}
-function getUserProject(userId, projectId) {
-  const store = getStore2();
-  const project = store.projectsById.get(projectId);
-  if (!project || project.userId !== userId) return null;
-  return project;
-}
-async function createUserProject(userId, input) {
-  const store = getStore2();
-  const existing = listUserProjects(userId);
-  if (existing.length >= MAX_PROJECTS_PER_USER) {
-    throw new Error("PROJECT_LIMIT_REACHED");
-  }
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const project = {
-    id: `prj_${crypto3.randomBytes(8).toString("hex")}`,
-    userId,
-    name: input.name.trim().slice(0, 80),
-    description: (input.description || "").trim().slice(0, 400),
-    notes: (input.notes || "").trim().slice(0, 8e3),
-    createdAt: now,
-    updatedAt: now
-  };
-  store.projectsById.set(project.id, project);
-  await flushWorkspaceStore();
-  return project;
-}
-async function updateUserProject(userId, projectId, patch) {
-  const store = getStore2();
-  const project = store.projectsById.get(projectId);
-  if (!project || project.userId !== userId) return null;
-  if (typeof patch.name === "string") {
-    const trimmed = patch.name.trim();
-    if (trimmed.length >= 1) project.name = trimmed.slice(0, 80);
-  }
-  if (typeof patch.description === "string") {
-    project.description = patch.description.trim().slice(0, 400);
-  }
-  if (typeof patch.notes === "string") {
-    project.notes = patch.notes.slice(0, 8e3);
-  }
-  project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
-  await flushWorkspaceStore();
-  return project;
-}
-async function deleteUserProject(userId, projectId) {
-  const store = getStore2();
-  const project = store.projectsById.get(projectId);
-  if (!project || project.userId !== userId) return false;
-  store.projectsById.delete(projectId);
-  for (const conv of store.conversationsById.values()) {
-    if (conv.userId === userId && conv.projectId === projectId) {
-      conv.projectId = null;
-    }
-  }
-  for (const item of store.savedById.values()) {
-    if (item.userId === userId && item.projectId === projectId) {
-      item.projectId = null;
-    }
-  }
-  const prefs = store.prefsByUserId.get(userId);
-  if (prefs && prefs.defaultProjectId === projectId) {
-    prefs.defaultProjectId = null;
-  }
-  await flushWorkspaceStore();
-  return true;
-}
-function listUserConversations(userId, query) {
-  const store = getStore2();
-  const q = (query || "").trim().toLowerCase();
-  const list = Array.from(store.conversationsById.values()).filter((c) => c.userId === userId).sort(byNewest);
-  if (!q) return list;
-  return list.filter(
-    (c) => c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q))
-  );
-}
-function getUserConversation(userId, conversationId) {
-  const store = getStore2();
-  const conv = store.conversationsById.get(conversationId);
-  if (!conv || conv.userId !== userId) return null;
-  return conv;
-}
-async function appendConversationExchange(params) {
-  const store = getStore2();
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  const replyNow = new Date(Date.now() + 1).toISOString();
-  let conversation = null;
-  if (params.conversationId) {
-    const existing = store.conversationsById.get(params.conversationId);
-    if (existing && existing.userId === params.userId) {
-      conversation = existing;
-    }
-  }
-  if (!conversation) {
-    const existingList = listUserConversations(params.userId);
-    if (existingList.length >= MAX_CONVERSATIONS_PER_USER) {
-      const oldest = existingList[existingList.length - 1];
-      if (oldest) store.conversationsById.delete(oldest.id);
-    }
-    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto3.randomBytes(8).toString("hex")}`;
-    const rehydratedMessages = Array.isArray(params.priorMessages) ? params.priorMessages.slice(-24).map((turn, idx) => ({
-      id: `msg_prev_${idx}_${crypto3.randomBytes(3).toString("hex")}`,
-      role: turn.role,
-      content: turn.content,
-      createdAt: now
-    })) : [];
-    conversation = {
-      id: safeConversationId,
-      userId: params.userId,
-      title: params.conversationTitle && params.conversationTitle.trim().slice(0, 80) || buildConversationTitle(rehydratedMessages[0]?.content || params.userPrompt),
-      projectId: params.projectId ?? null,
-      mode: params.mode,
-      messages: rehydratedMessages,
-      createdAt: now,
-      updatedAt: now
-    };
-    store.conversationsById.set(conversation.id, conversation);
-  } else {
-    conversation.mode = params.mode;
-    if (params.projectId !== void 0) {
-      conversation.projectId = params.projectId;
-    }
-    if (params.replaceFromMessageId) {
-      const cutIdx = conversation.messages.findIndex((m) => m.id === params.replaceFromMessageId);
-      if (cutIdx >= 0) {
-        conversation.messages = conversation.messages.slice(0, cutIdx);
-      }
-    }
-  }
-  const userMessage = {
-    id: `msg_${crypto3.randomBytes(6).toString("hex")}`,
-    role: "user",
-    content: params.userPrompt,
-    createdAt: now,
-    ...params.attachmentNames && params.attachmentNames.length > 0 ? { attachmentNames: params.attachmentNames } : {}
-  };
-  const assistantMessage = {
-    id: `msg_${crypto3.randomBytes(6).toString("hex")}`,
-    role: "assistant",
-    content: params.assistantReply,
-    createdAt: replyNow,
-    model: params.model,
-    ...params.processSteps && params.processSteps.length > 0 ? { processSteps: params.processSteps } : {},
-    ...params.thoughts ? { thoughts: params.thoughts } : {},
-    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {},
-    ...typeof params.tokensUsed === "number" ? { tokensUsed: params.tokensUsed } : {}
-  };
-  conversation.messages.push(userMessage, assistantMessage);
-  if (conversation.messages.length > MAX_MESSAGES_PER_CONVERSATION) {
-    conversation.messages = conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION);
-  }
-  conversation.updatedAt = replyNow;
-  await flushWorkspaceStore();
-  return { conversation, userMessage, assistantMessage };
-}
-async function deleteUserConversation(userId, conversationId) {
-  const store = getStore2();
-  const conv = store.conversationsById.get(conversationId);
-  if (!conv || conv.userId !== userId) return false;
-  store.conversationsById.delete(conversationId);
-  await flushWorkspaceStore();
-  return true;
-}
-async function clearUserConversations(userId) {
-  const store = getStore2();
-  let deleted = 0;
-  for (const [id, conv] of store.conversationsById.entries()) {
-    if (conv.userId === userId) {
-      store.conversationsById.delete(id);
-      deleted += 1;
-    }
-  }
-  if (deleted > 0) {
-    await flushWorkspaceStore();
-  }
-  return deleted;
-}
-function listUserSavedItems(userId) {
-  const store = getStore2();
-  return Array.from(store.savedById.values()).filter((s) => s.userId === userId).sort(byNewest);
-}
-async function createUserSavedItem(userId, input) {
-  const store = getStore2();
-  const existing = listUserSavedItems(userId);
-  if (existing.length >= MAX_SAVED_PER_USER) {
-    const oldest = existing[existing.length - 1];
-    if (oldest) store.savedById.delete(oldest.id);
-  }
-  const item = {
-    id: `sav_${crypto3.randomBytes(8).toString("hex")}`,
-    userId,
-    title: input.title.trim().slice(0, 120) || "Saved response",
-    content: input.content.trim().slice(0, 32e3),
-    conversationId: input.conversationId ?? null,
-    projectId: input.projectId ?? null,
-    createdAt: (/* @__PURE__ */ new Date()).toISOString()
-  };
-  store.savedById.set(item.id, item);
-  await flushWorkspaceStore();
-  return item;
-}
-async function deleteUserSavedItem(userId, itemId) {
-  const store = getStore2();
-  const item = store.savedById.get(itemId);
-  if (!item || item.userId !== userId) return false;
-  store.savedById.delete(itemId);
-  await flushWorkspaceStore();
-  return true;
-}
-function getUserPreferences(userId) {
-  const store = getStore2();
-  return store.prefsByUserId.get(userId) || {
-    theme: "dark",
-    defaultProjectId: null
-  };
-}
-async function updateUserPreferences(userId, patch) {
-  const store = getStore2();
-  const current = getUserPreferences(userId);
-  const next = {
-    theme: patch.theme === "light" || patch.theme === "dark" ? patch.theme : current.theme,
-    defaultProjectId: patch.defaultProjectId !== void 0 ? patch.defaultProjectId : current.defaultProjectId
-  };
-  store.prefsByUserId.set(userId, next);
-  await flushWorkspaceStore();
-  return next;
-}
-function getDashboardSummary(userId, aiStatus) {
-  const projects2 = listUserProjects(userId);
-  const conversations2 = listUserConversations(userId);
-  const savedItems2 = listUserSavedItems(userId);
-  const messageCount = conversations2.reduce((acc, c) => acc + c.messages.length, 0);
-  const activity = [];
-  for (const c of conversations2.slice(0, 5)) {
-    activity.push({
-      id: `act_c_${c.id}`,
-      type: "prompt",
-      label: c.title,
-      targetId: c.id,
-      timestamp: c.updatedAt
-    });
-  }
-  for (const p of projects2.slice(0, 4)) {
-    activity.push({
-      id: `act_p_${p.id}`,
-      type: "project_created",
-      label: p.name,
-      targetId: p.id,
-      timestamp: p.updatedAt
-    });
-  }
-  for (const s of savedItems2.slice(0, 4)) {
-    activity.push({
-      id: `act_s_${s.id}`,
-      type: "saved_item",
-      label: s.title,
-      targetId: s.id,
-      timestamp: s.createdAt
-    });
-  }
-  activity.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
-  return {
-    counts: {
-      projects: projects2.length,
-      conversations: conversations2.length,
-      messages: messageCount,
-      savedItems: savedItems2.length
-    },
-    recentProjects: projects2.slice(0, 4),
-    recentConversations: conversations2.slice(0, 5),
-    recentSaved: savedItems2.slice(0, 4),
-    recentActivity: activity.slice(0, 8),
-    aiStatus
-  };
-}
-function listUserCodeReviews(userId) {
-  const store = getStore2();
-  return Array.from(store.codeReviewsById.values()).filter((r) => r.userId === userId).sort((a, b) => (Date.parse(b.analyzedAt) || 0) - (Date.parse(a.analyzedAt) || 0));
-}
-async function saveUserCodeReview(userId, review) {
-  const store = getStore2();
-  const existing = listUserCodeReviews(userId);
-  if (existing.length >= MAX_REVIEWS_PER_USER) {
-    const oldest = existing[existing.length - 1];
-    if (oldest) store.codeReviewsById.delete(oldest.scanId);
-  }
-  const record = {
-    ...review,
-    userId,
-    sourceLabel: review.sourceLabel.slice(0, 120),
-    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}
-  };
-  store.codeReviewsById.set(record.scanId, record);
-  await flushWorkspaceStore();
-  return record;
-}
-async function deleteUserCodeReview(userId, scanId) {
-  const store = getStore2();
-  const record = store.codeReviewsById.get(scanId);
-  if (!record || record.userId !== userId) return false;
-  store.codeReviewsById.delete(scanId);
-  await flushWorkspaceStore();
-  return true;
-}
-var KV_WORKSPACE_KEY, isVercel2, DATA_DIR2, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, MAX_REVIEWS_PER_USER, globalRef2;
-var init_workspaceStore = __esm({
-  "server/workspaceStore.ts"() {
-    KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
-    isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
-    DB_FILE2 = path2.join(DATA_DIR2, "prism-workspace-db.json");
-    MAX_PROJECTS_PER_USER = 60;
-    MAX_CONVERSATIONS_PER_USER = 100;
-    MAX_MESSAGES_PER_CONVERSATION = 100;
-    MAX_SAVED_PER_USER = 120;
-    MAX_REVIEWS_PER_USER = 25;
-    globalRef2 = globalThis;
   }
 });
 
@@ -3256,9 +2780,9 @@ var init_groq = __esm({
 });
 
 // server/groqService.ts
-import crypto4 from "node:crypto";
-import fs3 from "node:fs";
-import path3 from "node:path";
+import crypto3 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 import { eq } from "drizzle-orm";
 function defaultStoredSettings() {
   return {
@@ -3275,29 +2799,29 @@ function defaultStoredSettings() {
 function getCipherSecretKey() {
   const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
   if (envSecret.length >= 16) {
-    return crypto4.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
+    return crypto3.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
   }
   try {
-    if (!fs3.existsSync(DATA_DIR3)) {
-      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    if (!fs2.existsSync(DATA_DIR2)) {
+      fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
-    if (fs3.existsSync(CIPHER_SEED_FILE)) {
-      const existing = fs3.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
+    if (fs2.existsSync(CIPHER_SEED_FILE)) {
+      const existing = fs2.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
       if (existing.length >= 32) {
-        return crypto4.createHash("sha256").update(existing).digest();
+        return crypto3.createHash("sha256").update(existing).digest();
       }
     }
-    const seed = crypto4.randomBytes(32).toString("hex");
-    fs3.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
-    return crypto4.createHash("sha256").update(seed).digest();
+    const seed = crypto3.randomBytes(32).toString("hex");
+    fs2.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
+    return crypto3.createHash("sha256").update(seed).digest();
   } catch {
-    return crypto4.createHash("sha256").update("prism-groq-ephemeral-fallback").digest();
+    return crypto3.createHash("sha256").update("prism-groq-ephemeral-fallback").digest();
   }
 }
 function encryptApiKey(plaintext) {
   const key = getCipherSecretKey();
-  const iv = crypto4.randomBytes(12);
-  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto3.randomBytes(12);
+  const cipher = crypto3.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
@@ -3311,7 +2835,7 @@ function decryptApiKey(payload) {
     const iv = Buffer.from(parts[0], "base64url");
     const tag = Buffer.from(parts[1], "base64url");
     const ciphertext = Buffer.from(parts[2], "base64url");
-    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto3.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     return isPlaceholderOrEmptyGroqKey(decrypted) ? null : decrypted.trim();
@@ -3319,17 +2843,17 @@ function decryptApiKey(payload) {
     return null;
   }
 }
-function getKvConfig3() {
+function getKvConfig2() {
   const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
   const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
   if (!url || !token) return null;
   return { url, token };
 }
 function loadSettingsFromDisk() {
-  if (globalRef3.__prismGroqSettingsCache) return globalRef3.__prismGroqSettingsCache;
+  if (globalRef2.__prismGroqSettingsCache) return globalRef2.__prismGroqSettingsCache;
   try {
-    if (fs3.existsSync(SETTINGS_FILE)) {
-      const parsed = JSON.parse(fs3.readFileSync(SETTINGS_FILE, "utf8"));
+    if (fs2.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs2.readFileSync(SETTINGS_FILE, "utf8"));
       const merged = {
         ...defaultStoredSettings(),
         ...parsed,
@@ -3337,24 +2861,24 @@ function loadSettingsFromDisk() {
         temperatureMilli: typeof parsed.temperatureMilli === "number" ? Math.min(1e3, Math.max(0, Math.round(parsed.temperatureMilli))) : Math.round(GROQ_DEFAULT_TEMPERATURE * 1e3),
         maxTokens: typeof parsed.maxTokens === "number" ? Math.min(8192, Math.max(64, Math.round(parsed.maxTokens))) : GROQ_DEFAULT_MAX_TOKENS
       };
-      globalRef3.__prismGroqSettingsCache = merged;
+      globalRef2.__prismGroqSettingsCache = merged;
       return merged;
     }
   } catch {
   }
   const fresh = defaultStoredSettings();
-  globalRef3.__prismGroqSettingsCache = fresh;
+  globalRef2.__prismGroqSettingsCache = fresh;
   return fresh;
 }
 function persistSettingsToDisk(next) {
-  globalRef3.__prismGroqSettingsCache = next;
+  globalRef2.__prismGroqSettingsCache = next;
   try {
-    if (!fs3.existsSync(DATA_DIR3)) {
-      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    if (!fs2.existsSync(DATA_DIR2)) {
+      fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
-    const tmp = `${SETTINGS_FILE}.${crypto4.randomBytes(4).toString("hex")}.tmp`;
-    fs3.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
-    fs3.renameSync(tmp, SETTINGS_FILE);
+    const tmp = `${SETTINGS_FILE}.${crypto3.randomBytes(4).toString("hex")}.tmp`;
+    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
+    fs2.renameSync(tmp, SETTINGS_FILE);
   } catch {
   }
 }
@@ -3390,7 +2914,7 @@ async function loadStoredGroqSettings() {
     } catch {
     }
   }
-  const kv = getKvConfig3();
+  const kv = getKvConfig2();
   if (kv) {
     try {
       const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_GROQ_KEY)}`, {
@@ -3400,7 +2924,7 @@ async function loadStoredGroqSettings() {
         const data = await resp.json();
         if (typeof data.result === "string" && data.result.length > 0) {
           const parsed = JSON.parse(data.result);
-          globalRef3.__prismGroqSettingsCache = parsed;
+          globalRef2.__prismGroqSettingsCache = parsed;
           return parsed;
         }
       }
@@ -3437,7 +2961,7 @@ async function saveStoredGroqSettings(next) {
       }
     });
   }
-  const kv = getKvConfig3();
+  const kv = getKvConfig2();
   if (kv) {
     try {
       await fetch(`${kv.url}/set/${encodeURIComponent(KV_GROQ_KEY)}`, {
@@ -3822,7 +3346,7 @@ async function testGroqConnection(apiKeyOverride) {
     tokensUsed: res.tokensUsed
   };
 }
-var GroqServiceError, isVercel3, DATA_DIR3, SETTINGS_FILE, CIPHER_SEED_FILE, KV_GROQ_KEY, globalRef3;
+var GroqServiceError, isVercel2, DATA_DIR2, SETTINGS_FILE, CIPHER_SEED_FILE, KV_GROQ_KEY, globalRef2;
 var init_groqService = __esm({
   "server/groqService.ts"() {
     init_db();
@@ -3837,66 +3361,1384 @@ var init_groqService = __esm({
         this.retryable = retryable;
       }
     };
+    isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
+    SETTINGS_FILE = path2.join(DATA_DIR2, "prism-groq-settings.json");
+    CIPHER_SEED_FILE = path2.join(DATA_DIR2, "prism-groq-cipher.key");
+    KV_GROQ_KEY = "prism_ai:groq_settings:v1";
+    globalRef2 = globalThis;
+  }
+});
+
+// server/aiProviderRegistry.ts
+import crypto4 from "node:crypto";
+import fs3 from "node:fs";
+import path3 from "node:path";
+function defaultProviderMap() {
+  return {
+    gemini: { enabled: true, model: "gemini-2.0-flash" },
+    groq: { enabled: true, model: "llama-3.3-70b-versatile" },
+    sambanova: { enabled: true, model: "Meta-Llama-3.1-70B-Instruct" },
+    openrouter: { enabled: true, model: "meta-llama/llama-3.1-8b-instruct:free" },
+    mistral: { enabled: true, model: "mistral-small-latest" },
+    cloudflare: { enabled: true, model: "@cf/meta/llama-3.1-8b-instruct" },
+    nvidia: { enabled: true, model: "meta/llama-3.1-70b-instruct" }
+  };
+}
+function getCipherKey() {
+  const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
+  if (envSecret.length >= 16) {
+    return crypto4.createHash("sha256").update(`prism-prov:${envSecret}`).digest();
+  }
+  try {
+    if (!fs3.existsSync(DATA_DIR3)) {
+      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    if (fs3.existsSync(CIPHER_SEED_FILE2)) {
+      const existing = fs3.readFileSync(CIPHER_SEED_FILE2, "utf8").trim();
+      if (existing.length >= 32) {
+        return crypto4.createHash("sha256").update(existing).digest();
+      }
+    }
+    const seed = crypto4.randomBytes(32).toString("hex");
+    fs3.writeFileSync(CIPHER_SEED_FILE2, seed, { mode: 384 });
+    return crypto4.createHash("sha256").update(seed).digest();
+  } catch {
+    return crypto4.createHash("sha256").update("prism-prov-ephemeral").digest();
+  }
+}
+function encryptSecret(plaintext) {
+  const key = getCipherKey();
+  const iv = crypto4.randomBytes(12);
+  const cipher = crypto4.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptSecret(payload) {
+  if (!payload || typeof payload !== "string") return null;
+  const parts = payload.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const key = getCipherKey();
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const ct = Buffer.from(parts[2], "base64url");
+    const decipher = crypto4.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const out = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8").trim();
+    return out.length >= 8 ? out : null;
+  } catch {
+    return null;
+  }
+}
+function isPlaceholderKey(raw) {
+  if (!raw || typeof raw !== "string") return true;
+  const trimmed = raw.trim();
+  if (trimmed.length < 10 || /\s/.test(trimmed)) return true;
+  const lower = trimmed.toLowerCase();
+  return lower.includes("your_") || lower.includes("placeholder") || lower.includes("changeme") || lower === "my_gemini_api_key" || isPlaceholderOrEmptyGroqKey(trimmed);
+}
+function maskSecretHint(key) {
+  const trimmed = key.trim();
+  if (trimmed.length <= 8) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${trimmed.slice(0, 4)}\u2022\u2022\u2022\u2022${trimmed.slice(-4)}`;
+}
+function loadProviderMap() {
+  if (globalRef3.__prismManagedProviderMap) return globalRef3.__prismManagedProviderMap;
+  const base = defaultProviderMap();
+  try {
+    if (fs3.existsSync(PROVIDERS_FILE)) {
+      const parsed = JSON.parse(fs3.readFileSync(PROVIDERS_FILE, "utf8"));
+      for (const cfg of MANAGED_PROVIDERS) {
+        if (parsed[cfg.id]) {
+          base[cfg.id] = { ...base[cfg.id], ...parsed[cfg.id] };
+        }
+      }
+    }
+  } catch {
+  }
+  globalRef3.__prismManagedProviderMap = base;
+  return base;
+}
+function persistProviderMap(map) {
+  globalRef3.__prismManagedProviderMap = map;
+  try {
+    if (!fs3.existsSync(DATA_DIR3)) {
+      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    fs3.writeFileSync(PROVIDERS_FILE, JSON.stringify(map, null, 2), { mode: 384 });
+  } catch {
+  }
+}
+function isValidManagedProviderId(val) {
+  return val === "gemini" || val === "groq" || val === "sambanova" || val === "openrouter" || val === "mistral" || val === "cloudflare" || val === "nvidia";
+}
+async function resolveProviderRuntimeConfig(id) {
+  const cfg = MANAGED_PROVIDERS.find((p) => p.id === id);
+  const map = loadProviderMap();
+  const entry = map[id] || { enabled: true };
+  if (id === "groq") {
+    const groqRec = await resolveEffectiveGroqConfig().catch(() => null);
+    const groqKey = groqRec?.apiKey || (!isPlaceholderKey(process.env["GROQ_API_KEY"]) ? process.env["GROQ_API_KEY"].trim() : null);
+    const groqSource = groqRec?.hasStoredKey ? "admin_settings" : groqKey ? "env" : "none";
+    const enabled = entry.enabled !== false && (groqRec ? groqRec.stored.enabled : true);
+    return {
+      config: cfg,
+      enabled,
+      apiKey: groqKey,
+      keySource: groqSource,
+      model: entry.model || groqRec?.stored.defaultModel || cfg.model
+    };
+  }
+  const storedKey = decryptSecret(entry.encryptedApiKey);
+  const rawEnv = id === "cloudflare" ? process.env["CLOUDFLARE_API_KEY"] || process.env["CLOUDFLARE_API_TOKEN"] : process.env[cfg.envVar];
+  const envKey = !isPlaceholderKey(rawEnv) ? rawEnv.trim() : null;
+  const accountId = id === "cloudflare" && !isPlaceholderKey(process.env["CLOUDFLARE_ACCOUNT_ID"]) ? process.env["CLOUDFLARE_ACCOUNT_ID"].trim() : null;
+  const apiKey = id === "cloudflare" ? accountId ? storedKey || envKey : null : storedKey || envKey;
+  const keySource = storedKey ? "admin_settings" : envKey ? "env" : "none";
+  return {
+    config: cfg,
+    enabled: entry.enabled !== false,
+    apiKey,
+    accountId,
+    keySource,
+    model: entry.model || cfg.model
+  };
+}
+async function listManagedProvidersPublic() {
+  const map = loadProviderMap();
+  const out = [];
+  for (const cfg of MANAGED_PROVIDERS) {
+    const runtime = await resolveProviderRuntimeConfig(cfg.id);
+    const entry = map[cfg.id] || { enabled: true };
+    const rawEnv = cfg.id === "cloudflare" ? process.env["CLOUDFLARE_API_KEY"] || process.env["CLOUDFLARE_API_TOKEN"] : process.env[cfg.envVar];
+    const hasEnvKey = !isPlaceholderKey(rawEnv);
+    const hasStoredKey = runtime.keySource === "admin_settings";
+    const configured = Boolean(runtime.apiKey);
+    let status = "not_configured";
+    if (!runtime.enabled) {
+      status = "disabled";
+    } else if (!configured) {
+      status = "not_configured";
+    } else if (entry.lastStatus === "connected" || entry.lastStatus === "failed") {
+      status = entry.lastStatus;
+    } else {
+      status = "ready";
+    }
+    out.push({
+      id: cfg.id,
+      name: cfg.name,
+      shortLabel: cfg.shortLabel,
+      roleLabel: cfg.roleLabel,
+      model: runtime.model,
+      badgeText: cfg.badgeText,
+      envVar: cfg.envVar,
+      enabled: runtime.enabled,
+      configured,
+      hasEnvKey,
+      hasStoredKey,
+      keySource: runtime.keySource,
+      maskedKey: runtime.apiKey ? entry.maskedKeyHint || maskSecretHint(runtime.apiKey) : null,
+      status,
+      lastError: entry.lastError || null,
+      lastLatencyMs: typeof entry.lastLatencyMs === "number" ? entry.lastLatencyMs : null,
+      updatedAt: entry.updatedAt || null,
+      updatedBy: entry.updatedBy || null
+    });
+  }
+  return out;
+}
+function recordProviderRuntimeOutcome(id, outcome) {
+  const map = loadProviderMap();
+  const cur = map[id] || { enabled: true };
+  map[id] = {
+    ...cur,
+    lastStatus: outcome.ok ? "connected" : "failed",
+    lastError: outcome.ok ? null : outcome.error || "Provider request failed",
+    ...typeof outcome.latencyMs === "number" ? { lastLatencyMs: outcome.latencyMs } : {}
+  };
+  persistProviderMap(map);
+}
+async function updateManagedProviderSettings(id, patch) {
+  const map = loadProviderMap();
+  const cfg = MANAGED_PROVIDERS.find((p) => p.id === id);
+  const cur = map[id] || { enabled: true, model: cfg.model };
+  if (id === "groq") {
+    await updateGroqAdminSettings({
+      ...typeof patch.enabled === "boolean" ? { enabled: patch.enabled } : {},
+      ...patch.apiKey ? { apiKey: patch.apiKey } : {},
+      ...patch.clearApiKey ? { clearApiKey: true } : {},
+      actorName: patch.updatedBy || "Priyatham"
+    }).catch(() => {
+    });
+  }
+  const nextEntry = {
+    ...cur,
+    enabled: typeof patch.enabled === "boolean" ? patch.enabled : cur.enabled,
+    model: typeof patch.model === "string" && patch.model.trim().length > 1 ? patch.model.trim().slice(0, 120) : cur.model || cfg.model,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    updatedBy: patch.updatedBy || cur.updatedBy || "Priyatham"
+  };
+  if (patch.clearApiKey) {
+    nextEntry.encryptedApiKey = null;
+    nextEntry.maskedKeyHint = null;
+    nextEntry.lastError = null;
+    nextEntry.lastStatus = void 0;
+  } else if (typeof patch.apiKey === "string" && patch.apiKey.trim().length > 0) {
+    const cleanKey = patch.apiKey.trim();
+    if (cleanKey.length < 10 || /\s/.test(cleanKey)) {
+      throw new Error(`Invalid API key format for ${cfg.name}.`);
+    }
+    nextEntry.encryptedApiKey = encryptSecret(cleanKey);
+    nextEntry.maskedKeyHint = maskSecretHint(cleanKey);
+    nextEntry.lastError = null;
+    nextEntry.lastStatus = "ready";
+  }
+  map[id] = nextEntry;
+  persistProviderMap(map);
+  const list = await listManagedProvidersPublic();
+  return list.find((p) => p.id === id);
+}
+async function testManagedProviderConnection(id, apiKeyOverride) {
+  const runtime = await resolveProviderRuntimeConfig(id);
+  const apiKey = apiKeyOverride?.trim() || runtime.apiKey;
+  const startedAt = Date.now();
+  if (!apiKey) {
+    return {
+      ok: false,
+      providerId: id,
+      name: runtime.config.name,
+      model: runtime.model,
+      latencyMs: 0,
+      error: `${runtime.config.envVar} is not configured.`
+    };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12e3);
+  timer.unref?.();
+  try {
+    if (id === "gemini") {
+      const { GoogleGenAI } = await import("@google/genai");
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const resp2 = await ai.models.generateContent({
+        model: runtime.model,
+        contents: 'Reply with "PRISM Gemini Ready" in 3 words.',
+        config: { abortSignal: controller.signal }
+      });
+      const reply2 = (resp2.text || "").trim();
+      const latencyMs2 = Date.now() - startedAt;
+      recordProviderRuntimeOutcome(id, { ok: Boolean(reply2), latencyMs: latencyMs2 });
+      return {
+        ok: Boolean(reply2),
+        providerId: id,
+        name: runtime.config.name,
+        model: runtime.model,
+        latencyMs: latencyMs2,
+        reply: reply2 || "No text returned."
+      };
+    }
+    if (id === "cloudflare") {
+      const accountId = runtime.accountId;
+      if (!accountId) {
+        return {
+          ok: false,
+          providerId: id,
+          name: runtime.config.name,
+          model: runtime.model,
+          latencyMs: Date.now() - startedAt,
+          error: "CLOUDFLARE_ACCOUNT_ID is not configured."
+        };
+      }
+      const cfResp = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${runtime.model}`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`
+          },
+          body: JSON.stringify({
+            messages: [{ role: "user", content: "Reply with OK in one word." }]
+          })
+        }
+      );
+      const latencyMs2 = Date.now() - startedAt;
+      if (!cfResp.ok) {
+        const errBody = await cfResp.text().catch(() => "");
+        const errMsg = `HTTP ${cfResp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`;
+        recordProviderRuntimeOutcome(id, { ok: false, latencyMs: latencyMs2, error: errMsg });
+        return { ok: false, providerId: id, name: runtime.config.name, model: runtime.model, latencyMs: latencyMs2, error: errMsg };
+      }
+      const cfJson = await cfResp.json();
+      const reply2 = (cfJson.result?.response || "").trim();
+      recordProviderRuntimeOutcome(id, { ok: true, latencyMs: latencyMs2 });
+      return { ok: true, providerId: id, name: runtime.config.name, model: runtime.model, latencyMs: latencyMs2, reply: reply2 || "OK" };
+    }
+    const endpoint = runtime.config.endpoint;
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        ...id === "openrouter" ? { "X-Title": "PRISM AI Studio" } : {}
+      },
+      body: JSON.stringify({
+        model: runtime.model,
+        messages: [{ role: "user", content: "Reply with OK in one word." }],
+        max_tokens: 24,
+        temperature: 0.1
+      })
+    });
+    const latencyMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      const errBody = await resp.text().catch(() => "");
+      const errMsg = `HTTP ${resp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ""}`;
+      recordProviderRuntimeOutcome(id, { ok: false, latencyMs, error: errMsg });
+      return {
+        ok: false,
+        providerId: id,
+        name: runtime.config.name,
+        model: runtime.model,
+        latencyMs,
+        error: errMsg
+      };
+    }
+    const json = await resp.json();
+    const reply = (json.choices?.[0]?.message?.content || "").trim();
+    recordProviderRuntimeOutcome(id, { ok: true, latencyMs });
+    return {
+      ok: true,
+      providerId: id,
+      name: runtime.config.name,
+      model: runtime.model,
+      latencyMs,
+      reply: reply || "OK"
+    };
+  } catch (err) {
+    const latencyMs = Date.now() - startedAt;
+    const msg = err instanceof Error ? err.message : "Connection test failed.";
+    recordProviderRuntimeOutcome(id, { ok: false, latencyMs, error: msg });
+    return {
+      ok: false,
+      providerId: id,
+      name: runtime.config.name,
+      model: runtime.model,
+      latencyMs,
+      error: msg
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+var MANAGED_PROVIDERS, isVercel3, DATA_DIR3, PROVIDERS_FILE, CIPHER_SEED_FILE2, globalRef3;
+var init_aiProviderRegistry = __esm({
+  "server/aiProviderRegistry.ts"() {
+    init_groqService();
+    init_groq();
+    MANAGED_PROVIDERS = [
+      {
+        id: "gemini",
+        name: "Google Gemini",
+        shortLabel: "Gemini",
+        roleLabel: "Primary",
+        model: "gemini-2.0-flash",
+        badgeText: "Answered by Gemini - 2.0 Flash",
+        envVar: "GEMINI_API_KEY"
+      },
+      {
+        id: "groq",
+        name: "Groq",
+        shortLabel: "Groq",
+        roleLabel: "Backup 1",
+        model: "llama-3.3-70b-versatile",
+        badgeText: "Answered by Groq - Llama 3.3",
+        envVar: "GROQ_API_KEY",
+        endpoint: "https://api.groq.com/openai/v1/chat/completions"
+      },
+      {
+        id: "sambanova",
+        name: "SambaNova",
+        shortLabel: "SambaNova",
+        roleLabel: "Backup 2",
+        model: "Meta-Llama-3.1-70B-Instruct",
+        badgeText: "Answered by SambaNova - Llama 3.1 70B",
+        envVar: "SAMBANOVA_API_KEY",
+        endpoint: "https://api.sambanova.ai/v1/chat/completions"
+      },
+      {
+        id: "openrouter",
+        name: "OpenRouter",
+        shortLabel: "OpenRouter",
+        roleLabel: "Backup 3",
+        model: "meta-llama/llama-3.1-8b-instruct:free",
+        badgeText: "Answered by OpenRouter - Llama 3.1 Free",
+        envVar: "OPENROUTER_API_KEY",
+        endpoint: "https://openrouter.ai/api/v1/chat/completions"
+      },
+      {
+        id: "mistral",
+        name: "Mistral",
+        shortLabel: "Mistral",
+        roleLabel: "Backup 4",
+        model: "mistral-small-latest",
+        badgeText: "Answered by Mistral - Small",
+        envVar: "MISTRAL_API_KEY",
+        endpoint: "https://api.mistral.ai/v1/chat/completions"
+      },
+      {
+        id: "cloudflare",
+        name: "Cloudflare Workers AI",
+        shortLabel: "Cloudflare",
+        roleLabel: "Backup 5",
+        model: "@cf/meta/llama-3.1-8b-instruct",
+        badgeText: "Answered by Cloudflare - Llama 3.1",
+        envVar: "CLOUDFLARE_API_KEY"
+      },
+      {
+        id: "nvidia",
+        name: "NVIDIA NIM",
+        shortLabel: "NVIDIA",
+        roleLabel: "Backup 6",
+        model: "meta/llama-3.1-70b-instruct",
+        badgeText: "Answered by NVIDIA - Llama 3.1 70B",
+        envVar: "NVIDIA_API_KEY",
+        endpoint: "https://integrate.api.nvidia.com/v1/chat/completions"
+      }
+    ];
     isVercel3 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
     DATA_DIR3 = isVercel3 ? "/tmp/prism-ai-data" : path3.resolve(process.cwd(), ".data");
-    SETTINGS_FILE = path3.join(DATA_DIR3, "prism-groq-settings.json");
-    CIPHER_SEED_FILE = path3.join(DATA_DIR3, "prism-groq-cipher.key");
-    KV_GROQ_KEY = "prism_ai:groq_settings:v1";
+    PROVIDERS_FILE = path3.join(DATA_DIR3, "prism-provider-settings.json");
+    CIPHER_SEED_FILE2 = path3.join(DATA_DIR3, "prism-provider-cipher.key");
     globalRef3 = globalThis;
   }
 });
 
-// server/aiProviders.ts
-function hasValidEnvToken(name) {
-  const val = process.env[name];
-  if (typeof val !== "string") return null;
-  const trimmed = val.trim();
-  if (!trimmed || trimmed.length < 10) return null;
-  return trimmed;
+// server/aiProviderChain.ts
+function buildPromptWithAttachments(params) {
+  const parts = [];
+  if (params.projectContext) {
+    parts.push(
+      `[Workspace Context: ${params.projectContext.name}]
+${params.projectContext.description}
+${params.projectContext.notes}`.trim()
+    );
+  }
+  if (params.attachments && params.attachments.length > 0) {
+    for (const att of params.attachments.slice(0, 4)) {
+      parts.push(`[Attached file: ${att.name}]
+${att.content.slice(0, 14e3)}`);
+    }
+  }
+  parts.push(params.prompt);
+  return parts.join("\n\n");
 }
+function buildChainOrder(preferred) {
+  const defaultOrder = [
+    "gemini",
+    "groq",
+    "sambanova",
+    "openrouter",
+    "mistral",
+    "cloudflare",
+    "nvidia"
+  ];
+  if (!preferred || preferred === "auto") {
+    return defaultOrder;
+  }
+  return [preferred, ...defaultOrder.filter((id) => id !== preferred)];
+}
+async function callSingleProvider(params) {
+  const runtime = await resolveProviderRuntimeConfig(params.providerId);
+  if (!runtime.enabled) {
+    throw new AiServiceError(
+      `${runtime.config.name} is disabled by administrator.`,
+      503,
+      "PROVIDER_DISABLED",
+      { retryable: true }
+    );
+  }
+  if (!runtime.apiKey) {
+    throw new AiServiceError(
+      `${runtime.config.envVar} is not configured.`,
+      422,
+      "MISSING_API_KEY",
+      { retryable: true }
+    );
+  }
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort(params.signal?.reason);
+  if (params.signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error(`${runtime.config.name} timeout`)), params.timeoutMs);
+  timer.unref?.();
+  try {
+    if (params.providerId === "gemini") {
+      const { GoogleGenAI } = await import("@google/genai");
+      const ai = new GoogleGenAI({
+        apiKey: runtime.apiKey,
+        httpOptions: { headers: { "User-Agent": "aistudio-build" } }
+      });
+      const contents = [
+        ...params.history.slice(-16).map((h) => ({
+          role: h.role === "assistant" ? "model" : "user",
+          parts: [{ text: h.content.slice(0, 8e3) }]
+        })),
+        { role: "user", parts: [{ text: params.userPrompt }] }
+      ];
+      const response = await ai.models.generateContent({
+        model: runtime.model,
+        contents,
+        config: {
+          systemInstruction: params.systemPrompt,
+          abortSignal: controller.signal
+        }
+      });
+      const text3 = (response.text || "").trim();
+      if (!text3) {
+        throw new AiServiceError("Gemini returned an empty response.", 502, "EMPTY_RESPONSE", {
+          retryable: true
+        });
+      }
+      const usage = response.usageMetadata;
+      const tokensUsed2 = usage?.totalTokenCount || Math.ceil((params.userPrompt.length + text3.length) / 4);
+      const durationMs2 = Date.now() - startedAt;
+      recordProviderRuntimeOutcome("gemini", { ok: true, latencyMs: durationMs2 });
+      return { text: text3, model: runtime.model, tokensUsed: tokensUsed2, durationMs: durationMs2 };
+    }
+    if (params.providerId === "cloudflare") {
+      const accountId = runtime.accountId;
+      if (!accountId) {
+        throw new AiServiceError("CLOUDFLARE_ACCOUNT_ID is not configured.", 422, "MISSING_API_KEY", {
+          retryable: true
+        });
+      }
+      const messages3 = [
+        { role: "system", content: params.systemPrompt },
+        ...params.history.slice(-10).map((m) => ({
+          role: m.role,
+          content: m.content.slice(0, 4500)
+        })),
+        { role: "user", content: params.userPrompt }
+      ];
+      const cfResp = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${runtime.model}`,
+        {
+          method: "POST",
+          signal: controller.signal,
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${runtime.apiKey}`
+          },
+          body: JSON.stringify({ messages: messages3 })
+        }
+      );
+      const durationMs2 = Date.now() - startedAt;
+      if (!cfResp.ok) {
+        const errText = await cfResp.text().catch(() => "");
+        const cleanErr = `${runtime.config.name} HTTP ${cfResp.status}${errText ? `: ${errText.slice(0, 120)}` : ""}`;
+        recordProviderRuntimeOutcome("cloudflare", { ok: false, latencyMs: durationMs2, error: cleanErr });
+        throw new AiServiceError(cleanErr, cfResp.status, `UPSTREAM_${cfResp.status}`, { retryable: true });
+      }
+      const cfJson = await cfResp.json();
+      const text3 = (cfJson.result?.response || "").trim();
+      if (!text3) {
+        recordProviderRuntimeOutcome("cloudflare", { ok: false, latencyMs: durationMs2, error: "Empty response" });
+        throw new AiServiceError("Cloudflare Workers AI returned an empty response.", 502, "EMPTY_RESPONSE", {
+          retryable: true
+        });
+      }
+      const tokensUsed2 = Math.ceil((params.userPrompt.length + text3.length) / 4);
+      recordProviderRuntimeOutcome("cloudflare", { ok: true, latencyMs: durationMs2 });
+      return { text: text3, model: runtime.model, tokensUsed: tokensUsed2, durationMs: durationMs2 };
+    }
+    const endpoint = runtime.config.endpoint;
+    const messages2 = [
+      { role: "system", content: params.systemPrompt },
+      ...params.history.slice(-12).map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 6e3)
+      })),
+      { role: "user", content: params.userPrompt }
+    ];
+    const resp = await fetch(endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${runtime.apiKey}`,
+        ...params.providerId === "openrouter" ? { "X-Title": "PRISM AI Studio" } : {}
+      },
+      body: JSON.stringify({
+        model: runtime.model,
+        messages: messages2,
+        temperature: params.speed === "deep" ? 0.25 : 0.4,
+        max_tokens: 2048
+      })
+    });
+    const durationMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      const cleanErr = `${runtime.config.name} HTTP ${resp.status}${errText ? `: ${errText.slice(0, 120)}` : ""}`;
+      recordProviderRuntimeOutcome(params.providerId, { ok: false, latencyMs: durationMs, error: cleanErr });
+      throw new AiServiceError(cleanErr, resp.status, `UPSTREAM_${resp.status}`, {
+        retryable: true
+      });
+    }
+    const json = await resp.json();
+    const text2 = (json.choices?.[0]?.message?.content || "").trim();
+    if (!text2) {
+      recordProviderRuntimeOutcome(params.providerId, {
+        ok: false,
+        latencyMs: durationMs,
+        error: "Empty response"
+      });
+      throw new AiServiceError(`${runtime.config.name} returned an empty response.`, 502, "EMPTY_RESPONSE", {
+        retryable: true
+      });
+    }
+    const tokensUsed = json.usage?.total_tokens || Math.ceil((params.userPrompt.length + text2.length) / 4);
+    recordProviderRuntimeOutcome(params.providerId, { ok: true, latencyMs: durationMs });
+    return { text: text2, model: runtime.model, tokensUsed, durationMs };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError" && params.signal?.aborted) {
+      throw err;
+    }
+    const durationMs = Date.now() - startedAt;
+    const msg = err instanceof Error ? err.message : `${runtime.config.name} failed`;
+    if (!(err instanceof AiServiceError)) {
+      recordProviderRuntimeOutcome(params.providerId, { ok: false, latencyMs: durationMs, error: msg });
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+async function executeChatWithFallbackChain(params) {
+  const startedAt = Date.now();
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || "/api/ai/chat";
+  const mode = params.mode || "general";
+  const skipSet = new Set(params.skipProviders || []);
+  const order = buildChainOrder(params.preferredProvider).filter((id) => !skipSet.has(id));
+  const totalBudgetMs = Math.min(TOTAL_CHAIN_BUDGET_MS, Math.max(4e3, params.timeoutBudgetMs ?? TOTAL_CHAIN_BUDGET_MS));
+  const systemPrompt = params.systemPromptOverride || `${MODE_SYSTEM_INSTRUCTIONS[mode]}${params.voiceMode ? "\n\nVoice mode active: respond concisely in 2-4 crisp natural spoken sentences without markdown tables." : ""}`;
+  const composedPrompt = buildPromptWithAttachments({
+    prompt: params.prompt,
+    attachments: params.attachments,
+    projectContext: params.projectContext
+  });
+  const fallbackEvents = [];
+  let initialTarget = skipSet.has("gemini") ? "gemini" : null;
+  let lastError = "All AI providers are unavailable or unconfigured.";
+  for (let i = 0; i < order.length; i += 1) {
+    if (params.signal?.aborted) {
+      throw new DOMException("Aborted", "AbortError");
+    }
+    const elapsed = Date.now() - startedAt;
+    const remainingBudget = totalBudgetMs - elapsed;
+    if (remainingBudget < 1500) {
+      break;
+    }
+    const providerId = order[i];
+    const staticCfg = MANAGED_PROVIDERS.find((p) => p.id === providerId);
+    const runtime = await resolveProviderRuntimeConfig(providerId);
+    if (!initialTarget) initialTarget = providerId;
+    if (!runtime.enabled) {
+      const nextId = order[i + 1];
+      const msg = `${staticCfg.shortLabel} disabled${nextId ? `... switching to ${MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel}...` : "."}`;
+      fallbackEvents.push(msg);
+      if (nextId) params.onStatus?.(msg, nextId);
+      continue;
+    }
+    if (!runtime.apiKey) {
+      const nextId = order[i + 1];
+      const msg = `${staticCfg.shortLabel} key unavailable${nextId ? `... switching to ${MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel}...` : "."}`;
+      fallbackEvents.push(msg);
+      if (nextId) params.onStatus?.(msg, nextId);
+      continue;
+    }
+    try {
+      const attemptTimeout = Math.min(SINGLE_PROVIDER_TIMEOUT_MS, remainingBudget);
+      const res = await callSingleProvider({
+        providerId,
+        systemPrompt,
+        userPrompt: composedPrompt,
+        history: params.history || [],
+        speed: params.speed,
+        timeoutMs: attemptTimeout,
+        signal: params.signal
+      });
+      const totalDurationMs2 = Date.now() - startedAt;
+      const switchedFromProvider = initialTarget && initialTarget !== providerId ? initialTarget : null;
+      console.info(
+        JSON.stringify({
+          event: "prism_provider_chain_success",
+          requestId,
+          endpoint,
+          providerUsed: providerId,
+          model: res.model,
+          switchedFromProvider,
+          durationMs: totalDurationMs2
+        })
+      );
+      logAiDiagnostic({
+        requestId,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        endpoint,
+        model: `${providerId}:${res.model}`,
+        durationMs: totalDurationMs2,
+        httpStatus: 200,
+        retryAttempts: fallbackEvents.length,
+        errorCategory: null,
+        responseReceived: true
+      });
+      return {
+        text: res.text,
+        providerId,
+        providerLabel: `${staticCfg.shortLabel} (${res.model})`,
+        badgeText: staticCfg.badgeText,
+        model: res.model,
+        durationMs: totalDurationMs2,
+        tokensUsed: res.tokensUsed,
+        switchedFromProvider,
+        fallbackEvents,
+        requestId
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError" && params.signal?.aborted) {
+        throw err;
+      }
+      lastError = err instanceof Error ? err.message : `${staticCfg.shortLabel} failed`;
+      const nextId = order[i + 1];
+      if (nextId) {
+        const nextLabel = MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel || nextId;
+        const switchMsg = `${staticCfg.shortLabel} busy... switching to ${nextLabel}...`;
+        fallbackEvents.push(switchMsg);
+        params.onStatus?.(switchMsg, nextId);
+      }
+    }
+  }
+  const totalDurationMs = Date.now() - startedAt;
+  logAiDiagnostic({
+    requestId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    endpoint,
+    model: "fallback-chain-exhausted",
+    durationMs: totalDurationMs,
+    httpStatus: 503,
+    retryAttempts: fallbackEvents.length,
+    errorCategory: "ALL_PROVIDERS_FAILED",
+    responseReceived: false
+  });
+  throw new AiServiceError(
+    `All AI providers failed or timed out: ${lastError}`,
+    503,
+    "ALL_PROVIDERS_FAILED",
+    { category: "RETRY_EXHAUSTED", retryable: true }
+  );
+}
+var TOTAL_CHAIN_BUDGET_MS, SINGLE_PROVIDER_TIMEOUT_MS, MODE_SYSTEM_INSTRUCTIONS;
+var init_aiProviderChain = __esm({
+  "server/aiProviderChain.ts"() {
+    init_aiService();
+    init_aiProviderRegistry();
+    TOTAL_CHAIN_BUDGET_MS = 9e4;
+    SINGLE_PROVIDER_TIMEOUT_MS = 3e4;
+    MODE_SYSTEM_INSTRUCTIONS = {
+      general: "You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI Studio. Answer directly and accurately in Markdown.",
+      code: "You are PRISM AI in Code Review & Engineering mode. Give exact, production-safe code fixes and concise explanations using labeled Markdown code fences.",
+      writing: "You are PRISM AI in Writing mode. Write crisp, clear, natural prose with strong structure.",
+      analyze: "You are PRISM AI in Analyze mode. Break down complex problems, codebases, and comparisons cleanly with concrete insights."
+    };
+  }
+});
+
+// server/workspaceStore.ts
+import crypto5 from "node:crypto";
+import fs4 from "node:fs";
+import path4 from "node:path";
+function getStore2() {
+  if (!globalRef4.__prismWorkspaceStore) {
+    globalRef4.__prismWorkspaceStore = {
+      projectsById: /* @__PURE__ */ new Map(),
+      conversationsById: /* @__PURE__ */ new Map(),
+      savedById: /* @__PURE__ */ new Map(),
+      prefsByUserId: /* @__PURE__ */ new Map(),
+      codeReviewsById: /* @__PURE__ */ new Map(),
+      initialized: false,
+      lastKvSyncAt: 0
+    };
+  }
+  const store = globalRef4.__prismWorkspaceStore;
+  if (!store.codeReviewsById) {
+    store.codeReviewsById = /* @__PURE__ */ new Map();
+  }
+  if (!store.initialized) {
+    store.initialized = true;
+    loadFromDisk2(store);
+  }
+  return store;
+}
+function getKvConfig3() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function serializeStore2(store) {
+  return {
+    projects: Array.from(store.projectsById.values()),
+    conversations: Array.from(store.conversationsById.values()),
+    savedItems: Array.from(store.savedById.values()),
+    preferences: Array.from(store.prefsByUserId.entries()).map(([userId, prefs]) => ({
+      userId,
+      prefs
+    })),
+    codeReviews: Array.from(store.codeReviewsById.values())
+  };
+}
+function hydrateStore2(store, parsed) {
+  if (Array.isArray(parsed.projects)) {
+    for (const p of parsed.projects) {
+      if (p?.id && p?.userId) store.projectsById.set(p.id, p);
+    }
+  }
+  if (Array.isArray(parsed.conversations)) {
+    for (const c of parsed.conversations) {
+      if (c?.id && c?.userId) {
+        store.conversationsById.set(c.id, {
+          ...c,
+          mode: c.mode || "general",
+          messages: Array.isArray(c.messages) ? c.messages : []
+        });
+      }
+    }
+  }
+  if (Array.isArray(parsed.savedItems)) {
+    for (const s of parsed.savedItems) {
+      if (s?.id && s?.userId) store.savedById.set(s.id, s);
+    }
+  }
+  if (Array.isArray(parsed.preferences)) {
+    for (const entry of parsed.preferences) {
+      if (entry?.userId && entry?.prefs) {
+        store.prefsByUserId.set(entry.userId, entry.prefs);
+      }
+    }
+  }
+  if (Array.isArray(parsed.codeReviews)) {
+    for (const rev of parsed.codeReviews) {
+      if (rev?.scanId && rev?.userId) {
+        store.codeReviewsById.set(rev.scanId, rev);
+      }
+    }
+  }
+}
+function loadFromDisk2(store) {
+  try {
+    if (!fs4.existsSync(DB_FILE2)) return;
+    const raw = fs4.readFileSync(DB_FILE2, "utf8");
+    const parsed = JSON.parse(raw);
+    hydrateStore2(store, parsed);
+  } catch {
+  }
+}
+function persistToDisk2(store) {
+  try {
+    const resolvedDb = path4.resolve(DB_FILE2);
+    if (!resolvedDb.startsWith(DATA_DIR4 + path4.sep)) return;
+    if (!fs4.existsSync(DATA_DIR4)) {
+      fs4.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    }
+    const payload = serializeStore2(store);
+    const tmpFile = `${resolvedDb}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
+    fs4.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs4.renameSync(tmpFile, resolvedDb);
+  } catch {
+  }
+}
+async function syncWorkspaceFromRemote(force = false) {
+  const kv = getKvConfig3();
+  if (!kv) return;
+  const store = getStore2();
+  const now = Date.now();
+  if (!force && now - store.lastKvSyncAt < 500) return;
+  try {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_WORKSPACE_KEY)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` }
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (typeof data.result === "string" && data.result.length > 0) {
+      const parsed = JSON.parse(data.result);
+      hydrateStore2(store, parsed);
+    }
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+async function flushWorkspaceStore() {
+  const store = getStore2();
+  persistToDisk2(store);
+  const kv = getKvConfig3();
+  if (!kv) return;
+  try {
+    const payload = JSON.stringify(serializeStore2(store));
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_WORKSPACE_KEY)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        "Content-Type": "application/json"
+      },
+      body: payload
+    });
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+function byNewest(a, b) {
+  const tsA = Date.parse(a.updatedAt || a.createdAt) || 0;
+  const tsB = Date.parse(b.updatedAt || b.createdAt) || 0;
+  return tsB - tsA;
+}
+function buildConversationTitle(prompt) {
+  const singleLine = prompt.replace(/\s+/g, " ").trim();
+  if (singleLine.length <= 58) return singleLine || "New conversation";
+  return `${singleLine.slice(0, 55).trimEnd()}...`;
+}
+function listUserProjects(userId) {
+  const store = getStore2();
+  return Array.from(store.projectsById.values()).filter((p) => p.userId === userId).sort(byNewest);
+}
+function getUserProject(userId, projectId) {
+  const store = getStore2();
+  const project = store.projectsById.get(projectId);
+  if (!project || project.userId !== userId) return null;
+  return project;
+}
+async function createUserProject(userId, input) {
+  const store = getStore2();
+  const existing = listUserProjects(userId);
+  if (existing.length >= MAX_PROJECTS_PER_USER) {
+    throw new Error("PROJECT_LIMIT_REACHED");
+  }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const project = {
+    id: `prj_${crypto5.randomBytes(8).toString("hex")}`,
+    userId,
+    name: input.name.trim().slice(0, 80),
+    description: (input.description || "").trim().slice(0, 400),
+    notes: (input.notes || "").trim().slice(0, 8e3),
+    createdAt: now,
+    updatedAt: now
+  };
+  store.projectsById.set(project.id, project);
+  await flushWorkspaceStore();
+  return project;
+}
+async function updateUserProject(userId, projectId, patch) {
+  const store = getStore2();
+  const project = store.projectsById.get(projectId);
+  if (!project || project.userId !== userId) return null;
+  if (typeof patch.name === "string") {
+    const trimmed = patch.name.trim();
+    if (trimmed.length >= 1) project.name = trimmed.slice(0, 80);
+  }
+  if (typeof patch.description === "string") {
+    project.description = patch.description.trim().slice(0, 400);
+  }
+  if (typeof patch.notes === "string") {
+    project.notes = patch.notes.slice(0, 8e3);
+  }
+  project.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  await flushWorkspaceStore();
+  return project;
+}
+async function deleteUserProject(userId, projectId) {
+  const store = getStore2();
+  const project = store.projectsById.get(projectId);
+  if (!project || project.userId !== userId) return false;
+  store.projectsById.delete(projectId);
+  for (const conv of store.conversationsById.values()) {
+    if (conv.userId === userId && conv.projectId === projectId) {
+      conv.projectId = null;
+    }
+  }
+  for (const item of store.savedById.values()) {
+    if (item.userId === userId && item.projectId === projectId) {
+      item.projectId = null;
+    }
+  }
+  const prefs = store.prefsByUserId.get(userId);
+  if (prefs && prefs.defaultProjectId === projectId) {
+    prefs.defaultProjectId = null;
+  }
+  await flushWorkspaceStore();
+  return true;
+}
+function listUserConversations(userId, query) {
+  const store = getStore2();
+  const q = (query || "").trim().toLowerCase();
+  const list = Array.from(store.conversationsById.values()).filter((c) => c.userId === userId).sort(byNewest);
+  if (!q) return list;
+  return list.filter(
+    (c) => c.title.toLowerCase().includes(q) || c.messages.some((m) => m.content.toLowerCase().includes(q))
+  );
+}
+function getUserConversation(userId, conversationId) {
+  const store = getStore2();
+  const conv = store.conversationsById.get(conversationId);
+  if (!conv || conv.userId !== userId) return null;
+  return conv;
+}
+async function appendConversationExchange(params) {
+  const store = getStore2();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const replyNow = new Date(Date.now() + 1).toISOString();
+  let conversation = null;
+  if (params.conversationId) {
+    const existing = store.conversationsById.get(params.conversationId);
+    if (existing && existing.userId === params.userId) {
+      conversation = existing;
+    }
+  }
+  if (!conversation) {
+    const existingList = listUserConversations(params.userId);
+    if (existingList.length >= MAX_CONVERSATIONS_PER_USER) {
+      const oldest = existingList[existingList.length - 1];
+      if (oldest) store.conversationsById.delete(oldest.id);
+    }
+    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto5.randomBytes(8).toString("hex")}`;
+    const rehydratedMessages = Array.isArray(params.priorMessages) ? params.priorMessages.slice(-24).map((turn, idx) => ({
+      id: `msg_prev_${idx}_${crypto5.randomBytes(3).toString("hex")}`,
+      role: turn.role,
+      content: turn.content,
+      createdAt: now
+    })) : [];
+    conversation = {
+      id: safeConversationId,
+      userId: params.userId,
+      title: params.conversationTitle && params.conversationTitle.trim().slice(0, 80) || buildConversationTitle(rehydratedMessages[0]?.content || params.userPrompt),
+      projectId: params.projectId ?? null,
+      mode: params.mode,
+      messages: rehydratedMessages,
+      createdAt: now,
+      updatedAt: now
+    };
+    store.conversationsById.set(conversation.id, conversation);
+  } else {
+    conversation.mode = params.mode;
+    if (params.projectId !== void 0) {
+      conversation.projectId = params.projectId;
+    }
+    if (params.replaceFromMessageId) {
+      const cutIdx = conversation.messages.findIndex((m) => m.id === params.replaceFromMessageId);
+      if (cutIdx >= 0) {
+        conversation.messages = conversation.messages.slice(0, cutIdx);
+      }
+    }
+  }
+  const userMessage = {
+    id: `msg_${crypto5.randomBytes(6).toString("hex")}`,
+    role: "user",
+    content: params.userPrompt,
+    createdAt: now,
+    ...params.attachmentNames && params.attachmentNames.length > 0 ? { attachmentNames: params.attachmentNames } : {}
+  };
+  const assistantMessage = {
+    id: `msg_${crypto5.randomBytes(6).toString("hex")}`,
+    role: "assistant",
+    content: params.assistantReply,
+    createdAt: replyNow,
+    model: params.model,
+    ...params.providerId ? { providerId: params.providerId } : {},
+    ...params.providerBadge ? { providerBadge: params.providerBadge } : {},
+    ...params.switchedFromProvider !== void 0 ? { switchedFromProvider: params.switchedFromProvider } : {},
+    ...params.processSteps && params.processSteps.length > 0 ? { processSteps: params.processSteps } : {},
+    ...params.thoughts ? { thoughts: params.thoughts } : {},
+    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {},
+    ...typeof params.tokensUsed === "number" ? { tokensUsed: params.tokensUsed } : {}
+  };
+  conversation.messages.push(userMessage, assistantMessage);
+  if (conversation.messages.length > MAX_MESSAGES_PER_CONVERSATION) {
+    conversation.messages = conversation.messages.slice(-MAX_MESSAGES_PER_CONVERSATION);
+  }
+  conversation.updatedAt = replyNow;
+  await flushWorkspaceStore();
+  return { conversation, userMessage, assistantMessage };
+}
+async function deleteUserConversation(userId, conversationId) {
+  const store = getStore2();
+  const conv = store.conversationsById.get(conversationId);
+  if (!conv || conv.userId !== userId) return false;
+  store.conversationsById.delete(conversationId);
+  await flushWorkspaceStore();
+  return true;
+}
+async function clearUserConversations(userId) {
+  const store = getStore2();
+  let deleted = 0;
+  for (const [id, conv] of store.conversationsById.entries()) {
+    if (conv.userId === userId) {
+      store.conversationsById.delete(id);
+      deleted += 1;
+    }
+  }
+  if (deleted > 0) {
+    await flushWorkspaceStore();
+  }
+  return deleted;
+}
+function listUserSavedItems(userId) {
+  const store = getStore2();
+  return Array.from(store.savedById.values()).filter((s) => s.userId === userId).sort(byNewest);
+}
+async function createUserSavedItem(userId, input) {
+  const store = getStore2();
+  const existing = listUserSavedItems(userId);
+  if (existing.length >= MAX_SAVED_PER_USER) {
+    const oldest = existing[existing.length - 1];
+    if (oldest) store.savedById.delete(oldest.id);
+  }
+  const item = {
+    id: `sav_${crypto5.randomBytes(8).toString("hex")}`,
+    userId,
+    title: input.title.trim().slice(0, 120) || "Saved response",
+    content: input.content.trim().slice(0, 32e3),
+    conversationId: input.conversationId ?? null,
+    projectId: input.projectId ?? null,
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.savedById.set(item.id, item);
+  await flushWorkspaceStore();
+  return item;
+}
+async function deleteUserSavedItem(userId, itemId) {
+  const store = getStore2();
+  const item = store.savedById.get(itemId);
+  if (!item || item.userId !== userId) return false;
+  store.savedById.delete(itemId);
+  await flushWorkspaceStore();
+  return true;
+}
+function getUserPreferences(userId) {
+  const store = getStore2();
+  return store.prefsByUserId.get(userId) || {
+    theme: "dark",
+    defaultProjectId: null
+  };
+}
+async function updateUserPreferences(userId, patch) {
+  const store = getStore2();
+  const current = getUserPreferences(userId);
+  const next = {
+    theme: patch.theme === "light" || patch.theme === "dark" ? patch.theme : current.theme,
+    defaultProjectId: patch.defaultProjectId !== void 0 ? patch.defaultProjectId : current.defaultProjectId
+  };
+  store.prefsByUserId.set(userId, next);
+  await flushWorkspaceStore();
+  return next;
+}
+function getDashboardSummary(userId, aiStatus) {
+  const projects2 = listUserProjects(userId);
+  const conversations2 = listUserConversations(userId);
+  const savedItems2 = listUserSavedItems(userId);
+  const messageCount = conversations2.reduce((acc, c) => acc + c.messages.length, 0);
+  const activity = [];
+  for (const c of conversations2.slice(0, 5)) {
+    activity.push({
+      id: `act_c_${c.id}`,
+      type: "prompt",
+      label: c.title,
+      targetId: c.id,
+      timestamp: c.updatedAt
+    });
+  }
+  for (const p of projects2.slice(0, 4)) {
+    activity.push({
+      id: `act_p_${p.id}`,
+      type: "project_created",
+      label: p.name,
+      targetId: p.id,
+      timestamp: p.updatedAt
+    });
+  }
+  for (const s of savedItems2.slice(0, 4)) {
+    activity.push({
+      id: `act_s_${s.id}`,
+      type: "saved_item",
+      label: s.title,
+      targetId: s.id,
+      timestamp: s.createdAt
+    });
+  }
+  activity.sort((a, b) => (Date.parse(b.timestamp) || 0) - (Date.parse(a.timestamp) || 0));
+  return {
+    counts: {
+      projects: projects2.length,
+      conversations: conversations2.length,
+      messages: messageCount,
+      savedItems: savedItems2.length
+    },
+    recentProjects: projects2.slice(0, 4),
+    recentConversations: conversations2.slice(0, 5),
+    recentSaved: savedItems2.slice(0, 4),
+    recentActivity: activity.slice(0, 8),
+    aiStatus
+  };
+}
+function listUserCodeReviews(userId) {
+  const store = getStore2();
+  return Array.from(store.codeReviewsById.values()).filter((r) => r.userId === userId).sort((a, b) => (Date.parse(b.analyzedAt) || 0) - (Date.parse(a.analyzedAt) || 0));
+}
+async function saveUserCodeReview(userId, review) {
+  const store = getStore2();
+  const existing = listUserCodeReviews(userId);
+  if (existing.length >= MAX_REVIEWS_PER_USER) {
+    const oldest = existing[existing.length - 1];
+    if (oldest) store.codeReviewsById.delete(oldest.scanId);
+  }
+  const record = {
+    ...review,
+    userId,
+    sourceLabel: review.sourceLabel.slice(0, 120),
+    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}
+  };
+  store.codeReviewsById.set(record.scanId, record);
+  await flushWorkspaceStore();
+  return record;
+}
+async function deleteUserCodeReview(userId, scanId) {
+  const store = getStore2();
+  const record = store.codeReviewsById.get(scanId);
+  if (!record || record.userId !== userId) return false;
+  store.codeReviewsById.delete(scanId);
+  await flushWorkspaceStore();
+  return true;
+}
+var KV_WORKSPACE_KEY, isVercel4, DATA_DIR4, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, MAX_REVIEWS_PER_USER, globalRef4;
+var init_workspaceStore = __esm({
+  "server/workspaceStore.ts"() {
+    KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
+    isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path4.resolve(process.cwd(), ".data");
+    DB_FILE2 = path4.join(DATA_DIR4, "prism-workspace-db.json");
+    MAX_PROJECTS_PER_USER = 60;
+    MAX_CONVERSATIONS_PER_USER = 100;
+    MAX_MESSAGES_PER_CONVERSATION = 100;
+    MAX_SAVED_PER_USER = 120;
+    MAX_REVIEWS_PER_USER = 25;
+    globalRef4 = globalThis;
+  }
+});
+
+// server/aiProviders.ts
 async function getAllAiProviderStatuses(forceGeminiCheck = false) {
-  const [geminiHealth, groqInfo] = await Promise.all([
+  const [geminiHealth, geminiRt, groqRt, sambanovaRt, openrouterRt, mistralRt, cloudflareRt, nvidiaRt] = await Promise.all([
     checkAiHealth({ force: forceGeminiCheck }),
-    getSanitizedGroqSettings(false).catch(() => null)
+    resolveProviderRuntimeConfig("gemini"),
+    resolveProviderRuntimeConfig("groq"),
+    resolveProviderRuntimeConfig("sambanova"),
+    resolveProviderRuntimeConfig("openrouter"),
+    resolveProviderRuntimeConfig("mistral"),
+    resolveProviderRuntimeConfig("cloudflare"),
+    resolveProviderRuntimeConfig("nvidia")
   ]);
-  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
-  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
-  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
-  const groqConfigured = Boolean(groqInfo?.configured && groqInfo?.enabled);
-  const groqModel = groqInfo?.defaultModel || GROQ_MODEL;
+  const geminiConfigured = Boolean(geminiRt.apiKey);
+  const groqConfigured = Boolean(groqRt.apiKey && groqRt.enabled);
+  const sambaConfigured = Boolean(sambanovaRt.apiKey && sambanovaRt.enabled);
+  const orConfigured = Boolean(openrouterRt.apiKey && openrouterRt.enabled);
+  const mistralConfigured = Boolean(mistralRt.apiKey && mistralRt.enabled);
+  const cfConfigured = Boolean(cloudflareRt.apiKey && cloudflareRt.accountId && cloudflareRt.enabled);
+  const nvidiaConfigured = Boolean(nvidiaRt.apiKey && nvidiaRt.enabled);
   return [
     {
       id: "gemini",
       label: "Google Gemini",
-      model: PRISM_AI_MODEL,
-      configured: geminiHealth.configured,
-      status: geminiHealth.state === "connecting" ? "ready" : geminiHealth.state,
-      message: geminiHealth.message,
+      roleLabel: "Primary",
+      badgeText: "Answered by Gemini - 2.0 Flash",
+      model: geminiRt.model || PRISM_AI_MODEL,
+      configured: geminiConfigured,
+      enabled: geminiRt.enabled,
+      status: !geminiRt.enabled ? "disabled" : geminiHealth.state === "connecting" ? "ready" : geminiHealth.state,
+      message: !geminiRt.enabled ? "Disabled by Super Admin (automatic backup active)" : geminiHealth.message,
       ...typeof geminiHealth.latencyMs === "number" ? { latencyMs: geminiHealth.latencyMs } : {}
     },
     {
       id: "groq",
       label: "Groq",
-      model: groqModel,
-      configured: groqConfigured,
-      status: groqConfigured ? "ready" : "not_configured",
-      message: !groqInfo?.enabled ? "Groq is disabled by Super Admin in Settings." : groqConfigured ? `Ready (${groqModel})` : "Groq API Key not configured. Ask Priyatham to add key in Settings."
+      roleLabel: "Backup 1",
+      badgeText: "Answered by Groq - Llama 3.3",
+      model: groqRt.model || GROQ_MODEL,
+      configured: Boolean(groqRt.apiKey),
+      enabled: groqRt.enabled,
+      status: !groqRt.enabled ? "disabled" : groqConfigured ? "ready" : "not_configured",
+      message: !groqRt.enabled ? "Disabled by Super Admin in Admin Controls." : groqConfigured ? `Ready (${groqRt.model || GROQ_MODEL})` : "Add GROQ_API_KEY in .env or Admin Settings."
+    },
+    {
+      id: "sambanova",
+      label: "SambaNova",
+      roleLabel: "Backup 2",
+      badgeText: "Answered by SambaNova - Llama 3.1 70B",
+      model: sambanovaRt.model || SAMBANOVA_MODEL,
+      configured: Boolean(sambanovaRt.apiKey),
+      enabled: sambanovaRt.enabled,
+      status: !sambanovaRt.enabled ? "disabled" : sambaConfigured ? "ready" : "not_configured",
+      message: !sambanovaRt.enabled ? "Disabled by Super Admin." : sambaConfigured ? `Ready (${sambanovaRt.model || SAMBANOVA_MODEL})` : "Add SAMBANOVA_API_KEY in .env or Admin Settings."
     },
     {
       id: "openrouter",
       label: "OpenRouter",
-      model: OPENROUTER_MODEL,
-      configured: Boolean(openRouterKey),
-      status: openRouterKey ? "ready" : "not_configured",
-      message: openRouterKey ? `Ready (${OPENROUTER_MODEL})` : "Add OPENROUTER_API_KEY on server to enable OpenRouter."
+      roleLabel: "Backup 3",
+      badgeText: "Answered by OpenRouter - Llama 3.1 Free",
+      model: openrouterRt.model || OPENROUTER_MODEL,
+      configured: Boolean(openrouterRt.apiKey),
+      enabled: openrouterRt.enabled,
+      status: !openrouterRt.enabled ? "disabled" : orConfigured ? "ready" : "not_configured",
+      message: !openrouterRt.enabled ? "Disabled by Super Admin." : orConfigured ? `Ready (${openrouterRt.model || OPENROUTER_MODEL})` : "Add OPENROUTER_API_KEY in .env or Admin Settings."
+    },
+    {
+      id: "mistral",
+      label: "Mistral",
+      roleLabel: "Backup 4",
+      badgeText: "Answered by Mistral - Small",
+      model: mistralRt.model || MISTRAL_MODEL,
+      configured: Boolean(mistralRt.apiKey),
+      enabled: mistralRt.enabled,
+      status: !mistralRt.enabled ? "disabled" : mistralConfigured ? "ready" : "not_configured",
+      message: !mistralRt.enabled ? "Disabled by Super Admin." : mistralConfigured ? `Ready (${mistralRt.model || MISTRAL_MODEL})` : "Add MISTRAL_API_KEY in .env or Admin Settings."
     },
     {
       id: "cloudflare",
       label: "Cloudflare Workers AI",
-      model: CLOUDFLARE_MODEL,
-      configured: Boolean(cfToken && cfAccount),
-      status: cfToken && cfAccount ? "ready" : "not_configured",
-      message: cfToken && cfAccount ? `Ready (${CLOUDFLARE_MODEL})` : "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI."
+      roleLabel: "Backup 5",
+      badgeText: "Answered by Cloudflare - Llama 3.1",
+      model: cloudflareRt.model || CLOUDFLARE_MODEL,
+      configured: Boolean(cloudflareRt.apiKey && cloudflareRt.accountId),
+      enabled: cloudflareRt.enabled,
+      status: !cloudflareRt.enabled ? "disabled" : cfConfigured ? "ready" : "not_configured",
+      message: !cloudflareRt.enabled ? "Disabled by Super Admin." : cfConfigured ? `Ready (${cloudflareRt.model || CLOUDFLARE_MODEL})` : "Add CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID to enable."
+    },
+    {
+      id: "nvidia",
+      label: "NVIDIA NIM",
+      roleLabel: "Backup 6",
+      badgeText: "Answered by NVIDIA - Llama 3.1 70B",
+      model: nvidiaRt.model || NVIDIA_MODEL,
+      configured: Boolean(nvidiaRt.apiKey),
+      enabled: nvidiaRt.enabled,
+      status: !nvidiaRt.enabled ? "disabled" : nvidiaConfigured ? "ready" : "not_configured",
+      message: !nvidiaRt.enabled ? "Disabled by Super Admin." : nvidiaConfigured ? `Ready (${nvidiaRt.model || NVIDIA_MODEL})` : "Add NVIDIA_API_KEY in .env or Admin Settings."
     }
   ];
 }
@@ -4062,11 +4904,15 @@ async function callCloudflareProvider(params) {
 async function orchestrateAiProviders(params) {
   const startedAt = Date.now();
   const requestId = createAiRequestId();
-  const geminiKey = getConfiguredApiKey();
-  const groqInfo = await getSanitizedGroqSettings(false).catch(() => null);
-  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
-  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
-  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  const [geminiKey, groqInfo, sambaRt, orRt, mistralRt, cfRt, nvidiaRt] = await Promise.all([
+    Promise.resolve(getConfiguredApiKey()),
+    getSanitizedGroqSettings(false).catch(() => null),
+    resolveProviderRuntimeConfig("sambanova"),
+    resolveProviderRuntimeConfig("openrouter"),
+    resolveProviderRuntimeConfig("mistral"),
+    resolveProviderRuntimeConfig("cloudflare"),
+    resolveProviderRuntimeConfig("nvidia")
+  ]);
   const runGemini = async () => {
     const pStart = Date.now();
     if (!geminiKey) {
@@ -4123,7 +4969,7 @@ ${params.prompt}`,
         model: groqInfo?.defaultModel || GROQ_MODEL,
         configured: false,
         status: "not_configured",
-        error: !groqInfo?.enabled ? "Groq is disabled in Settings." : "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+        error: !groqInfo?.enabled ? "Groq is disabled in Settings." : "Groq API Key not configured.",
         durationMs: 0
       };
     }
@@ -4147,55 +4993,125 @@ ${params.prompt}`,
         providerId: "groq",
         label: "Groq",
         model: groqInfo.defaultModel,
-        configured: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? false : true,
+        configured: !(err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED"),
         status: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? "not_configured" : "failed",
         error: err instanceof Error ? err.message : "Groq execution failed.",
         durationMs: 0
       };
     }
   };
+  const runSambaNova = async () => {
+    if (!sambaRt.apiKey || !sambaRt.enabled) {
+      return {
+        providerId: "sambanova",
+        label: "SambaNova",
+        model: sambaRt.model,
+        configured: false,
+        status: "not_configured",
+        error: "Add SAMBANOVA_API_KEY to enable SambaNova.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "sambanova",
+      label: "SambaNova",
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === "sambanova").endpoint,
+      apiKey: sambaRt.apiKey,
+      model: sambaRt.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal
+    });
+  };
   const runOpenRouter = async () => {
-    if (!openRouterKey) {
+    if (!orRt.apiKey || !orRt.enabled) {
       return {
         providerId: "openrouter",
         label: "OpenRouter",
-        model: OPENROUTER_MODEL,
+        model: orRt.model,
         configured: false,
         status: "not_configured",
-        error: "Add OPENROUTER_API_KEY on server to enable OpenRouter.",
+        error: "Add OPENROUTER_API_KEY to enable OpenRouter.",
         durationMs: 0
       };
     }
     return callOpenAiCompatibleProvider({
       providerId: "openrouter",
       label: "OpenRouter",
-      endpoint: "https://openrouter.ai/api/v1/chat/completions",
-      apiKey: openRouterKey,
-      model: OPENROUTER_MODEL,
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === "openrouter").endpoint,
+      apiKey: orRt.apiKey,
+      model: orRt.model,
       systemPrompt: params.systemPrompt,
       userPrompt: params.prompt,
       history: params.history,
-      extraHeaders: {
-        "X-Title": "PRISM AI Workspace"
-      },
+      extraHeaders: { "X-Title": "PRISM AI Workspace" },
+      signal: params.signal
+    });
+  };
+  const runMistral = async () => {
+    if (!mistralRt.apiKey || !mistralRt.enabled) {
+      return {
+        providerId: "mistral",
+        label: "Mistral",
+        model: mistralRt.model,
+        configured: false,
+        status: "not_configured",
+        error: "Add MISTRAL_API_KEY to enable Mistral.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "mistral",
+      label: "Mistral",
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === "mistral").endpoint,
+      apiKey: mistralRt.apiKey,
+      model: mistralRt.model,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
       signal: params.signal
     });
   };
   const runCloudflare = async () => {
-    if (!cfToken || !cfAccount) {
+    if (!cfRt.apiKey || !cfRt.accountId || !cfRt.enabled) {
       return {
         providerId: "cloudflare",
         label: "Cloudflare Workers AI",
-        model: CLOUDFLARE_MODEL,
+        model: cfRt.model,
         configured: false,
         status: "not_configured",
-        error: "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI.",
+        error: "Add CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID to enable Cloudflare AI.",
         durationMs: 0
       };
     }
     return callCloudflareProvider({
-      accountId: cfAccount,
-      apiToken: cfToken,
+      accountId: cfRt.accountId,
+      apiToken: cfRt.apiKey,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal
+    });
+  };
+  const runNvidia = async () => {
+    if (!nvidiaRt.apiKey || !nvidiaRt.enabled) {
+      return {
+        providerId: "nvidia",
+        label: "NVIDIA NIM",
+        model: nvidiaRt.model,
+        configured: false,
+        status: "not_configured",
+        error: "Add NVIDIA_API_KEY to enable NVIDIA NIM.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "nvidia",
+      label: "NVIDIA NIM",
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === "nvidia").endpoint,
+      apiKey: nvidiaRt.apiKey,
+      model: nvidiaRt.model,
       systemPrompt: params.systemPrompt,
       userPrompt: params.prompt,
       history: params.history,
@@ -4204,15 +5120,29 @@ ${params.prompt}`,
   };
   let results = [];
   if (params.mode === "all") {
-    results = await Promise.all([runGemini(), runGroq(), runOpenRouter(), runCloudflare()]);
-  } else if (params.mode === "gemini") {
+    results = await Promise.all([
+      runGemini(),
+      runGroq(),
+      runSambaNova(),
+      runOpenRouter(),
+      runMistral(),
+      runCloudflare(),
+      runNvidia()
+    ]);
+  } else if (params.mode === "gemini" || params.mode === "auto") {
     results = [await runGemini()];
   } else if (params.mode === "groq") {
     results = [await runGroq()];
+  } else if (params.mode === "sambanova") {
+    results = [await runSambaNova()];
   } else if (params.mode === "openrouter") {
     results = [await runOpenRouter()];
-  } else {
+  } else if (params.mode === "mistral") {
+    results = [await runMistral()];
+  } else if (params.mode === "cloudflare") {
     results = [await runCloudflare()];
+  } else {
+    results = [await runNvidia()];
   }
   const completed = results.filter((r) => r.status === "completed" && r.text);
   if (completed.length === 0) {
@@ -4228,7 +5158,7 @@ ${params.prompt}`,
   let consolidatedText = completed[0].text;
   if (params.mode === "all" && completed.length > 1 && geminiKey) {
     try {
-      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate, non-redundant answer.
+      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate answer.
 
 Original request:
 ${params.prompt.slice(0, 3e3)}
@@ -4271,20 +5201,24 @@ ${c.text.slice(0, 3500)}`).join("\n\n")}`;
     requestId
   };
 }
-var PROVIDER_TIMEOUT_MS, GROQ_MODEL, OPENROUTER_MODEL, CLOUDFLARE_MODEL;
+var PROVIDER_TIMEOUT_MS, GROQ_MODEL, SAMBANOVA_MODEL, OPENROUTER_MODEL, MISTRAL_MODEL, CLOUDFLARE_MODEL, NVIDIA_MODEL;
 var init_aiProviders = __esm({
   "server/aiProviders.ts"() {
     init_aiService();
     init_groqService();
-    PROVIDER_TIMEOUT_MS = 22e3;
+    init_aiProviderRegistry();
+    PROVIDER_TIMEOUT_MS = 3e4;
     GROQ_MODEL = "llama-3.3-70b-versatile";
-    OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
+    SAMBANOVA_MODEL = "Meta-Llama-3.1-70B-Instruct";
+    OPENROUTER_MODEL = "meta-llama/llama-3.1-8b-instruct:free";
+    MISTRAL_MODEL = "mistral-small-latest";
     CLOUDFLARE_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+    NVIDIA_MODEL = "meta/llama-3.1-70b-instruct";
   }
 });
 
 // server/codeAnalysisEngine.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 function setCacheEntry(cacheKey, findings) {
   if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = fileAnalysisCache.keys().next().value;
@@ -4293,7 +5227,7 @@ function setCacheEntry(cacheKey, findings) {
   fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
 }
 function sha256Text(text2) {
-  return crypto5.createHash("sha256").update(text2).digest("hex");
+  return crypto6.createHash("sha256").update(text2).digest("hex");
 }
 function inferLanguageFromPath(filePath) {
   const lower = filePath.toLowerCase();
@@ -4305,6 +5239,8 @@ function inferLanguageFromPath(filePath) {
   if (lower.endsWith(".go")) return "go";
   if (lower.endsWith(".rs")) return "rust";
   if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".cpp") || lower.endsWith(".cc") || lower.endsWith(".cxx") || lower.endsWith(".hpp") || lower.endsWith(".hh")) return "cpp";
+  if (lower.endsWith(".c") || lower.endsWith(".h")) return "c";
   if (lower.endsWith(".sql")) return "sql";
   if (lower.endsWith(".json")) return "json";
   if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
@@ -4324,7 +5260,7 @@ function isSupportedCodePath(filePath) {
   if (base === "package-lock.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || normalized.endsWith(".min.js") || normalized.endsWith(".min.css") || normalized.endsWith(".map")) {
     return false;
   }
-  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
+  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
     base
   ) || base === "dockerfile" || base === "requirements.txt";
 }
@@ -4355,10 +5291,17 @@ function isLikelyCommentLine(trimmed, lang) {
   }
   return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ") || trimmed === "*" || trimmed === "*/";
 }
+function confidenceToScore(c, severity) {
+  if (c === "high") return severity === "critical" ? 96 : severity === "high" ? 92 : 88;
+  if (c === "medium") return 78;
+  return 62;
+}
 function makeFinding(params) {
-  const hash = crypto5.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  const hash = crypto6.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
   return {
     id: `fnd_${hash}`,
+    confidenceScore: params.confidenceScore ?? confidenceToScore(params.confidence, params.severity),
+    decisionStatus: "pending",
     ...params
   };
 }
@@ -4465,7 +5408,7 @@ function scanSingleFileAgents(file) {
           performance.push(
             makeFinding({
               agent: "performance",
-              tool: "PRISM Performance Analyzer",
+              tool: "Performance Agent",
               ruleId: "PERF-AWAIT-LOOP-002",
               title: "Sequential await inside loop body",
               description: "Awaiting async I/O operations sequentially inside a loop multiplies total latency linearly.",
@@ -4481,6 +5424,36 @@ function scanSingleFileAgents(file) {
           break;
         }
         if (braceDepth <= 0 && j > i + 1) break;
+      }
+    }
+    if (!isComment && file.language === "python" && /^for\s+\w+.*:\s*$/.test(trimmed)) {
+      const outerIndent = rawLine.search(/\S/);
+      const lookaheadEnd = Math.min(lines.length, i + 12);
+      for (let j = i + 1; j < lookaheadEnd; j += 1) {
+        const innerRaw = lines[j];
+        const innerTrim = innerRaw.trim();
+        if (!innerTrim || innerTrim.startsWith("#")) continue;
+        const innerIndent = innerRaw.search(/\S/);
+        if (innerIndent <= outerIndent) break;
+        if (/^for\s+\w+.*:\s*$/.test(innerTrim)) {
+          performance.push(
+            makeFinding({
+              agent: "performance",
+              tool: "Performance Agent",
+              ruleId: "PERF-NESTED-PY-006",
+              title: "O(n\xB2) nested loop bottleneck in Python",
+              description: "Iterating an inner collection inside an outer loop causes quadratic latency growth on large datasets.",
+              severity: "high",
+              confidence: "high",
+              filePath: file.path,
+              startLine: j + 1,
+              endLine: j + 1,
+              snippet: innerTrim.slice(0, 220),
+              recommendation: "Pre-index the inner lookup list in a dict keyed by join ID before running the outer loop for O(n) runtime."
+            })
+          );
+          break;
+        }
       }
     }
     for (const rule of QUALITY_RULES) {
@@ -4728,9 +5701,96 @@ async function scanDependenciesWithOsv(files) {
     clearTimeout(timer);
   }
 }
+async function runAiSpecializedAgent(params) {
+  const codeDigest = params.files.slice(0, 6).map((f) => {
+    const numbered = f.content.split(/\r?\n/).slice(0, 120).map((line, idx) => `${idx + 1}: ${line}`).join("\n");
+    return `=== FILE: ${f.path} (${f.language}) ===
+${numbered}`;
+  }).join("\n\n").slice(0, 18e3);
+  const focusMap = {
+    security: "Security Agent: find SQL injection, exposed secrets, command injection, XSS, weak hashing, hardcoded passwords, or auth flaws.",
+    performance: "Performance Agent: find nested O(n^2) loops, N+1 DB calls inside loops, blocking sync I/O, or unnecessary allocations.",
+    quality: "Code Quality Agent: find duplicated logic, long functions, swallowed exceptions, poor naming, or maintainability issues."
+  };
+  const toolLabelMap = {
+    security: "Security Agent (AI)",
+    performance: "Performance Agent (AI)",
+    quality: "Code Quality Agent (AI)"
+  };
+  const prompt = `You are the PRISM AI ${focusMap[params.agent]}
+Inspect the numbered code strictly and report only genuine, grounded findings with exact file paths and 1-indexed line numbers.
+
+${codeDigest}
+
+Return STRICT JSON only (no markdown fences) matching:
+{
+  "findings": [
+    {
+      "filePath": "exact file path from above",
+      "startLine": 1,
+      "title": "short specific finding title",
+      "explanation": "1-2 sentences grounded in the exact code",
+      "severity": "critical" | "high" | "medium" | "low",
+      "confidenceScore": 65-99,
+      "evidence": "exact short code snippet",
+      "recommendation": "concrete fix recommendation"
+    }
+  ]
+}
+Keep at most 4 high-signal findings for this agent.`;
+  try {
+    const res = await executeChatWithFallbackChain({
+      prompt,
+      mode: "code",
+      speed: "fast",
+      signal: params.signal,
+      endpoint: `/api/code/analyze/${params.agent}`
+    });
+    const jsonMatch = res.text.match(/\{[\s\S]*\}/);
+    if (!jsonMatch) {
+      return { findings: [], providerId: res.providerId, providerBadge: res.badgeText };
+    }
+    const parsed = JSON.parse(jsonMatch[0]);
+    const validFileSet = new Set(params.files.map((f) => f.path));
+    const findings = [];
+    for (const item of (parsed.findings || []).slice(0, 4)) {
+      const fp = typeof item.filePath === "string" ? item.filePath.trim() : "";
+      if (!fp || !validFileSet.has(fp) || typeof item.title !== "string") continue;
+      const sev = item.severity === "critical" || item.severity === "high" || item.severity === "medium" || item.severity === "low" ? item.severity : "medium";
+      const rawScore = Number(item.confidenceScore);
+      const confidenceScore = Number.isFinite(rawScore) ? Math.min(99, Math.max(50, Math.round(rawScore))) : 86;
+      const confidence = confidenceScore >= 85 ? "high" : confidenceScore >= 70 ? "medium" : "low";
+      const startLine = Math.max(1, Math.round(Number(item.startLine) || 1));
+      findings.push(
+        makeFinding({
+          agent: params.agent,
+          tool: toolLabelMap[params.agent],
+          ruleId: `AI-${params.agent.toUpperCase().slice(0, 4)}-${startLine}`,
+          title: item.title.slice(0, 120),
+          description: (item.explanation || item.title).slice(0, 320),
+          severity: sev,
+          confidence,
+          confidenceScore,
+          filePath: fp,
+          startLine,
+          endLine: startLine,
+          snippet: (item.evidence || "").slice(0, 220),
+          recommendation: (item.recommendation || "Refactor according to engineering best practices.").slice(0, 300)
+        })
+      );
+    }
+    return {
+      findings,
+      providerId: res.providerId,
+      providerBadge: res.badgeText
+    };
+  } catch {
+    return { findings: [] };
+  }
+}
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
-  const scanId = `scan_${Date.now().toString(36)}_${crypto5.randomBytes(3).toString("hex")}`;
+  const scanId = `scan_${Date.now().toString(36)}_${crypto6.randomBytes(3).toString("hex")}`;
   const normalizedFiles = [];
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
@@ -4752,7 +5812,8 @@ async function analyzeCodeProject(params) {
   }
   let cacheHits = 0;
   const changedCount = normalizedFiles.filter((f) => f.changed).length;
-  const [perFileResults, depResult] = await Promise.all([
+  const runAiAgents = params.includeAiSummary !== false && normalizedFiles.length > 0;
+  const [perFileResults, depResult, secAiRes, perfAiRes, qualAiRes] = await Promise.all([
     Promise.all(
       normalizedFiles.map(async (file) => {
         const cacheKey = `${RULE_ENGINE_VERSION}:${file.path}:${file.sha256}`;
@@ -4767,17 +5828,34 @@ async function analyzeCodeProject(params) {
         return combined;
       })
     ),
-    scanDependenciesWithOsv(normalizedFiles)
+    scanDependenciesWithOsv(normalizedFiles),
+    runAiAgents ? runAiSpecializedAgent({ agent: "security", files: normalizedFiles, signal: params.signal }) : Promise.resolve({ findings: [], providerId: void 0, providerBadge: void 0 }),
+    runAiAgents ? runAiSpecializedAgent({ agent: "performance", files: normalizedFiles, signal: params.signal }) : Promise.resolve({ findings: [], providerId: void 0, providerBadge: void 0 }),
+    runAiAgents ? runAiSpecializedAgent({ agent: "quality", files: normalizedFiles, signal: params.signal }) : Promise.resolve({ findings: [], providerId: void 0, providerBadge: void 0 })
   ]);
-  const seenKeys = /* @__PURE__ */ new Set();
+  const rawCombined = [
+    ...perFileResults.flat(),
+    ...depResult.findings,
+    ...secAiRes.findings,
+    ...perfAiRes.findings,
+    ...qualAiRes.findings
+  ];
+  const exactSeen = /* @__PURE__ */ new Set();
+  const topicBuckets = /* @__PURE__ */ new Set();
   const allFindings = [];
-  for (const list of [...perFileResults, depResult.findings]) {
-    for (const item of list) {
-      const dedupeKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
-      if (seenKeys.has(dedupeKey)) continue;
-      seenKeys.add(dedupeKey);
-      allFindings.push(item);
+  let duplicatesRemoved = 0;
+  for (const item of rawCombined) {
+    const exactKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
+    const lineBucket = Math.floor(item.startLine / 3);
+    const shortTopic = item.title.toLowerCase().replace(/[^a-z0-9]+/g, " ").split(/\s+/).filter((w) => w.length > 3).slice(0, 2).join("_");
+    const fuzzyKey = `${item.filePath}:${item.agent}:${lineBucket}:${shortTopic}`;
+    if (exactSeen.has(exactKey) || shortTopic && topicBuckets.has(fuzzyKey)) {
+      duplicatesRemoved += 1;
+      continue;
     }
+    exactSeen.add(exactKey);
+    if (shortTopic) topicBuckets.add(fuzzyKey);
+    allFindings.push(item);
   }
   const changedSet = new Set(normalizedFiles.filter((f) => f.changed).map((f) => f.path));
   allFindings.sort((a, b) => {
@@ -4804,38 +5882,34 @@ async function analyzeCodeProject(params) {
     summaryCounts[f.severity] += 1;
     byAgent[f.agent] += 1;
   }
+  const providerId = secAiRes.providerId || perfAiRes.providerId || qualAiRes.providerId || "gemini";
+  const providerBadge = secAiRes.providerBadge || perfAiRes.providerBadge || qualAiRes.providerBadge || "Reviewed by PRISM Static + AI Coordinator";
+  const coordinatorNote = `Coordinator ran Security, Performance, and Code Quality agents in parallel \xB7 removed ${duplicatesRemoved} duplicate ${duplicatesRemoved === 1 ? "finding" : "findings"}`;
   let aiSummary;
   let aiPriorities;
-  if (params.includeAiSummary !== false && getConfiguredApiKey() && normalizedFiles.length > 0) {
+  if (runAiAgents && allFindings.length > 0) {
     try {
-      const topDigest = allFindings.slice(0, 18).map((f) => ({
+      const topDigest = allFindings.slice(0, 14).map((f) => ({
         severity: f.severity,
         agent: f.agent,
-        tool: f.tool,
         file: `${f.filePath}:${f.startLine}`,
         title: f.title
       }));
-      const summaryPrompt = `You are consolidating static-analysis scan results for a ${normalizedFiles.length}-file codebase (${params.sourceLabel || "Uploaded workspace"}).
-Severity totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
-Dependency scanner status: ${depResult.status}.
-Top findings from real static scanners:
-${topDigest.length > 0 ? JSON.stringify(topDigest, null, 2) : "No static issues flagged."}
+      const summaryPrompt = `Summarize this multi-agent code review for ${normalizedFiles.length} files (${params.sourceLabel || "Workspace"}).
+Totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
+Findings: ${JSON.stringify(topDigest)}
 
-Return a JSON object (no markdown fences) with exact keys:
-- "summary": 2 concise, grounded sentences summarizing the overall security/performance/quality posture based strictly on these findings.
-- "priorities": array of up to 4 short actionable remediation strings citing exact file:line locations.`;
-      const aiRes = await generatePrismReply({
+Return STRICT JSON (no markdown fences): {"summary":"2 concise sentences grounded strictly in these findings","priorities":["short action 1","short action 2","short action 3"]}`;
+      const synth = await executeChatWithFallbackChain({
         prompt: summaryPrompt,
         mode: "analyze",
         speed: "fast",
-        history: [],
-        attachments: [],
         signal: params.signal,
-        endpoint: "/api/code/analyze"
+        endpoint: "/api/code/analyze/coordinator"
       });
-      const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
-      if (jsonMatch) {
-        const parsed = JSON.parse(jsonMatch[0]);
+      const jm = synth.text.match(/\{[\s\S]*\}/);
+      if (jm) {
+        const parsed = JSON.parse(jm[0]);
         if (typeof parsed.summary === "string" && parsed.summary.trim()) {
           aiSummary = parsed.summary.trim();
         }
@@ -4844,14 +5918,17 @@ Return a JSON object (no markdown fences) with exact keys:
         }
       }
     } catch {
+      aiSummary = `Coordinator consolidated ${allFindings.length} findings across ${normalizedFiles.length} files (${summaryCounts.critical} critical, ${summaryCounts.high} high). Human review required before accepting any change.`;
     }
+  } else if (allFindings.length > 0) {
+    aiSummary = `Coordinator consolidated ${allFindings.length} verified findings across ${normalizedFiles.length} files (${summaryCounts.critical} critical, ${summaryCounts.high} high).`;
   }
   const durationMs = Date.now() - startedAt;
   logAiDiagnostic({
     requestId: scanId,
     timestamp: (/* @__PURE__ */ new Date()).toISOString(),
     endpoint: "/api/code/analyze",
-    model: PRISM_AI_MODEL,
+    model: `${providerId}:${PRISM_AI_MODEL}`,
     durationMs,
     httpStatus: 200,
     retryAttempts: 0,
@@ -4866,6 +5943,10 @@ Return a JSON object (no markdown fences) with exact keys:
     filesScanned: normalizedFiles.length,
     changedFilesPrioritized: changedCount,
     cacheHits,
+    duplicatesRemoved,
+    coordinatorNote,
+    providerId,
+    providerBadge,
     summaryCounts,
     byAgent,
     findings: allFindings.slice(0, 200),
@@ -4898,12 +5979,10 @@ Return STRICT JSON only (no markdown code fences around the JSON) with these exa
   "endLine": <1-indexed integer >= startLine and <= ${windowEnd}>,
   "fixedSnippet": "exact replacement source lines (NO line number prefixes, preserve original indentation)"
 }`;
-  const reply = await generatePrismReply({
+  const reply = await executeChatWithFallbackChain({
     prompt,
     mode: "code",
     speed: "fast",
-    history: [],
-    attachments: [],
     signal: params.signal,
     requestId,
     endpoint: "/api/code/fix"
@@ -4960,7 +6039,7 @@ Return STRICT JSON only (no markdown code fences around the JSON) with these exa
     originalSnippet,
     fixedSnippet,
     fixedFileContent: nextLines.join("\n"),
-    model: reply.model,
+    model: `${reply.providerId}:${reply.model}`,
     durationMs: reply.durationMs
   };
 }
@@ -5234,10 +6313,77 @@ function parseUnifiedDiffToFiles(diffText) {
   }
   return results;
 }
-var RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, SEVERITY_RANK;
+var DEMO_VULNERABLE_FILES, RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, SEVERITY_RANK;
 var init_codeAnalysisEngine = __esm({
   "server/codeAnalysisEngine.ts"() {
     init_aiService();
+    init_aiProviderChain();
+    DEMO_VULNERABLE_FILES = [
+      {
+        path: "app/auth_service.py",
+        name: "auth_service.py",
+        language: "python",
+        changed: true,
+        size: 0,
+        content: `import sqlite3
+import hashlib
+import subprocess
+
+ADMIN_DEFAULT_PASSWORD = "SuperSecretAdminPass!2026"
+JWT_SIGNING_SECRET = "prism_demo_hardcoded_secret_9948271"
+
+def authenticate_user(conn: sqlite3.Connection, username: str, password: str):
+    cursor = conn.cursor()
+    # Vulnerable to SQL injection via f-string interpolation
+    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"
+    cursor.execute(query)
+    row = cursor.fetchone()
+    if not row:
+        return None
+
+    digest = hashlib.md5(password.encode("utf-8")).hexdigest()
+    if row[2] == "admin" and password == ADMIN_DEFAULT_PASSWORD:
+        return {"id": row[0], "username": row[1], "digest": digest}
+    return None
+
+def run_health_hook(target_host: str):
+    try:
+        subprocess.run(f"ping -c 1 {target_host}", shell=True, check=True)
+    except:
+        pass
+`
+      },
+      {
+        path: "app/analytics_worker.py",
+        name: "analytics_worker.py",
+        language: "python",
+        changed: true,
+        size: 0,
+        content: `def build_user_activity_matrix(users: list, orders: list):
+    report = []
+    # O(n^2) nested scan degrading on large tables
+    for user in users:
+        for order in orders:
+            if order["user_id"] == user["id"]:
+                report.append({"user": user["name"], "total": order["amount"]})
+    return report
+
+def normalize_export_row(entry: dict):
+    clean_name = str(entry.get("name", "")).strip().lower()
+    clean_email = str(entry.get("email", "")).strip().lower()
+    clean_role = str(entry.get("role", "member")).strip().lower()
+    clean_region = str(entry.get("region", "global")).strip().lower()
+    return {"name": clean_name, "email": clean_email, "role": clean_role, "region": clean_region}
+
+def normalize_audit_row(entry: dict):
+    clean_name = str(entry.get("name", "")).strip().lower()
+    clean_email = str(entry.get("email", "")).strip().lower()
+    clean_role = str(entry.get("role", "member")).strip().lower()
+    clean_region = str(entry.get("region", "global")).strip().lower()
+    return {"name": clean_name, "email": clean_email, "role": clean_role, "region": clean_region}
+`
+      }
+    ].map((f) => ({ ...f, size: f.content.length }));
     RULE_ENGINE_VERSION = "2026-12-v1";
     MAX_ANALYZE_FILES = 75;
     MAX_FILE_CHARS = 9e4;
@@ -5250,13 +6396,13 @@ var init_codeAnalysisEngine = __esm({
       {
         ruleId: "SEC-SQLI-001",
         agent: "security",
-        tool: "PRISM SAST (Semgrep Rules)",
+        tool: "Security Agent (PRISM SAST)",
         title: "Potential SQL injection via dynamic string interpolation",
-        description: "Constructing SQL queries with template interpolation or string concatenation allows attackers to alter query logic.",
+        description: "Constructing SQL queries with template interpolation, Python f-strings, or string concatenation allows attackers to alter query logic.",
         severity: "critical",
         confidence: "high",
-        pattern: /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|\+\s*(req\.|params\.|query\.|body\.|input|user))/i,
-        recommendation: "Use parameterized queries or prepared statements (e.g. $1 placeholders or ORM query builders) instead of interpolating variables.",
+        pattern: /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|f['"]|\+\s*(req\.|params\.|query\.|body\.|input|user)|\{[a-zA-Z_]\w*\}|%\s*\()/i,
+        recommendation: "Use parameterized queries or prepared statements (e.g. ? / $1 placeholders) instead of interpolating variables.",
         skipComments: true
       },
       {
@@ -5449,31 +6595,31 @@ var init_codeAnalysisEngine = __esm({
       {
         ruleId: "QUAL-CATCH-001",
         agent: "quality",
-        tool: "PRISM Quality Analyzer",
-        title: "Empty catch block silently swallows errors",
+        tool: "Code Quality Agent",
+        title: "Empty error handler silently swallows exceptions",
         description: "Swallowing exceptions without logging or recovery hides failures and complicates debugging intermittent bugs.",
         severity: "medium",
         confidence: "high",
-        pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
-        recommendation: "Handle, recover, or log the failure context explicitly (without logging sensitive secrets).",
+        pattern: /(\bcatch\s*(\([^)]*\))?\s*\{\s*\}|^\s*except\s*:\s*$)/,
+        recommendation: "Handle, recover, or log explicit exception types (without logging sensitive secrets).",
         skipComments: true
       },
       {
         ruleId: "QUAL-DEBUG-002",
         agent: "quality",
-        tool: "PRISM Quality Analyzer",
+        tool: "Code Quality Agent",
         title: "Leftover debugger statement in source code",
         description: "Active debugger statements pause execution when developer tools are open.",
         severity: "low",
         confidence: "high",
-        pattern: /^\s*debugger\s*;?\s*$/,
+        pattern: /^\s*(debugger\s*;?|breakpoint\s*\(\s*\))\s*$/,
         recommendation: "Remove debugger statements before shipping to production.",
         skipComments: true
       },
       {
         ruleId: "QUAL-TS-ANY-003",
         agent: "quality",
-        tool: "PRISM Quality Analyzer",
+        tool: "Code Quality Agent",
         title: 'Explicit "any" type escape bypasses TypeScript safety',
         description: "Using any disables static type checking and can hide runtime property mismatches.",
         severity: "low",
@@ -5538,8 +6684,8 @@ var init_codeAnalysisEngine = __esm({
         ruleId: "SEC-GITLEAKS-008",
         title: "Hardcoded secret, password, or token literal",
         severity: "high",
-        confidence: "medium",
-        pattern: /\b(?:api_?key|secret_?key|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-]{14,})['"`]/i,
+        confidence: "high",
+        pattern: /\b(?:api_?key|secret_?key|jwt_?signing_?secret|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|admin_?default_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+!@#$%^&*=-]{10,})['"`]/i,
         needsEntropyCheck: true
       }
     ];
@@ -5572,7 +6718,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto6 from "node:crypto";
+import crypto7 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -5640,7 +6786,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto6.createVerify("RSA-SHA256");
+  const verifier = crypto7.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -5711,9 +6857,9 @@ var init_auth = __esm({
 });
 
 // server/teamUtils.ts
-import crypto7 from "node:crypto";
-import fs4 from "node:fs";
-import path4 from "node:path";
+import crypto8 from "node:crypto";
+import fs5 from "node:fs";
+import path5 from "node:path";
 import { unzipSync } from "fflate";
 function isValidTeamMemberKey(value) {
   return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
@@ -5729,10 +6875,10 @@ function buildMemberFolderPath(memberKey, subfolder) {
   return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
 }
 function makeTeamId(prefix) {
-  return `${prefix}_${Date.now().toString(36)}_${crypto7.randomBytes(6).toString("hex")}`;
+  return `${prefix}_${Date.now().toString(36)}_${crypto8.randomBytes(6).toString("hex")}`;
 }
 function sanitizeFileName(rawName, fallback = "document.md") {
-  const base = path4.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const base = path5.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
   const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
   return trimmed || fallback;
 }
@@ -5784,30 +6930,30 @@ function redactSecretsInText(input) {
   return { text: text2, redactedCount };
 }
 function getTeamFilesystemBaseDir() {
-  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel5 ? path4.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path4.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel6 ? path5.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path5.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
 }
 function getTeamBlobDir() {
-  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel5 ? "/tmp/prism-ai-data/team-blobs" : path4.resolve(process.cwd(), ".data", "prism-team-blobs");
+  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel6 ? "/tmp/prism-ai-data/team-blobs" : path5.resolve(process.cwd(), ".data", "prism-team-blobs");
 }
 function ensureTeamDirectoryStructure() {
   const rootDir = getTeamFilesystemBaseDir();
   try {
-    if (!fs4.existsSync(rootDir)) {
-      fs4.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    if (!fs5.existsSync(rootDir)) {
+      fs5.mkdirSync(rootDir, { recursive: true, mode: 488 });
     }
     for (const member of TEAM_MEMBERS) {
-      const memberDir = path4.resolve(rootDir, member.folderName);
-      if (!memberDir.startsWith(rootDir + path4.sep)) continue;
-      if (!fs4.existsSync(memberDir)) {
-        fs4.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      const memberDir = path5.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path5.sep)) continue;
+      if (!fs5.existsSync(memberDir)) {
+        fs5.mkdirSync(memberDir, { recursive: true, mode: 488 });
       }
       for (const sub of TEAM_SUBFOLDERS) {
-        const subDir = path4.resolve(memberDir, sub);
-        if (!subDir.startsWith(memberDir + path4.sep)) continue;
-        if (!fs4.existsSync(subDir)) {
-          fs4.mkdirSync(subDir, { recursive: true, mode: 488 });
+        const subDir = path5.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path5.sep)) continue;
+        if (!fs5.existsSync(subDir)) {
+          fs5.mkdirSync(subDir, { recursive: true, mode: 488 });
         }
       }
     }
@@ -5819,12 +6965,12 @@ function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
   try {
     const rootDir = ensureTeamDirectoryStructure();
     const meta = getMemberMeta(memberKey);
-    const targetDir = path4.resolve(rootDir, meta.folderName, subfolder);
-    if (!targetDir.startsWith(rootDir + path4.sep)) return;
+    const targetDir = path5.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path5.sep)) return;
     const safeFile = sanitizeFileName(fileName);
-    const targetPath = path4.resolve(targetDir, safeFile);
-    if (!targetPath.startsWith(targetDir + path4.sep)) return;
-    fs4.writeFileSync(targetPath, data, { mode: 416 });
+    const targetPath = path5.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path5.sep)) return;
+    fs5.writeFileSync(targetPath, data, { mode: 416 });
   } catch {
   }
 }
@@ -5855,7 +7001,7 @@ function mirrorPromptArchiveToDisk(record) {
   mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
 }
 function detectAllowedDocType(fileName, buffer) {
-  const ext = path4.extname(fileName).toLowerCase();
+  const ext = path5.extname(fileName).toLowerCase();
   if (ext === ".pdf") {
     if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
       return null;
@@ -5950,9 +7096,9 @@ var init_teamUtils = __esm({
 });
 
 // server/teamDocsStore.ts
-import crypto8 from "node:crypto";
-import fs5 from "node:fs";
-import path5 from "node:path";
+import crypto9 from "node:crypto";
+import fs6 from "node:fs";
+import path6 from "node:path";
 function getEnvEmailsForMember(key) {
   const map = {
     priyatham: ["nani68629@gmail.com"],
@@ -6002,8 +7148,8 @@ function seedBindingsIfMissing(store) {
   }
 }
 function getStore3() {
-  if (!globalRef4.__prismTeamDocsStore) {
-    globalRef4.__prismTeamDocsStore = {
+  if (!globalRef5.__prismTeamDocsStore) {
+    globalRef5.__prismTeamDocsStore = {
       bindingsByKey: /* @__PURE__ */ new Map(),
       documentsById: /* @__PURE__ */ new Map(),
       versionsByDocId: /* @__PURE__ */ new Map(),
@@ -6015,7 +7161,7 @@ function getStore3() {
       lastKvSyncAt: 0
     };
   }
-  const store = globalRef4.__prismTeamDocsStore;
+  const store = globalRef5.__prismTeamDocsStore;
   if (!store.initialized) {
     store.initialized = true;
     ensureTeamDirectoryStructure();
@@ -6092,23 +7238,23 @@ function hydrateStore3(store, parsed) {
 }
 function loadFromDisk3(store) {
   try {
-    if (!fs5.existsSync(DB_FILE3)) return;
-    const raw = fs5.readFileSync(DB_FILE3, "utf8");
+    if (!fs6.existsSync(DB_FILE3)) return;
+    const raw = fs6.readFileSync(DB_FILE3, "utf8");
     hydrateStore3(store, JSON.parse(raw));
   } catch {
   }
 }
 function persistToDisk3(store) {
   try {
-    const resolvedDb = path5.resolve(DB_FILE3);
-    if (!resolvedDb.startsWith(DATA_DIR4 + path5.sep)) return;
-    if (!fs5.existsSync(DATA_DIR4)) {
-      fs5.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    const resolvedDb = path6.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR5 + path6.sep)) return;
+    if (!fs6.existsSync(DATA_DIR5)) {
+      fs6.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
     }
     const payload = serializeStore3(store);
-    const tmpFile = `${resolvedDb}.${crypto8.randomBytes(6).toString("hex")}.tmp`;
-    fs5.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs5.renameSync(tmpFile, resolvedDb);
+    const tmpFile = `${resolvedDb}.${crypto9.randomBytes(6).toString("hex")}.tmp`;
+    fs6.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs6.renameSync(tmpFile, resolvedDb);
   } catch {
   }
 }
@@ -6177,11 +7323,11 @@ async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
   store.blobsByKey.set(storageKey, { mimeType, dataBase64, size: buffer.length });
   try {
     const dir = getTeamBlobDir();
-    if (!fs5.existsSync(dir)) fs5.mkdirSync(dir, { recursive: true, mode: 448 });
+    if (!fs6.existsSync(dir)) fs6.mkdirSync(dir, { recursive: true, mode: 448 });
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path5.resolve(dir, safeKey);
-    if (target.startsWith(dir + path5.sep)) {
-      fs5.writeFileSync(target, buffer, { mode: 384 });
+    const target = path6.resolve(dir, safeKey);
+    if (target.startsWith(dir + path6.sep)) {
+      fs6.writeFileSync(target, buffer, { mode: 384 });
     }
   } catch {
   }
@@ -6195,9 +7341,9 @@ function fileGetDocumentBlob(storageKey) {
   try {
     const dir = getTeamBlobDir();
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path5.resolve(dir, safeKey);
-    if (target.startsWith(dir + path5.sep) && fs5.existsSync(target)) {
-      return { mimeType: "application/octet-stream", buffer: fs5.readFileSync(target) };
+    const target = path6.resolve(dir, safeKey);
+    if (target.startsWith(dir + path6.sep) && fs6.existsSync(target)) {
+      return { mimeType: "application/octet-stream", buffer: fs6.readFileSync(target) };
     }
   } catch {
   }
@@ -6486,15 +7632,15 @@ function fileListAuditLogs(memberKey, limitCount = 200) {
   const store = getStore3();
   return store.auditLogs.filter((l) => !memberKey ? true : l.targetMemberKey === memberKey || l.actorMemberKey === memberKey).slice(0, limitCount);
 }
-var KV_TEAM_KEY, isVercel4, DATA_DIR4, DB_FILE3, globalRef4;
+var KV_TEAM_KEY, isVercel5, DATA_DIR5, DB_FILE3, globalRef5;
 var init_teamDocsStore = __esm({
   "server/teamDocsStore.ts"() {
     init_teamUtils();
     KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
-    isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path5.resolve(process.cwd(), ".data");
-    DB_FILE3 = path5.join(DATA_DIR4, "prism-team-db.json");
-    globalRef4 = globalThis;
+    isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path6.resolve(process.cwd(), ".data");
+    DB_FILE3 = path6.join(DATA_DIR5, "prism-team-db.json");
+    globalRef5 = globalThis;
   }
 });
 
@@ -7102,8 +8248,8 @@ var init_teamRepository = __esm({
 });
 
 // server/teamService.ts
-import fs6 from "node:fs";
-import path6 from "node:path";
+import fs7 from "node:fs";
+import path7 from "node:path";
 function getTeamRepo() {
   if (!teamRepoPromise) {
     teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
@@ -7472,7 +8618,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
   if (repoDocsSyncedOnce) return;
   repoDocsSyncedOnce = true;
   ensureTeamDirectoryStructure();
-  const repoRoot = path6.resolve(process.cwd());
+  const repoRoot = path7.resolve(process.cwd());
   const candidates = [
     {
       id: "imp_repo_team_partition",
@@ -7543,16 +8689,16 @@ async function syncVerifiedRepoDocsIfNeeded() {
     const existingIds = new Set(existingDocs.map((d) => d.id));
     for (const item of candidates) {
       if (existingIds.has(item.id)) continue;
-      const absPath = path6.resolve(repoRoot, item.relPath);
-      if (!absPath.startsWith(repoRoot + path6.sep) || !fs6.existsSync(absPath)) continue;
-      const rawContent = fs6.readFileSync(absPath, "utf8");
+      const absPath = path7.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path7.sep) || !fs7.existsSync(absPath)) continue;
+      const rawContent = fs7.readFileSync(absPath, "utf8");
       if (!rawContent.trim()) continue;
       await createTeamDocument({
         id: item.id,
         memberKey: item.memberKey,
         subfolder: item.subfolder,
         title: item.title,
-        fileName: path6.basename(item.relPath),
+        fileName: path7.basename(item.relPath),
         docType: "markdown",
         mimeType: "text/markdown; charset=utf-8",
         content: rawContent,
@@ -8061,6 +9207,7 @@ var init_groqRoutes = __esm({
 // server/teamRoutes.ts
 function registerTeamRoutes(app, deps) {
   const { requireAuth, requireSameOrigin } = deps;
+  ensureTeamDirectoryStructure();
   async function requireTeamMember(_req, res, next) {
     const user = res.locals["user"];
     const identity = await resolveTeamMemberIdentity(user);
@@ -9004,10 +10151,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto9.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto10.randomBytes(8).toString("hex")}`;
 }
 function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
@@ -9337,8 +10484,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto9.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto9.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto10.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto10.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -9662,14 +10809,17 @@ function createAuthApp() {
       if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
         const bearerToken = authHeader.slice(7).trim();
         const decoded = await verifyFirebaseBearerToken(bearerToken);
-        if (decoded && decoded.uid && decoded.email && decoded.email_verified) {
+        const signInProvider = decoded?.firebase?.sign_in_provider;
+        const isGitHub = signInProvider === "github.com";
+        const resolvedEmail = decoded?.email || (isGitHub && decoded?.uid ? `${decoded.uid}@users.noreply.github.com` : "");
+        if (decoded && decoded.uid && resolvedEmail && (isGitHub || decoded.email_verified)) {
           const synced = await upsertOAuthUser({
-            provider: "google",
+            provider: isGitHub ? "github" : "google",
             providerUserId: decoded.uid,
             preferredId: decoded.uid,
-            email: decoded.email,
+            email: resolvedEmail,
             emailVerified: true,
-            name: typeof decoded.name === "string" && decoded.name.trim() || decoded.email.split("@")[0] || "Prism User",
+            name: typeof decoded.name === "string" && decoded.name.trim() || resolvedEmail.split("@")[0] || "Prism User",
             avatarUrl: typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null
           });
           user = toPublicUser(synced);
@@ -10183,19 +11333,25 @@ This link expires in 30 minutes.`,
       res.status(401).json({ error: "Unable to verify Firebase credentials." });
       return;
     }
-    if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
-      res.status(401).json({ error: "Please sign in with a verified Google account." });
+    const signInProvider = decoded.firebase?.sign_in_provider;
+    const isGitHub = signInProvider === "github.com";
+    const oauthProvider = isGitHub ? "github" : "google";
+    const resolvedEmail = typeof decoded.email === "string" && decoded.email.trim() || (isGitHub && decoded.uid ? `${decoded.uid}@users.noreply.github.com` : "");
+    if (!decoded.uid || !resolvedEmail || !isGitHub && decoded.email_verified !== true) {
+      res.status(401).json({
+        error: isGitHub ? "Unable to verify your GitHub account details." : "Please sign in with a verified Google account."
+      });
       return;
     }
     try {
-      const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || decoded.email.split("@")[0] || "Prism User";
+      const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || resolvedEmail.split("@")[0] || "Prism User";
       const avatarUrl = typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null;
       const user = await upsertOAuthUser({
-        provider: "google",
+        provider: oauthProvider,
         providerUserId: decoded.uid,
         preferredId: decoded.uid,
-        email: decoded.email,
-        emailVerified: true,
+        email: resolvedEmail,
+        emailVerified: Boolean(decoded.email_verified || isGitHub),
         name: displayName,
         avatarUrl
       });
@@ -10277,7 +11433,17 @@ This link expires in 30 minutes.`,
       return;
     }
     const rawMode = typeof req.body?.providerMode === "string" ? req.body.providerMode : "gemini";
-    const validModes = ["all", "gemini", "groq", "openrouter", "cloudflare"];
+    const validModes = [
+      "all",
+      "auto",
+      "gemini",
+      "groq",
+      "sambanova",
+      "openrouter",
+      "mistral",
+      "cloudflare",
+      "nvidia"
+    ];
     const providerMode = validModes.includes(rawMode) ? rawMode : "gemini";
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!prompt) {
@@ -10387,6 +11553,13 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       console.error("Multi-provider orchestration error:", err);
       res.status(500).json({ error: "Unable to execute AI provider request right now." });
     }
+  });
+  app.get("/api/code/demo", requireAuth, (_req, res) => {
+    res.json({
+      ok: true,
+      sourceLabel: "PRISM Demo Vulnerable Python App",
+      files: DEMO_VULNERABLE_FILES
+    });
   });
   app.post("/api/code/github/import", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
@@ -10661,22 +11834,25 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         abortController.abort();
       }
     });
+    const preferredRaw = typeof req.body?.preferredProvider === "string" ? req.body.preferredProvider.trim().toLowerCase() : "auto";
+    const preferredProvider = preferredRaw === "auto" || isValidManagedProviderId(preferredRaw) ? preferredRaw : "auto";
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
       rawPrompt: prompt,
-      provider: "gemini",
-      model: getAiEngineStatus().model,
+      provider: preferredProvider === "auto" ? "gemini" : preferredProvider,
+      model: MANAGED_PROVIDERS.find((p) => p.id === (preferredProvider === "auto" ? "gemini" : preferredProvider))?.model || getAiEngineStatus().model,
       projectId: resolvedProjectId,
       taskId
     });
     try {
-      const reply = await generatePrismReply({
+      const reply = await executeChatWithFallbackChain({
         prompt,
         mode,
         speed,
         history,
         attachments,
         projectContext,
+        preferredProvider,
         signal: abortController.signal,
         requestId,
         endpoint: "/api/ai/chat"
@@ -10691,7 +11867,8 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         attachmentNames: attachments.map((a) => a.name),
         assistantReply: reply.text,
         model: reply.model,
-        durationMs: reply.durationMs
+        durationMs: reply.durationMs,
+        tokensUsed: reply.tokensUsed
       }) : await appendConversationExchange({
         userId: user.id,
         conversationId: existingConv?.id ?? conversationId ?? null,
@@ -10704,23 +11881,45 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         attachmentNames: attachments.map((a) => a.name),
         assistantReply: reply.text,
         model: reply.model,
-        durationMs: reply.durationMs
+        providerId: reply.providerId,
+        providerBadge: reply.badgeText,
+        switchedFromProvider: reply.switchedFromProvider,
+        durationMs: reply.durationMs,
+        tokensUsed: reply.tokensUsed
       });
       await finalizeArchivedAiPrompt(promptArchiveId, {
         executionStatus: "Completed",
-        provider: "gemini",
+        provider: reply.providerId,
         model: reply.model,
         conversationId: saved.conversation.id,
         assistantMessageId: saved.assistantMessage.id,
         responseText: reply.text,
-        durationMs: reply.durationMs
+        durationMs: reply.durationMs,
+        tokensUsed: reply.tokensUsed
       });
+      const enrichedAssistant = {
+        ...saved.assistantMessage,
+        providerId: reply.providerId,
+        providerBadge: reply.badgeText,
+        switchedFromProvider: reply.switchedFromProvider
+      };
       res.json({
         ok: true,
         requestId: reply.requestId,
+        reply: {
+          text: reply.text,
+          providerId: reply.providerId,
+          providerLabel: reply.providerLabel,
+          badgeText: reply.badgeText,
+          model: reply.model,
+          durationMs: reply.durationMs,
+          tokensUsed: reply.tokensUsed,
+          switchedFromProvider: reply.switchedFromProvider,
+          fallbackEvents: reply.fallbackEvents
+        },
         conversation: saved.conversation,
         userMessage: saved.userMessage,
-        assistantMessage: saved.assistantMessage
+        assistantMessage: enrichedAssistant
       });
     } catch (err) {
       if (abortController.signal.aborted) {
@@ -10776,19 +11975,12 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : "general";
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : "fast";
     const voiceMode = req.body?.voiceMode === true;
+    const preferredRaw = typeof req.body?.preferredProvider === "string" ? req.body.preferredProvider.trim().toLowerCase() : "auto";
+    const preferredProvider = preferredRaw === "auto" || isValidManagedProviderId(preferredRaw) ? preferredRaw : "auto";
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
     const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
     const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
-    if (!getAiEngineStatus().configured) {
-      res.status(422).json({
-        error: "AI configuration is missing.",
-        code: "MISSING_API_KEY",
-        retryable: false,
-        requestId
-      });
-      return;
-    }
     const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
     const clientHistory = [];
     for (const item of rawClientHistory.slice(-24)) {
@@ -10900,29 +12092,136 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         abortController.abort();
       }
     });
+    const initialProvider = preferredProvider === "auto" ? "gemini" : preferredProvider;
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
       rawPrompt: prompt,
-      provider: voiceMode ? "gemini-voice" : "gemini",
-      model: getAiEngineStatus().model,
+      provider: voiceMode ? "gemini-voice" : initialProvider,
+      model: MANAGED_PROVIDERS.find((p) => p.id === initialProvider)?.model || getAiEngineStatus().model,
       projectId: resolvedProjectId,
       taskId
     });
+    const streamStartedAt = Date.now();
+    const geminiMeta = MANAGED_PROVIDERS.find((p) => p.id === "gemini");
     try {
-      const result = await streamPrismReply({
-        prompt,
-        mode,
-        speed,
-        voiceMode,
-        history,
-        attachments,
-        projectContext,
-        signal: abortController.signal,
-        requestId,
-        endpoint: "/api/ai/chat/stream",
-        onEvent: (ev) => sendSse(ev)
-      });
-      if (result.text) {
+      const geminiRuntime = await resolveProviderRuntimeConfig("gemini");
+      const shouldTryLiveGeminiStream = (preferredProvider === "auto" || preferredProvider === "gemini") && geminiRuntime.enabled && Boolean(geminiRuntime.apiKey);
+      let emittedVisibleText = false;
+      let resolvedText = "";
+      let resolvedThoughts = "";
+      let resolvedModel = geminiMeta.model;
+      let resolvedProviderId = "gemini";
+      let resolvedProviderBadge = geminiMeta.badgeText;
+      let resolvedSwitchedFrom = null;
+      let resolvedSteps = [];
+      let resolvedDurationMs = 0;
+      let resolvedTokensUsed;
+      let resolvedAborted = false;
+      let geminiStreamFailedPreOutput = false;
+      if (shouldTryLiveGeminiStream) {
+        try {
+          const result = await streamPrismReply({
+            prompt,
+            mode,
+            speed,
+            voiceMode,
+            history,
+            attachments,
+            projectContext,
+            apiKeyOverride: geminiRuntime.apiKey || void 0,
+            signal: abortController.signal,
+            requestId,
+            endpoint: "/api/ai/chat/stream",
+            onEvent: (ev) => {
+              if (ev.type === "delta" && ev.text.length > 0) {
+                emittedVisibleText = true;
+              }
+              sendSse(ev);
+            }
+          });
+          if (result.text) {
+            recordProviderRuntimeOutcome("gemini", { ok: true, latencyMs: result.durationMs });
+            resolvedText = result.text;
+            resolvedThoughts = result.thoughts || "";
+            resolvedModel = result.model;
+            resolvedProviderId = "gemini";
+            resolvedProviderBadge = geminiMeta.badgeText;
+            resolvedSwitchedFrom = null;
+            resolvedSteps = result.processSteps;
+            resolvedDurationMs = result.durationMs;
+            resolvedAborted = result.aborted;
+          } else if (result.aborted) {
+            resolvedAborted = true;
+            resolvedDurationMs = result.durationMs;
+          } else {
+            geminiStreamFailedPreOutput = !emittedVisibleText;
+          }
+        } catch (geminiErr) {
+          if (abortController.signal.aborted || emittedVisibleText) {
+            throw geminiErr;
+          }
+          const msg = geminiErr instanceof Error ? geminiErr.message : "Gemini busy";
+          recordProviderRuntimeOutcome("gemini", {
+            ok: false,
+            latencyMs: Date.now() - streamStartedAt,
+            error: msg
+          });
+          geminiStreamFailedPreOutput = true;
+        }
+      }
+      if (!resolvedText && !resolvedAborted) {
+        const remainingMs = Math.max(15e3, 9e4 - (Date.now() - streamStartedAt));
+        if (geminiStreamFailedPreOutput) {
+          sendSse({
+            type: "status",
+            message: "Gemini busy... switching to Groq...",
+            activeProvider: "groq"
+          });
+        } else if (preferredProvider === "auto" && (!geminiRuntime.enabled || !geminiRuntime.apiKey)) {
+          sendSse({
+            type: "status",
+            message: !geminiRuntime.enabled ? "Gemini disabled... switching to Groq..." : "Gemini unavailable... switching to Groq...",
+            activeProvider: "groq"
+          });
+        }
+        const chainResult = await executeChatWithFallbackChain({
+          prompt,
+          mode,
+          speed,
+          voiceMode,
+          history,
+          attachments,
+          projectContext,
+          preferredProvider,
+          skipProviders: geminiStreamFailedPreOutput ? ["gemini"] : [],
+          timeoutBudgetMs: remainingMs,
+          signal: abortController.signal,
+          requestId,
+          endpoint: "/api/ai/chat/stream",
+          onStatus: (message, activeProvider) => {
+            sendSse({ type: "status", message, activeProvider });
+          }
+        });
+        resolvedText = chainResult.text;
+        resolvedModel = chainResult.model;
+        resolvedProviderId = chainResult.providerId;
+        resolvedProviderBadge = chainResult.badgeText;
+        resolvedSwitchedFrom = chainResult.switchedFromProvider || (geminiStreamFailedPreOutput ? "gemini" : null);
+        resolvedDurationMs = Date.now() - streamStartedAt;
+        resolvedTokensUsed = chainResult.tokensUsed;
+        sendSse({
+          type: "step",
+          step: {
+            id: "fallback",
+            label: `Answered via ${chainResult.providerLabel}`,
+            detail: resolvedSwitchedFrom ? `Auto-switched from ${resolvedSwitchedFrom}` : "Direct route",
+            status: "done",
+            durationMs: resolvedDurationMs
+          }
+        });
+        sendSse({ type: "delta", text: resolvedText });
+      }
+      if (resolvedText) {
         const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
           uid: user.id,
           conversationId: existingConv?.id ?? null,
@@ -10931,11 +12230,12 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
           mode,
           userPrompt: prompt,
           attachmentNames: attachments.map((a) => a.name),
-          assistantReply: result.text,
-          model: result.model,
-          processSteps: result.processSteps,
-          thoughts: result.thoughts || void 0,
-          durationMs: result.durationMs
+          assistantReply: resolvedText,
+          model: resolvedModel,
+          processSteps: resolvedSteps,
+          thoughts: resolvedThoughts || void 0,
+          durationMs: resolvedDurationMs,
+          tokensUsed: resolvedTokensUsed
         }) : await appendConversationExchange({
           userId: user.id,
           conversationId: existingConv?.id ?? conversationId ?? null,
@@ -10946,31 +12246,45 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
           mode,
           userPrompt: prompt,
           attachmentNames: attachments.map((a) => a.name),
-          assistantReply: result.text,
-          model: result.model,
-          processSteps: result.processSteps,
-          thoughts: result.thoughts || void 0,
-          durationMs: result.durationMs
+          assistantReply: resolvedText,
+          model: resolvedModel,
+          providerId: resolvedProviderId,
+          providerBadge: resolvedProviderBadge,
+          switchedFromProvider: resolvedSwitchedFrom,
+          processSteps: resolvedSteps,
+          thoughts: resolvedThoughts || void 0,
+          durationMs: resolvedDurationMs,
+          tokensUsed: resolvedTokensUsed
         });
         await finalizeArchivedAiPrompt(promptArchiveId, {
-          executionStatus: result.aborted ? "Cancelled" : "Completed",
-          provider: voiceMode ? "gemini-voice" : "gemini",
-          model: result.model,
+          executionStatus: resolvedAborted ? "Cancelled" : "Completed",
+          provider: voiceMode ? "gemini-voice" : resolvedProviderId,
+          model: resolvedModel,
           conversationId: saved.conversation.id,
           assistantMessageId: saved.assistantMessage.id,
-          responseText: result.text,
-          durationMs: result.durationMs
+          responseText: resolvedText,
+          durationMs: resolvedDurationMs,
+          tokensUsed: resolvedTokensUsed
         });
+        const enrichedAssistant = {
+          ...saved.assistantMessage,
+          providerId: resolvedProviderId,
+          providerBadge: resolvedProviderBadge,
+          switchedFromProvider: resolvedSwitchedFrom
+        };
         sendSse({
           type: "done",
-          requestId: result.requestId,
-          aborted: result.aborted,
-          durationMs: result.durationMs,
+          requestId,
+          aborted: resolvedAborted,
+          durationMs: resolvedDurationMs,
+          providerId: resolvedProviderId,
+          providerBadge: resolvedProviderBadge,
+          switchedFromProvider: resolvedSwitchedFrom,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
-          assistantMessage: saved.assistantMessage
+          assistantMessage: enrichedAssistant
         });
-      } else if (!result.aborted) {
+      } else if (!resolvedAborted) {
         await finalizeArchivedAiPrompt(promptArchiveId, {
           executionStatus: "Failed",
           errorMessage: "AI returned an invalid response."
@@ -10986,14 +12300,14 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       } else {
         await finalizeArchivedAiPrompt(promptArchiveId, {
           executionStatus: "Cancelled",
-          durationMs: result.durationMs,
+          durationMs: resolvedDurationMs,
           errorMessage: "Generation stopped by user."
         });
         sendSse({
           type: "done",
-          requestId: result.requestId,
+          requestId,
           aborted: true,
-          durationMs: result.durationMs
+          durationMs: resolvedDurationMs
         });
       }
     } catch (err) {
@@ -11300,6 +12614,89 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       res.status(500).json({ error: "Unable to update settings." });
     }
   });
+  app.get("/api/admin/providers", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: "Super Admin access is restricted to Priyatham.",
+        code: "FORBIDDEN_SUPER_ADMIN_REQUIRED"
+      });
+      return;
+    }
+    try {
+      const providers = await listManagedProvidersPublic();
+      res.json({ ok: true, providers });
+    } catch (err) {
+      console.error("List admin providers error:", err);
+      res.status(500).json({ error: "Unable to load provider settings." });
+    }
+  });
+  app.patch("/api/admin/providers/:id", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: "Super Admin access is restricted to Priyatham.",
+        code: "FORBIDDEN_SUPER_ADMIN_REQUIRED"
+      });
+      return;
+    }
+    const rawId = String(req.params["id"] || "").trim().toLowerCase();
+    if (!isValidManagedProviderId(rawId)) {
+      res.status(400).json({ error: "Invalid AI provider identifier." });
+      return;
+    }
+    const enabled = typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0;
+    const apiKey = typeof req.body?.apiKey === "string" ? req.body.apiKey.trim() : void 0;
+    const clearStoredKey = req.body?.clearStoredKey === true;
+    try {
+      const updated = await updateManagedProviderSettings(rawId, {
+        ...enabled !== void 0 ? { enabled } : {},
+        ...apiKey ? { apiKey } : {},
+        ...clearStoredKey ? { clearApiKey: true } : {},
+        updatedBy: user.email || user.name || "Priyatham"
+      });
+      await appendTeamAuditLog({
+        actorMemberKey: "priyatham",
+        actorUserId: user.id,
+        actorName: user.name || user.email || "Priyatham",
+        action: "admin.provider_updated",
+        targetType: "provider",
+        targetId: rawId,
+        targetMemberKey: null,
+        summary: `Updated ${updated.name} provider settings (${enabled !== void 0 ? `enabled=${enabled}` : "key updated"})`
+      });
+      res.json({ ok: true, provider: updated });
+    } catch (err) {
+      console.error("Update admin provider error:", err);
+      res.status(500).json({ error: "Unable to update AI provider settings." });
+    }
+  });
+  app.post("/api/admin/providers/:id/test", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: "Super Admin access is restricted to Priyatham.",
+        code: "FORBIDDEN_SUPER_ADMIN_REQUIRED"
+      });
+      return;
+    }
+    const rawId = String(req.params["id"] || "").trim().toLowerCase();
+    if (!isValidManagedProviderId(rawId)) {
+      res.status(400).json({ error: "Invalid AI provider identifier." });
+      return;
+    }
+    try {
+      const result = await testManagedProviderConnection(rawId);
+      const providers = await listManagedProvidersPublic();
+      res.json({ ok: true, result, providers });
+    } catch (err) {
+      console.error("Test admin provider error:", err);
+      res.status(500).json({ error: "Unable to test AI provider connection right now." });
+    }
+  });
   registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
   registerTeamRoutes(app, { requireAuth, requireSameOrigin });
   app.use("/api", (_req, res) => {
@@ -11333,6 +12730,8 @@ var init_createAuthApp = __esm({
     init_oauthProviders();
     init_emailDelivery();
     init_aiService();
+    init_aiProviderChain();
+    init_aiProviderRegistry();
     init_workspaceStore();
     init_aiProviders();
     init_codeAnalysisEngine();

@@ -186,7 +186,15 @@ export interface TeamAuditLogRecord {
   actorName: string;
   actorMemberKey: TeamMemberKey | null;
   action: string;
-  targetType: 'document' | 'prompt' | 'task' | 'member_binding' | 'folder' | 'groq_settings';
+  targetType:
+    | 'document'
+    | 'prompt'
+    | 'task'
+    | 'member_binding'
+    | 'folder'
+    | 'groq_settings'
+    | 'provider'
+    | 'prompt_audit';
   targetId: string;
   targetMemberKey: TeamMemberKey | null;
   summary: string;

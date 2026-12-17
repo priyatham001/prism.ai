@@ -1,3 +1,4 @@
+// FROZEN BY ADMIN PRIYATHAM - DO NOT EDIT WITHOUT ADMIN PROMPT
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight, RotateCcw } from 'lucide-react';
 import {

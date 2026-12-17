@@ -27,6 +27,7 @@ import {
   requestOAuthUrl,
   requestPasswordReset,
   resendVerificationEmail,
+  signInWithFirebaseGitHub,
   signInWithFirebaseGoogle,
   signupWithEmail,
   submitPasswordReset,
@@ -253,7 +254,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     };
   }, [onAuthenticated, stopPopupPolling]);
 
-  // Real OAuth provider click handler (Google uses provisioned Firebase Auth popup directly)
+  // Real OAuth provider click handler (Google & GitHub use Firebase Auth with graceful fallback)
   const handleOAuthClick = async (provider: OAuthProviderId) => {
     if (activeOAuthProvider) return;
     clearFeedback();
@@ -262,6 +263,9 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     if (provider === 'google') {
       try {
         const res = await signInWithFirebaseGoogle();
+        if (res.redirecting) {
+          return;
+        }
         setActiveOAuthProvider(null);
         if (res.ok && res.user) {
           onAuthenticated(res.user);
@@ -275,6 +279,31 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         );
       }
       return;
+    }
+
+    if (provider === 'github') {
+      try {
+        const res = await signInWithFirebaseGitHub();
+        if (res.redirecting) {
+          return;
+        }
+        if (res.ok && res.user) {
+          setActiveOAuthProvider(null);
+          onAuthenticated(res.user);
+          return;
+        }
+        if (res.cancelled) {
+          setActiveOAuthProvider(null);
+          return;
+        }
+        if (!res.fallbackToServerOAuth) {
+          setActiveOAuthProvider(null);
+          setErrorMessage(res.error || 'Unable to sign in with GitHub right now.');
+          return;
+        }
+      } catch {
+        // Fall through to server OAuth URL if configured
+      }
     }
 
     try {
@@ -654,7 +683,20 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                           ) : (
                             <Icon className="w-[18px] h-[18px] shrink-0" />
                           )}
-                          <span>{isBusy ? `Connecting to ${status?.label || id}...` : label}</span>
+                          <span>
+                            {isBusy
+                              ? `Connecting to ${
+                                  status?.label ||
+                                  (id === 'google'
+                                    ? 'Google'
+                                    : id === 'github'
+                                      ? 'GitHub'
+                                      : id === 'apple'
+                                        ? 'Apple'
+                                        : 'Microsoft')
+                                }...`
+                              : label}
+                          </span>
                         </button>
                       );
                     })}

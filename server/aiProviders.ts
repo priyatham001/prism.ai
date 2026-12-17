@@ -18,7 +18,7 @@ import {
   resolveProviderRuntimeConfig,
 } from './aiProviderRegistry.ts';
 
-export type ExternalAiProviderId = ManagedProviderId | 'cloudflare';
+export type ExternalAiProviderId = ManagedProviderId;
 export type ProviderExecutionMode = 'all' | 'auto' | ExternalAiProviderId;
 
 export interface AiProviderDescriptor {
@@ -51,49 +51,44 @@ export interface ProviderExecutionResult {
   durationMs: number;
 }
 
-const PROVIDER_TIMEOUT_MS = 15_000;
+const PROVIDER_TIMEOUT_MS = 30_000;
 
 const GROQ_MODEL = 'llama-3.3-70b-versatile';
 const SAMBANOVA_MODEL = 'Meta-Llama-3.1-70B-Instruct';
 const OPENROUTER_MODEL = 'meta-llama/llama-3.1-8b-instruct:free';
 const MISTRAL_MODEL = 'mistral-small-latest';
 const CLOUDFLARE_MODEL = '@cf/meta/llama-3.1-8b-instruct';
-
-function hasValidEnvToken(name: string): string | null {
-  const val = process.env[name];
-  if (typeof val !== 'string') return null;
-  const trimmed = val.trim();
-  if (!trimmed || trimmed.length < 10) return null;
-  return trimmed;
-}
+const NVIDIA_MODEL = 'meta/llama-3.1-70b-instruct';
 
 export async function getAllAiProviderStatuses(
   forceGeminiCheck = false,
 ): Promise<AiProviderDescriptor[]> {
-  const [geminiHealth, geminiRt, groqRt, sambanovaRt, openrouterRt, mistralRt] = await Promise.all([
-    checkAiHealth({ force: forceGeminiCheck }),
-    resolveProviderRuntimeConfig('gemini'),
-    resolveProviderRuntimeConfig('groq'),
-    resolveProviderRuntimeConfig('sambanova'),
-    resolveProviderRuntimeConfig('openrouter'),
-    resolveProviderRuntimeConfig('mistral'),
-  ]);
-
-  const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
-  const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
+  const [geminiHealth, geminiRt, groqRt, sambanovaRt, openrouterRt, mistralRt, cloudflareRt, nvidiaRt] =
+    await Promise.all([
+      checkAiHealth({ force: forceGeminiCheck }),
+      resolveProviderRuntimeConfig('gemini'),
+      resolveProviderRuntimeConfig('groq'),
+      resolveProviderRuntimeConfig('sambanova'),
+      resolveProviderRuntimeConfig('openrouter'),
+      resolveProviderRuntimeConfig('mistral'),
+      resolveProviderRuntimeConfig('cloudflare'),
+      resolveProviderRuntimeConfig('nvidia'),
+    ]);
 
   const geminiConfigured = Boolean(geminiRt.apiKey);
   const groqConfigured = Boolean(groqRt.apiKey && groqRt.enabled);
   const sambaConfigured = Boolean(sambanovaRt.apiKey && sambanovaRt.enabled);
   const orConfigured = Boolean(openrouterRt.apiKey && openrouterRt.enabled);
   const mistralConfigured = Boolean(mistralRt.apiKey && mistralRt.enabled);
+  const cfConfigured = Boolean(cloudflareRt.apiKey && cloudflareRt.accountId && cloudflareRt.enabled);
+  const nvidiaConfigured = Boolean(nvidiaRt.apiKey && nvidiaRt.enabled);
 
   return [
     {
       id: 'gemini',
       label: 'Google Gemini',
       roleLabel: 'Primary',
-      badgeText: '✦ Answered by Gemini - 3.5 Flash Lite',
+      badgeText: 'Answered by Gemini - 2.0 Flash',
       model: geminiRt.model || PRISM_AI_MODEL,
       configured: geminiConfigured,
       enabled: geminiRt.enabled,
@@ -111,7 +106,7 @@ export async function getAllAiProviderStatuses(
       id: 'groq',
       label: 'Groq',
       roleLabel: 'Backup 1',
-      badgeText: '⚡ Answered by Groq - Llama 3.3',
+      badgeText: 'Answered by Groq - Llama 3.3',
       model: groqRt.model || GROQ_MODEL,
       configured: Boolean(groqRt.apiKey),
       enabled: groqRt.enabled,
@@ -126,7 +121,7 @@ export async function getAllAiProviderStatuses(
       id: 'sambanova',
       label: 'SambaNova',
       roleLabel: 'Backup 2',
-      badgeText: '◆ Answered by SambaNova - Llama 3.1 70B',
+      badgeText: 'Answered by SambaNova - Llama 3.1 70B',
       model: sambanovaRt.model || SAMBANOVA_MODEL,
       configured: Boolean(sambanovaRt.apiKey),
       enabled: sambanovaRt.enabled,
@@ -141,7 +136,7 @@ export async function getAllAiProviderStatuses(
       id: 'openrouter',
       label: 'OpenRouter',
       roleLabel: 'Backup 3',
-      badgeText: '◆ Answered by OpenRouter - Llama 3.1 Free',
+      badgeText: 'Answered by OpenRouter - Llama 3.1 Free',
       model: openrouterRt.model || OPENROUTER_MODEL,
       configured: Boolean(openrouterRt.apiKey),
       enabled: openrouterRt.enabled,
@@ -156,7 +151,7 @@ export async function getAllAiProviderStatuses(
       id: 'mistral',
       label: 'Mistral',
       roleLabel: 'Backup 4',
-      badgeText: '◆ Answered by Mistral - Small',
+      badgeText: 'Answered by Mistral - Small',
       model: mistralRt.model || MISTRAL_MODEL,
       configured: Boolean(mistralRt.apiKey),
       enabled: mistralRt.enabled,
@@ -170,21 +165,38 @@ export async function getAllAiProviderStatuses(
     {
       id: 'cloudflare',
       label: 'Cloudflare Workers AI',
-      roleLabel: 'Edge',
-      model: CLOUDFLARE_MODEL,
-      configured: Boolean(cfToken && cfAccount),
-      enabled: true,
-      status: cfToken && cfAccount ? 'ready' : 'not_configured',
-      message:
-        cfToken && cfAccount
-          ? `Ready (${CLOUDFLARE_MODEL})`
-          : 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to enable.',
+      roleLabel: 'Backup 5',
+      badgeText: 'Answered by Cloudflare - Llama 3.1',
+      model: cloudflareRt.model || CLOUDFLARE_MODEL,
+      configured: Boolean(cloudflareRt.apiKey && cloudflareRt.accountId),
+      enabled: cloudflareRt.enabled,
+      status: !cloudflareRt.enabled ? 'disabled' : cfConfigured ? 'ready' : 'not_configured',
+      message: !cloudflareRt.enabled
+        ? 'Disabled by Super Admin.'
+        : cfConfigured
+          ? `Ready (${cloudflareRt.model || CLOUDFLARE_MODEL})`
+          : 'Add CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID to enable.',
+    },
+    {
+      id: 'nvidia',
+      label: 'NVIDIA NIM',
+      roleLabel: 'Backup 6',
+      badgeText: 'Answered by NVIDIA - Llama 3.1 70B',
+      model: nvidiaRt.model || NVIDIA_MODEL,
+      configured: Boolean(nvidiaRt.apiKey),
+      enabled: nvidiaRt.enabled,
+      status: !nvidiaRt.enabled ? 'disabled' : nvidiaConfigured ? 'ready' : 'not_configured',
+      message: !nvidiaRt.enabled
+        ? 'Disabled by Super Admin.'
+        : nvidiaConfigured
+          ? `Ready (${nvidiaRt.model || NVIDIA_MODEL})`
+          : 'Add NVIDIA_API_KEY in .env or Admin Settings.',
     },
   ];
 }
 
 async function callOpenAiCompatibleProvider(params: {
-  providerId: 'groq' | 'sambanova' | 'openrouter' | 'mistral';
+  providerId: 'groq' | 'sambanova' | 'openrouter' | 'mistral' | 'nvidia';
   label: string;
   endpoint: string;
   apiKey: string;
@@ -407,15 +419,15 @@ export async function orchestrateAiProviders(params: {
   const startedAt = Date.now();
   const requestId = createAiRequestId();
 
-  const [geminiKey, groqInfo, sambaRt, orRt, mistralRt] = await Promise.all([
+  const [geminiKey, groqInfo, sambaRt, orRt, mistralRt, cfRt, nvidiaRt] = await Promise.all([
     Promise.resolve(getConfiguredApiKey()),
     getSanitizedGroqSettings(false).catch(() => null),
     resolveProviderRuntimeConfig('sambanova'),
     resolveProviderRuntimeConfig('openrouter'),
     resolveProviderRuntimeConfig('mistral'),
+    resolveProviderRuntimeConfig('cloudflare'),
+    resolveProviderRuntimeConfig('nvidia'),
   ]);
-  const cfToken = hasValidEnvToken('CLOUDFLARE_API_TOKEN');
-  const cfAccount = hasValidEnvToken('CLOUDFLARE_ACCOUNT_ID');
 
   const runGemini = async (): Promise<ProviderExecutionResult> => {
     const pStart = Date.now();
@@ -585,20 +597,45 @@ export async function orchestrateAiProviders(params: {
   };
 
   const runCloudflare = async (): Promise<ProviderExecutionResult> => {
-    if (!cfToken || !cfAccount) {
+    if (!cfRt.apiKey || !cfRt.accountId || !cfRt.enabled) {
       return {
         providerId: 'cloudflare',
         label: 'Cloudflare Workers AI',
-        model: CLOUDFLARE_MODEL,
+        model: cfRt.model,
         configured: false,
         status: 'not_configured',
-        error: 'Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID to enable Cloudflare AI.',
+        error: 'Add CLOUDFLARE_API_KEY and CLOUDFLARE_ACCOUNT_ID to enable Cloudflare AI.',
         durationMs: 0,
       };
     }
     return callCloudflareProvider({
-      accountId: cfAccount,
-      apiToken: cfToken,
+      accountId: cfRt.accountId,
+      apiToken: cfRt.apiKey,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal,
+    });
+  };
+
+  const runNvidia = async (): Promise<ProviderExecutionResult> => {
+    if (!nvidiaRt.apiKey || !nvidiaRt.enabled) {
+      return {
+        providerId: 'nvidia',
+        label: 'NVIDIA NIM',
+        model: nvidiaRt.model,
+        configured: false,
+        status: 'not_configured',
+        error: 'Add NVIDIA_API_KEY to enable NVIDIA NIM.',
+        durationMs: 0,
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: 'nvidia',
+      label: 'NVIDIA NIM',
+      endpoint: MANAGED_PROVIDERS.find((p) => p.id === 'nvidia')!.endpoint!,
+      apiKey: nvidiaRt.apiKey,
+      model: nvidiaRt.model,
       systemPrompt: params.systemPrompt,
       userPrompt: params.prompt,
       history: params.history,
@@ -615,6 +652,7 @@ export async function orchestrateAiProviders(params: {
       runOpenRouter(),
       runMistral(),
       runCloudflare(),
+      runNvidia(),
     ]);
   } else if (params.mode === 'gemini' || params.mode === 'auto') {
     results = [await runGemini()];
@@ -626,8 +664,10 @@ export async function orchestrateAiProviders(params: {
     results = [await runOpenRouter()];
   } else if (params.mode === 'mistral') {
     results = [await runMistral()];
-  } else {
+  } else if (params.mode === 'cloudflare') {
     results = [await runCloudflare()];
+  } else {
+    results = [await runNvidia()];
   }
 
   const completed = results.filter((r) => r.status === 'completed' && r.text);

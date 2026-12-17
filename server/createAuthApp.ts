@@ -1027,6 +1027,7 @@ export function createAuthApp(): Express {
       'openrouter',
       'mistral',
       'cloudflare',
+      'nvidia',
     ];
     const providerMode: ProviderExecutionMode = validModes.includes(rawMode as ProviderExecutionMode)
       ? (rawMode as ProviderExecutionMode)
@@ -1928,7 +1929,7 @@ export function createAuthApp(): Express {
       }
 
       if (!resolvedText && !resolvedAborted) {
-        const remainingMs = Math.max(8_000, 30_000 - (Date.now() - streamStartedAt));
+        const remainingMs = Math.max(15_000, 90_000 - (Date.now() - streamStartedAt));
         if (geminiStreamFailedPreOutput) {
           sendSse({
             type: 'status',
@@ -2492,19 +2493,20 @@ export function createAuthApp(): Express {
     const clearStoredKey = req.body?.clearStoredKey === true;
 
     try {
-      const updated = await updateManagedProviderSettings({
-        providerId: rawId,
+      const updated = await updateManagedProviderSettings(rawId, {
         ...(enabled !== undefined ? { enabled } : {}),
         ...(apiKey ? { apiKey } : {}),
-        ...(clearStoredKey ? { clearStoredKey: true } : {}),
-        actor: user.email || user.name || 'Priyatham',
+        ...(clearStoredKey ? { clearApiKey: true } : {}),
+        updatedBy: user.email || user.name || 'Priyatham',
       });
       await appendTeamAuditLog({
         actorMemberKey: 'priyatham',
         actorUserId: user.id,
+        actorName: user.name || user.email || 'Priyatham',
         action: 'admin.provider_updated',
         targetType: 'provider',
         targetId: rawId,
+        targetMemberKey: null,
         summary: `Updated ${updated.name} provider settings (${enabled !== undefined ? `enabled=${enabled}` : 'key updated'})`,
       });
       res.json({ ok: true, provider: updated });

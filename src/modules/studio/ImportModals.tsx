@@ -11,7 +11,7 @@ import {
 import type { CodeProjectFile, PrismProject } from '../../types/contracts';
 
 const ALLOWED_TEXT_CODE_RE =
-  /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i;
+  /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i;
 const IGNORED_PATH_RE =
   /(^|\/)(node_modules|dist|build|\.git|\.next|__pycache__|vendor|\.venv)(\/|$)/i;
 
@@ -29,6 +29,8 @@ export function inferClientLanguage(filePath: string): string {
   if (lower.endsWith('.go')) return 'go';
   if (lower.endsWith('.rs')) return 'rust';
   if (lower.endsWith('.java')) return 'java';
+  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx') || lower.endsWith('.hpp') || lower.endsWith('.hh')) return 'cpp';
+  if (lower.endsWith('.c') || lower.endsWith('.h')) return 'c';
   if (lower.endsWith('.sql')) return 'sql';
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
@@ -166,7 +168,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#1e1e22] shadow-2xl p-5 space-y-4">
+      <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-2xl p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             {defaultPullMode ? (
@@ -211,7 +213,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
               value={repository}
               onChange={(e) => setRepository(e.target.value)}
               placeholder="https://github.com/owner/repo or owner/repo"
-              className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
             />
           </div>
 
@@ -225,7 +227,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
                 value={branch}
                 onChange={(e) => setBranch(e.target.value)}
                 placeholder="main"
-                className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
+                className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
               />
             </div>
             <div>
@@ -238,7 +240,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
                 value={pullNumber}
                 onChange={(e) => setPullNumber(e.target.value)}
                 placeholder="e.g. 42"
-                className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
+                className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
               />
             </div>
           </div>
@@ -252,7 +254,7 @@ export const ImportGitHubModal: React.FC<ImportGitHubModalProps> = ({
               value={token}
               onChange={(e) => setToken(e.target.value)}
               placeholder="ghp_... (never stored)"
-              className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 text-xs text-zinc-900 dark:text-white focus:outline-none focus:border-zinc-400"
             />
           </div>
 
@@ -299,7 +301,7 @@ export const PasteCodeModal: React.FC<PasteCodeModalProps> = ({ open, onClose, o
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#1e1e22] shadow-2xl p-5 space-y-4">
+      <div className="w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-2xl p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FileCode2 className="w-4 h-4 text-sky-500" />
@@ -341,7 +343,7 @@ export const PasteCodeModal: React.FC<PasteCodeModalProps> = ({ open, onClose, o
               value={filePath}
               onChange={(e) => setFilePath(e.target.value)}
               placeholder="src/authHandler.ts"
-              className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] px-3 py-2 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] px-3 py-2 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none"
             />
           </div>
 
@@ -355,7 +357,7 @@ export const PasteCodeModal: React.FC<PasteCodeModalProps> = ({ open, onClose, o
               value={content}
               onChange={(e) => setContent(e.target.value)}
               placeholder="Paste TypeScript, JavaScript, Python, SQL, or configuration code..."
-              className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] p-3 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none resize-y"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] p-3 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none resize-y"
             />
           </div>
 
@@ -404,7 +406,7 @@ export const ImportDiffModal: React.FC<ImportDiffModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#1e1e22] shadow-2xl p-5 space-y-4">
+      <div className="w-full max-w-xl rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-2xl p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <GitPullRequest className="w-4 h-4 text-sky-500" />
@@ -455,7 +457,7 @@ export const ImportDiffModal: React.FC<ImportDiffModalProps> = ({
               value={diffText}
               onChange={(e) => setDiffText(e.target.value)}
               placeholder={'diff --git a/src/api.ts b/src/api.ts\n--- a/src/api.ts\n+++ b/src/api.ts\n@@ -10,2 +10,3 @@\n+ const query = `SELECT * FROM users WHERE id = ${req.query.id}`;'}
-              className="w-full rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#141416] p-3 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none resize-y"
+              className="w-full rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] p-3 font-mono-dev text-xs text-zinc-900 dark:text-white focus:outline-none resize-y"
             />
           </div>
 
@@ -505,7 +507,7 @@ export const OpenProjectModal: React.FC<OpenProjectModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-[2px]">
-      <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-white/[0.12] bg-white dark:bg-[#1e1e22] shadow-2xl p-5 space-y-4">
+      <div className="w-full max-w-md rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-2xl p-5 space-y-4">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
             <FolderKanban className="w-4 h-4 text-sky-500" />

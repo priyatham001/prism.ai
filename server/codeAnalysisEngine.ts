@@ -206,6 +206,8 @@ export function inferLanguageFromPath(filePath: string): string {
   if (lower.endsWith('.go')) return 'go';
   if (lower.endsWith('.rs')) return 'rust';
   if (lower.endsWith('.java')) return 'java';
+  if (lower.endsWith('.cpp') || lower.endsWith('.cc') || lower.endsWith('.cxx') || lower.endsWith('.hpp') || lower.endsWith('.hh')) return 'cpp';
+  if (lower.endsWith('.c') || lower.endsWith('.h')) return 'c';
   if (lower.endsWith('.sql')) return 'sql';
   if (lower.endsWith('.json')) return 'json';
   if (lower.endsWith('.html') || lower.endsWith('.htm')) return 'html';
@@ -245,7 +247,7 @@ function isSupportedCodePath(filePath: string): boolean {
     return false;
   }
   return (
-    /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
+    /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
       base,
     ) ||
     base === 'dockerfile' ||
@@ -675,7 +677,7 @@ const SECRET_PATTERNS: SecretPattern[] = [
     severity: 'high',
     confidence: 'high',
     pattern:
-      /\b(?:api_?key|secret_?key|jwt_?signing_?secret|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|admin_?default_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-!@#$%^&*]{10,})['"`]/i,
+      /\b(?:api_?key|secret_?key|jwt_?signing_?secret|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|admin_?default_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+!@#$%^&*=-]{10,})['"`]/i,
     needsEntropyCheck: true,
   },
 ];
@@ -1459,7 +1461,7 @@ export async function analyzeCodeProject(params: {
     secAiRes.providerBadge ||
     perfAiRes.providerBadge ||
     qualAiRes.providerBadge ||
-    '✦ Reviewed by PRISM Static + AI Coordinator';
+    'Reviewed by PRISM Static + AI Coordinator';
 
   const coordinatorNote = `Coordinator ran Security, Performance, and Code Quality agents in parallel · removed ${duplicatesRemoved} duplicate ${
     duplicatesRemoved === 1 ? 'finding' : 'findings'

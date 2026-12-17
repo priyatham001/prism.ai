@@ -101,12 +101,12 @@ export class AiServiceError extends Error {
   }
 }
 
-export const PRISM_AI_MODEL = 'gemini-3.5-flash-lite';
+export const PRISM_AI_MODEL = 'gemini-2.0-flash';
 
-// Safe context & timeout limits strictly bounded inside 30s total chain budget
-const MAX_TOTAL_REQUEST_BUDGET_MS = 26_000;
-const FAST_ATTEMPT_TIMEOUT_MS = 12_000;
-const DEEP_ATTEMPT_TIMEOUT_MS = 18_000;
+// Safe context & timeout limits bounded within 30s single-provider / 90s chain budget
+const MAX_TOTAL_REQUEST_BUDGET_MS = 28_000;
+const FAST_ATTEMPT_TIMEOUT_MS = 14_000;
+const DEEP_ATTEMPT_TIMEOUT_MS = 20_000;
 const STREAM_CHUNK_IDLE_TIMEOUT_MS = 14_000;
 const HEALTH_CHECK_TIMEOUT_MS = 6_000;
 const HEALTH_CACHE_TTL_MS = 60_000;

@@ -243,8 +243,15 @@ export interface GitHubImportMetadata {
   truncated: boolean;
 }
 
-export type ManagedAiProviderId = 'gemini' | 'groq' | 'sambanova' | 'openrouter' | 'mistral';
-export type ExternalAiProviderId = ManagedAiProviderId | 'cloudflare';
+export type ManagedAiProviderId =
+  | 'gemini'
+  | 'groq'
+  | 'sambanova'
+  | 'openrouter'
+  | 'mistral'
+  | 'cloudflare'
+  | 'nvidia';
+export type ExternalAiProviderId = ManagedAiProviderId;
 export type ProviderExecutionMode = 'all' | 'auto' | ExternalAiProviderId;
 
 export interface AiProviderDescriptor {
@@ -524,7 +531,15 @@ export interface TeamAuditLogRecord {
   actorName: string;
   actorMemberKey: TeamMemberKey | null;
   action: string;
-  targetType: 'document' | 'task' | 'prompt' | 'member_binding' | 'groq_settings';
+  targetType:
+    | 'document'
+    | 'task'
+    | 'prompt'
+    | 'member_binding'
+    | 'folder'
+    | 'groq_settings'
+    | 'provider'
+    | 'prompt_audit';
   targetId: string;
   targetMemberKey: TeamMemberKey | null;
   summary: string;

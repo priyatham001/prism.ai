@@ -31,8 +31,8 @@ export interface FallbackChatResult {
   requestId: string;
 }
 
-const TOTAL_CHAIN_BUDGET_MS = 30_000;
-const SINGLE_PROVIDER_TIMEOUT_MS = 12_000;
+const TOTAL_CHAIN_BUDGET_MS = 90_000;
+const SINGLE_PROVIDER_TIMEOUT_MS = 30_000;
 
 const MODE_SYSTEM_INSTRUCTIONS: Record<AiWorkspaceMode, string> = {
   general:
@@ -66,7 +66,15 @@ function buildPromptWithAttachments(params: {
 }
 
 function buildChainOrder(preferred?: ChatProviderChoice): ManagedProviderId[] {
-  const defaultOrder: ManagedProviderId[] = ['gemini', 'groq', 'sambanova', 'openrouter', 'mistral'];
+  const defaultOrder: ManagedProviderId[] = [
+    'gemini',
+    'groq',
+    'sambanova',
+    'openrouter',
+    'mistral',
+    'cloudflare',
+    'nvidia',
+  ];
   if (!preferred || preferred === 'auto') {
     return defaultOrder;
   }
@@ -150,6 +158,53 @@ async function callSingleProvider(params: {
       return { text, model: runtime.model, tokensUsed, durationMs };
     }
 
+    if (params.providerId === 'cloudflare') {
+      const accountId = runtime.accountId;
+      if (!accountId) {
+        throw new AiServiceError('CLOUDFLARE_ACCOUNT_ID is not configured.', 422, 'MISSING_API_KEY', {
+          retryable: true,
+        });
+      }
+      const messages = [
+        { role: 'system', content: params.systemPrompt },
+        ...params.history.slice(-10).map((m) => ({
+          role: m.role,
+          content: m.content.slice(0, 4500),
+        })),
+        { role: 'user', content: params.userPrompt },
+      ];
+      const cfResp = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${runtime.model}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${runtime.apiKey}`,
+          },
+          body: JSON.stringify({ messages }),
+        },
+      );
+      const durationMs = Date.now() - startedAt;
+      if (!cfResp.ok) {
+        const errText = await cfResp.text().catch(() => '');
+        const cleanErr = `${runtime.config.name} HTTP ${cfResp.status}${errText ? `: ${errText.slice(0, 120)}` : ''}`;
+        recordProviderRuntimeOutcome('cloudflare', { ok: false, latencyMs: durationMs, error: cleanErr });
+        throw new AiServiceError(cleanErr, cfResp.status, `UPSTREAM_${cfResp.status}`, { retryable: true });
+      }
+      const cfJson = (await cfResp.json()) as { success?: boolean; result?: { response?: string } };
+      const text = (cfJson.result?.response || '').trim();
+      if (!text) {
+        recordProviderRuntimeOutcome('cloudflare', { ok: false, latencyMs: durationMs, error: 'Empty response' });
+        throw new AiServiceError('Cloudflare Workers AI returned an empty response.', 502, 'EMPTY_RESPONSE', {
+          retryable: true,
+        });
+      }
+      const tokensUsed = Math.ceil((params.userPrompt.length + text.length) / 4);
+      recordProviderRuntimeOutcome('cloudflare', { ok: true, latencyMs: durationMs });
+      return { text, model: runtime.model, tokensUsed, durationMs };
+    }
+
     const endpoint = runtime.config.endpoint!;
     const messages = [
       { role: 'system', content: params.systemPrompt },
@@ -224,13 +279,15 @@ async function callSingleProvider(params: {
 }
 
 /**
- * Executes chat prompt across the strict Gemini-Primary 5-provider silent fallback chain:
- *   1. Gemini (gemini-3.5-flash-lite)
+ * Executes chat prompt across the strict Gemini-Primary 7-provider silent fallback chain:
+ *   1. Gemini (gemini-2.0-flash)
  *   2. Groq (llama-3.3-70b-versatile)
  *   3. SambaNova (Meta-Llama-3.1-70B-Instruct)
  *   4. OpenRouter (meta-llama/llama-3.1-8b-instruct:free)
  *   5. Mistral (mistral-small-latest)
- * Bounded strictly to 30 seconds total timeout.
+ *   6. Cloudflare (@cf/meta/llama-3.1-8b-instruct)
+ *   7. NVIDIA (meta/llama-3.1-70b-instruct)
+ * Bounded to 30 seconds per provider and 90 seconds total budget.
  */
 export async function executeChatWithFallbackChain(params: {
   prompt: string;
@@ -310,10 +367,7 @@ export async function executeChatWithFallbackChain(params: {
     }
 
     try {
-      const attemptTimeout = Math.min(
-        providerId === 'gemini' ? 14_000 : SINGLE_PROVIDER_TIMEOUT_MS,
-        remainingBudget,
-      );
+      const attemptTimeout = Math.min(SINGLE_PROVIDER_TIMEOUT_MS, remainingBudget);
       const res = await callSingleProvider({
         providerId,
         systemPrompt,

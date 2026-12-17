@@ -1,10 +1,17 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getGroqSettingsRecord, updateGroqSettings } from './groqService.ts';
+import { resolveEffectiveGroqConfig, updateGroqAdminSettings } from './groqService.ts';
 import { isPlaceholderOrEmptyGroqKey } from './config/groq.ts';
 
-export type ManagedProviderId = 'gemini' | 'groq' | 'sambanova' | 'openrouter' | 'mistral';
+export type ManagedProviderId =
+  | 'gemini'
+  | 'groq'
+  | 'sambanova'
+  | 'openrouter'
+  | 'mistral'
+  | 'cloudflare'
+  | 'nvidia';
 
 export interface ProviderStaticConfig {
   id: ManagedProviderId;
@@ -23,8 +30,8 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     name: 'Google Gemini',
     shortLabel: 'Gemini',
     roleLabel: 'Primary',
-    model: 'gemini-3.5-flash-lite',
-    badgeText: '✦ Answered by Gemini - 3.5 Flash Lite',
+    model: 'gemini-2.0-flash',
+    badgeText: 'Answered by Gemini - 2.0 Flash',
     envVar: 'GEMINI_API_KEY',
   },
   {
@@ -33,7 +40,7 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     shortLabel: 'Groq',
     roleLabel: 'Backup 1',
     model: 'llama-3.3-70b-versatile',
-    badgeText: '⚡ Answered by Groq - Llama 3.3',
+    badgeText: 'Answered by Groq - Llama 3.3',
     envVar: 'GROQ_API_KEY',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',
   },
@@ -43,7 +50,7 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     shortLabel: 'SambaNova',
     roleLabel: 'Backup 2',
     model: 'Meta-Llama-3.1-70B-Instruct',
-    badgeText: '◆ Answered by SambaNova - Llama 3.1 70B',
+    badgeText: 'Answered by SambaNova - Llama 3.1 70B',
     envVar: 'SAMBANOVA_API_KEY',
     endpoint: 'https://api.sambanova.ai/v1/chat/completions',
   },
@@ -53,7 +60,7 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     shortLabel: 'OpenRouter',
     roleLabel: 'Backup 3',
     model: 'meta-llama/llama-3.1-8b-instruct:free',
-    badgeText: '◆ Answered by OpenRouter - Llama 3.1 Free',
+    badgeText: 'Answered by OpenRouter - Llama 3.1 Free',
     envVar: 'OPENROUTER_API_KEY',
     endpoint: 'https://openrouter.ai/api/v1/chat/completions',
   },
@@ -63,9 +70,28 @@ export const MANAGED_PROVIDERS: ProviderStaticConfig[] = [
     shortLabel: 'Mistral',
     roleLabel: 'Backup 4',
     model: 'mistral-small-latest',
-    badgeText: '◆ Answered by Mistral - Small',
+    badgeText: 'Answered by Mistral - Small',
     envVar: 'MISTRAL_API_KEY',
     endpoint: 'https://api.mistral.ai/v1/chat/completions',
+  },
+  {
+    id: 'cloudflare',
+    name: 'Cloudflare Workers AI',
+    shortLabel: 'Cloudflare',
+    roleLabel: 'Backup 5',
+    model: '@cf/meta/llama-3.1-8b-instruct',
+    badgeText: 'Answered by Cloudflare - Llama 3.1',
+    envVar: 'CLOUDFLARE_API_KEY',
+  },
+  {
+    id: 'nvidia',
+    name: 'NVIDIA NIM',
+    shortLabel: 'NVIDIA',
+    roleLabel: 'Backup 6',
+    model: 'meta/llama-3.1-70b-instruct',
+    badgeText: 'Answered by NVIDIA - Llama 3.1 70B',
+    envVar: 'NVIDIA_API_KEY',
+    endpoint: 'https://integrate.api.nvidia.com/v1/chat/completions',
   },
 ];
 
@@ -115,11 +141,13 @@ const globalRef = globalThis as typeof globalThis & {
 
 function defaultProviderMap(): StoredProviderMap {
   return {
-    gemini: { enabled: true, model: 'gemini-3.5-flash-lite' },
+    gemini: { enabled: true, model: 'gemini-2.0-flash' },
     groq: { enabled: true, model: 'llama-3.3-70b-versatile' },
     sambanova: { enabled: true, model: 'Meta-Llama-3.1-70B-Instruct' },
     openrouter: { enabled: true, model: 'meta-llama/llama-3.1-8b-instruct:free' },
     mistral: { enabled: true, model: 'mistral-small-latest' },
+    cloudflare: { enabled: true, model: '@cf/meta/llama-3.1-8b-instruct' },
+    nvidia: { enabled: true, model: 'meta/llama-3.1-70b-instruct' },
   };
 }
 
@@ -230,7 +258,9 @@ export function isValidManagedProviderId(val: unknown): val is ManagedProviderId
     val === 'groq' ||
     val === 'sambanova' ||
     val === 'openrouter' ||
-    val === 'mistral'
+    val === 'mistral' ||
+    val === 'cloudflare' ||
+    val === 'nvidia'
   );
 }
 
@@ -238,6 +268,7 @@ export async function resolveProviderRuntimeConfig(id: ManagedProviderId): Promi
   config: ProviderStaticConfig;
   enabled: boolean;
   apiKey: string | null;
+  accountId?: string | null;
   keySource: 'admin_settings' | 'env' | 'none';
   model: string;
 }> {
@@ -246,7 +277,7 @@ export async function resolveProviderRuntimeConfig(id: ManagedProviderId): Promi
   const entry = map[id] || { enabled: true };
 
   if (id === 'groq') {
-    const groqRec = await getGroqSettingsRecord().catch(() => null);
+    const groqRec = await resolveEffectiveGroqConfig().catch(() => null);
     const groqKey =
       groqRec?.apiKey || (!isPlaceholderKey(process.env['GROQ_API_KEY']) ? process.env['GROQ_API_KEY']!.trim() : null);
     const groqSource: 'admin_settings' | 'env' | 'none' = groqRec?.hasStoredKey
@@ -254,20 +285,28 @@ export async function resolveProviderRuntimeConfig(id: ManagedProviderId): Promi
       : groqKey
         ? 'env'
         : 'none';
-    const enabled = entry.enabled !== false && (groqRec ? groqRec.enabled : true);
+    const enabled = entry.enabled !== false && (groqRec ? groqRec.stored.enabled : true);
     return {
       config: cfg,
       enabled,
       apiKey: groqKey,
       keySource: groqSource,
-      model: entry.model || groqRec?.defaultModel || cfg.model,
+      model: entry.model || groqRec?.stored.defaultModel || cfg.model,
     };
   }
 
   const storedKey = decryptSecret(entry.encryptedApiKey);
-  const rawEnv = process.env[cfg.envVar];
+  const rawEnv =
+    id === 'cloudflare'
+      ? process.env['CLOUDFLARE_API_KEY'] || process.env['CLOUDFLARE_API_TOKEN']
+      : process.env[cfg.envVar];
   const envKey = !isPlaceholderKey(rawEnv) ? rawEnv!.trim() : null;
-  const apiKey = storedKey || envKey;
+  const accountId =
+    id === 'cloudflare' && !isPlaceholderKey(process.env['CLOUDFLARE_ACCOUNT_ID'])
+      ? process.env['CLOUDFLARE_ACCOUNT_ID']!.trim()
+      : null;
+
+  const apiKey = id === 'cloudflare' ? (accountId ? storedKey || envKey : null) : storedKey || envKey;
   const keySource: 'admin_settings' | 'env' | 'none' = storedKey
     ? 'admin_settings'
     : envKey
@@ -278,6 +317,7 @@ export async function resolveProviderRuntimeConfig(id: ManagedProviderId): Promi
     config: cfg,
     enabled: entry.enabled !== false,
     apiKey,
+    accountId,
     keySource,
     model: entry.model || cfg.model,
   };
@@ -290,7 +330,10 @@ export async function listManagedProvidersPublic(): Promise<ManagedProviderPubli
   for (const cfg of MANAGED_PROVIDERS) {
     const runtime = await resolveProviderRuntimeConfig(cfg.id);
     const entry = map[cfg.id] || { enabled: true };
-    const rawEnv = process.env[cfg.envVar];
+    const rawEnv =
+      cfg.id === 'cloudflare'
+        ? process.env['CLOUDFLARE_API_KEY'] || process.env['CLOUDFLARE_API_TOKEN']
+        : process.env[cfg.envVar];
     const hasEnvKey = !isPlaceholderKey(rawEnv);
     const hasStoredKey = runtime.keySource === 'admin_settings';
     const configured = Boolean(runtime.apiKey);
@@ -361,11 +404,11 @@ export async function updateManagedProviderSettings(
   const cur = map[id] || { enabled: true, model: cfg.model };
 
   if (id === 'groq') {
-    await updateGroqSettings({
+    await updateGroqAdminSettings({
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(patch.apiKey ? { apiKey: patch.apiKey } : {}),
       ...(patch.clearApiKey ? { clearApiKey: true } : {}),
-      updatedBy: patch.updatedBy || 'Priyatham',
+      actorName: patch.updatedBy || 'Priyatham',
     }).catch(() => {});
   }
 
@@ -457,6 +500,45 @@ export async function testManagedProviderConnection(
         latencyMs,
         reply: reply || 'No text returned.',
       };
+    }
+
+    if (id === 'cloudflare') {
+      const accountId = runtime.accountId;
+      if (!accountId) {
+        return {
+          ok: false,
+          providerId: id,
+          name: runtime.config.name,
+          model: runtime.model,
+          latencyMs: Date.now() - startedAt,
+          error: 'CLOUDFLARE_ACCOUNT_ID is not configured.',
+        };
+      }
+      const cfResp = await fetch(
+        `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/ai/run/${runtime.model}`,
+        {
+          method: 'POST',
+          signal: controller.signal,
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            messages: [{ role: 'user', content: 'Reply with OK in one word.' }],
+          }),
+        },
+      );
+      const latencyMs = Date.now() - startedAt;
+      if (!cfResp.ok) {
+        const errBody = await cfResp.text().catch(() => '');
+        const errMsg = `HTTP ${cfResp.status}${errBody ? `: ${errBody.slice(0, 140)}` : ''}`;
+        recordProviderRuntimeOutcome(id, { ok: false, latencyMs, error: errMsg });
+        return { ok: false, providerId: id, name: runtime.config.name, model: runtime.model, latencyMs, error: errMsg };
+      }
+      const cfJson = (await cfResp.json()) as { result?: { response?: string } };
+      const reply = (cfJson.result?.response || '').trim();
+      recordProviderRuntimeOutcome(id, { ok: true, latencyMs });
+      return { ok: true, providerId: id, name: runtime.config.name, model: runtime.model, latencyMs, reply: reply || 'OK' };
     }
 
     const endpoint = runtime.config.endpoint!;
