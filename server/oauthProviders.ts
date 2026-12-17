@@ -200,12 +200,13 @@ export async function exchangeCodeForProfile(params: {
   provider: OAuthProviderId;
   code: string;
   codeVerifier: string | null;
+  redirectUriOverride?: string | null;
   appleUserJson?: string;
   req?: RequestLike;
 }): Promise<NormalizedOAuthProfile> {
-  const { provider, code, codeVerifier, appleUserJson, req } = params;
+  const { provider, code, codeVerifier, redirectUriOverride, appleUserJson, req } = params;
   const { clientId, clientSecret } = getProviderCredentials(provider);
-  const redirectUri = getRedirectUri(provider, req);
+  const redirectUri = redirectUriOverride || getRedirectUri(provider, req);
 
   if (!clientId || !clientSecret) {
     throw new Error(`${PROVIDERS[provider].label} OAuth credentials are not configured.`);

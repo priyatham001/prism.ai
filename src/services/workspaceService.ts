@@ -4,14 +4,43 @@ import type {
   AiAttachment,
   AiConversation,
   AiEngineStatus,
+  AiHealthReport,
   AiMessage,
   AiProcessStep,
+  AiProviderDescriptor,
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
+  CodeFinding,
+  CodeFixSuggestion,
+  CodeProjectFile,
+  CodeReviewHistoryEntry,
+  CodeReviewReport,
   DashboardSummary,
+  GitHubImportMetadata,
+  GroqModelId,
+  GroqSettingsPublic,
+  GroqTestResult,
+  MultiProviderResponse,
   PrismProject,
+  ProviderExecutionMode,
   SavedItem,
+  TeamAdminOverview,
+  TeamApprovalStatus,
+  TeamDocOrigin,
+  TeamDocType,
+  TeamDocumentRecord,
+  TeamDocumentVersionRecord,
+  TeamFolderTreeSummary,
+  TeamMemberBinding,
+  TeamMemberIdentity,
+  TeamMemberKey,
+  TeamMemberMeta,
+  TeamPromptArchiveRecord,
+  TeamSubfolder,
+  TeamTaskPriority,
+  TeamTaskRecord,
+  TeamTaskStatus,
   ThemeMode,
   UserPreferences,
 } from '../types/contracts';
@@ -27,49 +56,99 @@ export function apiUrl(path: string): string {
 export class WorkspaceApiError extends Error {
   status: number;
   code?: string;
+  requestId?: string;
+  retryable?: boolean;
+  partialText?: string;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(
+    message: string,
+    status: number,
+    code?: string,
+    options?: { requestId?: string; retryable?: boolean; partialText?: string },
+  ) {
     super(message);
     this.name = 'WorkspaceApiError';
     this.status = status;
     this.code = code;
+    this.requestId = options?.requestId;
+    this.retryable = options?.retryable;
+    this.partialText = options?.partialText;
   }
 }
 
 export async function resolveAuthHeader(): Promise<string | null> {
+  const sessionToken = getInMemorySessionToken();
+  if (sessionToken) {
+    return `Bearer ${sessionToken}`;
+  }
   if (auth.currentUser) {
     try {
       const idToken = await auth.currentUser.getIdToken();
       if (idToken) return `Bearer ${idToken}`;
     } catch {
-      // Fall back to in-memory session token or HTTP-only cookie
+      // Fall back to HTTP-only cookie
     }
   }
-  const fallbackToken = getInMemorySessionToken();
-  return fallbackToken ? `Bearer ${fallbackToken}` : null;
+  return null;
 }
+
+const DEFAULT_API_TIMEOUT_MS = 25_000;
+const AI_CHAT_TIMEOUT_MS = 58_000;
+const STREAM_FIRST_EVENT_TIMEOUT_MS = 32_000;
+const STREAM_IDLE_CHUNK_TIMEOUT_MS = 25_000;
+const STREAM_TOTAL_TIMEOUT_MS = 60_000;
 
 async function requestWorkspaceApi<T extends Record<string, unknown>>(
   path: string,
-  init: RequestInit = {},
+  init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: callerSignal, ...fetchInit } = init;
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error('Request timed out'));
+  }, timeoutMs);
+
   let resp: Response;
   try {
-    const headers = new Headers(init.headers);
+    const headers = new Headers(fetchInit.headers);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (!headers.has('Authorization')) {
       const authHeader = await resolveAuthHeader();
       if (authHeader) headers.set('Authorization', authHeader);
     }
     resp = await fetch(apiUrl(path), {
-      ...init,
+      ...fetchInit,
       credentials: 'include',
+      signal: controller.signal,
       headers,
     });
-  } catch {
+  } catch (err) {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+    if (timedOut) {
+      throw new WorkspaceApiError('Request timed out. Please retry.', 504, 'AI_TIMEOUT', {
+        retryable: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw err;
+    }
     throw new WorkspaceApiError(
       'Unable to reach the server. Check your connection and try again.',
       0,
+      'NETWORK_ERROR',
+      { retryable: true },
     );
   }
 
@@ -77,7 +156,17 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
   try {
     raw = await resp.text();
   } catch {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+    if (timedOut) {
+      throw new WorkspaceApiError('Request timed out. Please retry.', 504, 'AI_TIMEOUT', {
+        retryable: true,
+      });
+    }
     throw new WorkspaceApiError(`Failed to read server response (HTTP ${resp.status}).`, resp.status);
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
   }
 
   let parsed: Record<string, unknown> | null = null;
@@ -97,9 +186,16 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
       (typeof parsed?.['error'] === 'string' && parsed['error'].trim()) ||
       (resp.status === 401
         ? 'Your session has expired. Please sign in again.'
-        : `Request failed (HTTP ${resp.status}).`);
+        : resp.status === 503 || resp.status === 504
+          ? 'AI service temporarily unavailable. Please retry.'
+          : `Request failed (HTTP ${resp.status}).`);
     const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
-    throw new WorkspaceApiError(msg, resp.status, code);
+    const requestId =
+      typeof parsed?.['requestId'] === 'string'
+        ? parsed['requestId']
+        : resp.headers.get('X-Request-Id') || undefined;
+    const retryable = typeof parsed?.['retryable'] === 'boolean' ? parsed['retryable'] : resp.status >= 500 || resp.status === 429;
+    throw new WorkspaceApiError(msg, resp.status, code, { requestId, retryable });
   }
 
   if (!parsed) {
@@ -107,6 +203,150 @@ async function requestWorkspaceApi<T extends Record<string, unknown>>(
   }
 
   return parsed as T;
+}
+
+export async function fetchAiHealthStatus(forceRefresh = false): Promise<AiHealthReport> {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; health: AiHealthReport }>(
+    `/api/ai/health${qs}`,
+    { timeoutMs: 10_000 },
+  );
+  return data.health;
+}
+
+export async function fetchAiProviders(forceRefresh = false): Promise<AiProviderDescriptor[]> {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; providers: AiProviderDescriptor[] }>(
+    `/api/ai/providers${qs}`,
+    { timeoutMs: 12_000 },
+  );
+  return data.providers;
+}
+
+export async function orchestrateAiProviders(
+  payload: {
+    providerMode: ProviderExecutionMode;
+    prompt: string;
+    codeContext?: string;
+    conversationId?: string | null;
+    projectId?: string | null;
+    taskId?: string | null;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  result: MultiProviderResponse;
+  conversation: AiConversation;
+  userMessage: AiMessage;
+  assistantMessage: AiMessage;
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    result: MultiProviderResponse;
+    conversation: AiConversation;
+    userMessage: AiMessage;
+    assistantMessage: AiMessage;
+  }>('/api/ai/providers/orchestrate', {
+    method: 'POST',
+    timeoutMs: 60_000,
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return {
+    result: data.result,
+    conversation: data.conversation,
+    userMessage: data.userMessage,
+    assistantMessage: data.assistantMessage,
+  };
+}
+
+// PRISM Code Studio endpoints
+export async function importGitHubRepository(payload: {
+  repository: string;
+  branch?: string;
+  pullNumber?: number;
+  token?: string;
+}): Promise<{ files: CodeProjectFile[]; metadata: GitHubImportMetadata }> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    files: CodeProjectFile[];
+    metadata: GitHubImportMetadata;
+  }>('/api/code/github/import', {
+    method: 'POST',
+    timeoutMs: 25_000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return { files: data.files, metadata: data.metadata };
+}
+
+export async function parseCodeDiff(diffText: string): Promise<CodeProjectFile[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; files: CodeProjectFile[] }>(
+    '/api/code/diff/parse',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ diffText }),
+    },
+  );
+  return data.files;
+}
+
+export async function runCodeAnalysis(
+  payload: {
+    files: Array<{ path: string; content: string; changed?: boolean }>;
+    sourceLabel?: string;
+    includeAiSummary?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<CodeReviewReport> {
+  const data = await requestWorkspaceApi<{ ok: boolean; report: CodeReviewReport }>(
+    '/api/code/analyze',
+    {
+      method: 'POST',
+      timeoutMs: 45_000,
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.report;
+}
+
+export async function requestCodeFix(
+  payload: {
+    filePath: string;
+    fileContent: string;
+    finding: CodeFinding;
+  },
+  signal?: AbortSignal,
+): Promise<CodeFixSuggestion> {
+  const data = await requestWorkspaceApi<{ ok: boolean; fix: CodeFixSuggestion }>(
+    '/api/code/fix',
+    {
+      method: 'POST',
+      timeoutMs: 45_000,
+      signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.fix;
+}
+
+export async function fetchCodeReviews(): Promise<CodeReviewHistoryEntry[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; reviews: CodeReviewHistoryEntry[] }>(
+    '/api/code/reviews',
+  );
+  return data.reviews;
+}
+
+export async function deleteCodeReview(scanId: string): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>(
+    `/api/code/reviews/${encodeURIComponent(scanId)}`,
+    { method: 'DELETE' },
+  );
 }
 
 export async function fetchDashboardSummary(): Promise<DashboardSummary> {
@@ -121,9 +361,13 @@ export async function sendAiChatMessage(payload: {
   mode: AiWorkspaceMode;
   speed?: AiSpeedMode;
   conversationId?: string | null;
+  conversationTitle?: string;
+  replaceFromMessageId?: string | null;
+  history?: Array<{ role: 'user' | 'assistant'; content: string }>;
   projectId?: string | null;
+  taskId?: string | null;
   attachments?: AiAttachment[];
-}): Promise<{
+}, signal?: AbortSignal): Promise<{
   conversation: AiConversation;
   userMessage: AiMessage;
   assistantMessage: AiMessage;
@@ -135,6 +379,8 @@ export async function sendAiChatMessage(payload: {
     assistantMessage: AiMessage;
   }>('/api/ai/chat', {
     method: 'POST',
+    timeoutMs: AI_CHAT_TIMEOUT_MS,
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
@@ -167,13 +413,53 @@ export async function streamAiChatMessage(
     speed?: AiSpeedMode;
     voiceMode?: boolean;
     conversationId?: string | null;
+    conversationTitle?: string;
+    replaceFromMessageId?: string | null;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
     projectId?: string | null;
+    taskId?: string | null;
     attachments?: AiAttachment[];
     importId?: string | null;
     selectedPaths?: string[];
   },
   callbacks: StreamAiChatCallbacks = {},
 ): Promise<StreamAiChatResult> {
+  const linkedController = new AbortController();
+  let timedOutReason: 'connect' | 'idle' | 'total' | null = null;
+  let receivedFirstByte = false;
+
+  const onUserAbort = () => linkedController.abort(callbacks.signal?.reason);
+  if (callbacks.signal) {
+    if (callbacks.signal.aborted) {
+      return { aborted: true, durationMs: 0 };
+    }
+    callbacks.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  let idleTimer = window.setTimeout(() => {
+    timedOutReason = receivedFirstByte ? 'idle' : 'connect';
+    linkedController.abort(new Error('Stream timed out'));
+  }, STREAM_FIRST_EVENT_TIMEOUT_MS);
+
+  const totalTimer = window.setTimeout(() => {
+    timedOutReason = 'total';
+    linkedController.abort(new Error('Total request timed out'));
+  }, STREAM_TOTAL_TIMEOUT_MS);
+
+  const resetIdleWatchdog = (ms: number) => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOutReason = 'idle';
+      linkedController.abort(new Error('Stream stalled'));
+    }, ms);
+  };
+
+  const cleanupWatchdogs = () => {
+    window.clearTimeout(idleTimer);
+    window.clearTimeout(totalTimer);
+    callbacks.signal?.removeEventListener('abort', onUserAbort);
+  };
+
   let resp: Response;
   try {
     const streamHeaders: Record<string, string> = {
@@ -187,22 +473,31 @@ export async function streamAiChatMessage(
     resp = await fetch(apiUrl('/api/ai/chat/stream'), {
       method: 'POST',
       credentials: 'include',
-      signal: callbacks.signal,
+      signal: linkedController.signal,
       headers: streamHeaders,
       body: JSON.stringify(payload),
     });
   } catch (err) {
+    cleanupWatchdogs();
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Request timed out. Please retry.', 504, 'AI_TIMEOUT', {
+        retryable: true,
+      });
+    }
     if (err instanceof DOMException && err.name === 'AbortError') {
       return { aborted: true, durationMs: 0 };
     }
     throw new WorkspaceApiError(
-      'Unable to reach the server. Check your connection and try again.',
+      'Unable to reach the PRISM AI server. Check your connection and try again.',
       0,
+      'NETWORK_ERROR',
+      { retryable: true },
     );
   }
 
   const contentType = resp.headers.get('content-type') || '';
-  if (!resp.ok || !contentType.includes('text/event-stream') || !resp.body) {
+  if (!resp.ok) {
+    cleanupWatchdogs();
     let parsed: Record<string, unknown> | null = null;
     try {
       const txt = await resp.text();
@@ -214,20 +509,57 @@ export async function streamAiChatMessage(
       (typeof parsed?.['error'] === 'string' && parsed['error'].trim()) ||
       (resp.status === 401
         ? 'Your session has expired. Please sign in again.'
-        : `Request failed (HTTP ${resp.status}).`);
+        : resp.status === 503 || resp.status === 504
+          ? 'AI service temporarily unavailable. Please retry.'
+          : `AI request failed (HTTP ${resp.status}).`);
     const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
-    throw new WorkspaceApiError(msg, resp.status, code);
+    const requestId =
+      typeof parsed?.['requestId'] === 'string'
+        ? parsed['requestId']
+        : resp.headers.get('X-Request-Id') || undefined;
+    throw new WorkspaceApiError(msg, resp.status, code, {
+      requestId,
+      retryable: resp.status >= 500 || resp.status === 429,
+    });
+  }
+
+  // Fallback to direct JSON /api/ai/chat ONLY when an intermediary stripped SSE on HTTP 200
+  if (!contentType.includes('text/event-stream') || !resp.body) {
+    cleanupWatchdogs();
+    if (callbacks.signal?.aborted) {
+      return { aborted: true, durationMs: 0 };
+    }
+    const direct = await sendAiChatMessage(payload, callbacks.signal);
+    if (direct.assistantMessage?.content) {
+      callbacks.onDelta?.(direct.assistantMessage.content);
+    }
+    return {
+      conversation: direct.conversation,
+      userMessage: direct.userMessage,
+      assistantMessage: direct.assistantMessage,
+      aborted: false,
+      durationMs: direct.assistantMessage?.durationMs ?? 0,
+    };
   }
 
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = '';
+  let receivedDelta = false;
+  let accumulatedDelta = '';
+  let receivedDone = false;
   let finalResult: StreamAiChatResult = { aborted: false, durationMs: 0 };
 
   const processEventBlock = (block: string) => {
     const lines = block.split('\n');
     const dataLines: string[] = [];
     for (const line of lines) {
+      if (line.startsWith(':')) {
+        // SSE keepalive comment refreshes watchdog cleanly
+        receivedFirstByte = true;
+        resetIdleWatchdog(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+        continue;
+      }
       if (line.startsWith('data:')) {
         dataLines.push(line.slice(5).trimStart());
       }
@@ -241,14 +573,22 @@ export async function streamAiChatMessage(
       return;
     }
 
+    receivedFirstByte = true;
+    resetIdleWatchdog(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+
     const type = parsed['type'];
     if (type === 'step' && parsed['step'] && typeof parsed['step'] === 'object') {
       callbacks.onStep?.(parsed['step'] as AiProcessStep);
     } else if (type === 'thought' && typeof parsed['text'] === 'string') {
       callbacks.onThought?.(parsed['text']);
     } else if (type === 'delta' && typeof parsed['text'] === 'string') {
+      if (parsed['text'].length > 0) {
+        receivedDelta = true;
+        accumulatedDelta += parsed['text'];
+      }
       callbacks.onDelta?.(parsed['text']);
     } else if (type === 'done') {
+      receivedDone = true;
       finalResult = {
         conversation: parsed['conversation'] as AiConversation | undefined,
         userMessage: parsed['userMessage'] as AiMessage | undefined,
@@ -260,10 +600,16 @@ export async function streamAiChatMessage(
       const errMsg =
         typeof parsed['error'] === 'string' && parsed['error'].trim()
           ? parsed['error']
-          : 'PRISM AI could not complete that request right now.';
-      const status = typeof parsed['status'] === 'number' ? parsed['status'] : 500;
+          : 'AI service temporarily unavailable. Please retry.';
+      const status = typeof parsed['status'] === 'number' ? parsed['status'] : 503;
       const code = typeof parsed['code'] === 'string' ? parsed['code'] : undefined;
-      throw new WorkspaceApiError(errMsg, status, code);
+      const requestId = typeof parsed['requestId'] === 'string' ? parsed['requestId'] : undefined;
+      const retryable = typeof parsed['retryable'] === 'boolean' ? parsed['retryable'] : status >= 500 || status === 429;
+      throw new WorkspaceApiError(errMsg, status, code, {
+        requestId,
+        retryable,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
     }
   };
 
@@ -271,6 +617,8 @@ export async function streamAiChatMessage(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
+      receivedFirstByte = true;
+      resetIdleWatchdog(STREAM_IDLE_CHUNK_TIMEOUT_MS);
       buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
 
       let sepIndex: number;
@@ -285,12 +633,47 @@ export async function streamAiChatMessage(
     }
   } catch (err) {
     if (err instanceof WorkspaceApiError) throw err;
-    if (err instanceof DOMException && err.name === 'AbortError') {
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Request timed out. Please retry.', 504, 'AI_TIMEOUT', {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
+    }
+    if (callbacks.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       return { ...finalResult, aborted: true };
     }
-    throw new WorkspaceApiError('Connection interrupted while streaming response.', 0);
+    throw new WorkspaceApiError(
+      receivedDelta
+        ? 'Connection interrupted while streaming response. Partial reply preserved below.'
+        : 'Connection interrupted before receiving a reply. Please retry.',
+      503,
+      'STREAM_INTERRUPTED',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
   } finally {
+    cleanupWatchdogs();
     reader.releaseLock();
+  }
+
+  if (finalResult.aborted) {
+    return finalResult;
+  }
+
+  if (!receivedDone || !finalResult.conversation || !finalResult.assistantMessage?.content) {
+    throw new WorkspaceApiError(
+      receivedDelta
+        ? 'The AI response stream closed before completing. Partial reply preserved below.'
+        : 'AI returned an incomplete response. Please retry.',
+      502,
+      'STREAM_INCOMPLETE',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
   }
 
   return finalResult;
@@ -434,4 +817,670 @@ export function formatRelativeDate(iso: string): string {
   const diffDay = Math.floor(diffHr / 24);
   if (diffDay < 7) return `${diffDay}d ago`;
   return new Date(ts).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+// ---------------------------------------------------------------------------
+// Groq High-Speed AI Endpoints & SSE Streaming
+// ---------------------------------------------------------------------------
+
+export interface StreamGroqCallbacks {
+  signal?: AbortSignal;
+  onStatus?: (event: {
+    message: string;
+    model: string;
+    switchedFromModel?: string;
+  }) => void;
+  onDelta?: (delta: string) => void;
+}
+
+export interface StreamGroqResult {
+  conversation?: AiConversation;
+  userMessage?: AiMessage;
+  assistantMessage?: AiMessage;
+  modelUsed?: string;
+  modelLabel?: string;
+  tokensUsed?: number;
+  switchedFromModel?: string | null;
+  aborted: boolean;
+  durationMs: number;
+}
+
+export async function fetchGroqSettings(): Promise<GroqSettingsPublic> {
+  const data = await requestWorkspaceApi<{ ok: boolean; settings: GroqSettingsPublic }>(
+    '/api/groq/settings',
+  );
+  return data.settings;
+}
+
+export async function updateGroqSettings(patch: {
+  enabled?: boolean;
+  defaultModel?: GroqModelId;
+  temperature?: number;
+  maxTokens?: number;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}): Promise<GroqSettingsPublic> {
+  const data = await requestWorkspaceApi<{ ok: boolean; settings: GroqSettingsPublic }>(
+    '/api/groq/settings',
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.settings;
+}
+
+export async function testGroqConnection(apiKey?: string): Promise<GroqTestResult> {
+  const data = await requestWorkspaceApi<{ ok: boolean; result: GroqTestResult }>(
+    '/api/groq/test',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(apiKey ? { apiKey } : {}),
+    },
+  );
+  return data.result;
+}
+
+export async function streamGroqChatMessage(
+  payload: {
+    prompt: string;
+    model?: GroqModelId;
+    conversationId?: string | null;
+    conversationTitle?: string;
+    replaceFromMessageId?: string | null;
+    history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    projectId?: string | null;
+    taskId?: string | null;
+    attachments?: AiAttachment[];
+  },
+  callbacks: StreamGroqCallbacks = {},
+): Promise<StreamGroqResult> {
+  const linkedController = new AbortController();
+  let timedOutReason: 'connect' | 'idle' | 'total' | null = null;
+
+  const onUserAbort = () => linkedController.abort(callbacks.signal?.reason);
+  if (callbacks.signal) {
+    if (callbacks.signal.aborted) {
+      return { aborted: true, durationMs: 0 };
+    }
+    callbacks.signal.addEventListener('abort', onUserAbort, { once: true });
+  }
+
+  let idleTimer = window.setTimeout(() => {
+    timedOutReason = 'connect';
+    linkedController.abort(new Error('Groq stream timed out'));
+  }, STREAM_FIRST_EVENT_TIMEOUT_MS);
+
+  const totalTimer = window.setTimeout(() => {
+    timedOutReason = 'total';
+    linkedController.abort(new Error('Groq total timeout'));
+  }, STREAM_TOTAL_TIMEOUT_MS);
+
+  const resetIdle = (ms: number) => {
+    window.clearTimeout(idleTimer);
+    idleTimer = window.setTimeout(() => {
+      timedOutReason = 'idle';
+      linkedController.abort(new Error('Groq stream stalled'));
+    }, ms);
+  };
+
+  const cleanup = () => {
+    window.clearTimeout(idleTimer);
+    window.clearTimeout(totalTimer);
+    callbacks.signal?.removeEventListener('abort', onUserAbort);
+  };
+
+  let resp: Response;
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream, application/json',
+    };
+    const authHeader = await resolveAuthHeader();
+    if (authHeader) headers['Authorization'] = authHeader;
+
+    resp = await fetch(apiUrl('/api/groq/chat'), {
+      method: 'POST',
+      credentials: 'include',
+      signal: linkedController.signal,
+      headers,
+      body: JSON.stringify({ ...payload, stream: true }),
+    });
+  } catch (err) {
+    cleanup();
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+        retryable: true,
+      });
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      return { aborted: true, durationMs: 0 };
+    }
+    throw new WorkspaceApiError(
+      'Unable to reach PRISM AI Groq endpoint. Check your connection and try again.',
+      0,
+      'NETWORK_ERROR',
+      { retryable: true },
+    );
+  }
+
+  if (!resp.ok) {
+    cleanup();
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      parsed = JSON.parse(await resp.text()) as Record<string, unknown>;
+    } catch {
+      parsed = null;
+    }
+    const msg =
+      (typeof parsed?.['error'] === 'string' && parsed['error'].trim()) ||
+      `Groq request failed (HTTP ${resp.status}).`;
+    const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
+    throw new WorkspaceApiError(msg, resp.status, code, {
+      retryable: resp.status >= 500 || resp.status === 429,
+    });
+  }
+
+  const contentType = resp.headers.get('content-type') || '';
+  if (!contentType.includes('text/event-stream') || !resp.body) {
+    cleanup();
+    const parsed = (await resp.json()) as {
+      conversation?: AiConversation;
+      userMessage?: AiMessage;
+      assistantMessage?: AiMessage;
+      modelUsed?: string;
+      modelLabel?: string;
+      tokensUsed?: number;
+      switchedFromModel?: string | null;
+      durationMs?: number;
+    };
+    if (parsed.assistantMessage?.content) {
+      callbacks.onDelta?.(parsed.assistantMessage.content);
+    }
+    return {
+      conversation: parsed.conversation,
+      userMessage: parsed.userMessage,
+      assistantMessage: parsed.assistantMessage,
+      modelUsed: parsed.modelUsed,
+      modelLabel: parsed.modelLabel,
+      tokensUsed: parsed.tokensUsed,
+      switchedFromModel: parsed.switchedFromModel,
+      aborted: false,
+      durationMs: parsed.durationMs ?? 0,
+    };
+  }
+
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let receivedDelta = false;
+  let accumulatedDelta = '';
+  let receivedDone = false;
+  let finalResult: StreamGroqResult = { aborted: false, durationMs: 0 };
+
+  const processBlock = (block: string) => {
+    const dataLines: string[] = [];
+    for (const line of block.split('\n')) {
+      if (line.startsWith(':')) {
+        resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+        continue;
+      }
+      if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(dataLines.join('\n')) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+
+    resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+    const type = parsed['type'];
+    if (type === 'status') {
+      callbacks.onStatus?.({
+        message: typeof parsed['message'] === 'string' ? parsed['message'] : '',
+        model: typeof parsed['model'] === 'string' ? parsed['model'] : '',
+        switchedFromModel:
+          typeof parsed['switchedFromModel'] === 'string' ? parsed['switchedFromModel'] : undefined,
+      });
+    } else if (type === 'delta' && typeof parsed['text'] === 'string') {
+      if (parsed['text'].length > 0) {
+        receivedDelta = true;
+        accumulatedDelta += parsed['text'];
+      }
+      callbacks.onDelta?.(parsed['text']);
+    } else if (type === 'done') {
+      receivedDone = true;
+      finalResult = {
+        conversation: parsed['conversation'] as AiConversation | undefined,
+        userMessage: parsed['userMessage'] as AiMessage | undefined,
+        assistantMessage: parsed['assistantMessage'] as AiMessage | undefined,
+        modelUsed: typeof parsed['modelUsed'] === 'string' ? parsed['modelUsed'] : undefined,
+        modelLabel: typeof parsed['modelLabel'] === 'string' ? parsed['modelLabel'] : undefined,
+        tokensUsed: typeof parsed['tokensUsed'] === 'number' ? parsed['tokensUsed'] : undefined,
+        switchedFromModel:
+          typeof parsed['switchedFromModel'] === 'string' ? parsed['switchedFromModel'] : null,
+        aborted: Boolean(parsed['aborted']),
+        durationMs: typeof parsed['durationMs'] === 'number' ? parsed['durationMs'] : 0,
+      };
+    } else if (type === 'error') {
+      const errMsg =
+        typeof parsed['error'] === 'string' && parsed['error'].trim()
+          ? parsed['error']
+          : 'Groq AI service temporarily unavailable. Please retry.';
+      const status = typeof parsed['status'] === 'number' ? parsed['status'] : 503;
+      const code = typeof parsed['code'] === 'string' ? parsed['code'] : undefined;
+      throw new WorkspaceApiError(errMsg, status, code, {
+        retryable: typeof parsed['retryable'] === 'boolean' ? parsed['retryable'] : status >= 500 || status === 429,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
+    }
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      resetIdle(STREAM_IDLE_CHUNK_TIMEOUT_MS);
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+      let idx: number;
+      while ((idx = buffer.indexOf('\n\n')) !== -1) {
+        const block = buffer.slice(0, idx).trim();
+        buffer = buffer.slice(idx + 2);
+        if (block) processBlock(block);
+      }
+    }
+    if (buffer.trim()) processBlock(buffer.trim());
+  } catch (err) {
+    if (err instanceof WorkspaceApiError) throw err;
+    if (timedOutReason) {
+      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      });
+    }
+    if (callbacks.signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+      return { ...finalResult, aborted: true };
+    }
+    throw new WorkspaceApiError(
+      receivedDelta
+        ? 'Groq connection interrupted mid-stream. Partial reply preserved.'
+        : 'Groq connection interrupted before receiving a reply. Please retry.',
+      503,
+      'STREAM_INTERRUPTED',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
+  } finally {
+    cleanup();
+    reader.releaseLock();
+  }
+
+  if (finalResult.aborted) return finalResult;
+  if (!receivedDone || !finalResult.conversation || !finalResult.assistantMessage?.content) {
+    throw new WorkspaceApiError(
+      'Groq stream closed before completing. Please retry.',
+      502,
+      'STREAM_INCOMPLETE',
+      {
+        retryable: true,
+        partialText: receivedDelta ? accumulatedDelta : undefined,
+      },
+    );
+  }
+  return finalResult;
+}
+
+// ---------------------------------------------------------------------------
+// PRISM AI Team Documentation & Prompt Archive Endpoints
+// ---------------------------------------------------------------------------
+
+async function authenticatedDownloadBlob(path: string, fallbackName: string): Promise<void> {
+  const headers = new Headers();
+  const authHeader = await resolveAuthHeader();
+  if (authHeader) headers.set('Authorization', authHeader);
+  const resp = await fetch(apiUrl(path), {
+    credentials: 'include',
+    headers,
+  });
+  if (!resp.ok) {
+    let msg = `Download failed (HTTP ${resp.status}).`;
+    try {
+      const parsed = (await resp.json()) as { error?: string };
+      if (parsed?.error) msg = parsed.error;
+    } catch {
+      // ignore
+    }
+    throw new WorkspaceApiError(msg, resp.status);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = fallbackName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+export async function fetchTeamMe(): Promise<{
+  identity: TeamMemberIdentity;
+  membersPublic: TeamMemberMeta[];
+  subfolders: TeamSubfolder[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    identity: TeamMemberIdentity;
+    membersPublic: TeamMemberMeta[];
+    subfolders: TeamSubfolder[];
+  }>('/api/team/me');
+  return {
+    identity: data.identity,
+    membersPublic: data.membersPublic,
+    subfolders: data.subfolders,
+  };
+}
+
+export async function fetchTeamMembers(): Promise<{
+  members: TeamMemberBinding[];
+  meta: TeamMemberMeta[];
+}> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    members: TeamMemberBinding[];
+    meta: TeamMemberMeta[];
+  }>('/api/team/members');
+  return { members: data.members, meta: data.meta };
+}
+
+export async function updateTeamMemberBinding(
+  memberKey: TeamMemberKey,
+  patch: { emails?: string[]; userIds?: string[] },
+): Promise<TeamMemberBinding> {
+  const data = await requestWorkspaceApi<{ ok: boolean; binding: TeamMemberBinding }>(
+    `/api/team/members/${encodeURIComponent(memberKey)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.binding;
+}
+
+export async function fetchTeamFolders(): Promise<TeamFolderTreeSummary> {
+  const data = await requestWorkspaceApi<{ ok: boolean; tree: TeamFolderTreeSummary }>(
+    '/api/team/folders',
+  );
+  return data.tree;
+}
+
+export async function fetchTeamDocs(filters?: {
+  memberKey?: TeamMemberKey;
+  subfolder?: TeamSubfolder;
+  docType?: TeamDocType;
+  approvalStatus?: TeamApprovalStatus;
+  origin?: TeamDocOrigin;
+  q?: string;
+}): Promise<TeamDocumentRecord[]> {
+  const params = new URLSearchParams();
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.subfolder) params.set('subfolder', filters.subfolder);
+  if (filters?.docType) params.set('docType', filters.docType);
+  if (filters?.approvalStatus) params.set('approvalStatus', filters.approvalStatus);
+  if (filters?.origin) params.set('origin', filters.origin);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; documents: TeamDocumentRecord[] }>(
+    `/api/team/docs${qs}`,
+  );
+  return data.documents;
+}
+
+export async function createTeamDoc(payload: {
+  memberKey?: TeamMemberKey;
+  subfolder: TeamSubfolder;
+  title: string;
+  content: string;
+  docType?: 'markdown' | 'txt';
+  sharedWithTeam?: boolean;
+  linkedProjectId?: string | null;
+  linkedTaskId?: string | null;
+  linkedPrUrl?: string | null;
+}): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    '/api/team/docs',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.document;
+}
+
+export async function uploadTeamDoc(payload: {
+  memberKey?: TeamMemberKey;
+  subfolder: TeamSubfolder;
+  fileName: string;
+  contentBase64: string;
+  title?: string;
+  sharedWithTeam?: boolean;
+  linkedProjectId?: string | null;
+  linkedTaskId?: string | null;
+  linkedPrUrl?: string | null;
+}): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    '/api/team/docs/upload',
+    {
+      method: 'POST',
+      timeoutMs: 45_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.document;
+}
+
+export async function updateTeamDoc(
+  docId: string,
+  patch: {
+    title?: string;
+    content?: string;
+    subfolder?: TeamSubfolder;
+    sharedWithTeam?: boolean;
+    linkedProjectId?: string | null;
+    linkedTaskId?: string | null;
+    linkedPrUrl?: string | null;
+    changeSummary?: string;
+  },
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    },
+  );
+  return data.document;
+}
+
+export async function deleteTeamDoc(docId: string): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>(
+    `/api/team/docs/${encodeURIComponent(docId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function downloadTeamDocument(docId: string, fileName: string): Promise<void> {
+  await authenticatedDownloadBlob(
+    `/api/team/docs/${encodeURIComponent(docId)}/download`,
+    fileName,
+  );
+}
+
+export async function fetchTeamDocVersions(
+  docId: string,
+): Promise<TeamDocumentVersionRecord[]> {
+  const data = await requestWorkspaceApi<{ ok: boolean; versions: TeamDocumentVersionRecord[] }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/versions`,
+  );
+  return data.versions;
+}
+
+export async function revertTeamDocVersion(
+  docId: string,
+  versionId: string,
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/revert/${encodeURIComponent(versionId)}`,
+    { method: 'POST' },
+  );
+  return data.document;
+}
+
+export async function submitTeamDocForReview(docId: string): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/submit`,
+    { method: 'POST' },
+  );
+  return data.document;
+}
+
+export async function reviewTeamDoc(
+  docId: string,
+  decision: 'approved' | 'changes_requested',
+  comment?: string,
+): Promise<TeamDocumentRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; document: TeamDocumentRecord }>(
+    `/api/team/docs/${encodeURIComponent(docId)}/review`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, comment }),
+    },
+  );
+  return data.document;
+}
+
+export async function fetchTeamTasks(memberKey?: TeamMemberKey): Promise<TeamTaskRecord[]> {
+  const qs = memberKey ? `?memberKey=${encodeURIComponent(memberKey)}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; tasks: TeamTaskRecord[] }>(
+    `/api/team/tasks${qs}`,
+  );
+  return data.tasks;
+}
+
+export async function createTeamTask(payload: {
+  memberKey?: TeamMemberKey;
+  title: string;
+  description?: string;
+  priority?: TeamTaskPriority;
+  projectId?: string | null;
+  linkedDocIds?: string[];
+  linkedPrUrl?: string | null;
+}): Promise<TeamTaskRecord> {
+  const data = await requestWorkspaceApi<{ ok: boolean; task: TeamTaskRecord }>(
+    '/api/team/tasks',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.task;
+}
+
+export async function updateTeamTask(
+  taskId: string,
+  patch: {
+    title?: string;
+    description?: string;
+    status?: TeamTaskStatus;
+    priority?: TeamTaskPriority;
+    projectId?: string | null;
+    linkedDocIds?: string[];
+    linkedPrUrl?: string | null;
+  },
+): Promise<{ task: TeamTaskRecord; implementationReport: TeamDocumentRecord | null }> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    task: TeamTaskRecord;
+    implementationReport: TeamDocumentRecord | null;
+  }>(`/api/team/tasks/${encodeURIComponent(taskId)}`, {
+    method: 'PATCH',
+    timeoutMs: 45_000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+  return { task: data.task, implementationReport: data.implementationReport };
+}
+
+export async function deleteTeamTask(taskId: string): Promise<void> {
+  await requestWorkspaceApi<{ ok: boolean }>(
+    `/api/team/tasks/${encodeURIComponent(taskId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function fetchTeamPrompts(filters?: {
+  memberKey?: TeamMemberKey;
+  provider?: string;
+  executionStatus?: string;
+  origin?: TeamDocOrigin;
+  fromDate?: string;
+  toDate?: string;
+  q?: string;
+}): Promise<TeamPromptArchiveRecord[]> {
+  const params = new URLSearchParams();
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.provider) params.set('provider', filters.provider);
+  if (filters?.executionStatus) params.set('executionStatus', filters.executionStatus);
+  if (filters?.origin) params.set('origin', filters.origin);
+  if (filters?.fromDate) params.set('fromDate', filters.fromDate);
+  if (filters?.toDate) params.set('toDate', filters.toDate);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  const qs = params.toString() ? `?${params.toString()}` : '';
+  const data = await requestWorkspaceApi<{ ok: boolean; prompts: TeamPromptArchiveRecord[] }>(
+    `/api/team/prompts${qs}`,
+  );
+  return data.prompts;
+}
+
+export async function exportTeamPrompts(
+  format: 'json' | 'csv',
+  filters?: {
+    memberKey?: TeamMemberKey;
+    provider?: string;
+    executionStatus?: string;
+    q?: string;
+  },
+): Promise<void> {
+  const params = new URLSearchParams();
+  params.set('format', format);
+  if (filters?.memberKey) params.set('memberKey', filters.memberKey);
+  if (filters?.provider) params.set('provider', filters.provider);
+  if (filters?.executionStatus) params.set('executionStatus', filters.executionStatus);
+  if (filters?.q?.trim()) params.set('q', filters.q.trim());
+  await authenticatedDownloadBlob(
+    `/api/team/prompts/export?${params.toString()}`,
+    `prism-prompt-archive.${format}`,
+  );
+}
+
+export async function fetchTeamOverview(): Promise<TeamAdminOverview> {
+  const data = await requestWorkspaceApi<{ ok: boolean; overview: TeamAdminOverview }>(
+    '/api/team/overview',
+  );
+  return data.overview;
 }

@@ -25,6 +25,7 @@ import {
   createMonsoonCloudPuffMaterial,
   createOpticalBeamMaterial,
   createRainStreakMaterial,
+  type ShaderQualityMode,
 } from './shaders';
 
 // Reusable module-scope math helpers (zero GC in render loop)
@@ -94,28 +95,23 @@ export function isWebGLAvailable(): boolean {
   }
 }
 
-import {
-  IntroCapabilityTier,
-  detectSoftwareWebGLCached,
-} from './deviceCapabilities';
-
 export interface PrismEngineOptions {
   container: HTMLElement;
   reducedMotion: boolean;
-  tier?: IntroCapabilityTier;
+  quality?: ShaderQualityMode;
   onFrame: (frame: SceneHUDFrame) => void;
   onContextLost?: () => void;
-  onPerformanceDegrade?: (avgFrameMs: number) => void;
+  onPerformanceDegrade?: () => void;
 }
 
 export class PrismSceneEngine {
   private container: HTMLElement;
   private onFrame: (frame: SceneHUDFrame) => void;
   private onContextLost?: () => void;
-  private onPerformanceDegrade?: (avgFrameMs: number) => void;
+  private onPerformanceDegrade?: () => void;
   private reducedMotion: boolean;
   private isSoftwareGl: boolean;
-  private tier: IntroCapabilityTier;
+  private qualityMode: ShaderQualityMode;
 
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -144,7 +140,7 @@ export class PrismSceneEngine {
   private dropletPrismMesh: THREE.Mesh;
   private dropletPrismMat: THREE.ShaderMaterial;
   private innerGlassMesh: THREE.Mesh;
-  private innerGlassMat: THREE.MeshPhysicalMaterial;
+  private innerGlassMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
   private internalRayMesh: THREE.Mesh;
   private internalRayMat: THREE.ShaderMaterial;
 
@@ -155,9 +151,12 @@ export class PrismSceneEngine {
   private dustPoints: THREE.Points;
   private dustMat: THREE.ShaderMaterial;
 
-  // Timeline & playback state (ambientTime continues gently after COMPLETE so the scene stays alive)
+  // Timeline & playback state
   private timelineTime = 0;
   private ambientTime = 0;
+  private postCompleteElapsed = 0;
+  private slowFrameStreak = 0;
+  private performanceDegraded = false;
   private lastTimestamp = 0;
   private isRunning = false;
   private isDisposed = false;
@@ -184,12 +183,6 @@ export class PrismSceneEngine {
     farY: 0,
   }));
 
-  // Live FPS / frame-delta guard for automatic mobile fallback
-  private frameDeltaSamples: number[] = [];
-  private slowFrameCount = 0;
-  private degradeTriggered = false;
-  private warmupFramesRemaining = 3;
-
   private handleResizeBound: () => void;
   private handleVisibilityChangeBound: () => void;
   private handleContextLostBound: (e: Event) => void;
@@ -201,25 +194,24 @@ export class PrismSceneEngine {
     this.onFrame = options.onFrame;
     this.onContextLost = options.onContextLost;
     this.onPerformanceDegrade = options.onPerformanceDegrade;
-    this.isSoftwareGl = detectSoftwareWebGLCached();
+    this.isSoftwareGl = detectSoftwareWebGL();
 
     this.viewportW = Math.max(1, this.container.clientWidth || window.innerWidth);
     this.viewportH = Math.max(1, this.container.clientHeight || window.innerHeight);
     this.isMobile = this.viewportW < 768;
-    this.tier = options.tier ?? (this.isMobile ? 'mobile-optimized' : 'desktop-high');
-    const isOptimizedMobile = this.tier === 'mobile-optimized' || this.isMobile;
+    this.qualityMode =
+      options.quality ?? (this.isMobile || this.isSoftwareGl ? 'optimized' : 'high');
 
-    // 1. Modern WebGL renderer with ACES Filmic tone mapping
+    // 1. WebGL renderer tuned per quality tier (mobile caps DPR & disables MSAA)
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl && !isOptimizedMobile,
-      powerPreference: 'high-performance',
+      antialias: this.qualityMode === 'high' && !this.isSoftwareGl,
+      powerPreference: this.qualityMode === 'optimized' ? 'default' : 'high-performance',
       alpha: false,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
-    const maxDpr = isOptimizedMobile ? 1.25 : 2;
-    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr);
+    const pixelRatio = this.getTargetPixelRatio();
     this.renderer.setPixelRatio(pixelRatio);
     this.renderer.setSize(this.viewportW, this.viewportH);
     this.renderer.shadowMap.enabled = false;
@@ -231,7 +223,7 @@ export class PrismSceneEngine {
     canvas.style.height = '100%';
     this.container.appendChild(canvas);
 
-    // 2. Scene, Camera (macro near=0.02), natural atmospheric fog & optional RoomEnvironment
+    // 2. Scene, Camera (macro near=0.02), natural atmospheric fog & RoomEnvironment (desktop high tier)
     this.scene = new THREE.Scene();
     this.scene.fog = new THREE.FogExp2(0x08090c, 0.022);
 
@@ -243,7 +235,7 @@ export class PrismSceneEngine {
     );
     this.scene.add(this.camera);
 
-    if (!isOptimizedMobile && !this.isSoftwareGl) {
+    if (this.qualityMode === 'high' && !this.isSoftwareGl) {
       const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
       const roomEnv = new RoomEnvironment();
       this.envRT = pmremGenerator.fromScene(roomEnv, 0.04);
@@ -265,7 +257,7 @@ export class PrismSceneEngine {
     this.scene.add(rimLight);
 
     // 4. Sculpted Volumetric Monsoon Sky Backdrop
-    this.backdropMaterial = createMonsoonBackdropMaterial();
+    this.backdropMaterial = createMonsoonBackdropMaterial(this.qualityMode);
     this.backdropMaterial.uniforms.uResolution.value.set(this.viewportW, this.viewportH);
     const backdropGeo = new THREE.PlaneGeometry(2, 2);
     this.backdropMesh = new THREE.Mesh(backdropGeo, this.backdropMaterial);
@@ -317,14 +309,7 @@ export class PrismSceneEngine {
     }
 
     this.handleResizeBound = this.handleResize.bind(this);
-    this.handleVisibilityChangeBound = () => {
-      if (this.isDisposed) return;
-      if (document.hidden) {
-        this.stopLoop();
-      } else if (!this.reducedMotion && (this.timelineTime < TIMELINE.COMPLETE || this.tier === 'desktop-high')) {
-        this.startLoop();
-      }
-    };
+    this.handleVisibilityChangeBound = this.handleVisibilityChange.bind(this);
     this.handleContextLostBound = (e: Event) => {
       e.preventDefault();
       this.stopLoop();
@@ -332,7 +317,7 @@ export class PrismSceneEngine {
     };
     this.handleContextRestoredBound = () => {
       this.renderAtTime(this.timelineTime);
-      if (!this.reducedMotion && !document.hidden) {
+      if (!this.reducedMotion && this.timelineTime < TIMELINE.COMPLETE) {
         this.startLoop();
       }
     };
@@ -354,8 +339,16 @@ export class PrismSceneEngine {
       this.updateScene(0, 0, true);
       this.renderer.render(this.scene, this.camera);
       this.emitHUDFrame();
-      this.startLoop();
+      if (!document.hidden) {
+        this.startLoop();
+      }
     }
+  }
+
+  private getTargetPixelRatio(): number {
+    if (this.isSoftwareGl) return 1;
+    const raw = window.devicePixelRatio || 1;
+    return this.qualityMode === 'optimized' ? Math.min(raw, 1.25) : Math.min(raw, 2);
   }
 
   private updatePortalPlaneSize(): void {
@@ -367,31 +360,31 @@ export class PrismSceneEngine {
   }
 
   private buildMonsoonClouds(): void {
-    // Rich depth-layered storm banks + mid/foreground atmospheric mist wisps so the sky envelops the camera naturally
-    const cloudConfigs = [
-      // Upper heavy cumulonimbus canopy
+    const allCloudConfigs = [
+      // Primary cumulonimbus canopy
       { x: -0.4, y: 4.1, z: -2.8, sx: 14.2, sy: 5.6, seed: 1.1, brightness: 0.78, speed: 0.065, opacity: 0.72 },
       { x: -4.8, y: 3.7, z: -4.2, sx: 13.0, sy: 5.4, seed: 2.7, brightness: 0.64, speed: 0.052, opacity: 0.68 },
       { x: 4.8, y: 3.8, z: -4.0, sx: 13.4, sy: 5.5, seed: 4.3, brightness: 0.60, speed: -0.058, opacity: 0.68 },
       { x: -1.8, y: 2.8, z: -6.8, sx: 17.5, sy: 6.4, seed: 9.2, brightness: 0.48, speed: 0.036, opacity: 0.64 },
       { x: 2.6, y: 2.7, z: -7.1, sx: 16.8, sy: 6.2, seed: 11.5, brightness: 0.44, speed: -0.034, opacity: 0.62 },
-      // Mid-horizon enveloping storm mist banks (eliminates empty dark bottom edge!)
+      // Mid-horizon enveloping storm mist banks
       { x: -5.6, y: 0.6, z: -5.8, sx: 13.2, sy: 5.2, seed: 6.1, brightness: 0.46, speed: 0.044, opacity: 0.46 },
       { x: 5.8, y: 0.4, z: -5.6, sx: 13.2, sy: 5.2, seed: 7.4, brightness: 0.44, speed: -0.042, opacity: 0.46 },
       { x: 0.2, y: -1.4, z: -7.4, sx: 18.0, sy: 5.6, seed: 16.4, brightness: 0.34, speed: 0.025, opacity: 0.38 },
-      // Subtle near-camera passing storm mist wisps for true 3D parallax during push-in
+      // Near-camera passing storm mist wisps
       { x: -3.2, y: 2.4, z: 3.2, sx: 7.4, sy: 3.4, seed: 13.3, brightness: 0.54, speed: 0.11, opacity: 0.24 },
       { x: 3.4, y: 1.9, z: 4.0, sx: 7.2, sy: 3.2, seed: 15.8, brightness: 0.50, speed: -0.10, opacity: 0.22 },
     ];
 
-    const configsToBuild =
-      this.tier === 'mobile-optimized' || this.isMobile
-        ? [cloudConfigs[0], cloudConfigs[1], cloudConfigs[2], cloudConfigs[7]]
-        : cloudConfigs;
+    // Mobile/optimized mode renders 3 primary depth clouds to cut fragment overdraw by 70%
+    const cloudConfigs =
+      this.qualityMode === 'optimized'
+        ? [allCloudConfigs[0], allCloudConfigs[2], allCloudConfigs[5]]
+        : allCloudConfigs;
 
     const planeGeo = new THREE.PlaneGeometry(1, 1);
-    for (const cfg of configsToBuild) {
-      const mat = createMonsoonCloudPuffMaterial(cfg.seed, cfg.brightness);
+    for (const cfg of cloudConfigs) {
+      const mat = createMonsoonCloudPuffMaterial(cfg.seed, cfg.brightness, this.qualityMode);
       const mesh = new THREE.Mesh(planeGeo, mat);
       mesh.position.set(cfg.x, cfg.y, cfg.z);
       mesh.scale.set(cfg.sx, cfg.sy, 1);
@@ -416,8 +409,7 @@ export class PrismSceneEngine {
     bgDropMesh: THREE.InstancedMesh;
     bgDropMat: THREE.ShaderMaterial;
   } {
-    // Soft-feathered wind-slanted atmospheric background rain streaks
-    const rainCount = this.tier === 'mobile-optimized' || this.isMobile ? 32 : 110;
+    const rainCount = this.qualityMode === 'optimized' ? 28 : 110;
     const rainGeo = new THREE.PlaneGeometry(0.016, 0.62);
     const rainMat = createRainStreakMaterial();
     const rainMesh = new THREE.InstancedMesh(rainGeo, rainMat, rainCount);
@@ -438,13 +430,12 @@ export class PrismSceneEngine {
         z: -6.2 + u3 * 5.2,
         speed: 6.2 + u3 * 2.4,
         length: 0.72 + u3 * 0.55,
-        slant: -0.055, // Subtle natural wind slant
+        slant: -0.055,
       });
     }
     this.scene.add(rainMesh);
 
-    // Strict identical liquid-glass falling raindrops (reduced count on mobile for 60fps thermal headroom)
-    const dropCount = this.tier === 'mobile-optimized' || this.isMobile ? 24 : 96;
+    const dropCount = this.qualityMode === 'optimized' ? 24 : 96;
     const dropGeo = createIdenticalRaindropGeometry(0.088);
     const bgDropMat = createIdenticalRaindropMaterial();
     const bgDropMesh = new THREE.InstancedMesh(dropGeo, bgDropMat, dropCount);
@@ -488,11 +479,11 @@ export class PrismSceneEngine {
     dropletPrismMesh: THREE.Mesh;
     dropletPrismMat: THREE.ShaderMaterial;
     innerGlassMesh: THREE.Mesh;
-    innerGlassMat: THREE.MeshPhysicalMaterial;
+    innerGlassMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial;
     internalRayMesh: THREE.Mesh;
     internalRayMat: THREE.ShaderMaterial;
   } {
-    const morphDetail = this.tier === 'mobile-optimized' || this.isMobile ? 12 : 22;
+    const morphDetail = this.qualityMode === 'optimized' ? 14 : 22;
     const morphGeo = createWaterToPrismGeometry(morphDetail);
     const dropletPrismMat = createDropletPrismMaterial();
     const dropletPrismMesh = new THREE.Mesh(morphGeo, dropletPrismMat);
@@ -500,17 +491,27 @@ export class PrismSceneEngine {
     this.heroGroup.add(dropletPrismMesh);
 
     const innerGeo = createInnerGlassCoreGeometry();
-    const innerGlassMat = new THREE.MeshPhysicalMaterial({
-      color: 0xe8edf3,
-      roughness: 0.04,
-      metalness: 0.06,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
-      transparent: true,
-      opacity: 0.0,
-      depthWrite: false,
-      envMapIntensity: 1.55,
-    });
+    const innerGlassMat =
+      this.qualityMode === 'high'
+        ? new THREE.MeshPhysicalMaterial({
+            color: 0xe8edf3,
+            roughness: 0.04,
+            metalness: 0.06,
+            clearcoat: 1.0,
+            clearcoatRoughness: 0.03,
+            transparent: true,
+            opacity: 0.0,
+            depthWrite: false,
+            envMapIntensity: 1.55,
+          })
+        : new THREE.MeshStandardMaterial({
+            color: 0xe8edf3,
+            roughness: 0.08,
+            metalness: 0.12,
+            transparent: true,
+            opacity: 0.0,
+            depthWrite: false,
+          });
     const innerGlassMesh = new THREE.Mesh(innerGeo, innerGlassMat);
     innerGlassMesh.scale.setScalar(0.5);
     innerGlassMesh.renderOrder = 9;
@@ -561,8 +562,7 @@ export class PrismSceneEngine {
       spectralBeams.push({ mesh, material: mat, specIndex: spec.index });
     }
 
-    // Subtle sunlit micro-dust motes drifting exclusively within the optical light paths
-    const dustCount = this.tier === 'mobile-optimized' || this.isMobile ? 20 : 70;
+    const dustCount = this.qualityMode === 'optimized' ? 18 : 70;
     const positions = new Float32Array(dustCount * 3);
     const colors = new Float32Array(dustCount * 3);
     const sizes = new Float32Array(dustCount);
@@ -1037,50 +1037,41 @@ export class PrismSceneEngine {
   }
 
   private tick = (): void => {
-    if (this.isDisposed || !this.isRunning) return;
-    if (typeof document !== 'undefined' && document.hidden) {
-      this.stopLoop();
-      return;
-    }
+    if (this.isDisposed || !this.isRunning || document.hidden) return;
 
     const now = performance.now();
     const rawDeltaMs = this.lastTimestamp > 0 ? now - this.lastTimestamp : 16.7;
     const dt = this.lastTimestamp > 0 ? Math.min(rawDeltaMs / 1000, 0.1) : 0.016;
     this.lastTimestamp = now;
 
-    // Monitor live frame times on mobile to auto-downgrade rapidly before jank harms UX
+    // Runtime slow-frame watchdog: automatically downgrade mobile/laggy GPUs to lightweight fallback
     if (
-      this.tier === 'mobile-optimized' &&
-      !this.degradeTriggered &&
-      this.onPerformanceDegrade
+      !this.performanceDegraded &&
+      !this.isSoftwareGl &&
+      this.qualityMode === 'optimized' &&
+      this.timelineTime > 0.35 &&
+      this.timelineTime < TIMELINE.COMPLETE
     ) {
-      if (this.warmupFramesRemaining > 0) {
-        this.warmupFramesRemaining -= 1;
+      if (rawDeltaMs > 60) {
+        this.slowFrameStreak += 1;
+        if (this.slowFrameStreak >= 10) {
+          this.performanceDegraded = true;
+          this.stopLoop();
+          this.onPerformanceDegrade?.();
+          return;
+        }
       } else {
-        if (rawDeltaMs > 38) {
-          this.slowFrameCount += 1;
-        }
-        this.frameDeltaSamples.push(rawDeltaMs);
-        if (this.slowFrameCount >= 4 || this.frameDeltaSamples.length >= 8) {
-          const avgMs =
-            this.frameDeltaSamples.reduce((a, b) => a + b, 0) /
-            Math.max(1, this.frameDeltaSamples.length);
-          const exceededSlowQuota = this.slowFrameCount >= 4;
-          this.frameDeltaSamples.length = 0;
-          this.slowFrameCount = 0;
-          if (exceededSlowQuota || avgMs > 36) {
-            this.degradeTriggered = true;
-            this.stopLoop();
-            this.onPerformanceDegrade(avgMs);
-            return;
-          }
-        }
+        this.slowFrameStreak = Math.max(0, this.slowFrameStreak - 1);
       }
     }
 
     const wasComplete = this.timelineTime >= TIMELINE.COMPLETE;
     this.timelineTime = Math.min(TIMELINE.COMPLETE, this.timelineTime + dt);
     this.ambientTime += dt;
+
+    if (this.timelineTime >= TIMELINE.COMPLETE) {
+      this.postCompleteElapsed += dt;
+    }
 
     this.updateScene(this.timelineTime, dt, false);
     this.renderer.render(this.scene, this.camera);
@@ -1090,10 +1081,10 @@ export class PrismSceneEngine {
       this.emitHUDFrame();
     }
 
-    // Stop loop cleanly on completion for mobile & software WebGL; desktop keeps gentle ambient life
+    // Stop animations cleanly after the intro finishes & settles (0% ongoing battery/GPU drain)
     if (
       this.timelineTime >= TIMELINE.COMPLETE &&
-      (this.isSoftwareGl || this.tier !== 'desktop-high')
+      (this.isSoftwareGl || this.postCompleteElapsed >= 0.45)
     ) {
       this.stopLoop();
       return;
@@ -1106,8 +1097,21 @@ export class PrismSceneEngine {
     }
   };
 
+  private handleVisibilityChange(): void {
+    if (this.isDisposed) return;
+    if (document.hidden) {
+      this.stopLoop();
+    } else if (
+      !this.reducedMotion &&
+      !this.performanceDegraded &&
+      !(this.timelineTime >= TIMELINE.COMPLETE && this.postCompleteElapsed >= 0.45)
+    ) {
+      this.startLoop();
+    }
+  }
+
   private startLoop(): void {
-    if (this.isRunning || this.isDisposed) return;
+    if (this.isRunning || this.isDisposed || document.hidden) return;
     this.isRunning = true;
     this.lastTimestamp = performance.now();
     if (this.isSoftwareGl) {
@@ -1127,6 +1131,8 @@ export class PrismSceneEngine {
     if (this.isDisposed) return;
     this.stopLoop();
     this.cameraInitialized = false;
+    this.postCompleteElapsed = 0;
+    this.slowFrameStreak = 0;
     this.timelineTime = this.reducedMotion ? TIMELINE.COMPLETE : 0;
     this.ambientTime = this.timelineTime;
     this.updateScene(this.timelineTime, 0, true);
@@ -1143,12 +1149,10 @@ export class PrismSceneEngine {
     this.cameraInitialized = false;
     this.timelineTime = TIMELINE.COMPLETE;
     this.ambientTime = TIMELINE.COMPLETE;
+    this.postCompleteElapsed = 0.5;
     this.updateScene(this.timelineTime, 0, true);
     this.renderer.render(this.scene, this.camera);
     this.emitHUDFrame();
-    if (!this.reducedMotion && !this.isSoftwareGl && this.tier === 'desktop-high') {
-      this.startLoop();
-    }
   }
 
   public renderAtTime(t: number): void {
@@ -1171,8 +1175,7 @@ export class PrismSceneEngine {
     this.camera.updateProjectionMatrix();
     this.updatePortalPlaneSize();
 
-    const maxDpr = this.tier === 'mobile-optimized' || this.isMobile ? 1.25 : 2;
-    const pixelRatio = this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, maxDpr);
+    const pixelRatio = this.getTargetPixelRatio();
     this.renderer.setSize(this.viewportW, this.viewportH);
     this.renderer.setPixelRatio(pixelRatio);
     this.backdropMaterial.uniforms.uResolution.value.set(this.viewportW, this.viewportH);

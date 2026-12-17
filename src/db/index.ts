@@ -1,9 +1,10 @@
-import { drizzle } from 'drizzle-orm/node-postgres';
-import { Pool } from 'pg';
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Pool as PgPool } from 'pg';
 import * as schema from './schema.ts';
 
 declare global {
-  var _postgresPool: Pool | undefined;
+  var _postgresPool: PgPool | undefined;
+  var _postgresDb: NodePgDatabase<typeof schema> | undefined;
 }
 
 export function isCloudSqlConfigured(): boolean {
@@ -15,9 +16,14 @@ export function isCloudSqlConfigured(): boolean {
   );
 }
 
-export const createPool = (): Pool => {
+export async function createPool(): Promise<PgPool> {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
+    const pgModule = await import('pg');
+    const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+    if (!PoolCtor) {
+      throw new Error('PostgreSQL Pool constructor is unavailable.');
+    }
+    global._postgresPool = new PoolCtor({
       host: process.env['SQL_HOST'],
       user: process.env['SQL_USER'],
       password: process.env['SQL_PASSWORD'],
@@ -31,7 +37,15 @@ export const createPool = (): Pool => {
     });
   }
   return global._postgresPool;
-};
+}
 
-const pool = createPool();
-export const db = drizzle(pool, { schema });
+export async function getDb(): Promise<NodePgDatabase<typeof schema>> {
+  if (!global._postgresDb) {
+    const [{ drizzle }, pool] = await Promise.all([
+      import('drizzle-orm/node-postgres'),
+      createPool(),
+    ]);
+    global._postgresDb = drizzle(pool, { schema });
+  }
+  return global._postgresDb;
+}

@@ -77,6 +77,7 @@ interface EncryptedOAuthStatePayload {
   provider: OAuthProviderId;
   nonceHash: string;
   codeVerifier: string | null;
+  redirectUri?: string;
   exp: number;
 }
 
@@ -957,6 +958,7 @@ function decryptOAuthState(rawState: string): EncryptedOAuthStatePayload | null 
 export function createOAuthState(
   provider: OAuthProviderId,
   usePkce: boolean,
+  redirectUri?: string,
 ): { state: string; nonce: string; codeChallenge: string | null } {
   const store = getStore();
   const now = Date.now();
@@ -990,6 +992,7 @@ export function createOAuthState(
     provider,
     nonceHash,
     codeVerifier,
+    ...(redirectUri ? { redirectUri } : {}),
     exp: expiresAt,
   });
 
@@ -1007,9 +1010,9 @@ export async function consumeOAuthState(
   expectedProvider: OAuthProviderId,
   incomingState: string | undefined,
   cookieNonce: string | undefined,
-): Promise<{ valid: boolean; codeVerifier: string | null }> {
+): Promise<{ valid: boolean; codeVerifier: string | null; redirectUri: string | null }> {
   if (!incomingState || !cookieNonce) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   const store = getStore();
   const now = Date.now();
@@ -1021,12 +1024,12 @@ export async function consumeOAuthState(
 
   const decrypted = decryptOAuthState(incomingState);
   if (!decrypted) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
 
   // Single-use check: reject if this state JTI was already consumed
   if (store.consumedOAuthJtis.has(decrypted.jti)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
 
   // Remove from local pending map and mark consumed immediately
@@ -1034,12 +1037,12 @@ export async function consumeOAuthState(
   store.consumedOAuthJtis.set(decrypted.jti, decrypted.exp);
 
   if (decrypted.provider !== expectedProvider || decrypted.exp <= now) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
 
   const actualNonceHash = sha256Hex(cookieNonce);
   if (!constantTimeEqualHex(decrypted.nonceHash, actualNonceHash)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
 
   // Persist consumed JTI if remote KV is enabled
@@ -1047,7 +1050,11 @@ export async function consumeOAuthState(
     await flushStore();
   }
 
-  return { valid: true, codeVerifier: decrypted.codeVerifier };
+  return {
+    valid: true,
+    codeVerifier: decrypted.codeVerifier,
+    redirectUri: typeof decrypted.redirectUri === 'string' ? decrypted.redirectUri : null,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,15 +1196,6 @@ export function isAllowedRequestOrigin(
   originHeader: string | undefined,
   req?: RequestLike,
 ): boolean {
-  if (!originHeader) return false;
-
-  let normalizedOrigin: string;
-  try {
-    normalizedOrigin = new URL(originHeader).origin;
-  } catch {
-    return false;
-  }
-
   const allowed = new Set<string>();
   const configuredAppUrl = getConfiguredAppUrl();
   if (configuredAppUrl) {
@@ -1237,7 +1235,27 @@ export function isAllowedRequestOrigin(
     allowed.add('http://localhost:3000');
   }
 
-  return allowed.has(normalizedOrigin);
+  if (originHeader) {
+    try {
+      return allowed.has(new URL(originHeader).origin);
+    } catch {
+      return false;
+    }
+  }
+
+  const refererHeader = req?.headers?.['referer'];
+  const referer = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+  if (referer) {
+    try {
+      return allowed.has(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+
+  const fetchSiteHeader = req?.headers?.['sec-fetch-site'];
+  const fetchSite = (Array.isArray(fetchSiteHeader) ? fetchSiteHeader[0] : fetchSiteHeader || '').toLowerCase();
+  return fetchSite === 'same-origin';
 }
 
 export function getRedirectUri(provider: OAuthProviderId, req?: RequestLike): string {

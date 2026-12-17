@@ -2,33 +2,52 @@ import React, { useState } from 'react';
 import {
   AlertCircle,
   Check,
+  KeyRound,
   Loader2,
   LogOut,
   Moon,
+  ShieldCheck,
   Sun,
   Trash2,
   UserPlus,
+  Zap,
 } from 'lucide-react';
-import type { AuthUser, ThemeMode } from '../../types/contracts';
+import type {
+  AuthUser,
+  GroqModelId,
+  GroqSettingsPublic,
+  GroqTestResult,
+  ThemeMode,
+} from '../../types/contracts';
 import { useTheme } from '../../contexts/ThemeContext';
-import { clearAllHistory, updateSettings } from '../../services/workspaceService';
+import {
+  clearAllHistory,
+  fetchGroqSettings,
+  testGroqConnection,
+  updateGroqSettings,
+  updateSettings,
+} from '../../services/workspaceService';
 
 interface SettingsViewProps {
   user: AuthUser;
+  isSuperAdmin?: boolean;
   signingOut: boolean;
   onUserUpdated: (user: AuthUser) => void;
   onHistoryCleared: () => void;
   onSignOut: () => void;
   onSwitchToAccountAuth: () => void;
+  onGroqSettingsChanged?: () => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
+  isSuperAdmin = false,
   signingOut,
   onUserUpdated,
   onHistoryCleared,
   onSignOut,
   onSwitchToAccountAuth,
+  onGroqSettingsChanged,
 }) => {
   const { theme, setTheme } = useTheme();
   const [name, setName] = useState(user.name);
@@ -38,6 +57,102 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [clearing, setClearing] = useState(false);
   const [clearedMsg, setClearedMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Groq Settings State
+  const [groqSettings, setGroqSettings] = useState<GroqSettingsPublic | null>(null);
+  const [groqLoading, setGroqLoading] = useState(true);
+  const [groqEnabled, setGroqEnabled] = useState(true);
+  const [groqModel, setGroqModel] = useState<GroqModelId>('llama-3.3-70b-versatile');
+  const [groqTemp, setGroqTemp] = useState(0.5);
+  const [groqMaxTokens, setGroqMaxTokens] = useState(2048);
+  const [groqApiKeyInput, setGroqApiKeyInput] = useState('');
+  const [groqSaving, setGroqSaving] = useState(false);
+  const [groqTesting, setGroqTesting] = useState(false);
+  const [groqTestResult, setGroqTestResult] = useState<GroqTestResult | null>(null);
+  const [groqNotice, setGroqNotice] = useState<string | null>(null);
+  const [groqError, setGroqError] = useState<string | null>(null);
+
+  React.useEffect(() => {
+    let active = true;
+    setGroqLoading(true);
+    fetchGroqSettings()
+      .then((s) => {
+        if (!active) return;
+        setGroqSettings(s);
+        setGroqEnabled(s.enabled);
+        setGroqModel(s.defaultModel);
+        setGroqTemp(s.temperature);
+        setGroqMaxTokens(s.maxTokens);
+      })
+      .catch(() => {
+        // Non-fatal if Groq settings cannot be read
+      })
+      .finally(() => {
+        if (active) setGroqLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [user.id]);
+
+  const handleSaveGroq = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin || groqSaving) return;
+    setGroqSaving(true);
+    setGroqError(null);
+    setGroqNotice(null);
+    try {
+      const updated = await updateGroqSettings({
+        enabled: groqEnabled,
+        defaultModel: groqModel,
+        temperature: groqTemp,
+        maxTokens: groqMaxTokens,
+        ...(groqApiKeyInput.trim() ? { apiKey: groqApiKeyInput.trim() } : {}),
+      });
+      setGroqSettings(updated);
+      setGroqApiKeyInput('');
+      setGroqNotice('Groq AI settings saved securely.');
+      onGroqSettingsChanged?.();
+    } catch (err) {
+      setGroqError(err instanceof Error ? err.message : 'Unable to save Groq AI settings.');
+    } finally {
+      setGroqSaving(false);
+    }
+  };
+
+  const handleClearGroqKey = async () => {
+    if (!isSuperAdmin || groqSaving) return;
+    setGroqSaving(true);
+    setGroqError(null);
+    setGroqNotice(null);
+    try {
+      const updated = await updateGroqSettings({ clearApiKey: true });
+      setGroqSettings(updated);
+      setGroqApiKeyInput('');
+      setGroqNotice('Stored Groq API key cleared.');
+      onGroqSettingsChanged?.();
+    } catch (err) {
+      setGroqError(err instanceof Error ? err.message : 'Unable to clear stored key.');
+    } finally {
+      setGroqSaving(false);
+    }
+  };
+
+  const handleTestGroq = async () => {
+    if (!isSuperAdmin || groqTesting) return;
+    setGroqTesting(true);
+    setGroqError(null);
+    setGroqNotice(null);
+    setGroqTestResult(null);
+    try {
+      const res = await testGroqConnection(groqApiKeyInput.trim() || undefined);
+      setGroqTestResult(res);
+    } catch (err) {
+      setGroqError(err instanceof Error ? err.message : 'Groq connection test failed.');
+    } finally {
+      setGroqTesting(false);
+    }
+  };
 
   const handleThemeSelect = async (next: ThemeMode) => {
     setTheme(next);
@@ -143,6 +258,237 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             <span>Dark</span>
           </button>
         </div>
+      </section>
+
+      {/* Groq High-Speed AI Configuration */}
+      <section className="rounded-2xl border border-zinc-200/90 dark:border-white/[0.08] bg-white dark:bg-[#111216] p-5 sm:p-6 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2">
+              <Zap className="w-4 h-4 text-amber-500" />
+              <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                Groq AI Configuration (Free Fast Tier)
+              </h2>
+            </div>
+            <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+              High-speed Llama 3.3, Llama 3.1, Mixtral & Gemma2 inference with automatic rate-limit fallback.
+            </p>
+          </div>
+          {groqSettings && (
+            <span
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+                groqSettings.enabled && groqSettings.configured
+                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-zinc-100 dark:bg-white/[0.07] text-zinc-600 dark:text-zinc-300'
+              }`}
+            >
+              {!groqSettings.enabled
+                ? 'Disabled'
+                : groqSettings.configured
+                  ? 'Configured & Ready'
+                  : 'Key Not Configured'}
+            </span>
+          )}
+        </div>
+
+        {groqError && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-rose-500/10 border border-rose-500/25 text-xs text-rose-700 dark:text-rose-200">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{groqError}</span>
+          </div>
+        )}
+
+        {groqNotice && (
+          <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-500/10 border border-emerald-500/25 text-xs text-emerald-700 dark:text-emerald-300">
+            <Check className="w-4 h-4 shrink-0" />
+            <span>{groqNotice}</span>
+          </div>
+        )}
+
+        {groqLoading ? (
+          <div className="flex items-center gap-2 text-xs text-zinc-500">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Loading Groq settings...</span>
+          </div>
+        ) : !isSuperAdmin ? (
+          <div className="rounded-xl border border-zinc-200/80 dark:border-white/[0.07] bg-zinc-50 dark:bg-white/[0.03] p-4 space-y-1.5 text-xs">
+            <div className="flex items-center gap-1.5 font-medium text-zinc-800 dark:text-zinc-200">
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+              <span>Managed by Super Admin (Priyatham)</span>
+            </div>
+            <p className="text-zinc-600 dark:text-zinc-400">
+              Status:{' '}
+              {groqSettings?.enabled
+                ? groqSettings.configured
+                  ? `Enabled · Default model ${groqSettings.defaultModel} · Limit ${groqSettings.rateLimitPerMin} req/min`
+                  : 'Groq API Key not configured. Ask Priyatham to configure Groq AI.'
+                : 'Disabled by Super Admin. Ask Priyatham to enable Groq AI.'}
+            </p>
+          </div>
+        ) : (
+          <form onSubmit={handleSaveGroq} className="space-y-4">
+            <div className="flex items-center justify-between gap-3 rounded-xl border border-zinc-200/80 dark:border-white/[0.07] bg-zinc-50/70 dark:bg-white/[0.02] px-3.5 py-2.5">
+              <div>
+                <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                  Enable Groq AI Provider
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Allow team members to select Groq in the AI Studio chat panel (30 req/min per member).
+                </p>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={groqEnabled}
+                onClick={() => setGroqEnabled((v) => !v)}
+                className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                  groqEnabled ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${
+                    groqEnabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <label
+                htmlFor="groq-api-key-input"
+                className="flex items-center justify-between text-xs font-medium text-zinc-700 dark:text-zinc-300"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>GROQ_API_KEY (Encrypted Server-Side)</span>
+                </span>
+                {groqSettings?.maskedKey && (
+                  <span className="font-mono-dev text-[11px] text-zinc-500">
+                    Active ({groqSettings.keySource}): {groqSettings.maskedKey}
+                  </span>
+                )}
+              </label>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  id="groq-api-key-input"
+                  type="password"
+                  autoComplete="off"
+                  value={groqApiKeyInput}
+                  onChange={(e) => setGroqApiKeyInput(e.target.value)}
+                  placeholder={
+                    groqSettings?.hasStoredKey
+                      ? 'Enter a new gsk_... key to replace stored key'
+                      : 'gsk_...'
+                  }
+                  className="flex-1 min-w-[220px] min-h-[40px] px-3 py-2 rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#09090b] text-sm font-mono-dev text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-zinc-400"
+                />
+                {groqSettings?.hasStoredKey && (
+                  <button
+                    type="button"
+                    onClick={() => void handleClearGroqKey()}
+                    disabled={groqSaving}
+                    className="px-3 min-h-[40px] rounded-xl border border-zinc-200 dark:border-white/[0.12] text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:text-rose-600 cursor-pointer"
+                  >
+                    Clear Key
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div>
+                <label
+                  htmlFor="groq-model-select"
+                  className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+                >
+                  Default Model
+                </label>
+                <select
+                  id="groq-model-select"
+                  value={groqModel}
+                  onChange={(e) => setGroqModel(e.target.value as GroqModelId)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#09090b] text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none cursor-pointer"
+                >
+                  {(groqSettings?.availableModels || []).map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {m.label} ({m.id})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label
+                  htmlFor="groq-temp-slider"
+                  className="flex items-center justify-between text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+                >
+                  <span>Temperature</span>
+                  <span className="font-mono-dev text-[11px]">{groqTemp.toFixed(2)}</span>
+                </label>
+                <input
+                  id="groq-temp-slider"
+                  type="range"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={groqTemp}
+                  onChange={(e) => setGroqTemp(Number(e.target.value))}
+                  className="w-full mt-2 accent-zinc-900 dark:accent-white cursor-pointer"
+                />
+              </div>
+
+              <div>
+                <label
+                  htmlFor="groq-max-tokens"
+                  className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 mb-1"
+                >
+                  Max Tokens
+                </label>
+                <input
+                  id="groq-max-tokens"
+                  type="number"
+                  min={64}
+                  max={8192}
+                  step={64}
+                  value={groqMaxTokens}
+                  onChange={(e) => setGroqMaxTokens(Number(e.target.value) || 2048)}
+                  className="w-full min-h-[40px] px-3 rounded-xl border border-zinc-200 dark:border-white/[0.12] bg-zinc-50 dark:bg-[#09090b] text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none"
+                />
+              </div>
+            </div>
+
+            {groqTestResult && (
+              <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/10 p-3 text-xs text-emerald-800 dark:text-emerald-200 space-y-1">
+                <p className="font-medium">
+                  Test Passed · {groqTestResult.modelLabel} ({groqTestResult.model}) ·{' '}
+                  {groqTestResult.latencyMs}ms · {groqTestResult.tokensUsed} tokens
+                </p>
+                <p className="text-[11px] opacity-90">Response: {groqTestResult.reply}</p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <button
+                type="submit"
+                disabled={groqSaving}
+                className="inline-flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-zinc-100 dark:hover:bg-white text-white dark:text-zinc-950 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {groqSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{groqSaving ? 'Saving...' : 'Save Groq Settings'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleTestGroq()}
+                disabled={groqTesting}
+                className="inline-flex items-center gap-1.5 px-4 min-h-[40px] rounded-xl border border-zinc-200 dark:border-white/[0.12] hover:bg-zinc-100 dark:hover:bg-white/[0.06] text-xs font-medium text-zinc-800 dark:text-zinc-100 transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {groqTesting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                <span>{groqTesting ? 'Testing...' : 'Test Connection'}</span>
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
       {/* Account / Guest Profile */}

@@ -14,6 +14,7 @@ import {
   ImportValidationError,
   buildImportedEntry,
   checkFileExclusionReason,
+  extractZipImport,
   sanitizeArchivePath,
 } from './zipImportService.ts';
 import type {
@@ -538,37 +539,61 @@ export async function listRepositoriesForUser(params: {
 
   if (query && query.includes('/')) {
     const parsed = parseGitHubTarget(query);
-    const { data } = await githubApiJson<{
-      id: number;
-      full_name: string;
-      name: string;
-      owner: { login: string };
-      private: boolean;
-      default_branch: string;
-      description: string | null;
-      language: string | null;
-      updated_at: string;
-      html_url: string;
-    }>(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, null);
+    try {
+      const { data } = await githubApiJson<{
+        id: number;
+        full_name: string;
+        name: string;
+        owner: { login: string };
+        private: boolean;
+        default_branch: string;
+        description: string | null;
+        language: string | null;
+        updated_at: string;
+        html_url: string;
+      }>(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, null);
 
-    return {
-      connected: false,
-      hasMore: false,
-      repos: [
-        {
-          id: data.id,
-          fullName: data.full_name,
-          name: data.name,
-          owner: data.owner.login,
-          private: Boolean(data.private),
-          defaultBranch: data.default_branch,
-          description: data.description,
-          language: data.language,
-          updatedAt: data.updated_at,
-          htmlUrl: data.html_url,
-        },
-      ],
-    };
+      return {
+        connected: false,
+        hasMore: false,
+        repos: [
+          {
+            id: data.id,
+            fullName: data.full_name,
+            name: data.name,
+            owner: data.owner.login,
+            private: Boolean(data.private),
+            defaultBranch: data.default_branch,
+            description: data.description,
+            language: data.language,
+            updatedAt: data.updated_at,
+            htmlUrl: data.html_url,
+          },
+        ],
+      };
+    } catch (err) {
+      if (err instanceof ImportValidationError && err.statusCode === 429) {
+        return {
+          connected: false,
+          hasMore: false,
+          repos: [
+            {
+              id: 0,
+              fullName: parsed.fullName,
+              name: parsed.repo,
+              owner: parsed.owner,
+              private: false,
+              defaultBranch: 'main',
+              description: 'Direct archive import available (GitHub REST metadata rate-limited)',
+              language: null,
+              updatedAt: new Date().toISOString(),
+              htmlUrl: `https://github.com/${parsed.fullName}`,
+            },
+          ],
+        };
+      }
+      throw err;
+    }
   }
 
   return { connected: false, repos: [], hasMore: false };
@@ -685,6 +710,71 @@ async function fetchRawGitHubFileText(
   return text;
 }
 
+async function fetchGitHubArchiveImport(params: {
+  userId: string;
+  owner: string;
+  repo: string;
+  fullName: string;
+  branch?: string;
+  token: string | null;
+  selectedPaths?: string[];
+}): Promise<ImportedWorkspaceDetail | null> {
+  const effectiveToken =
+    params.token || (process.env['GITHUB_PUBLIC_TOKEN'] || '').trim() || null;
+  const candidateRefs = params.branch ? [params.branch] : ['main', 'master'];
+
+  let archiveBytes: Buffer | null = null;
+  let resolvedBranch = params.branch || 'main';
+
+  for (const ref of candidateRefs) {
+    const archiveUrl = effectiveToken
+      ? `https://api.github.com/repos/${params.owner}/${params.repo}/zipball/${encodeURIComponent(ref)}`
+      : `https://codeload.github.com/${params.owner}/${params.repo}/zip/refs/heads/${encodeURIComponent(ref)}`;
+    const headers: Record<string, string> = {
+      'User-Agent': 'PrismAI-Platform',
+    };
+    if (effectiveToken) {
+      headers['Authorization'] = `Bearer ${effectiveToken}`;
+      headers['Accept'] = 'application/vnd.github+json';
+    }
+    const res = await fetch(archiveUrl, { headers, redirect: 'follow' });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 0 && buf.length <= IMPORT_LIMITS.MAX_ZIP_BYTES) {
+        archiveBytes = buf;
+        resolvedBranch = ref;
+        break;
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      break;
+    }
+  }
+
+  if (!archiveBytes) return null;
+
+  const extracted = extractZipImport({
+    userId: params.userId,
+    archiveName: `${params.fullName}.zip`,
+    base64Zip: archiveBytes.toString('base64'),
+  });
+
+  const filteredFiles = params.selectedPaths?.length
+    ? extracted.files.filter((f) => params.selectedPaths!.includes(f.path))
+    : extracted.files;
+
+  const finalFiles = filteredFiles.length > 0 ? filteredFiles : extracted.files;
+  return {
+    ...extracted,
+    sourceType: 'github_repo',
+    label: `${params.fullName} (${resolvedBranch})`,
+    repoFullName: params.fullName,
+    branch: resolvedBranch,
+    includedFiles: finalFiles.length,
+    totalBytes: finalFiles.reduce((sum, f) => sum + f.size, 0),
+    files: finalFiles,
+  };
+}
+
 /**
  * Imports files from a GitHub repository branch, commit, or Pull Request
  * with automatic sensitive-file exclusion and size/file-count safety limits.
@@ -701,6 +791,22 @@ export async function importFromGitHub(params: {
   const target = parseGitHubTarget(params.repo);
   const prNumber = params.prNumber ?? target.prNumber;
   const requestedCommit = params.commitSha ?? target.commitSha;
+
+  // Fast 1-request archive path for branch snapshots (avoids burning 40+ GitHub REST quota calls)
+  if (typeof prNumber !== 'number' && !requestedCommit) {
+    const archiveImport = await fetchGitHubArchiveImport({
+      userId: params.userId,
+      owner: target.owner,
+      repo: target.repo,
+      fullName: target.fullName,
+      branch: params.branch || target.branch,
+      token,
+      selectedPaths: params.selectedPaths,
+    }).catch(() => null);
+    if (archiveImport) {
+      return archiveImport;
+    }
+  }
 
   const { data: repoMeta } = await githubApiJson<{
     full_name: string;

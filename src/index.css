@@ -289,6 +289,44 @@
   animation: prismMobileRain var(--drop-dur, 1.9s) linear var(--drop-delay, 0s) infinite;
 }
 
+@keyframes prismLiteDrop {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -14px, 0) scale(0.92);
+  }
+  20% {
+    opacity: 0.9;
+  }
+  70% {
+    opacity: 0.95;
+    transform: translate3d(0, 6px, 0) scale(1.03);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes prismLiteBeamReveal {
+  0% {
+    opacity: 0;
+    transform: scaleX(0.08);
+  }
+  100% {
+    opacity: 0.72;
+    transform: scaleX(1);
+  }
+}
+
+.prism-lite-prism {
+  animation: prismLiteDrop 1.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.prism-lite-beam {
+  transform-origin: left center;
+  animation: prismLiteBeamReveal 1.2s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .prism-cta-frame,
   .prism-cloud-drift-slow,
@@ -297,7 +335,9 @@
   .prism-stream-caret,
   .prism-process-shimmer,
   .prism-voice-ring,
-  .prism-mobile-drop {
+  .prism-mobile-drop,
+  .prism-lite-prism,
+  .prism-lite-beam {
     animation: none;
   }
 }

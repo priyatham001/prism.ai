@@ -1,33 +1,22 @@
 var __defProp = Object.defineProperty;
+var __getOwnPropNames = Object.getOwnPropertyNames;
+var __esm = (fn, res, err) => function __init() {
+  if (err) throw err[0];
+  try {
+    return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+  } catch (e) {
+    throw err = [e], e;
+  }
+};
 var __export = (target, all) => {
   for (var name in all)
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// server/createAuthApp.ts
-import "dotenv/config";
-import express from "express";
-import cookieParser from "cookie-parser";
-
 // server/authStore.ts
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-var STATE_TTL_MS = 10 * 60 * 1e3;
-var MAX_PENDING_STATES = 1e3;
-var SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
-var MAX_SESSIONS = 5e3;
-var VERIFY_TOKEN_TTL_MS = 60 * 60 * 1e3;
-var RESET_TOKEN_TTL_MS = 30 * 60 * 1e3;
-var MAX_ACTION_TOKENS = 2e3;
-var MAX_REVOKED_SESSIONS = 5e3;
-var KV_STATE_KEY = "prism_ai:auth_db:v1";
-var STATE_COOKIE_NAME = "prism_oauth_state_nonce";
-var SESSION_COOKIE_NAME = "prism_session";
-var isVercel = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-var DATA_DIR = isVercel ? "/tmp/prism-ai-data" : path.resolve(process.cwd(), ".data");
-var DB_FILE = path.join(DATA_DIR, "prism-auth-db.json");
-var LOCAL_SECRET_FILE = path.join(DATA_DIR, ".auth-secret");
 function loadOrCreateLocalFallbackSecret() {
   if (isVercel) {
     return crypto.randomBytes(32);
@@ -47,7 +36,6 @@ function loadOrCreateLocalFallbackSecret() {
     return crypto.randomBytes(32);
   }
 }
-var globalRef = globalThis;
 function getStore() {
   if (!globalRef.__prismAuthStore) {
     globalRef.__prismAuthStore = {
@@ -677,7 +665,7 @@ function decryptOAuthState(rawState) {
     return null;
   }
 }
-function createOAuthState(provider, usePkce) {
+function createOAuthState(provider, usePkce, redirectUri) {
   const store = getStore();
   const now = Date.now();
   for (const [key, entry] of store.pendingOAuthStates.entries()) {
@@ -704,6 +692,7 @@ function createOAuthState(provider, usePkce) {
     provider,
     nonceHash,
     codeVerifier,
+    ...redirectUri ? { redirectUri } : {},
     exp: expiresAt
   });
   store.pendingOAuthStates.set(jti, {
@@ -716,7 +705,7 @@ function createOAuthState(provider, usePkce) {
 }
 async function consumeOAuthState(expectedProvider, incomingState, cookieNonce) {
   if (!incomingState || !cookieNonce) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   const store = getStore();
   const now = Date.now();
@@ -725,24 +714,28 @@ async function consumeOAuthState(expectedProvider, incomingState, cookieNonce) {
   }
   const decrypted = decryptOAuthState(incomingState);
   if (!decrypted) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   if (store.consumedOAuthJtis.has(decrypted.jti)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   store.pendingOAuthStates.delete(decrypted.jti);
   store.consumedOAuthJtis.set(decrypted.jti, decrypted.exp);
   if (decrypted.provider !== expectedProvider || decrypted.exp <= now) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   const actualNonceHash = sha256Hex(cookieNonce);
   if (!constantTimeEqualHex(decrypted.nonceHash, actualNonceHash)) {
-    return { valid: false, codeVerifier: null };
+    return { valid: false, codeVerifier: null, redirectUri: null };
   }
   if (getKvConfig()) {
     await flushStore();
   }
-  return { valid: true, codeVerifier: decrypted.codeVerifier };
+  return {
+    valid: true,
+    codeVerifier: decrypted.codeVerifier,
+    redirectUri: typeof decrypted.redirectUri === "string" ? decrypted.redirectUri : null
+  };
 }
 function checkRateLimit(key, maxRequests, windowMs) {
   const store = getStore();
@@ -848,13 +841,6 @@ function getConfiguredSharedAppUrl() {
   }
 }
 function isAllowedRequestOrigin(originHeader, req) {
-  if (!originHeader) return false;
-  let normalizedOrigin;
-  try {
-    normalizedOrigin = new URL(originHeader).origin;
-  } catch {
-    return false;
-  }
   const allowed = /* @__PURE__ */ new Set();
   const configuredAppUrl = getConfiguredAppUrl();
   if (configuredAppUrl) {
@@ -887,7 +873,25 @@ function isAllowedRequestOrigin(originHeader, req) {
   } else if (!configuredAppUrl) {
     allowed.add("http://localhost:3000");
   }
-  return allowed.has(normalizedOrigin);
+  if (originHeader) {
+    try {
+      return allowed.has(new URL(originHeader).origin);
+    } catch {
+      return false;
+    }
+  }
+  const refererHeader = req?.headers?.["referer"];
+  const referer = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+  if (referer) {
+    try {
+      return allowed.has(new URL(referer).origin);
+    } catch {
+      return false;
+    }
+  }
+  const fetchSiteHeader = req?.headers?.["sec-fetch-site"];
+  const fetchSite = (Array.isArray(fetchSiteHeader) ? fetchSiteHeader[0] : fetchSiteHeader || "").toLowerCase();
+  return fetchSite === "same-origin";
 }
 function getRedirectUri(provider, req) {
   return `${getAppUrl(req)}/auth/callback/${provider}`;
@@ -938,42 +942,29 @@ function renderOAuthCallbackHtml(success, provider, errorMessage) {
   </body>
 </html>`;
 }
+var STATE_TTL_MS, MAX_PENDING_STATES, SESSION_TTL_MS, MAX_SESSIONS, VERIFY_TOKEN_TTL_MS, RESET_TOKEN_TTL_MS, MAX_ACTION_TOKENS, MAX_REVOKED_SESSIONS, KV_STATE_KEY, STATE_COOKIE_NAME, SESSION_COOKIE_NAME, isVercel, DATA_DIR, DB_FILE, LOCAL_SECRET_FILE, globalRef;
+var init_authStore = __esm({
+  "server/authStore.ts"() {
+    STATE_TTL_MS = 10 * 60 * 1e3;
+    MAX_PENDING_STATES = 1e3;
+    SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+    MAX_SESSIONS = 5e3;
+    VERIFY_TOKEN_TTL_MS = 60 * 60 * 1e3;
+    RESET_TOKEN_TTL_MS = 30 * 60 * 1e3;
+    MAX_ACTION_TOKENS = 2e3;
+    MAX_REVOKED_SESSIONS = 5e3;
+    KV_STATE_KEY = "prism_ai:auth_db:v1";
+    STATE_COOKIE_NAME = "prism_oauth_state_nonce";
+    SESSION_COOKIE_NAME = "prism_session";
+    isVercel = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR = isVercel ? "/tmp/prism-ai-data" : path.resolve(process.cwd(), ".data");
+    DB_FILE = path.join(DATA_DIR, "prism-auth-db.json");
+    LOCAL_SECRET_FILE = path.join(DATA_DIR, ".auth-secret");
+    globalRef = globalThis;
+  }
+});
 
 // server/oauthProviders.ts
-var PROVIDERS = {
-  google: {
-    id: "google",
-    label: "Google",
-    clientIdEnv: "GOOGLE_CLIENT_ID",
-    clientSecretEnv: "GOOGLE_CLIENT_SECRET",
-    usePkce: true,
-    docsUrl: "https://console.cloud.google.com/apis/credentials"
-  },
-  github: {
-    id: "github",
-    label: "GitHub",
-    clientIdEnv: "GITHUB_CLIENT_ID",
-    clientSecretEnv: "GITHUB_CLIENT_SECRET",
-    usePkce: false,
-    docsUrl: "https://github.com/settings/developers"
-  },
-  apple: {
-    id: "apple",
-    label: "Apple",
-    clientIdEnv: "APPLE_CLIENT_ID",
-    clientSecretEnv: "APPLE_CLIENT_SECRET",
-    usePkce: false,
-    docsUrl: "https://developer.apple.com/account/resources/identifiers/list/serviceId"
-  },
-  microsoft: {
-    id: "microsoft",
-    label: "Microsoft",
-    clientIdEnv: "MICROSOFT_CLIENT_ID",
-    clientSecretEnv: "MICROSOFT_CLIENT_SECRET",
-    usePkce: true,
-    docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps"
-  }
-};
 async function readUpstreamJson(resp, context) {
   const text2 = await resp.text();
   if (!text2.trim()) {
@@ -1082,9 +1073,9 @@ function decodeJwtPayload(jwt) {
   return JSON.parse(jsonStr);
 }
 async function exchangeCodeForProfile(params) {
-  const { provider, code, codeVerifier, appleUserJson, req } = params;
+  const { provider, code, codeVerifier, redirectUriOverride, appleUserJson, req } = params;
   const { clientId, clientSecret } = getProviderCredentials(provider);
-  const redirectUri = getRedirectUri(provider, req);
+  const redirectUri = redirectUriOverride || getRedirectUri(provider, req);
   if (!clientId || !clientSecret) {
     throw new Error(`${PROVIDERS[provider].label} OAuth credentials are not configured.`);
   }
@@ -1262,6 +1253,46 @@ async function exchangeCodeForProfile(params) {
     avatarUrl: null
   };
 }
+var PROVIDERS;
+var init_oauthProviders = __esm({
+  "server/oauthProviders.ts"() {
+    init_authStore();
+    PROVIDERS = {
+      google: {
+        id: "google",
+        label: "Google",
+        clientIdEnv: "GOOGLE_CLIENT_ID",
+        clientSecretEnv: "GOOGLE_CLIENT_SECRET",
+        usePkce: true,
+        docsUrl: "https://console.cloud.google.com/apis/credentials"
+      },
+      github: {
+        id: "github",
+        label: "GitHub",
+        clientIdEnv: "GITHUB_CLIENT_ID",
+        clientSecretEnv: "GITHUB_CLIENT_SECRET",
+        usePkce: false,
+        docsUrl: "https://github.com/settings/developers"
+      },
+      apple: {
+        id: "apple",
+        label: "Apple",
+        clientIdEnv: "APPLE_CLIENT_ID",
+        clientSecretEnv: "APPLE_CLIENT_SECRET",
+        usePkce: false,
+        docsUrl: "https://developer.apple.com/account/resources/identifiers/list/serviceId"
+      },
+      microsoft: {
+        id: "microsoft",
+        label: "Microsoft",
+        clientIdEnv: "MICROSOFT_CLIENT_ID",
+        clientSecretEnv: "MICROSOFT_CLIENT_SECRET",
+        usePkce: true,
+        docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps"
+      }
+    };
+  }
+});
 
 // server/emailDelivery.ts
 function isEmailDeliveryConfigured() {
@@ -1311,41 +1342,56 @@ async function sendAuthEmail(params) {
 function escapeHtml(str) {
   return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
+var init_emailDelivery = __esm({
+  "server/emailDelivery.ts"() {
+  }
+});
 
 // server/aiService.ts
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
-var AiServiceError = class extends Error {
-  constructor(message, status, code) {
-    super(message);
-    this.name = "AiServiceError";
-    this.status = status;
-    this.code = code;
+import crypto2 from "node:crypto";
+function createAiRequestId() {
+  return `req_${Date.now().toString(36)}_${crypto2.randomBytes(4).toString("hex")}`;
+}
+function logAiDiagnostic(diag) {
+  const line = JSON.stringify({
+    event: "prism_ai_diagnostic",
+    requestId: diag.requestId,
+    timestamp: diag.timestamp,
+    endpoint: diag.endpoint,
+    model: diag.model,
+    durationMs: Math.max(0, Math.round(diag.durationMs)),
+    httpStatus: diag.httpStatus,
+    retryAttempts: diag.retryAttempts,
+    errorCategory: diag.errorCategory,
+    responseReceived: diag.responseReceived
+  });
+  if (diag.errorCategory) {
+    console.warn(line);
+  } else {
+    console.info(line);
   }
-};
-var PRISM_AI_MODEL = "gemini-3.5-flash-lite";
-var MODE_INSTRUCTIONS = {
-  general: "You are PRISM AI, a principal software architect, security engineer, and AI developer assistant. You understand general programming questions, repository architectures, Git commits, pull requests, unified diffs, security vulnerabilities, performance bottlenecks, code quality, and debugging. Give direct, evidence-based answers referencing exact file paths and lines when repository context is provided.",
-  code: "You are PRISM AI in Code & Architecture mode. Provide production-ready fixes, security remediations, performance optimizations, and clear explanations referencing exact files, symbols, and line numbers from attached repositories, PRs, or diffs.",
-  writing: "You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate technical documentation, PR summaries, or edits with strong clarity and flow.",
-  analyze: "You are PRISM AI in Deep Analysis mode. Audit codebases, pull requests, unified diffs, and logs thoroughly for bugs, security risks, performance bottlenecks, and architectural trade-offs with concrete evidence."
-};
-var VOICE_ADDENDUM = "\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.";
-var cachedClient = null;
+}
 function getConfiguredApiKey() {
-  const key = (process.env["GEMINI_API_KEY"] || "").trim();
-  if (!key || key === "MY_GEMINI_API_KEY") return null;
+  const raw = process.env["GEMINI_API_KEY"];
+  if (typeof raw !== "string") return null;
+  const key = raw.trim();
+  if (!key || key === "MY_GEMINI_API_KEY" || key.length < 12 || /\s/.test(key)) {
+    return null;
+  }
   return key;
 }
-function getGenAiClient() {
+async function getGenAiClient() {
   const apiKey = getConfiguredApiKey();
   if (!apiKey) {
     throw new AiServiceError(
-      "AI responses require GEMINI_API_KEY in your server environment variables.",
+      "AI configuration is missing.",
       422,
-      "MISSING_API_KEY"
+      "MISSING_API_KEY",
+      { category: "CONFIGURATION_MISSING", retryable: false }
     );
   }
   if (!cachedClient || cachedClient.apiKey !== apiKey) {
+    const { GoogleGenAI, ThinkingLevel } = await import("@google/genai");
     cachedClient = {
       apiKey,
       ai: new GoogleGenAI({
@@ -1353,10 +1399,11 @@ function getGenAiClient() {
         httpOptions: {
           headers: { "User-Agent": "aistudio-build" }
         }
-      })
+      }),
+      ThinkingLevel
     };
   }
-  return cachedClient.ai;
+  return { ai: cachedClient.ai, ThinkingLevel: cachedClient.ThinkingLevel };
 }
 function getAiEngineStatus() {
   const configured = Boolean(getConfiguredApiKey());
@@ -1365,8 +1412,105 @@ function getAiEngineStatus() {
     provider: "Google Gemini",
     model: PRISM_AI_MODEL,
     problemStatementLoaded: true,
-    message: configured ? `Connected to ${PRISM_AI_MODEL}` : "GEMINI_API_KEY is not configured on the server yet."
+    message: configured ? `Configured for ${PRISM_AI_MODEL}` : "AI configuration is missing."
   };
+}
+function recordRuntimeHealthHint(state, message, errorCode, latencyMs) {
+  const now = Date.now();
+  const ttl = state === "connected" ? HEALTH_CACHE_TTL_MS : HEALTH_UNAVAILABLE_TTL_MS;
+  cachedHealthReport = {
+    report: {
+      state,
+      configured: Boolean(getConfiguredApiKey()),
+      provider: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      message,
+      checkedAt: new Date(now).toISOString(),
+      ...typeof latencyMs === "number" ? { latencyMs } : {},
+      ...errorCode ? { errorCode } : {}
+    },
+    expiresAt: now + ttl,
+    checkedAtMs: now
+  };
+}
+async function checkAiHealth(options) {
+  const apiKey = getConfiguredApiKey();
+  const now = Date.now();
+  if (!apiKey) {
+    const report = {
+      state: "configuration_error",
+      configured: false,
+      provider: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      message: "AI configuration is missing.",
+      checkedAt: new Date(now).toISOString(),
+      errorCode: "MISSING_API_KEY"
+    };
+    cachedHealthReport = { report, expiresAt: now + HEALTH_UNAVAILABLE_TTL_MS, checkedAtMs: now };
+    return report;
+  }
+  if (cachedHealthReport) {
+    const withinCache = now < cachedHealthReport.expiresAt;
+    const withinForceCooldown = now - cachedHealthReport.checkedAtMs < HEALTH_FORCE_COOLDOWN_MS;
+    if (!options?.force && withinCache || options?.force && withinForceCooldown) {
+      return cachedHealthReport.report;
+    }
+  }
+  if (inFlightHealthCheck) {
+    return inFlightHealthCheck;
+  }
+  inFlightHealthCheck = (async () => {
+    const startedAt = Date.now();
+    try {
+      const { ai } = await getGenAiClient();
+      const timeoutPromise = new Promise((_, reject) => {
+        const timer = setTimeout(() => {
+          reject(
+            new AiServiceError("Request timed out.", 504, "AI_TIMEOUT", {
+              category: "TIMEOUT",
+              retryable: true
+            })
+          );
+        }, HEALTH_CHECK_TIMEOUT_MS);
+        timer.unref?.();
+      });
+      const modelInfo = await Promise.race([
+        ai.models.get({ model: PRISM_AI_MODEL }),
+        timeoutPromise
+      ]);
+      const latencyMs = Date.now() - startedAt;
+      if (!modelInfo || !modelInfo.name) {
+        recordRuntimeHealthHint(
+          "temporarily_unavailable",
+          "AI service temporarily unavailable.",
+          "MODEL_CHECK_INCOMPLETE",
+          latencyMs
+        );
+        return cachedHealthReport.report;
+      }
+      recordRuntimeHealthHint(
+        "connected",
+        `Connected to ${PRISM_AI_MODEL}`,
+        void 0,
+        latencyMs
+      );
+      return cachedHealthReport.report;
+    } catch (err) {
+      const mapped = mapProviderError(err);
+      const latencyMs = Date.now() - startedAt;
+      const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+      recordRuntimeHealthHint(
+        isConfigErr ? "configuration_error" : "temporarily_unavailable",
+        mapped.message,
+        mapped.code,
+        latencyMs
+      );
+      return cachedHealthReport.report;
+    } finally {
+      inFlightHealthCheck = null;
+    }
+  })();
+  return inFlightHealthCheck;
 }
 function isValidWorkspaceMode(value) {
   return value === "general" || value === "code" || value === "writing" || value === "analyze";
@@ -1374,23 +1518,27 @@ function isValidWorkspaceMode(value) {
 function isValidSpeedMode(value) {
   return value === "fast" || value === "deep";
 }
-function buildSystemInstruction(mode, projectContext, voiceMode) {
-  const base = (MODE_INSTRUCTIONS[mode] || MODE_INSTRUCTIONS.general) + (voiceMode ? VOICE_ADDENDUM : "");
-  if (!projectContext) return base;
-  const lines = [
-    base,
-    "",
-    "Active user project context:",
-    `Project Name: ${projectContext.name}`
+function buildSystemInstruction(mode, projectContext, voiceMode, truncatedEarlierHistory) {
+  const parts = [
+    (MODE_INSTRUCTIONS[mode] || MODE_INSTRUCTIONS.general) + (voiceMode ? VOICE_ADDENDUM : "")
   ];
-  if (projectContext.description.trim()) {
-    lines.push(`Description: ${projectContext.description.trim().slice(0, 600)}`);
+  if (truncatedEarlierHistory) {
+    parts.push(
+      "Note: Earlier turns in this long conversation were omitted to stay within context window limits. Focus accurately on the recent turns provided."
+    );
   }
-  if (projectContext.notes.trim()) {
-    lines.push(`Notes:
+  if (projectContext) {
+    const lines = ["Active user project context:", `Project Name: ${projectContext.name}`];
+    if (projectContext.description.trim()) {
+      lines.push(`Description: ${projectContext.description.trim().slice(0, 600)}`);
+    }
+    if (projectContext.notes.trim()) {
+      lines.push(`Notes:
 ${projectContext.notes.trim().slice(0, 3e3)}`);
+    }
+    parts.push(lines.join("\n"));
   }
-  return lines.join("\n");
+  return parts.join("\n\n");
 }
 function formatCurrentPromptWithAttachments(prompt, attachments) {
   if (!attachments.length) return prompt;
@@ -1404,81 +1552,564 @@ ${file.content}
 
 ${blocks.join("\n\n")}`;
 }
-function buildContents(history, prompt, attachments) {
-  const recentHistory = history.slice(-14).map((turn) => ({
-    role: turn.role === "assistant" ? "model" : "user",
-    parts: [{ text: turn.content }]
-  }));
-  const currentUserText = formatCurrentPromptWithAttachments(prompt, attachments);
-  return [
-    ...recentHistory,
+function prepareConversationContents(params) {
+  const currentUserText = formatCurrentPromptWithAttachments(params.prompt, params.attachments);
+  const baseSystemChars = buildSystemInstruction(
+    params.mode,
+    params.projectContext,
+    params.voiceMode,
+    false
+  ).length;
+  if (baseSystemChars + currentUserText.length > MAX_TOTAL_PAYLOAD_CHARS) {
+    throw new AiServiceError(
+      "Conversation is too large. Please shorten your prompt or remove large attachments.",
+      413,
+      "CONTEXT_TOO_LARGE",
+      { category: "CONTEXT_TOO_LARGE", retryable: false }
+    );
+  }
+  const cleanTurns = [];
+  for (const raw of params.history || []) {
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.role !== "user" && raw.role !== "assistant") continue;
+    if (typeof raw.content !== "string") continue;
+    const text2 = raw.content.trim();
+    if (!text2) continue;
+    const mappedRole = raw.role === "assistant" ? "model" : "user";
+    const clippedText = text2.slice(0, 24e3);
+    const prev = cleanTurns[cleanTurns.length - 1];
+    if (prev && prev.role === mappedRole) {
+      if (prev.text !== clippedText) {
+        prev.text = `${prev.text}
+
+${clippedText}`.slice(0, 28e3);
+      }
+    } else {
+      cleanTurns.push({ role: mappedRole, text: clippedText });
+    }
+  }
+  const normalizedPrompt = params.prompt.trim();
+  if (cleanTurns.length > 0 && cleanTurns[cleanTurns.length - 1].role === "user" && cleanTurns[cleanTurns.length - 1].text === normalizedPrompt) {
+    cleanTurns.pop();
+  }
+  let truncatedHistory = cleanTurns.length > MAX_HISTORY_TURNS;
+  let boundedTurns = cleanTurns.slice(-MAX_HISTORY_TURNS);
+  while (boundedTurns.length > 0 && boundedTurns[0].role !== "user") {
+    boundedTurns.shift();
+    truncatedHistory = true;
+  }
+  const remainingBudget = Math.min(
+    MAX_HISTORY_CHARS,
+    Math.max(0, MAX_TOTAL_PAYLOAD_CHARS - baseSystemChars - currentUserText.length - 400)
+  );
+  const selectedReversed = [];
+  let accumulatedChars = 0;
+  for (let i = boundedTurns.length - 1; i >= 0; i -= 1) {
+    const turn = boundedTurns[i];
+    if (accumulatedChars + turn.text.length > remainingBudget) {
+      truncatedHistory = true;
+      break;
+    }
+    selectedReversed.push(turn);
+    accumulatedChars += turn.text.length;
+  }
+  const selectedHistory = selectedReversed.reverse();
+  while (selectedHistory.length > 0 && selectedHistory[0].role !== "user") {
+    selectedHistory.shift();
+    truncatedHistory = true;
+  }
+  let mergedCurrentText = currentUserText;
+  if (selectedHistory.length > 0 && selectedHistory[selectedHistory.length - 1].role === "user") {
+    const trailingUser = selectedHistory.pop();
+    if (trailingUser.text !== currentUserText.trim()) {
+      mergedCurrentText = `${trailingUser.text}
+
+${currentUserText}`;
+    }
+  }
+  const contents = [
+    ...selectedHistory.map((t) => ({
+      role: t.role,
+      parts: [{ text: t.text }]
+    })),
     {
       role: "user",
-      parts: [{ text: currentUserText }]
+      parts: [{ text: mergedCurrentText }]
     }
   ];
+  const systemInstruction = buildSystemInstruction(
+    params.mode,
+    params.projectContext,
+    params.voiceMode,
+    truncatedHistory
+  );
+  return {
+    contents,
+    systemInstruction,
+    includedHistoryCount: selectedHistory.length,
+    truncatedHistory
+  };
+}
+function parseRetryAfterHeader(raw) {
+  if (!raw) return void 0;
+  const trimmed = raw.trim();
+  if (!trimmed) return void 0;
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.round(seconds * 1e3);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    return delta > 0 ? delta : 0;
+  }
+  return void 0;
+}
+function parseGoogleRetryDelay(text2) {
+  const secMatch = text2.match(/retryDelay["']?\s*:\s*["']?(\d+(?:\.\d+)?)s["']?/i);
+  if (secMatch) {
+    return Math.round(Number(secMatch[1]) * 1e3);
+  }
+  const msMatch = text2.match(/retryDelay["']?\s*:\s*["']?(\d+(?:\.\d+)?)ms["']?/i);
+  if (msMatch) {
+    return Math.round(Number(msMatch[1]));
+  }
+  return void 0;
+}
+function readHeadersRetryAfter(err) {
+  if (typeof err !== "object" || err === null) return void 0;
+  const rec = err;
+  const candidates = [rec["headers"], rec["response"]?.["headers"]];
+  for (const h of candidates) {
+    if (!h) continue;
+    if (typeof h.get === "function") {
+      const val = h.get("retry-after");
+      const parsed = parseRetryAfterHeader(val);
+      if (parsed !== void 0) return parsed;
+    } else if (typeof h === "object") {
+      const obj = h;
+      const rawVal = obj["retry-after"] ?? obj["Retry-After"];
+      if (typeof rawVal === "string") {
+        const parsed = parseRetryAfterHeader(rawVal);
+        if (parsed !== void 0) return parsed;
+      }
+    }
+  }
+  return void 0;
+}
+function extractUpstreamErrorInfo(err) {
+  if (err instanceof DOMException && err.name === "AbortError") {
+    return {
+      status: null,
+      grpcStatus: null,
+      message: err.message,
+      retryAfterMs: void 0,
+      isAbort: true,
+      isNetwork: false
+    };
+  }
+  if (err instanceof Error && err.name === "AbortError") {
+    return {
+      status: null,
+      grpcStatus: null,
+      message: err.message,
+      retryAfterMs: void 0,
+      isAbort: true,
+      isNetwork: false
+    };
+  }
+  let status = null;
+  let grpcStatus = null;
+  const rawMessage = err instanceof Error ? err.message : typeof err === "object" && err !== null && typeof err.message === "string" ? err.message : String(err);
+  let retryAfterMs = readHeadersRetryAfter(err);
+  if (typeof err === "object" && err !== null) {
+    const rec = err;
+    if (typeof rec["status"] === "number" && Number.isFinite(rec["status"])) {
+      status = rec["status"];
+    } else if (typeof rec["statusCode"] === "number" && Number.isFinite(rec["statusCode"])) {
+      status = rec["statusCode"];
+    } else if (typeof rec["cause"] === "object" && rec["cause"] !== null) {
+      const causeStatus = rec["cause"]["status"];
+      if (typeof causeStatus === "number" && Number.isFinite(causeStatus)) {
+        status = causeStatus;
+      }
+    }
+  }
+  const jsonStart = rawMessage.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMessage.slice(jsonStart));
+      if (parsed?.error) {
+        if (status === null && typeof parsed.error.code === "number") {
+          status = parsed.error.code;
+        }
+        if (typeof parsed.error.status === "string") {
+          grpcStatus = parsed.error.status.toUpperCase();
+        }
+      }
+    } catch {
+    }
+  }
+  if (retryAfterMs === void 0) {
+    retryAfterMs = parseGoogleRetryDelay(rawMessage);
+  }
+  const lower = rawMessage.toLowerCase();
+  const networkCodes = [
+    "econnrefused",
+    "enotfound",
+    "etimedout",
+    "econnreset",
+    "eai_again",
+    "epipe",
+    "socket hang up",
+    "fetch failed",
+    "und_err_connect_timeout",
+    "und_err_headers_timeout",
+    "network error",
+    "networkerror"
+  ];
+  const causeCode = typeof err === "object" && err !== null && "cause" in err && typeof err.cause?.code === "string" ? err.cause.code.toLowerCase() : "";
+  const directCode = typeof err === "object" && err !== null && "code" in err && typeof err.code === "string" ? err.code.toLowerCase() : "";
+  const isNetwork = networkCodes.some(
+    (token) => lower.includes(token) || causeCode.includes(token) || directCode.includes(token)
+  );
+  return {
+    status,
+    grpcStatus,
+    message: rawMessage,
+    retryAfterMs,
+    isAbort: false,
+    isNetwork
+  };
 }
 function mapProviderError(err) {
   if (err instanceof AiServiceError) return err;
-  const rawMessage = err instanceof Error ? err.message : String(err);
-  const lower = rawMessage.toLowerCase();
-  if (lower.includes("api key") || lower.includes("permission denied") || lower.includes("401") || lower.includes("403")) {
+  const info = extractUpstreamErrorInfo(err);
+  const lower = info.message.toLowerCase();
+  const grpc = info.grpcStatus || "";
+  if (info.status === 401 || grpc === "UNAUTHENTICATED" || lower.includes("api_key_invalid") || lower.includes("api key not valid") || lower.includes("invalid api key")) {
     return new AiServiceError(
-      "The configured GEMINI_API_KEY was rejected by the AI provider. Verify the key in your environment settings.",
+      "AI configuration is missing or invalid.",
       422,
-      "API_KEY_INVALID"
+      "API_KEY_INVALID",
+      { category: "API_KEY_INVALID", retryable: false }
     );
   }
-  if (lower.includes("429") || lower.includes("quota") || lower.includes("rate limit") || lower.includes("resource_exhausted")) {
+  if (info.status === 403 || grpc === "PERMISSION_DENIED" || lower.includes("permission_denied") || lower.includes("caller does not have permission")) {
     return new AiServiceError(
-      "AI request limit reached briefly. Please wait a moment and try again.",
-      429,
-      "RATE_LIMITED"
+      "AI configuration is missing or lacks permission for this Gemini model.",
+      403,
+      "PERMISSION_DENIED",
+      { category: "PERMISSION_DENIED", retryable: false }
     );
   }
-  console.error("PRISM AI generation error:", err);
+  if (info.status === 404 || grpc === "NOT_FOUND" || lower.includes("is not found for api version") || lower.includes("is not supported for generatecontent")) {
+    return new AiServiceError(
+      `Configured AI model (${PRISM_AI_MODEL}) is unavailable.`,
+      404,
+      "MODEL_UNAVAILABLE",
+      { category: "MODEL_UNAVAILABLE", retryable: false }
+    );
+  }
+  if (info.status === 400 && (lower.includes("token") || lower.includes("too large") || lower.includes("exceeds the maximum"))) {
+    return new AiServiceError(
+      "Conversation is too large. Please shorten your prompt or start a new chat.",
+      413,
+      "CONTEXT_TOO_LARGE",
+      { category: "CONTEXT_TOO_LARGE", retryable: false }
+    );
+  }
+  if (info.status === 400 || grpc === "INVALID_ARGUMENT") {
+    return new AiServiceError(
+      "The AI request could not be processed due to an invalid input format.",
+      400,
+      "INVALID_REQUEST",
+      { category: "INVALID_REQUEST", retryable: false }
+    );
+  }
+  if (info.status === 429 || grpc === "RESOURCE_EXHAUSTED" || lower.includes("resource_exhausted") || lower.includes("quota exceeded") || lower.includes("rate limit")) {
+    return new AiServiceError(
+      "Gemini API quota exceeded. Please wait a moment and retry.",
+      429,
+      "RATE_LIMITED",
+      {
+        category: "RATE_LIMITED",
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
+  if (info.status === 408 || info.status === 504 || grpc === "DEADLINE_EXCEEDED" || lower.includes("deadline_exceeded") || lower.includes("timed out") || lower.includes("timeout")) {
+    return new AiServiceError(
+      "Request timed out. Please retry.",
+      504,
+      "AI_TIMEOUT",
+      {
+        category: "TIMEOUT",
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
+  if (info.status === 500 || info.status === 502 || info.status === 503 || grpc === "UNAVAILABLE" || grpc === "INTERNAL" || info.isNetwork || lower.includes("high demand") || lower.includes("temporarily unavailable")) {
+    return new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      {
+        category: info.isNetwork ? "NETWORK_ERROR" : `UPSTREAM_${info.status ?? 503}`,
+        retryable: true,
+        retryAfterMs: info.retryAfterMs
+      }
+    );
+  }
   return new AiServiceError(
-    "PRISM AI could not complete that request right now. Please try again shortly.",
-    500,
-    "AI_UPSTREAM_ERROR"
+    "AI service temporarily unavailable. Please retry.",
+    503,
+    "AI_UPSTREAM_ERROR",
+    { category: "UNKNOWN_UPSTREAM_ERROR", retryable: false }
   );
 }
+function isSafetyOrPolicyFinishReason(reason) {
+  if (typeof reason !== "string") return false;
+  return reason === "SAFETY" || reason === "RECITATION" || reason === "PROHIBITED_CONTENT" || reason === "BLOCKLIST" || reason === "SPII" || reason === "IMAGE_SAFETY";
+}
+function computeRetryDelayMs(attemptIndex, retryAfterMs) {
+  const exponential = BASE_RETRY_DELAY_MS * Math.pow(2, attemptIndex);
+  const jitter = Math.floor(Math.random() * 350);
+  const computed = Math.min(MAX_RETRY_DELAY_MS, exponential + jitter);
+  if (typeof retryAfterMs === "number" && Number.isFinite(retryAfterMs) && retryAfterMs > 0) {
+    return Math.min(8e3, Math.max(350, retryAfterMs));
+  }
+  return computed;
+}
+async function sleepWithAbort(ms, signal) {
+  if (ms <= 0) return;
+  if (signal?.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+function createAttemptSignal(callerSignal, timeoutMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onCallerAbort = () => {
+    controller.abort(callerSignal?.reason);
+  };
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("Attempt timed out"));
+  }, timeoutMs);
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    didTimeout: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      callerSignal?.removeEventListener("abort", onCallerAbort);
+    }
+  };
+}
 async function generatePrismReply(params) {
-  const ai = getGenAiClient();
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || "/api/ai/chat";
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
-  const contents = buildContents(params.history, params.prompt, params.attachments);
+  let retryAttempts = 0;
   try {
-    const response = await ai.models.generateContent({
-      model: PRISM_AI_MODEL,
-      contents,
-      config: {
-        systemInstruction: buildSystemInstruction(params.mode, params.projectContext),
-        ...speed === "deep" ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } } : {}
-      }
+    const { ai, ThinkingLevel } = await getGenAiClient();
+    const { contents, systemInstruction } = prepareConversationContents({
+      history: params.history,
+      prompt: params.prompt,
+      attachments: params.attachments,
+      mode: params.mode,
+      projectContext: params.projectContext
     });
-    const text2 = (response.text || "").trim();
-    if (!text2) {
-      throw new AiServiceError(
-        "PRISM AI did not return a text response for that prompt. Please rephrase and try again.",
-        500,
-        "EMPTY_RESPONSE"
+    const perAttemptBudget = speed === "deep" ? DEEP_ATTEMPT_TIMEOUT_MS : FAST_ATTEMPT_TIMEOUT_MS;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const elapsed = Date.now() - startedAt;
+      const remainingBudget = MAX_TOTAL_REQUEST_BUDGET_MS - elapsed;
+      if (remainingBudget < 2500) {
+        throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: false
+        });
+      }
+      const attemptSignal = createAttemptSignal(
+        params.signal,
+        Math.min(perAttemptBudget, remainingBudget)
       );
+      try {
+        const useThinking = speed === "deep" && attempt < MAX_RETRIES;
+        const response = await ai.models.generateContent({
+          model: PRISM_AI_MODEL,
+          contents,
+          config: {
+            systemInstruction,
+            abortSignal: attemptSignal.signal,
+            ...useThinking ? { thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM } } : {}
+          }
+        });
+        attemptSignal.cleanup();
+        const finishReason = response.candidates?.[0]?.finishReason;
+        const text2 = typeof response.text === "string" ? response.text.trim() : "";
+        if (!text2) {
+          if (isSafetyOrPolicyFinishReason(finishReason)) {
+            throw new AiServiceError(
+              "PRISM AI could not respond to that prompt because it triggered a safety or content policy filter.",
+              422,
+              "CONTENT_BLOCKED",
+              { category: "CONTENT_BLOCKED", retryable: false }
+            );
+          }
+          throw new AiServiceError(
+            "AI returned an invalid response. Please retry.",
+            502,
+            "INVALID_AI_RESPONSE",
+            { category: "EMPTY_RESPONSE", retryable: true }
+          );
+        }
+        const durationMs = Date.now() - startedAt;
+        recordRuntimeHealthHint("connected", `Connected to ${PRISM_AI_MODEL}`, void 0, durationMs);
+        logAiDiagnostic({
+          requestId,
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          endpoint,
+          model: PRISM_AI_MODEL,
+          durationMs,
+          httpStatus: 200,
+          retryAttempts,
+          errorCategory: null,
+          responseReceived: true
+        });
+        return {
+          text: text2,
+          model: PRISM_AI_MODEL,
+          durationMs,
+          retryAttempts,
+          requestId
+        };
+      } catch (err) {
+        attemptSignal.cleanup();
+        if (params.signal?.aborted) {
+          throw new DOMException("Aborted", "AbortError");
+        }
+        const mapped = attemptSignal.didTimeout() ? new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: true
+        }) : mapProviderError(err);
+        const canRetry = mapped.retryable && attempt < MAX_RETRIES;
+        if (canRetry) {
+          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const budgetLeftAfterDelay = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
+          if (budgetLeftAfterDelay >= 4e3) {
+            retryAttempts += 1;
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+        }
+        throw mapped;
+      }
     }
-    return {
-      text: text2,
-      model: PRISM_AI_MODEL,
-      durationMs: Date.now() - startedAt
-    };
+    throw new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      { category: "RETRY_EXHAUSTED", retryable: false }
+    );
   } catch (err) {
-    throw mapProviderError(err);
+    const durationMs = Date.now() - startedAt;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      logAiDiagnostic({
+        requestId,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        endpoint,
+        model: PRISM_AI_MODEL,
+        durationMs,
+        httpStatus: 499,
+        retryAttempts,
+        errorCategory: "CLIENT_ABORTED",
+        responseReceived: false
+      });
+      throw err;
+    }
+    const mapped = mapProviderError(err);
+    const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+    if (isConfigErr) {
+      recordRuntimeHealthHint("configuration_error", mapped.message, mapped.code);
+    } else if (mapped.retryable || mapped.status >= 500 || mapped.status === 429) {
+      recordRuntimeHealthHint("temporarily_unavailable", mapped.message, mapped.code);
+    }
+    logAiDiagnostic({
+      requestId,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      endpoint,
+      model: PRISM_AI_MODEL,
+      durationMs,
+      httpStatus: mapped.status,
+      retryAttempts,
+      errorCategory: mapped.category,
+      responseReceived: false
+    });
+    throw mapped;
+  }
+}
+async function nextStreamChunkWithTimeout(iterator, timeoutMs, signal) {
+  let timer;
+  let onAbort;
+  const guardPromise = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "STREAM_TIMEOUT",
+          retryable: true
+        })
+      );
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      if (signal.aborted) {
+        reject(new DOMException("Aborted", "AbortError"));
+        return;
+      }
+      onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([iterator.next(), guardPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 async function streamPrismReply(params) {
-  const ai = getGenAiClient();
+  const requestId = params.requestId || createAiRequestId();
+  const endpoint = params.endpoint || "/api/ai/chat/stream";
   const startedAt = Date.now();
   const speed = params.speed ?? "fast";
   const steps = [];
+  let retryAttempts = 0;
   const emitStep = (step) => {
     const existingIdx = steps.findIndex((s) => s.id === step.id);
     if (existingIdx >= 0) {
@@ -1488,76 +2119,140 @@ async function streamPrismReply(params) {
     }
     params.onEvent({ type: "step", step });
   };
-  const prepStart = Date.now();
-  const modeLabel = params.mode === "code" ? "Code mode" : params.mode === "writing" ? "Writing mode" : params.mode === "analyze" ? "Analyze mode" : params.voiceMode ? "Voice conversation" : "General assistant";
-  const contextParts = [modeLabel];
-  if (params.history.length > 0) {
-    const turns = Math.min(params.history.length, 14);
-    contextParts.push(`${turns} prior ${turns === 1 ? "message" : "messages"}`);
-  }
-  if (params.projectContext) {
-    contextParts.push(`Project: ${params.projectContext.name}`);
-  }
-  if (params.attachments.length > 0) {
-    contextParts.push(
-      `${params.attachments.length} ${params.attachments.length === 1 ? "file" : "files"}`
-    );
-  }
-  const contents = buildContents(params.history, params.prompt, params.attachments);
-  const systemInstruction = buildSystemInstruction(
-    params.mode,
-    params.projectContext,
-    params.voiceMode
-  );
-  emitStep({
-    id: "prepare",
-    label: "Prepared prompt & context",
-    detail: contextParts.join(" \xB7 "),
-    status: "done",
-    durationMs: Math.max(1, Date.now() - prepStart)
-  });
-  const thinkStart = Date.now();
-  const isDeep = speed === "deep";
-  emitStep({
-    id: "reason",
-    label: isDeep ? "Reasoning deeply with Gemini" : "Analyzing with Gemini Fast",
-    detail: isDeep ? "Balanced thinking depth" : "Low-latency instant path",
-    status: "running"
-  });
-  let fullText = "";
-  let fullThoughts = "";
-  let firstTextReceived = false;
-  let streamStart = 0;
-  let aborted = false;
   try {
-    const stream = await ai.models.generateContentStream({
-      model: PRISM_AI_MODEL,
-      contents,
-      config: {
-        systemInstruction,
-        ...isDeep ? {
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.MEDIUM,
-            includeThoughts: true
-          }
-        } : {},
-        ...params.signal ? { abortSignal: params.signal } : {}
-      }
+    const { ai, ThinkingLevel } = await getGenAiClient();
+    const prepStart = Date.now();
+    const { contents, systemInstruction, includedHistoryCount, truncatedHistory } = prepareConversationContents({
+      history: params.history,
+      prompt: params.prompt,
+      attachments: params.attachments,
+      mode: params.mode,
+      projectContext: params.projectContext,
+      voiceMode: params.voiceMode
     });
-    for await (const chunk of stream) {
+    const modeLabel = params.mode === "code" ? "Code mode" : params.mode === "writing" ? "Writing mode" : params.mode === "analyze" ? "Analyze mode" : params.voiceMode ? "Voice conversation" : "General assistant";
+    const contextParts = [modeLabel];
+    if (includedHistoryCount > 0) {
+      contextParts.push(
+        `${includedHistoryCount} prior ${includedHistoryCount === 1 ? "message" : "messages"}${truncatedHistory ? " (trimmed to fit)" : ""}`
+      );
+    }
+    if (params.projectContext) {
+      contextParts.push(`Project: ${params.projectContext.name}`);
+    }
+    if (params.attachments.length > 0) {
+      contextParts.push(
+        `${params.attachments.length} ${params.attachments.length === 1 ? "file" : "files"}`
+      );
+    }
+    emitStep({
+      id: "prepare",
+      label: "Prepared prompt & context",
+      detail: contextParts.join(" \xB7 "),
+      status: "done",
+      durationMs: Math.max(1, Date.now() - prepStart)
+    });
+    const isDeep = speed === "deep";
+    const perAttemptBudget = isDeep ? DEEP_ATTEMPT_TIMEOUT_MS : FAST_ATTEMPT_TIMEOUT_MS;
+    let fullText = "";
+    let fullThoughts = "";
+    let firstTextReceived = false;
+    let emittedAnyOutput = false;
+    let streamStart = 0;
+    let aborted = false;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (params.signal?.aborted) {
         aborted = true;
         break;
       }
-      const parts = chunk.candidates?.[0]?.content?.parts;
-      if (Array.isArray(parts) && parts.length > 0) {
-        for (const part of parts) {
-          const partText = typeof part.text === "string" ? part.text : "";
-          if (!partText) continue;
-          if (part.thought) {
-            fullThoughts += partText;
-            params.onEvent({ type: "thought", text: partText });
-          } else {
+      const elapsed = Date.now() - startedAt;
+      const remainingBudget = MAX_TOTAL_REQUEST_BUDGET_MS - elapsed;
+      if (remainingBudget < 2500) {
+        throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: false
+        });
+      }
+      const thinkStart = Date.now();
+      emitStep({
+        id: "reason",
+        label: attempt === 0 ? isDeep ? "Reasoning deeply with Gemini" : "Analyzing with Gemini Fast" : `Retrying Gemini connection (attempt ${attempt + 1}/${MAX_RETRIES + 1})`,
+        detail: isDeep ? "Balanced thinking depth" : "Low-latency instant path",
+        status: "running"
+      });
+      const attemptSignal = createAttemptSignal(
+        params.signal,
+        Math.min(perAttemptBudget + STREAM_CHUNK_IDLE_TIMEOUT_MS, remainingBudget)
+      );
+      let lastFinishReason;
+      try {
+        const useThinking = isDeep && attempt < MAX_RETRIES;
+        const stream = await ai.models.generateContentStream({
+          model: PRISM_AI_MODEL,
+          contents,
+          config: {
+            systemInstruction,
+            abortSignal: attemptSignal.signal,
+            ...useThinking ? {
+              thinkingConfig: {
+                thinkingLevel: ThinkingLevel.MEDIUM,
+                includeThoughts: true
+              }
+            } : {}
+          }
+        });
+        const iterator = stream[Symbol.asyncIterator]();
+        while (true) {
+          const totalRemaining = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt);
+          if (totalRemaining <= 500) {
+            throw new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+              category: "TIMEOUT",
+              retryable: false
+            });
+          }
+          const chunkTimeout = Math.min(
+            firstTextReceived ? STREAM_CHUNK_IDLE_TIMEOUT_MS : perAttemptBudget,
+            totalRemaining
+          );
+          const step = await nextStreamChunkWithTimeout(iterator, chunkTimeout, attemptSignal.signal);
+          if (step.done) break;
+          const chunk = step.value;
+          const candidate = chunk.candidates?.[0];
+          if (candidate?.finishReason) {
+            lastFinishReason = candidate.finishReason;
+          }
+          const parts = candidate?.content?.parts;
+          if (Array.isArray(parts) && parts.length > 0) {
+            for (const part of parts) {
+              const partText = typeof part.text === "string" ? part.text : "";
+              if (!partText) continue;
+              if (part.thought) {
+                emittedAnyOutput = true;
+                fullThoughts += partText;
+                params.onEvent({ type: "thought", text: partText });
+              } else {
+                if (!firstTextReceived) {
+                  firstTextReceived = true;
+                  streamStart = Date.now();
+                  emitStep({
+                    id: "reason",
+                    label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
+                    detail: isDeep ? "Deep reasoning ready" : "Fast path ready",
+                    status: "done",
+                    durationMs: Date.now() - thinkStart
+                  });
+                  emitStep({
+                    id: "generate",
+                    label: "Streaming response",
+                    status: "running"
+                  });
+                }
+                emittedAnyOutput = true;
+                fullText += partText;
+                params.onEvent({ type: "delta", text: partText });
+              }
+            }
+          } else if (typeof chunk.text === "string" && chunk.text.length > 0) {
             if (!firstTextReceived) {
               firstTextReceived = true;
               streamStart = Date.now();
@@ -1574,89 +2269,157 @@ async function streamPrismReply(params) {
                 status: "running"
               });
             }
-            fullText += partText;
-            params.onEvent({ type: "delta", text: partText });
+            emittedAnyOutput = true;
+            fullText += chunk.text;
+            params.onEvent({ type: "delta", text: chunk.text });
           }
         }
-      } else if (typeof chunk.text === "string" && chunk.text.length > 0) {
+        attemptSignal.cleanup();
+        const trimmedText = fullText.trim();
+        if (!trimmedText && !aborted) {
+          if (isSafetyOrPolicyFinishReason(lastFinishReason)) {
+            throw new AiServiceError(
+              "PRISM AI could not respond to that prompt because it triggered a safety or content policy filter.",
+              422,
+              "CONTENT_BLOCKED",
+              { category: "CONTENT_BLOCKED", retryable: false }
+            );
+          }
+          if (!firstTextReceived && attempt < MAX_RETRIES) {
+            retryAttempts += 1;
+            const delayMs = computeRetryDelayMs(attempt);
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+          throw new AiServiceError(
+            "AI returned an invalid response. Please retry.",
+            502,
+            "INVALID_AI_RESPONSE",
+            { category: "EMPTY_RESPONSE", retryable: false }
+          );
+        }
+        const totalMs = Date.now() - startedAt;
         if (!firstTextReceived) {
-          firstTextReceived = true;
-          streamStart = Date.now();
           emitStep({
             id: "reason",
             label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
-            detail: isDeep ? "Deep reasoning ready" : "Fast path ready",
             status: "done",
             durationMs: Date.now() - thinkStart
           });
+        } else {
           emitStep({
             id: "generate",
-            label: "Streaming response",
-            status: "running"
+            label: aborted ? "Response stopped early" : "Generated response",
+            detail: `${Math.max(1, trimmedText.split(/\s+/).length)} words`,
+            status: "done",
+            durationMs: Math.max(1, Date.now() - streamStart)
           });
         }
-        fullText += chunk.text;
-        params.onEvent({ type: "delta", text: chunk.text });
-      }
-    }
-    const totalMs = Date.now() - startedAt;
-    if (!firstTextReceived) {
-      emitStep({
-        id: "reason",
-        label: isDeep ? "Reasoned through prompt" : "Analyzed prompt",
-        status: "done",
-        durationMs: Date.now() - thinkStart
-      });
-    } else {
-      emitStep({
-        id: "generate",
-        label: aborted ? "Response stopped early" : "Generated response",
-        detail: `${Math.max(1, fullText.trim().split(/\s+/).length)} words`,
-        status: "done",
-        durationMs: Math.max(1, Date.now() - streamStart)
-      });
-    }
-    const trimmedText = fullText.trim();
-    if (!trimmedText && !aborted) {
-      throw new AiServiceError(
-        "PRISM AI did not return a text response for that prompt. Please rephrase and try again.",
-        500,
-        "EMPTY_RESPONSE"
-      );
-    }
-    return {
-      text: trimmedText,
-      thoughts: fullThoughts.trim(),
-      model: PRISM_AI_MODEL,
-      processSteps: steps,
-      durationMs: totalMs,
-      aborted
-    };
-  } catch (err) {
-    if (params.signal?.aborted) {
-      const totalMs = Date.now() - startedAt;
-      if (firstTextReceived) {
-        emitStep({
-          id: "generate",
-          label: "Response stopped",
-          status: "done",
-          durationMs: Math.max(1, Date.now() - streamStart)
+        recordRuntimeHealthHint("connected", `Connected to ${PRISM_AI_MODEL}`, void 0, totalMs);
+        logAiDiagnostic({
+          requestId,
+          timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+          endpoint,
+          model: PRISM_AI_MODEL,
+          durationMs: totalMs,
+          httpStatus: 200,
+          retryAttempts,
+          errorCategory: aborted ? "CLIENT_ABORTED" : null,
+          responseReceived: trimmedText.length > 0
         });
+        return {
+          text: trimmedText,
+          thoughts: fullThoughts.trim(),
+          model: PRISM_AI_MODEL,
+          processSteps: steps,
+          durationMs: totalMs,
+          aborted,
+          retryAttempts,
+          requestId
+        };
+      } catch (err) {
+        attemptSignal.cleanup();
+        if (params.signal?.aborted) {
+          aborted = true;
+          const totalMs = Date.now() - startedAt;
+          if (firstTextReceived) {
+            emitStep({
+              id: "generate",
+              label: "Response stopped",
+              status: "done",
+              durationMs: Math.max(1, Date.now() - streamStart)
+            });
+          }
+          logAiDiagnostic({
+            requestId,
+            timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+            endpoint,
+            model: PRISM_AI_MODEL,
+            durationMs: totalMs,
+            httpStatus: 499,
+            retryAttempts,
+            errorCategory: "CLIENT_ABORTED",
+            responseReceived: fullText.trim().length > 0
+          });
+          return {
+            text: fullText.trim(),
+            thoughts: fullThoughts.trim(),
+            model: PRISM_AI_MODEL,
+            processSteps: steps,
+            durationMs: totalMs,
+            aborted: true,
+            retryAttempts,
+            requestId
+          };
+        }
+        const mapped = attemptSignal.didTimeout() ? new AiServiceError("Request timed out. Please retry.", 504, "AI_TIMEOUT", {
+          category: "TIMEOUT",
+          retryable: true
+        }) : mapProviderError(err);
+        const canRetry = !emittedAnyOutput && mapped.retryable && attempt < MAX_RETRIES;
+        if (canRetry) {
+          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const budgetLeft = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
+          if (budgetLeft >= 4e3) {
+            retryAttempts += 1;
+            await sleepWithAbort(delayMs, params.signal);
+            continue;
+          }
+        }
+        throw mapped;
       }
-      return {
-        text: fullText.trim(),
-        thoughts: fullThoughts.trim(),
-        model: PRISM_AI_MODEL,
-        processSteps: steps,
-        durationMs: totalMs,
-        aborted: true
-      };
     }
-    throw mapProviderError(err);
+    throw new AiServiceError(
+      "AI service temporarily unavailable. Please retry.",
+      503,
+      "AI_UPSTREAM_UNAVAILABLE",
+      { category: "RETRY_EXHAUSTED", retryable: false }
+    );
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const mapped = mapProviderError(err);
+    const isConfigErr = mapped.code === "MISSING_API_KEY" || mapped.code === "API_KEY_INVALID" || mapped.code === "PERMISSION_DENIED" || mapped.code === "MODEL_UNAVAILABLE";
+    if (isConfigErr) {
+      recordRuntimeHealthHint("configuration_error", mapped.message, mapped.code);
+    } else if (mapped.retryable || mapped.status >= 500 || mapped.status === 429) {
+      recordRuntimeHealthHint("temporarily_unavailable", mapped.message, mapped.code);
+    }
+    logAiDiagnostic({
+      requestId,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+      endpoint,
+      model: PRISM_AI_MODEL,
+      durationMs,
+      httpStatus: mapped.status,
+      retryAttempts,
+      errorCategory: mapped.category,
+      responseReceived: false
+    });
+    throw mapped;
   }
 }
 async function generateStructuredAiJson(params) {
-  const ai = getGenAiClient();
+  const { ai, ThinkingLevel } = await getGenAiClient();
   try {
     const response = await ai.models.generateContent({
       model: PRISM_AI_MODEL,
@@ -1681,7 +2444,7 @@ async function generateStructuredAiJson(params) {
   }
 }
 async function explainReviewFindingWithAi(params) {
-  const ai = getGenAiClient();
+  const { ai } = await getGenAiClient();
   const prompt = [
     `Finding: ${params.title}`,
     `Location: ${params.filePath} lines ${params.lineStart}-${params.lineEnd}`,
@@ -1714,96 +2477,51 @@ async function explainReviewFindingWithAi(params) {
     throw mapProviderError(err);
   }
 }
-
-// server/githubService.ts
-import crypto3 from "node:crypto";
-import fs2 from "node:fs";
-import path2 from "node:path";
+var AiServiceError, PRISM_AI_MODEL, MAX_TOTAL_REQUEST_BUDGET_MS, FAST_ATTEMPT_TIMEOUT_MS, DEEP_ATTEMPT_TIMEOUT_MS, STREAM_CHUNK_IDLE_TIMEOUT_MS, HEALTH_CHECK_TIMEOUT_MS, HEALTH_CACHE_TTL_MS, HEALTH_UNAVAILABLE_TTL_MS, HEALTH_FORCE_COOLDOWN_MS, MAX_RETRIES, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS, MAX_HISTORY_TURNS, MAX_HISTORY_CHARS, MAX_TOTAL_PAYLOAD_CHARS, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient, cachedHealthReport, inFlightHealthCheck;
+var init_aiService = __esm({
+  "server/aiService.ts"() {
+    AiServiceError = class extends Error {
+      constructor(message, status, code, options) {
+        super(message);
+        this.name = "AiServiceError";
+        this.status = status;
+        this.code = code;
+        this.category = options?.category || code;
+        this.retryable = Boolean(options?.retryable);
+        this.retryAfterMs = options?.retryAfterMs;
+      }
+    };
+    PRISM_AI_MODEL = "gemini-3.5-flash-lite";
+    MAX_TOTAL_REQUEST_BUDGET_MS = 52e3;
+    FAST_ATTEMPT_TIMEOUT_MS = 22e3;
+    DEEP_ATTEMPT_TIMEOUT_MS = 32e3;
+    STREAM_CHUNK_IDLE_TIMEOUT_MS = 24e3;
+    HEALTH_CHECK_TIMEOUT_MS = 7e3;
+    HEALTH_CACHE_TTL_MS = 6e4;
+    HEALTH_UNAVAILABLE_TTL_MS = 2e4;
+    HEALTH_FORCE_COOLDOWN_MS = 1e4;
+    MAX_RETRIES = 4;
+    BASE_RETRY_DELAY_MS = 550;
+    MAX_RETRY_DELAY_MS = 4500;
+    MAX_HISTORY_TURNS = 24;
+    MAX_HISTORY_CHARS = 64e3;
+    MAX_TOTAL_PAYLOAD_CHARS = 165e3;
+    MODE_INSTRUCTIONS = {
+      general: "You are PRISM AI, a principal software architect, security engineer, and AI developer assistant. You understand general programming questions, repository architectures, Git commits, pull requests, unified diffs, security vulnerabilities, performance bottlenecks, code quality, and debugging. Give direct, evidence-based answers referencing exact file paths and lines when repository context is provided.",
+      code: "You are PRISM AI in Code & Architecture mode. Provide production-ready fixes, security remediations, performance optimizations, and clear explanations referencing exact files, symbols, and line numbers from attached repositories, PRs, or diffs.",
+      writing: "You are PRISM AI in Writing mode. Produce crisp, natural, audience-appropriate technical documentation, PR summaries, or edits with strong clarity and flow.",
+      analyze: "You are PRISM AI in Deep Analysis mode. Audit codebases, pull requests, unified diffs, and logs thoroughly for bugs, security risks, performance bottlenecks, and architectural trade-offs with concrete evidence."
+    };
+    VOICE_ADDENDUM = "\n\nVoice conversation mode is active: reply naturally, warmly, and concisely in 2 to 4 crisp spoken sentences unless the user explicitly asks for a long explanation. Avoid markdown tables, raw URLs, or code fences unless requested.";
+    cachedClient = null;
+    cachedHealthReport = null;
+    inFlightHealthCheck = null;
+  }
+});
 
 // server/zipImportService.ts
-import crypto2 from "node:crypto";
+import crypto3 from "node:crypto";
 import { unzipSync } from "fflate";
-var IMPORT_LIMITS = {
-  MAX_ZIP_BYTES: 15 * 1024 * 1024,
-  // 15 MB encoded archive
-  MAX_UNCOMPRESSED_BYTES: 6 * 1024 * 1024,
-  // 6 MB extracted source total
-  MAX_ZIP_ENTRIES: 2e3,
-  MAX_FILES_PER_IMPORT: 120,
-  MAX_FILE_BYTES: 220 * 1024,
-  // 220 KB per source file
-  MAX_DIFF_BYTES: 1500 * 1024
-  // 1.5 MB unified diff
-};
-var IGNORED_DIRECTORIES = /* @__PURE__ */ new Set([
-  "node_modules",
-  ".git",
-  ".next",
-  ".nuxt",
-  ".svelte-kit",
-  "dist",
-  "build",
-  "coverage",
-  ".turbo",
-  ".cache",
-  ".venv",
-  "venv",
-  "__pycache__",
-  "target",
-  "vendor"
-]);
-var BINARY_EXTENSIONS = /* @__PURE__ */ new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "ico",
-  "bmp",
-  "tiff",
-  "avif",
-  "woff",
-  "woff2",
-  "ttf",
-  "eot",
-  "otf",
-  "mp3",
-  "wav",
-  "ogg",
-  "mp4",
-  "webm",
-  "mov",
-  "pdf",
-  "zip",
-  "tar",
-  "gz",
-  "bz2",
-  "xz",
-  "7z",
-  "rar",
-  "exe",
-  "dll",
-  "so",
-  "dylib",
-  "bin",
-  "class",
-  "jar",
-  "war",
-  "wasm",
-  "pyc",
-  "sqlite",
-  "db"
-]);
-var LOCKFILE_NAMES = /* @__PURE__ */ new Set([
-  "package-lock.json",
-  "yarn.lock",
-  "pnpm-lock.yaml",
-  "bun.lockb",
-  "composer.lock",
-  "poetry.lock",
-  "cargo.lock",
-  "gemfile.lock"
-]);
 function sanitizeArchivePath(rawPath) {
   const trimmed = String(rawPath || "").trim();
   if (!trimmed) {
@@ -1987,12 +2705,6 @@ function buildImportedEntry(rawPath, text2, seen, options) {
     ...truncated ? { truncated: true } : {}
   };
 }
-var ImportValidationError = class extends Error {
-  constructor(message, statusCode = 400) {
-    super(message);
-    this.statusCode = statusCode;
-  }
-};
 function extractZipImport(params) {
   const rawBase64 = String(params.base64Zip || "").replace(/^data:[^;]+;base64,/, "").trim();
   if (!rawBase64) {
@@ -2093,7 +2805,7 @@ function extractZipImport(params) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   return {
-    id: `imp_${crypto2.randomUUID()}`,
+    id: `imp_${crypto3.randomUUID()}`,
     userId: params.userId,
     sourceType: "zip",
     label: (params.archiveName || "archive.zip").replace(/\.zip$/i, ""),
@@ -2146,7 +2858,7 @@ function buildIndividualFilesImport(params) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   return {
-    id: `imp_${crypto2.randomUUID()}`,
+    id: `imp_${crypto3.randomUUID()}`,
     userId: params.userId,
     sourceType: params.sourceType ?? "files",
     label: params.label?.trim() || (files.length === 1 ? files[0].path : `${files.length} uploaded source files`),
@@ -2258,7 +2970,7 @@ function parseUnifiedDiffImport(params) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   return {
-    id: `imp_${crypto2.randomUUID()}`,
+    id: `imp_${crypto3.randomUUID()}`,
     userId: params.userId,
     sourceType: "diff",
     label: params.label?.trim() || `Diff (${files.length} file${files.length === 1 ? "" : "s"})`,
@@ -2273,15 +2985,109 @@ function parseUnifiedDiffImport(params) {
     updatedAt: now
   };
 }
+var IMPORT_LIMITS, IGNORED_DIRECTORIES, BINARY_EXTENSIONS, LOCKFILE_NAMES, ImportValidationError;
+var init_zipImportService = __esm({
+  "server/zipImportService.ts"() {
+    IMPORT_LIMITS = {
+      MAX_ZIP_BYTES: 15 * 1024 * 1024,
+      // 15 MB encoded archive
+      MAX_UNCOMPRESSED_BYTES: 6 * 1024 * 1024,
+      // 6 MB extracted source total
+      MAX_ZIP_ENTRIES: 2e3,
+      MAX_FILES_PER_IMPORT: 120,
+      MAX_FILE_BYTES: 220 * 1024,
+      // 220 KB per source file
+      MAX_DIFF_BYTES: 1500 * 1024
+      // 1.5 MB unified diff
+    };
+    IGNORED_DIRECTORIES = /* @__PURE__ */ new Set([
+      "node_modules",
+      ".git",
+      ".next",
+      ".nuxt",
+      ".svelte-kit",
+      "dist",
+      "build",
+      "coverage",
+      ".turbo",
+      ".cache",
+      ".venv",
+      "venv",
+      "__pycache__",
+      "target",
+      "vendor"
+    ]);
+    BINARY_EXTENSIONS = /* @__PURE__ */ new Set([
+      "png",
+      "jpg",
+      "jpeg",
+      "gif",
+      "webp",
+      "ico",
+      "bmp",
+      "tiff",
+      "avif",
+      "woff",
+      "woff2",
+      "ttf",
+      "eot",
+      "otf",
+      "mp3",
+      "wav",
+      "ogg",
+      "mp4",
+      "webm",
+      "mov",
+      "pdf",
+      "zip",
+      "tar",
+      "gz",
+      "bz2",
+      "xz",
+      "7z",
+      "rar",
+      "exe",
+      "dll",
+      "so",
+      "dylib",
+      "bin",
+      "class",
+      "jar",
+      "war",
+      "wasm",
+      "pyc",
+      "sqlite",
+      "db"
+    ]);
+    LOCKFILE_NAMES = /* @__PURE__ */ new Set([
+      "package-lock.json",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "bun.lockb",
+      "composer.lock",
+      "poetry.lock",
+      "cargo.lock",
+      "gemfile.lock"
+    ]);
+    ImportValidationError = class extends Error {
+      constructor(message, statusCode = 400) {
+        super(message);
+        this.statusCode = statusCode;
+      }
+    };
+  }
+});
 
 // server/githubService.ts
+import crypto4 from "node:crypto";
+import fs2 from "node:fs";
+import path2 from "node:path";
 function getKvConfig2() {
   const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
   const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
   if (!url || !token) return null;
   return { url, token };
 }
-var GITHUB_KV_KEY = "prism:github_tokens:v1";
 function getLocalTokenFilePath() {
   const baseDir = process.env["VERCEL"] ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
   return path2.join(baseDir, "prism-github-tokens.json");
@@ -2390,7 +3196,6 @@ async function getGitHubConnectionStatus(userId, req) {
     callbackUrl: getGitHubConnectCallbackUrl(req)
   };
 }
-var GITHUB_STATE_COOKIE = "prism_gh_connect_state";
 function buildGitHubConnectUrl(req, userId) {
   const creds = getGitHubOAuthCredentials();
   const callbackUrl = getGitHubConnectCallbackUrl(req);
@@ -2400,7 +3205,7 @@ function buildGitHubConnectUrl(req, userId) {
       503
     );
   }
-  const nonce = crypto3.randomBytes(20).toString("base64url");
+  const nonce = crypto4.randomBytes(20).toString("base64url");
   const state = signEphemeralPayload({
     v: 1,
     userId,
@@ -2618,25 +3423,49 @@ async function listRepositoriesForUser(params) {
   }
   if (query && query.includes("/")) {
     const parsed = parseGitHubTarget(query);
-    const { data } = await githubApiJson(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, null);
-    return {
-      connected: false,
-      hasMore: false,
-      repos: [
-        {
-          id: data.id,
-          fullName: data.full_name,
-          name: data.name,
-          owner: data.owner.login,
-          private: Boolean(data.private),
-          defaultBranch: data.default_branch,
-          description: data.description,
-          language: data.language,
-          updatedAt: data.updated_at,
-          htmlUrl: data.html_url
-        }
-      ]
-    };
+    try {
+      const { data } = await githubApiJson(`https://api.github.com/repos/${parsed.owner}/${parsed.repo}`, null);
+      return {
+        connected: false,
+        hasMore: false,
+        repos: [
+          {
+            id: data.id,
+            fullName: data.full_name,
+            name: data.name,
+            owner: data.owner.login,
+            private: Boolean(data.private),
+            defaultBranch: data.default_branch,
+            description: data.description,
+            language: data.language,
+            updatedAt: data.updated_at,
+            htmlUrl: data.html_url
+          }
+        ]
+      };
+    } catch (err) {
+      if (err instanceof ImportValidationError && err.statusCode === 429) {
+        return {
+          connected: false,
+          hasMore: false,
+          repos: [
+            {
+              id: 0,
+              fullName: parsed.fullName,
+              name: parsed.repo,
+              owner: parsed.owner,
+              private: false,
+              defaultBranch: "main",
+              description: "Direct archive import available (GitHub REST metadata rate-limited)",
+              language: null,
+              updatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+              htmlUrl: `https://github.com/${parsed.fullName}`
+            }
+          ]
+        };
+      }
+      throw err;
+    }
   }
   return { connected: false, repos: [], hasMore: false };
 }
@@ -2704,11 +3533,70 @@ async function fetchRawGitHubFileText(owner, repo, ref, filePath, token) {
   if (text2.includes("\0")) return null;
   return text2;
 }
+async function fetchGitHubArchiveImport(params) {
+  const effectiveToken = params.token || (process.env["GITHUB_PUBLIC_TOKEN"] || "").trim() || null;
+  const candidateRefs = params.branch ? [params.branch] : ["main", "master"];
+  let archiveBytes = null;
+  let resolvedBranch = params.branch || "main";
+  for (const ref of candidateRefs) {
+    const archiveUrl = effectiveToken ? `https://api.github.com/repos/${params.owner}/${params.repo}/zipball/${encodeURIComponent(ref)}` : `https://codeload.github.com/${params.owner}/${params.repo}/zip/refs/heads/${encodeURIComponent(ref)}`;
+    const headers = {
+      "User-Agent": "PrismAI-Platform"
+    };
+    if (effectiveToken) {
+      headers["Authorization"] = `Bearer ${effectiveToken}`;
+      headers["Accept"] = "application/vnd.github+json";
+    }
+    const res = await fetch(archiveUrl, { headers, redirect: "follow" });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.length > 0 && buf.length <= IMPORT_LIMITS.MAX_ZIP_BYTES) {
+        archiveBytes = buf;
+        resolvedBranch = ref;
+        break;
+      }
+    } else if (res.status === 401 || res.status === 403) {
+      break;
+    }
+  }
+  if (!archiveBytes) return null;
+  const extracted = extractZipImport({
+    userId: params.userId,
+    archiveName: `${params.fullName}.zip`,
+    base64Zip: archiveBytes.toString("base64")
+  });
+  const filteredFiles = params.selectedPaths?.length ? extracted.files.filter((f) => params.selectedPaths.includes(f.path)) : extracted.files;
+  const finalFiles = filteredFiles.length > 0 ? filteredFiles : extracted.files;
+  return {
+    ...extracted,
+    sourceType: "github_repo",
+    label: `${params.fullName} (${resolvedBranch})`,
+    repoFullName: params.fullName,
+    branch: resolvedBranch,
+    includedFiles: finalFiles.length,
+    totalBytes: finalFiles.reduce((sum, f) => sum + f.size, 0),
+    files: finalFiles
+  };
+}
 async function importFromGitHub(params) {
   const token = await getUserGitHubToken(params.userId);
   const target = parseGitHubTarget(params.repo);
   const prNumber = params.prNumber ?? target.prNumber;
   const requestedCommit = params.commitSha ?? target.commitSha;
+  if (typeof prNumber !== "number" && !requestedCommit) {
+    const archiveImport = await fetchGitHubArchiveImport({
+      userId: params.userId,
+      owner: target.owner,
+      repo: target.repo,
+      fullName: target.fullName,
+      branch: params.branch || target.branch,
+      token,
+      selectedPaths: params.selectedPaths
+    }).catch(() => null);
+    if (archiveImport) {
+      return archiveImport;
+    }
+  }
   const { data: repoMeta } = await githubApiJson(`https://api.github.com/repos/${target.owner}/${target.repo}`, token);
   const branch = params.branch || target.branch || repoMeta.default_branch;
   const skippedReasons = [];
@@ -2773,7 +3661,7 @@ async function importFromGitHub(params) {
     }
     const now2 = (/* @__PURE__ */ new Date()).toISOString();
     return {
-      id: `imp_${crypto3.randomUUID()}`,
+      id: `imp_${crypto4.randomUUID()}`,
       userId: params.userId,
       sourceType: "github_pr",
       label: `${repoMeta.full_name} PR #${prNumber}`,
@@ -2834,7 +3722,7 @@ ${f.patch}`).join("\n\n").slice(0, 6e4),
     }
     const now2 = (/* @__PURE__ */ new Date()).toISOString();
     return {
-      id: `imp_${crypto3.randomUUID()}`,
+      id: `imp_${crypto4.randomUUID()}`,
       userId: params.userId,
       sourceType: "github_commit",
       label: `${repoMeta.full_name} @ ${commitData.sha.slice(0, 7)}`,
@@ -2920,7 +3808,7 @@ ${f.patch}`).join("\n\n").slice(0, 6e4),
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   return {
-    id: `imp_${crypto3.randomUUID()}`,
+    id: `imp_${crypto4.randomUUID()}`,
     userId: params.userId,
     sourceType: "github_repo",
     label: `${repoMeta.full_name} (${branch})`,
@@ -2970,6 +3858,15 @@ async function publishPullRequestComment(params) {
     htmlUrl: data.html_url
   };
 }
+var GITHUB_KV_KEY, GITHUB_STATE_COOKIE;
+var init_githubService = __esm({
+  "server/githubService.ts"() {
+    init_authStore();
+    init_zipImportService();
+    GITHUB_KV_KEY = "prism:github_tokens:v1";
+    GITHUB_STATE_COOKIE = "prism_gh_connect_state";
+  }
+});
 
 // server/importStore.ts
 import fs3 from "node:fs";
@@ -2984,7 +3881,6 @@ function getLocalDbPath() {
   const baseDir = process.env["VERCEL"] ? "/tmp/prism-ai-data" : path3.resolve(process.cwd(), ".data");
   return path3.join(baseDir, "prism-imports-db.json");
 }
-var KV_KEY = "prism:imports:v1";
 async function kvGet() {
   const kv = getKvConfig3();
   if (!kv) return null;
@@ -3168,198 +4064,14 @@ async function recordPublishedPrComment(userId, reviewId, record) {
   await persistStore(store);
   return report;
 }
-
-// server/reviewCoordinator.ts
-import crypto4 from "node:crypto";
-import { Type } from "@google/genai";
+var KV_KEY;
+var init_importStore = __esm({
+  "server/importStore.ts"() {
+    KV_KEY = "prism:imports:v1";
+  }
+});
 
 // server/staticAnalyzers.ts
-var REGEX_RULES = [
-  // ---------------------------- SECURITY AGENT ----------------------------
-  {
-    agent: "security",
-    ruleId: "SEC-001",
-    category: "Exposed Credentials",
-    title: "Potential hardcoded API key, token, or private key literal",
-    severity: "critical",
-    confidence: 0.94,
-    pattern: /(?:AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/,
-    redactMatch: true,
-    explanation: "A secret token or private key pattern appears verbatim in source code, which risks credential leakage across repositories and client bundles.",
-    suggestedFix: "Move secrets to server-side environment variables and revoke/rotate the exposed credential immediately."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-002",
-    category: "Credential Handling",
-    title: "Hardcoded password or secret assignment detected",
-    severity: "high",
-    confidence: 0.82,
-    pattern: /\b(?:password|passwd|apiSecret|clientSecret|jwtSecret|dbPassword)\s*[:=]\s*['"`][^'"`\s]{6,}['"`]/i,
-    excludeFiles: /(?:\.test\.|\.spec\.|mock|fixture|example)/i,
-    redactMatch: true,
-    explanation: "Hardcoding non-empty passwords or signing secrets in source files violates secret management best practices.",
-    suggestedFix: "Read secrets from process.env at runtime on the server and keep only placeholder names in config templates."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-003",
-    category: "Command Injection",
-    title: "Dynamic command or shell execution pattern",
-    severity: "critical",
-    confidence: 0.89,
-    pattern: /\b(?:execSync|exec|os\.system|subprocess\.(?:run|Popen|call))\s*\([^)]*(?:\$\{|\+|f['"]|shell\s*[:=]\s*true)/i,
-    explanation: "Constructing shell commands with interpolated input or `shell: true` allows attackers to inject arbitrary OS commands.",
-    suggestedFix: "Use parameterized argument arrays with `execFile`/`spawn` (`shell: false`) or strict allowlists instead of shell strings."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-004",
-    category: "SQL Injection",
-    title: "String-interpolated SQL query construction",
-    severity: "critical",
-    confidence: 0.87,
-    pattern: /(?:\.(?:query|execute|raw)\s*\(\s*(?:`[^`]*\$\{|['"][^'"]*['"]\s*\+)|(?:`[^`]*(?:SELECT\b[^;\n]+\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z_][A-Za-z0-9_]*\s+SET|DELETE\s+FROM)[^`]*\$\{))/i,
-    explanation: "Interpolating variables directly into SQL query strings enables SQL injection attacks and unauthorized data access.",
-    suggestedFix: "Use parameterized placeholders ($1, ?) or a query builder / ORM bound parameters."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-005",
-    category: "XSS Vulnerability",
-    title: "Unsafe raw HTML injection sink",
-    severity: "high",
-    confidence: 0.86,
-    pattern: /(?:dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\bdocument\.write\s*\()/,
-    explanation: "Writing unescaped HTML directly into the DOM opens Cross-Site Scripting (XSS) execution vectors if any user data reaches the sink.",
-    suggestedFix: "Render structured JSX/textContent or sanitize untrusted HTML strictly (e.g. DOMPurify) before mounting."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-006",
-    category: "Code Injection",
-    title: "Dynamic code evaluation (`eval` / `new Function`)",
-    severity: "high",
-    confidence: 0.9,
-    pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/,
-    explanation: "Evaluating dynamic strings as executable JavaScript bypasses CSP protections and creates remote code execution risk.",
-    suggestedFix: "Replace `eval`/`new Function` with safe JSON parsing, explicit lookup maps, or a sandboxed expression evaluator."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-007",
-    category: "Path Traversal",
-    title: "Filesystem read/path construction directly from request input",
-    severity: "high",
-    confidence: 0.82,
-    pattern: /(?:readFile|readFileSync|createReadStream|sendFile|path\.(?:join|resolve))\s*\([^)]*(?:req\.(?:params|query|body)|request\.|url\.searchParams)/,
-    explanation: "Passing unvalidated request values directly into filesystem paths allows `../` traversal outside the intended directory.",
-    suggestedFix: "Resolve the path and assert `resolved.startsWith(allowedBaseDir + path.sep)` after rejecting `..` and null bytes."
-  },
-  {
-    agent: "security",
-    ruleId: "SEC-008",
-    category: "Weak Cryptography",
-    title: "Insecure legacy hash or non-cryptographic randomness for security",
-    severity: "medium",
-    confidence: 0.78,
-    pattern: /(?:createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\()/,
-    explanation: "MD5 and SHA-1 are collision-vulnerable and unsuitable for password hashing, signatures, or security tokens.",
-    suggestedFix: "Use SHA-256/SHA-512 for integrity digests and scrypt/argon2/bcrypt for password derivation."
-  },
-  // -------------------------- PERFORMANCE AGENT ---------------------------
-  {
-    agent: "performance",
-    ruleId: "PERF-001",
-    category: "Blocking I/O",
-    title: "Synchronous filesystem or crypto call may block event loop",
-    severity: "high",
-    confidence: 0.85,
-    pattern: /\b(?:fs\.)?(?:readFileSync|writeFileSync|readdirSync|statSync|pbkdf2Sync|scryptSync)\s*\(/,
-    explanation: "Synchronous I/O or key derivation halts the Node.js event loop and stalls concurrent requests under load.",
-    suggestedFix: "Prefer async `fs/promises` or async crypto variants outside one-time startup paths."
-  },
-  {
-    agent: "performance",
-    ruleId: "PERF-002",
-    category: "Expensive Serialization",
-    title: "Deep clone via `JSON.parse(JSON.stringify(...))`",
-    severity: "medium",
-    confidence: 0.82,
-    pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
-    explanation: "Repeated full serialize+parse cloning blocks the main thread and allocates unnecessary intermediate strings/objects.",
-    suggestedFix: "Use `structuredClone(...)` or targeted immutable shallow updates."
-  },
-  {
-    agent: "performance",
-    ruleId: "PERF-003",
-    category: "Query Efficiency",
-    title: "Unbounded SQL `SELECT *` query detected",
-    severity: "medium",
-    confidence: 0.77,
-    pattern: /\bSELECT\s+\*\s+FROM\b(?![^;\n]*\bLIMIT\b)/i,
-    explanation: "Fetching all columns without explicit projection or `LIMIT` increases database I/O, network payload, and memory pressure.",
-    suggestedFix: "Select only required columns explicitly and apply `LIMIT` / cursor pagination."
-  },
-  {
-    agent: "performance",
-    ruleId: "PERF-004",
-    category: "Rendering / Layout",
-    title: "DOM layout measurement inside UI/animation code (`getBoundingClientRect` / `offsetWidth`)",
-    severity: "medium",
-    confidence: 0.74,
-    pattern: /\b(?:getBoundingClientRect|getComputedStyle|offsetWidth|offsetHeight|scrollHeight)\b/,
-    explanation: "Interleaving layout reads with style writes in render/animation callbacks causes forced synchronous reflows and frame drops.",
-    suggestedFix: "Cache element geometry on mount and update only in debounced `resize` observers or ResizeObserver."
-  },
-  // -------------------------- CODE QUALITY AGENT --------------------------
-  {
-    agent: "quality",
-    ruleId: "QUAL-001",
-    category: "Error Handling",
-    title: "Silent empty `catch` block swallows runtime exceptions",
-    severity: "medium",
-    confidence: 0.88,
-    pattern: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/[^\n]*)?\s*\}/,
-    explanation: "Swallowing exceptions silently hides bugs and makes failures impossible to diagnose in production.",
-    suggestedFix: "Log actionable context, handle the expected error explicitly, or rethrow if recovery is unsafe."
-  },
-  {
-    agent: "quality",
-    ruleId: "QUAL-002",
-    category: "Type Safety",
-    title: "Explicit `any` type weakens compile-time safety",
-    severity: "medium",
-    confidence: 0.76,
-    languages: ["typescript"],
-    pattern: /(?:[:<]\s*any\b|\bas\s+any\b)/,
-    explanation: "Using `any` disables TypeScript checks around the expression and lets shape mismatches pass silently into runtime.",
-    suggestedFix: "Replace `any` with `unknown` + type narrowing or a concrete shared interface."
-  },
-  {
-    agent: "quality",
-    ruleId: "QUAL-003",
-    category: "Code Hygiene",
-    title: "Leftover `console.log` debug call or `var` declaration",
-    severity: "low",
-    confidence: 0.75,
-    pattern: /(?:\bconsole\.log\s*\(|\bvar\s+[A-Za-z_$])/,
-    explanation: "Debug logging and function-scoped `var` clutter production output or risk subtle hoisting bugs.",
-    suggestedFix: "Use `const`/`let` cleanly and remove leftover `console.log` debugging or replace with structured logging."
-  },
-  {
-    agent: "quality",
-    ruleId: "QUAL-004",
-    category: "Maintainability",
-    title: "Loose equality (`==` / `!=`) instead of strict equality",
-    severity: "low",
-    confidence: 0.78,
-    languages: ["typescript", "javascript"],
-    pattern: /[^=!><](?:==|!=)[^=]/,
-    explanation: "Abstract equality performs implicit type coercion, which often causes surprising truthy/string comparisons.",
-    suggestedFix: "Use strict `===` or `!==` comparisons (except explicit `== null` when intentionally checking both null and undefined)."
-  }
-];
 function redactSecretSnippet(line) {
   return line.replace(
     /(AIza|ghp_|github_pat_|sk-)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+/g,
@@ -3524,64 +4236,201 @@ function runStaticAnalyzers(files, agentFilter) {
   }
   return results;
 }
+var REGEX_RULES;
+var init_staticAnalyzers = __esm({
+  "server/staticAnalyzers.ts"() {
+    REGEX_RULES = [
+      // ---------------------------- SECURITY AGENT ----------------------------
+      {
+        agent: "security",
+        ruleId: "SEC-001",
+        category: "Exposed Credentials",
+        title: "Potential hardcoded API key, token, or private key literal",
+        severity: "critical",
+        confidence: 0.94,
+        pattern: /(?:AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/,
+        redactMatch: true,
+        explanation: "A secret token or private key pattern appears verbatim in source code, which risks credential leakage across repositories and client bundles.",
+        suggestedFix: "Move secrets to server-side environment variables and revoke/rotate the exposed credential immediately."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-002",
+        category: "Credential Handling",
+        title: "Hardcoded password or secret assignment detected",
+        severity: "high",
+        confidence: 0.82,
+        pattern: /\b(?:password|passwd|apiSecret|clientSecret|jwtSecret|dbPassword)\s*[:=]\s*['"`][^'"`\s]{6,}['"`]/i,
+        excludeFiles: /(?:\.test\.|\.spec\.|mock|fixture|example)/i,
+        redactMatch: true,
+        explanation: "Hardcoding non-empty passwords or signing secrets in source files violates secret management best practices.",
+        suggestedFix: "Read secrets from process.env at runtime on the server and keep only placeholder names in config templates."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-003",
+        category: "Command Injection",
+        title: "Dynamic command or shell execution pattern",
+        severity: "critical",
+        confidence: 0.89,
+        pattern: /\b(?:execSync|exec|os\.system|subprocess\.(?:run|Popen|call))\s*\([^)]*(?:\$\{|\+|f['"]|shell\s*[:=]\s*true)/i,
+        explanation: "Constructing shell commands with interpolated input or `shell: true` allows attackers to inject arbitrary OS commands.",
+        suggestedFix: "Use parameterized argument arrays with `execFile`/`spawn` (`shell: false`) or strict allowlists instead of shell strings."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-004",
+        category: "SQL Injection",
+        title: "String-interpolated SQL query construction",
+        severity: "critical",
+        confidence: 0.87,
+        pattern: /(?:\.(?:query|execute|raw)\s*\(\s*(?:`[^`]*\$\{|['"][^'"]*['"]\s*\+)|(?:`[^`]*(?:SELECT\b[^;\n]+\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z_][A-Za-z0-9_]*\s+SET|DELETE\s+FROM)[^`]*\$\{))/i,
+        explanation: "Interpolating variables directly into SQL query strings enables SQL injection attacks and unauthorized data access.",
+        suggestedFix: "Use parameterized placeholders ($1, ?) or a query builder / ORM bound parameters."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-005",
+        category: "XSS Vulnerability",
+        title: "Unsafe raw HTML injection sink",
+        severity: "high",
+        confidence: 0.86,
+        pattern: /(?:dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\bdocument\.write\s*\()/,
+        explanation: "Writing unescaped HTML directly into the DOM opens Cross-Site Scripting (XSS) execution vectors if any user data reaches the sink.",
+        suggestedFix: "Render structured JSX/textContent or sanitize untrusted HTML strictly (e.g. DOMPurify) before mounting."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-006",
+        category: "Code Injection",
+        title: "Dynamic code evaluation (`eval` / `new Function`)",
+        severity: "high",
+        confidence: 0.9,
+        pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/,
+        explanation: "Evaluating dynamic strings as executable JavaScript bypasses CSP protections and creates remote code execution risk.",
+        suggestedFix: "Replace `eval`/`new Function` with safe JSON parsing, explicit lookup maps, or a sandboxed expression evaluator."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-007",
+        category: "Path Traversal",
+        title: "Filesystem read/path construction directly from request input",
+        severity: "high",
+        confidence: 0.82,
+        pattern: /(?:readFile|readFileSync|createReadStream|sendFile|path\.(?:join|resolve))\s*\([^)]*(?:req\.(?:params|query|body)|request\.|url\.searchParams)/,
+        explanation: "Passing unvalidated request values directly into filesystem paths allows `../` traversal outside the intended directory.",
+        suggestedFix: "Resolve the path and assert `resolved.startsWith(allowedBaseDir + path.sep)` after rejecting `..` and null bytes."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-008",
+        category: "Weak Cryptography",
+        title: "Insecure legacy hash or non-cryptographic randomness for security",
+        severity: "medium",
+        confidence: 0.78,
+        pattern: /(?:createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\()/,
+        explanation: "MD5 and SHA-1 are collision-vulnerable and unsuitable for password hashing, signatures, or security tokens.",
+        suggestedFix: "Use SHA-256/SHA-512 for integrity digests and scrypt/argon2/bcrypt for password derivation."
+      },
+      // -------------------------- PERFORMANCE AGENT ---------------------------
+      {
+        agent: "performance",
+        ruleId: "PERF-001",
+        category: "Blocking I/O",
+        title: "Synchronous filesystem or crypto call may block event loop",
+        severity: "high",
+        confidence: 0.85,
+        pattern: /\b(?:fs\.)?(?:readFileSync|writeFileSync|readdirSync|statSync|pbkdf2Sync|scryptSync)\s*\(/,
+        explanation: "Synchronous I/O or key derivation halts the Node.js event loop and stalls concurrent requests under load.",
+        suggestedFix: "Prefer async `fs/promises` or async crypto variants outside one-time startup paths."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-002",
+        category: "Expensive Serialization",
+        title: "Deep clone via `JSON.parse(JSON.stringify(...))`",
+        severity: "medium",
+        confidence: 0.82,
+        pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
+        explanation: "Repeated full serialize+parse cloning blocks the main thread and allocates unnecessary intermediate strings/objects.",
+        suggestedFix: "Use `structuredClone(...)` or targeted immutable shallow updates."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-003",
+        category: "Query Efficiency",
+        title: "Unbounded SQL `SELECT *` query detected",
+        severity: "medium",
+        confidence: 0.77,
+        pattern: /\bSELECT\s+\*\s+FROM\b(?![^;\n]*\bLIMIT\b)/i,
+        explanation: "Fetching all columns without explicit projection or `LIMIT` increases database I/O, network payload, and memory pressure.",
+        suggestedFix: "Select only required columns explicitly and apply `LIMIT` / cursor pagination."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-004",
+        category: "Rendering / Layout",
+        title: "DOM layout measurement inside UI/animation code (`getBoundingClientRect` / `offsetWidth`)",
+        severity: "medium",
+        confidence: 0.74,
+        pattern: /\b(?:getBoundingClientRect|getComputedStyle|offsetWidth|offsetHeight|scrollHeight)\b/,
+        explanation: "Interleaving layout reads with style writes in render/animation callbacks causes forced synchronous reflows and frame drops.",
+        suggestedFix: "Cache element geometry on mount and update only in debounced `resize` observers or ResizeObserver."
+      },
+      // -------------------------- CODE QUALITY AGENT --------------------------
+      {
+        agent: "quality",
+        ruleId: "QUAL-001",
+        category: "Error Handling",
+        title: "Silent empty `catch` block swallows runtime exceptions",
+        severity: "medium",
+        confidence: 0.88,
+        pattern: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/[^\n]*)?\s*\}/,
+        explanation: "Swallowing exceptions silently hides bugs and makes failures impossible to diagnose in production.",
+        suggestedFix: "Log actionable context, handle the expected error explicitly, or rethrow if recovery is unsafe."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-002",
+        category: "Type Safety",
+        title: "Explicit `any` type weakens compile-time safety",
+        severity: "medium",
+        confidence: 0.76,
+        languages: ["typescript"],
+        pattern: /(?:[:<]\s*any\b|\bas\s+any\b)/,
+        explanation: "Using `any` disables TypeScript checks around the expression and lets shape mismatches pass silently into runtime.",
+        suggestedFix: "Replace `any` with `unknown` + type narrowing or a concrete shared interface."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-003",
+        category: "Code Hygiene",
+        title: "Leftover `console.log` debug call or `var` declaration",
+        severity: "low",
+        confidence: 0.75,
+        pattern: /(?:\bconsole\.log\s*\(|\bvar\s+[A-Za-z_$])/,
+        explanation: "Debug logging and function-scoped `var` clutter production output or risk subtle hoisting bugs.",
+        suggestedFix: "Use `const`/`let` cleanly and remove leftover `console.log` debugging or replace with structured logging."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-004",
+        category: "Maintainability",
+        title: "Loose equality (`==` / `!=`) instead of strict equality",
+        severity: "low",
+        confidence: 0.78,
+        languages: ["typescript", "javascript"],
+        pattern: /[^=!><](?:==|!=)[^=]/,
+        explanation: "Abstract equality performs implicit type coercion, which often causes surprising truthy/string comparisons.",
+        suggestedFix: "Use strict `===` or `!==` comparisons (except explicit `== null` when intentionally checking both null and undefined)."
+      }
+    ];
+  }
+});
 
 // server/reviewCoordinator.ts
-var AI_AGENT_SCHEMA = {
-  type: Type.OBJECT,
-  properties: {
-    findings: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          title: { type: Type.STRING },
-          category: { type: Type.STRING },
-          file: { type: Type.STRING },
-          lineStart: { type: Type.INTEGER },
-          lineEnd: { type: Type.INTEGER },
-          evidence: { type: Type.STRING },
-          explanation: { type: Type.STRING },
-          severity: { type: Type.STRING },
-          confidence: { type: Type.NUMBER },
-          suggestedFix: { type: Type.STRING }
-        },
-        required: [
-          "title",
-          "category",
-          "file",
-          "lineStart",
-          "lineEnd",
-          "evidence",
-          "explanation",
-          "severity",
-          "confidence",
-          "suggestedFix"
-        ]
-      }
-    }
-  },
-  required: ["findings"]
-};
-var AGENT_PROMPTS = {
-  security: {
-    roleName: "Security Agent",
-    focus: "Focus strictly on real security defects: injection (SQL/command/XSS), authentication or session bypasses, missing authorization checks, exposed secrets, unsafe file operations/path traversal, SSRF, and insecure cryptography. Do not invent speculative warnings without exact code evidence."
-  },
-  performance: {
-    roleName: "Performance Agent",
-    focus: "Focus strictly on real performance bottlenecks: O(n^2) nested loops, N+1 awaited DB/API queries in loops, blocking synchronous I/O in handlers, unbounded memory growth, layout thrashing in rAF/scroll handlers, missing AbortController/pagination. Cite exact lines."
-  },
-  quality: {
-    roleName: "Code Quality Agent",
-    focus: "Focus strictly on real maintainability and reliability defects: duplicate logic, silent catch blocks, unhandled edge cases/nulls, overly complex functions, weak input validation, misleading error propagation, and race conditions. Cite exact lines."
-  }
-};
-var SEVERITY_RANK = {
-  critical: 4,
-  high: 3,
-  medium: 2,
-  low: 1
-};
+import crypto5 from "node:crypto";
+import { Type } from "@google/genai";
 function normalizeSeverity(raw) {
   const s = (raw || "").trim().toLowerCase();
   if (s === "critical" || s === "high" || s === "medium" || s === "low") return s;
@@ -3596,9 +4445,9 @@ function normalizeConfidence(raw) {
   return Number(Math.max(0.15, Math.min(0.99, scaled)).toFixed(2));
 }
 function prepareAnalysisFiles(imp, selectedPaths) {
-  const pool2 = selectedPaths?.length ? imp.files.filter((f) => selectedPaths.includes(f.path)) : imp.files;
+  const pool = selectedPaths?.length ? imp.files.filter((f) => selectedPaths.includes(f.path)) : imp.files;
   const statusWeight = (status) => status === "added" || status === "modified" ? 0 : 1;
-  return [...pool2].sort((a, b) => statusWeight(a.status) - statusWeight(b.status)).slice(0, 24);
+  return [...pool].sort((a, b) => statusWeight(a.status) - statusWeight(b.status)).slice(0, 24);
 }
 function buildCompactContextForAgents(files) {
   const chunks = [];
@@ -3757,7 +4606,7 @@ async function runMultiAgentCoordinator(params) {
       continue;
     }
     deduped.push({
-      id: `fnd_${crypto4.randomUUID().slice(0, 12)}`,
+      id: `fnd_${crypto5.randomUUID().slice(0, 12)}`,
       agent: cand.agent,
       contributingAgents: [cand.agent],
       title: cand.title,
@@ -3784,7 +4633,7 @@ async function runMultiAgentCoordinator(params) {
     return a.file.localeCompare(b.file) || a.lineStart - b.lineStart;
   });
   return {
-    id: `rev_${crypto4.randomUUID()}`,
+    id: `rev_${crypto5.randomUUID()}`,
     userId: params.userId,
     importId: params.importDetail.id,
     sourceLabel: params.importDetail.label,
@@ -3805,20 +4654,75 @@ async function runMultiAgentCoordinator(params) {
     updatedAt: now
   };
 }
+var AI_AGENT_SCHEMA, AGENT_PROMPTS, SEVERITY_RANK;
+var init_reviewCoordinator = __esm({
+  "server/reviewCoordinator.ts"() {
+    init_aiService();
+    init_staticAnalyzers();
+    init_importStore();
+    AI_AGENT_SCHEMA = {
+      type: Type.OBJECT,
+      properties: {
+        findings: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              category: { type: Type.STRING },
+              file: { type: Type.STRING },
+              lineStart: { type: Type.INTEGER },
+              lineEnd: { type: Type.INTEGER },
+              evidence: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+              severity: { type: Type.STRING },
+              confidence: { type: Type.NUMBER },
+              suggestedFix: { type: Type.STRING }
+            },
+            required: [
+              "title",
+              "category",
+              "file",
+              "lineStart",
+              "lineEnd",
+              "evidence",
+              "explanation",
+              "severity",
+              "confidence",
+              "suggestedFix"
+            ]
+          }
+        }
+      },
+      required: ["findings"]
+    };
+    AGENT_PROMPTS = {
+      security: {
+        roleName: "Security Agent",
+        focus: "Focus strictly on real security defects: injection (SQL/command/XSS), authentication or session bypasses, missing authorization checks, exposed secrets, unsafe file operations/path traversal, SSRF, and insecure cryptography. Do not invent speculative warnings without exact code evidence."
+      },
+      performance: {
+        roleName: "Performance Agent",
+        focus: "Focus strictly on real performance bottlenecks: O(n^2) nested loops, N+1 awaited DB/API queries in loops, blocking synchronous I/O in handlers, unbounded memory growth, layout thrashing in rAF/scroll handlers, missing AbortController/pagination. Cite exact lines."
+      },
+      quality: {
+        roleName: "Code Quality Agent",
+        focus: "Focus strictly on real maintainability and reliability defects: duplicate logic, silent catch blocks, unhandled edge cases/nulls, overly complex functions, weak input validation, misleading error propagation, and race conditions. Cite exact lines."
+      }
+    };
+    SEVERITY_RANK = {
+      critical: 4,
+      high: 3,
+      medium: 2,
+      low: 1
+    };
+  }
+});
 
 // server/workspaceStore.ts
-import crypto5 from "node:crypto";
+import crypto6 from "node:crypto";
 import fs4 from "node:fs";
 import path4 from "node:path";
-var KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
-var isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-var DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path4.resolve(process.cwd(), ".data");
-var DB_FILE2 = path4.join(DATA_DIR2, "prism-workspace-db.json");
-var MAX_PROJECTS_PER_USER = 60;
-var MAX_CONVERSATIONS_PER_USER = 100;
-var MAX_MESSAGES_PER_CONVERSATION = 100;
-var MAX_SAVED_PER_USER = 120;
-var globalRef2 = globalThis;
 function getStore4() {
   if (!globalRef2.__prismWorkspaceStore) {
     globalRef2.__prismWorkspaceStore = {
@@ -3826,11 +4730,15 @@ function getStore4() {
       conversationsById: /* @__PURE__ */ new Map(),
       savedById: /* @__PURE__ */ new Map(),
       prefsByUserId: /* @__PURE__ */ new Map(),
+      codeReviewsById: /* @__PURE__ */ new Map(),
       initialized: false,
       lastKvSyncAt: 0
     };
   }
   const store = globalRef2.__prismWorkspaceStore;
+  if (!store.codeReviewsById) {
+    store.codeReviewsById = /* @__PURE__ */ new Map();
+  }
   if (!store.initialized) {
     store.initialized = true;
     loadFromDisk2(store);
@@ -3851,7 +4759,8 @@ function serializeStore2(store) {
     preferences: Array.from(store.prefsByUserId.entries()).map(([userId, prefs]) => ({
       userId,
       prefs
-    }))
+    })),
+    codeReviews: Array.from(store.codeReviewsById.values())
   };
 }
 function hydrateStore2(store, parsed) {
@@ -3883,6 +4792,13 @@ function hydrateStore2(store, parsed) {
       }
     }
   }
+  if (Array.isArray(parsed.codeReviews)) {
+    for (const rev of parsed.codeReviews) {
+      if (rev?.scanId && rev?.userId) {
+        store.codeReviewsById.set(rev.scanId, rev);
+      }
+    }
+  }
 }
 function loadFromDisk2(store) {
   try {
@@ -3901,7 +4817,7 @@ function persistToDisk2(store) {
       fs4.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
     const payload = serializeStore2(store);
-    const tmpFile = `${resolvedDb}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
+    const tmpFile = `${resolvedDb}.${crypto6.randomBytes(6).toString("hex")}.tmp`;
     fs4.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
     fs4.renameSync(tmpFile, resolvedDb);
   } catch {
@@ -3974,7 +4890,7 @@ async function createUserProject(userId, input) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const project = {
-    id: `prj_${crypto5.randomBytes(8).toString("hex")}`,
+    id: `prj_${crypto6.randomBytes(8).toString("hex")}`,
     userId,
     name: input.name.trim().slice(0, 80),
     description: (input.description || "").trim().slice(0, 400),
@@ -4058,13 +4974,20 @@ async function appendConversationExchange(params) {
       const oldest = existingList[existingList.length - 1];
       if (oldest) store.conversationsById.delete(oldest.id);
     }
+    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto6.randomBytes(8).toString("hex")}`;
+    const rehydratedMessages = Array.isArray(params.priorMessages) ? params.priorMessages.slice(-24).map((turn, idx) => ({
+      id: `msg_prev_${idx}_${crypto6.randomBytes(3).toString("hex")}`,
+      role: turn.role,
+      content: turn.content,
+      createdAt: now
+    })) : [];
     conversation = {
-      id: `cnv_${crypto5.randomBytes(8).toString("hex")}`,
+      id: safeConversationId,
       userId: params.userId,
-      title: buildConversationTitle(params.userPrompt),
+      title: params.conversationTitle && params.conversationTitle.trim().slice(0, 80) || buildConversationTitle(rehydratedMessages[0]?.content || params.userPrompt),
       projectId: params.projectId ?? null,
       mode: params.mode,
-      messages: [],
+      messages: rehydratedMessages,
       createdAt: now,
       updatedAt: now
     };
@@ -4074,23 +4997,30 @@ async function appendConversationExchange(params) {
     if (params.projectId !== void 0) {
       conversation.projectId = params.projectId;
     }
+    if (params.replaceFromMessageId) {
+      const cutIdx = conversation.messages.findIndex((m) => m.id === params.replaceFromMessageId);
+      if (cutIdx >= 0) {
+        conversation.messages = conversation.messages.slice(0, cutIdx);
+      }
+    }
   }
   const userMessage = {
-    id: `msg_${crypto5.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto6.randomBytes(6).toString("hex")}`,
     role: "user",
     content: params.userPrompt,
     createdAt: now,
     ...params.attachmentNames && params.attachmentNames.length > 0 ? { attachmentNames: params.attachmentNames } : {}
   };
   const assistantMessage = {
-    id: `msg_${crypto5.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto6.randomBytes(6).toString("hex")}`,
     role: "assistant",
     content: params.assistantReply,
     createdAt: replyNow,
     model: params.model,
     ...params.processSteps && params.processSteps.length > 0 ? { processSteps: params.processSteps } : {},
     ...params.thoughts ? { thoughts: params.thoughts } : {},
-    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {}
+    ...typeof params.durationMs === "number" ? { durationMs: params.durationMs } : {},
+    ...typeof params.tokensUsed === "number" ? { tokensUsed: params.tokensUsed } : {}
   };
   conversation.messages.push(userMessage, assistantMessage);
   if (conversation.messages.length > MAX_MESSAGES_PER_CONVERSATION) {
@@ -4134,7 +5064,7 @@ async function createUserSavedItem(userId, input) {
     if (oldest) store.savedById.delete(oldest.id);
   }
   const item = {
-    id: `sav_${crypto5.randomBytes(8).toString("hex")}`,
+    id: `sav_${crypto6.randomBytes(8).toString("hex")}`,
     userId,
     title: input.title.trim().slice(0, 120) || "Saved response",
     content: input.content.trim().slice(0, 32e3),
@@ -4220,171 +5150,316 @@ function getDashboardSummary(userId, aiStatus) {
     aiStatus
   };
 }
-
-// src/lib/firebase-admin.ts
-import { getApp, getApps, initializeApp } from "firebase-admin/app";
-import { getAuth } from "firebase-admin/auth";
-
-// firebase-applet-config.json
-var firebase_applet_config_default = {
-  projectId: "modular-hangout-3t3g1",
-  appId: "1:134358556055:web:d7771b366d48d7be1838d2",
-  apiKey: "AIzaSyBsbaG-hk97JQ0Uwd1Ekan2Kw5vJPTduvo",
-  authDomain: "modular-hangout-3t3g1.firebaseapp.com",
-  firestoreDatabaseId: "ai-studio-prismaiintro-7cdf8229-b721-44cc-b2f3-77b4047120b8",
-  storageBucket: "modular-hangout-3t3g1.firebasestorage.app",
-  messagingSenderId: "134358556055",
-  measurementId: "",
-  oAuthClientId: "134358556055-ccsip2qblq7lecn0ih3292u51lpst6cl.apps.googleusercontent.com",
-  recaptchaSiteKey: ""
-};
-
-// src/lib/firebase-admin.ts
-var adminApp = getApps().length ? getApp() : initializeApp({
-  projectId: firebase_applet_config_default.projectId
+function listUserCodeReviews(userId) {
+  const store = getStore4();
+  return Array.from(store.codeReviewsById.values()).filter((r) => r.userId === userId).sort((a, b) => (Date.parse(b.analyzedAt) || 0) - (Date.parse(a.analyzedAt) || 0));
+}
+async function saveUserCodeReview(userId, review) {
+  const store = getStore4();
+  const existing = listUserCodeReviews(userId);
+  if (existing.length >= MAX_REVIEWS_PER_USER) {
+    const oldest = existing[existing.length - 1];
+    if (oldest) store.codeReviewsById.delete(oldest.scanId);
+  }
+  const record = {
+    ...review,
+    userId,
+    sourceLabel: review.sourceLabel.slice(0, 120),
+    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}
+  };
+  store.codeReviewsById.set(record.scanId, record);
+  await flushWorkspaceStore();
+  return record;
+}
+async function deleteUserCodeReview(userId, scanId) {
+  const store = getStore4();
+  const record = store.codeReviewsById.get(scanId);
+  if (!record || record.userId !== userId) return false;
+  store.codeReviewsById.delete(scanId);
+  await flushWorkspaceStore();
+  return true;
+}
+var KV_WORKSPACE_KEY, isVercel2, DATA_DIR2, DB_FILE2, MAX_PROJECTS_PER_USER, MAX_CONVERSATIONS_PER_USER, MAX_MESSAGES_PER_CONVERSATION, MAX_SAVED_PER_USER, MAX_REVIEWS_PER_USER, globalRef2;
+var init_workspaceStore = __esm({
+  "server/workspaceStore.ts"() {
+    KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
+    isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path4.resolve(process.cwd(), ".data");
+    DB_FILE2 = path4.join(DATA_DIR2, "prism-workspace-db.json");
+    MAX_PROJECTS_PER_USER = 60;
+    MAX_CONVERSATIONS_PER_USER = 100;
+    MAX_MESSAGES_PER_CONVERSATION = 100;
+    MAX_SAVED_PER_USER = 120;
+    MAX_REVIEWS_PER_USER = 25;
+    globalRef2 = globalThis;
+  }
 });
-var adminAuth = getAuth(adminApp);
-function isFirebaseAdminConfigured() {
-  return Boolean(
-    firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
-  );
-}
-
-// src/middleware/auth.ts
-async function verifyFirebaseBearerToken(token) {
-  const trimmed = token.trim();
-  if (!trimmed || trimmed.split(".").length !== 3) {
-    return null;
-  }
-  try {
-    return await adminAuth.verifyIdToken(trimmed);
-  } catch {
-    return null;
-  }
-}
-
-// src/db/index.ts
-import { drizzle } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
 
 // src/db/schema.ts
 var schema_exports = {};
 __export(schema_exports, {
   conversations: () => conversations,
   conversationsRelations: () => conversationsRelations,
+  groqSettings: () => groqSettings,
   messages: () => messages,
   messagesRelations: () => messagesRelations,
   projects: () => projects,
   projectsRelations: () => projectsRelations,
   savedItems: () => savedItems,
   savedItemsRelations: () => savedItemsRelations,
+  teamAuditLogs: () => teamAuditLogs,
+  teamDocumentBlobs: () => teamDocumentBlobs,
+  teamDocumentVersions: () => teamDocumentVersions,
+  teamDocumentVersionsRelations: () => teamDocumentVersionsRelations,
+  teamDocuments: () => teamDocuments,
+  teamDocumentsRelations: () => teamDocumentsRelations,
+  teamMemberBindings: () => teamMemberBindings,
+  teamPromptArchives: () => teamPromptArchives,
+  teamTasks: () => teamTasks,
   users: () => users,
   usersRelations: () => usersRelations
 });
 import { relations } from "drizzle-orm";
-import { integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
-var users = pgTable("users", {
-  id: serial("id").primaryKey(),
-  uid: text("uid").notNull().unique(),
-  email: text("email").notNull(),
-  name: text("name").notNull(),
-  theme: text("theme").notNull().default("dark"),
-  defaultProjectId: text("default_project_id"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
+import { boolean, integer, pgTable, serial, text, timestamp } from "drizzle-orm/pg-core";
+var users, projects, conversations, messages, savedItems, teamMemberBindings, teamDocuments, teamDocumentVersions, teamDocumentBlobs, teamTasks, teamPromptArchives, teamAuditLogs, groqSettings, usersRelations, projectsRelations, conversationsRelations, messagesRelations, savedItemsRelations, teamDocumentsRelations, teamDocumentVersionsRelations;
+var init_schema = __esm({
+  "src/db/schema.ts"() {
+    users = pgTable("users", {
+      id: serial("id").primaryKey(),
+      uid: text("uid").notNull().unique(),
+      email: text("email").notNull(),
+      name: text("name").notNull(),
+      theme: text("theme").notNull().default("dark"),
+      defaultProjectId: text("default_project_id"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    projects = pgTable("projects", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      name: text("name").notNull(),
+      description: text("description").notNull().default(""),
+      notes: text("notes").notNull().default(""),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    conversations = pgTable("conversations", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      mode: text("mode").notNull().default("general"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    messages = pgTable("messages", {
+      id: text("id").primaryKey(),
+      conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      role: text("role").notNull(),
+      content: text("content").notNull(),
+      model: text("model"),
+      thoughts: text("thoughts"),
+      durationMs: integer("duration_ms"),
+      tokensUsed: integer("tokens_used"),
+      attachmentNamesJson: text("attachment_names_json"),
+      processStepsJson: text("process_steps_json"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    savedItems = pgTable("saved_items", {
+      id: text("id").primaryKey(),
+      userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
+      conversationId: text("conversation_id").references(() => conversations.id, {
+        onDelete: "set null"
+      }),
+      projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
+      title: text("title").notNull(),
+      content: text("content").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamMemberBindings = pgTable("team_member_bindings", {
+      memberKey: text("member_key").primaryKey(),
+      displayName: text("display_name").notNull(),
+      code: text("code").notNull(),
+      role: text("role").notNull(),
+      emailsJson: text("emails_json").notNull().default("[]"),
+      userIdsJson: text("user_ids_json").notNull().default("[]"),
+      updatedBy: text("updated_by"),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamDocuments = pgTable("team_documents", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      subfolder: text("subfolder").notNull(),
+      title: text("title").notNull(),
+      fileName: text("file_name").notNull(),
+      docType: text("doc_type").notNull().default("markdown"),
+      mimeType: text("mime_type").notNull().default("text/markdown"),
+      content: text("content").notNull().default(""),
+      fileSize: integer("file_size").notNull().default(0),
+      storageKey: text("storage_key"),
+      origin: text("origin").notNull().default("new"),
+      sharedWithTeam: boolean("shared_with_team").notNull().default(false),
+      approvalStatus: text("approval_status").notNull().default("draft"),
+      linkedProjectId: text("linked_project_id"),
+      linkedTaskId: text("linked_task_id"),
+      linkedPrUrl: text("linked_pr_url"),
+      aiGeneratedLabel: text("ai_generated_label"),
+      createdByUserId: text("created_by_user_id").notNull(),
+      createdByName: text("created_by_name").notNull(),
+      updatedByUserId: text("updated_by_user_id").notNull(),
+      updatedByName: text("updated_by_name").notNull(),
+      reviewedByName: text("reviewed_by_name"),
+      reviewComment: text("review_comment"),
+      reviewedAt: timestamp("reviewed_at"),
+      versionCount: integer("version_count").notNull().default(1),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamDocumentVersions = pgTable("team_document_versions", {
+      id: text("id").primaryKey(),
+      documentId: text("document_id").notNull().references(() => teamDocuments.id, { onDelete: "cascade" }),
+      versionNumber: integer("version_number").notNull(),
+      title: text("title").notNull(),
+      content: text("content").notNull().default(""),
+      editedByUserId: text("edited_by_user_id").notNull(),
+      editedByName: text("edited_by_name").notNull(),
+      changeSummary: text("change_summary").notNull().default("Updated document"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamDocumentBlobs = pgTable("team_document_blobs", {
+      storageKey: text("storage_key").primaryKey(),
+      mimeType: text("mime_type").notNull(),
+      dataBase64: text("data_base64").notNull(),
+      size: integer("size").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    teamTasks = pgTable("team_tasks", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      title: text("title").notNull(),
+      description: text("description").notNull().default(""),
+      status: text("status").notNull().default("todo"),
+      priority: text("priority").notNull().default("medium"),
+      projectId: text("project_id"),
+      linkedDocIdsJson: text("linked_doc_ids_json").notNull().default("[]"),
+      linkedPrUrl: text("linked_pr_url"),
+      implementationReportDocId: text("implementation_report_doc_id"),
+      createdByUserId: text("created_by_user_id").notNull(),
+      createdByName: text("created_by_name").notNull(),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull(),
+      completedAt: timestamp("completed_at")
+    });
+    teamPromptArchives = pgTable("team_prompt_archives", {
+      id: text("id").primaryKey(),
+      memberKey: text("member_key").notNull(),
+      userId: text("user_id").notNull(),
+      userName: text("user_name").notNull(),
+      folderPath: text("folder_path").notNull(),
+      promptText: text("prompt_text").notNull(),
+      secretsRedactedCount: integer("secrets_redacted_count").notNull().default(0),
+      projectId: text("project_id"),
+      taskId: text("task_id"),
+      provider: text("provider").notNull().default("gemini"),
+      model: text("model").notNull().default("gemini-3.5-flash-lite"),
+      executionStatus: text("execution_status").notNull().default("Submitted"),
+      origin: text("origin").notNull().default("new"),
+      conversationId: text("conversation_id"),
+      assistantMessageId: text("assistant_message_id"),
+      responseExcerpt: text("response_excerpt"),
+      errorMessage: text("error_message"),
+      durationMs: integer("duration_ms"),
+      tokensUsed: integer("tokens_used"),
+      switchedFromModel: text("switched_from_model"),
+      createdAt: timestamp("created_at").defaultNow().notNull(),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    teamAuditLogs = pgTable("team_audit_logs", {
+      id: text("id").primaryKey(),
+      actorUserId: text("actor_user_id").notNull(),
+      actorName: text("actor_name").notNull(),
+      actorMemberKey: text("actor_member_key"),
+      action: text("action").notNull(),
+      targetType: text("target_type").notNull(),
+      targetId: text("target_id").notNull(),
+      targetMemberKey: text("target_member_key"),
+      summary: text("summary").notNull(),
+      metadataJson: text("metadata_json"),
+      createdAt: timestamp("created_at").defaultNow().notNull()
+    });
+    groqSettings = pgTable("groq_settings", {
+      id: text("id").primaryKey(),
+      enabled: boolean("enabled").notNull().default(true),
+      defaultModel: text("default_model").notNull().default("llama-3.3-70b-versatile"),
+      temperatureMilli: integer("temperature_milli").notNull().default(300),
+      maxTokens: integer("max_tokens").notNull().default(2048),
+      encryptedApiKey: text("encrypted_api_key"),
+      maskedKeyHint: text("masked_key_hint"),
+      updatedBy: text("updated_by"),
+      updatedAt: timestamp("updated_at").defaultNow().notNull()
+    });
+    usersRelations = relations(users, ({ many }) => ({
+      projects: many(projects),
+      conversations: many(conversations),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    projectsRelations = relations(projects, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [projects.userId],
+        references: [users.id]
+      }),
+      conversations: many(conversations),
+      savedItems: many(savedItems)
+    }));
+    conversationsRelations = relations(conversations, ({ one, many }) => ({
+      owner: one(users, {
+        fields: [conversations.userId],
+        references: [users.id]
+      }),
+      project: one(projects, {
+        fields: [conversations.projectId],
+        references: [projects.id]
+      }),
+      messages: many(messages),
+      savedItems: many(savedItems)
+    }));
+    messagesRelations = relations(messages, ({ one }) => ({
+      conversation: one(conversations, {
+        fields: [messages.conversationId],
+        references: [conversations.id]
+      }),
+      owner: one(users, {
+        fields: [messages.userId],
+        references: [users.id]
+      })
+    }));
+    savedItemsRelations = relations(savedItems, ({ one }) => ({
+      owner: one(users, {
+        fields: [savedItems.userId],
+        references: [users.id]
+      }),
+      conversation: one(conversations, {
+        fields: [savedItems.conversationId],
+        references: [conversations.id]
+      }),
+      project: one(projects, {
+        fields: [savedItems.projectId],
+        references: [projects.id]
+      })
+    }));
+    teamDocumentsRelations = relations(teamDocuments, ({ many }) => ({
+      versions: many(teamDocumentVersions)
+    }));
+    teamDocumentVersionsRelations = relations(teamDocumentVersions, ({ one }) => ({
+      document: one(teamDocuments, {
+        fields: [teamDocumentVersions.documentId],
+        references: [teamDocuments.id]
+      })
+    }));
+  }
 });
-var projects = pgTable("projects", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  name: text("name").notNull(),
-  description: text("description").notNull().default(""),
-  notes: text("notes").notNull().default(""),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
-});
-var conversations = pgTable("conversations", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-  title: text("title").notNull(),
-  mode: text("mode").notNull().default("general"),
-  createdAt: timestamp("created_at").defaultNow().notNull(),
-  updatedAt: timestamp("updated_at").defaultNow().notNull()
-});
-var messages = pgTable("messages", {
-  id: text("id").primaryKey(),
-  conversationId: text("conversation_id").notNull().references(() => conversations.id, { onDelete: "cascade" }),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  role: text("role").notNull(),
-  content: text("content").notNull(),
-  model: text("model"),
-  thoughts: text("thoughts"),
-  durationMs: integer("duration_ms"),
-  attachmentNamesJson: text("attachment_names_json"),
-  processStepsJson: text("process_steps_json"),
-  createdAt: timestamp("created_at").defaultNow().notNull()
-});
-var savedItems = pgTable("saved_items", {
-  id: text("id").primaryKey(),
-  userId: integer("user_id").notNull().references(() => users.id, { onDelete: "cascade" }),
-  conversationId: text("conversation_id").references(() => conversations.id, {
-    onDelete: "set null"
-  }),
-  projectId: text("project_id").references(() => projects.id, { onDelete: "set null" }),
-  title: text("title").notNull(),
-  content: text("content").notNull(),
-  createdAt: timestamp("created_at").defaultNow().notNull()
-});
-var usersRelations = relations(users, ({ many }) => ({
-  projects: many(projects),
-  conversations: many(conversations),
-  messages: many(messages),
-  savedItems: many(savedItems)
-}));
-var projectsRelations = relations(projects, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [projects.userId],
-    references: [users.id]
-  }),
-  conversations: many(conversations),
-  savedItems: many(savedItems)
-}));
-var conversationsRelations = relations(conversations, ({ one, many }) => ({
-  owner: one(users, {
-    fields: [conversations.userId],
-    references: [users.id]
-  }),
-  project: one(projects, {
-    fields: [conversations.projectId],
-    references: [projects.id]
-  }),
-  messages: many(messages),
-  savedItems: many(savedItems)
-}));
-var messagesRelations = relations(messages, ({ one }) => ({
-  conversation: one(conversations, {
-    fields: [messages.conversationId],
-    references: [conversations.id]
-  }),
-  owner: one(users, {
-    fields: [messages.userId],
-    references: [users.id]
-  })
-}));
-var savedItemsRelations = relations(savedItems, ({ one }) => ({
-  owner: one(users, {
-    fields: [savedItems.userId],
-    references: [users.id]
-  }),
-  conversation: one(conversations, {
-    fields: [savedItems.conversationId],
-    references: [conversations.id]
-  }),
-  project: one(projects, {
-    fields: [savedItems.projectId],
-    references: [projects.id]
-  })
-}));
 
 // src/db/index.ts
 function isCloudSqlConfigured() {
@@ -4392,9 +5467,14 @@ function isCloudSqlConfigured() {
     process.env["SQL_HOST"] && process.env["SQL_USER"] && process.env["SQL_PASSWORD"] && process.env["SQL_DB_NAME"]
   );
 }
-var createPool = () => {
+async function createPool() {
   if (!global._postgresPool) {
-    global._postgresPool = new Pool({
+    const pgModule = await import("pg");
+    const PoolCtor = pgModule.Pool ?? pgModule.default?.Pool;
+    if (!PoolCtor) {
+      throw new Error("PostgreSQL Pool constructor is unavailable.");
+    }
+    global._postgresPool = new PoolCtor({
       host: process.env["SQL_HOST"],
       user: process.env["SQL_USER"],
       password: process.env["SQL_PASSWORD"],
@@ -4407,18 +5487,5858 @@ var createPool = () => {
     });
   }
   return global._postgresPool;
-};
-var pool = createPool();
-var db = drizzle(pool, { schema: schema_exports });
+}
+async function getDb() {
+  if (!global._postgresDb) {
+    const [{ drizzle }, pool] = await Promise.all([
+      import("drizzle-orm/node-postgres"),
+      createPool()
+    ]);
+    global._postgresDb = drizzle(pool, { schema: schema_exports });
+  }
+  return global._postgresDb;
+}
+var init_db = __esm({
+  "src/db/index.ts"() {
+    init_schema();
+  }
+});
+
+// server/config/groq.ts
+import Groq from "groq-sdk";
+function isValidGroqModel(value) {
+  return value === "llama-3.3-70b-versatile" || value === "llama-3.1-8b-instant" || value === "mixtral-8x7b-32768" || value === "gemma2-9b-it";
+}
+function formatGroqModelLabel(model) {
+  return isValidGroqModel(model) ? GROQ_MODEL_LABELS[model] : model;
+}
+function buildGroqFallbackOrder(preferredModel) {
+  const orderedIds = GROQ_MODELS.map((m) => m.id);
+  if (isValidGroqModel(preferredModel)) {
+    return [preferredModel, ...orderedIds.filter((id) => id !== preferredModel)];
+  }
+  return orderedIds;
+}
+function isPlaceholderOrEmptyGroqKey(raw) {
+  if (typeof raw !== "string") return true;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length < 12) return true;
+  const lower = trimmed.toLowerCase();
+  return lower === "your_groq_api_key_here" || lower === "my_groq_api_key" || lower.startsWith("your_") || lower.includes("placeholder");
+}
+function maskGroqKeyHint(key) {
+  if (!key || isPlaceholderOrEmptyGroqKey(key)) return null;
+  const trimmed = key.trim();
+  if (trimmed.length <= 10) return "\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022";
+  return `${trimmed.slice(0, 4)}...${trimmed.slice(-4)}`;
+}
+function createGroqClient(apiKey) {
+  return new Groq({
+    apiKey,
+    timeout: GROQ_TIMEOUT_MS,
+    // Retries disabled here so the PRISM fallback chain immediately switches models on 429/error
+    maxRetries: 0
+  });
+}
+var GROQ_MODELS, GROQ_DEFAULT_MODEL, GROQ_DEFAULT_TEMPERATURE, GROQ_DEFAULT_MAX_TOKENS, GROQ_RATE_LIMIT_PER_MIN, GROQ_TIMEOUT_MS, GROQ_MODEL_LABELS;
+var init_groq = __esm({
+  "server/config/groq.ts"() {
+    GROQ_MODELS = [
+      {
+        id: "llama-3.3-70b-versatile",
+        label: "Llama 3.3 70B",
+        tier: "primary",
+        note: "Primary \xB7 Balanced intelligence & speed"
+      },
+      {
+        id: "llama-3.1-8b-instant",
+        label: "Llama 3.1 8B Instant",
+        tier: "fallback",
+        note: "Fallback 1 \xB7 Fastest ultra-low latency"
+      },
+      {
+        id: "mixtral-8x7b-32768",
+        label: "Mixtral 8x7B",
+        tier: "fallback",
+        note: "Fallback 2 \xB7 32K context mixture-of-experts"
+      },
+      {
+        id: "gemma2-9b-it",
+        label: "Gemma 2 9B",
+        tier: "fallback",
+        note: "Fallback 3 \xB7 Compact reasoning fallback"
+      }
+    ];
+    GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile";
+    GROQ_DEFAULT_TEMPERATURE = 0.3;
+    GROQ_DEFAULT_MAX_TOKENS = 2048;
+    GROQ_RATE_LIMIT_PER_MIN = 30;
+    GROQ_TIMEOUT_MS = 32e3;
+    GROQ_MODEL_LABELS = {
+      "llama-3.3-70b-versatile": "Llama 3.3 70B",
+      "llama-3.1-8b-instant": "Llama 3.1 8B Instant",
+      "mixtral-8x7b-32768": "Mixtral 8x7B",
+      "gemma2-9b-it": "Gemma 2 9B"
+    };
+  }
+});
+
+// server/groqService.ts
+import crypto7 from "node:crypto";
+import fs5 from "node:fs";
+import path5 from "node:path";
+import { eq } from "drizzle-orm";
+function defaultStoredSettings() {
+  return {
+    enabled: true,
+    defaultModel: GROQ_DEFAULT_MODEL,
+    temperatureMilli: Math.round(GROQ_DEFAULT_TEMPERATURE * 1e3),
+    maxTokens: GROQ_DEFAULT_MAX_TOKENS,
+    encryptedApiKey: null,
+    maskedKeyHint: null,
+    updatedBy: null,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+}
+function getCipherSecretKey() {
+  const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
+  if (envSecret.length >= 16) {
+    return crypto7.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
+  }
+  try {
+    if (!fs5.existsSync(DATA_DIR3)) {
+      fs5.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    if (fs5.existsSync(CIPHER_SEED_FILE)) {
+      const existing = fs5.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
+      if (existing.length >= 32) {
+        return crypto7.createHash("sha256").update(existing).digest();
+      }
+    }
+    const seed = crypto7.randomBytes(32).toString("hex");
+    fs5.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
+    return crypto7.createHash("sha256").update(seed).digest();
+  } catch {
+    return crypto7.createHash("sha256").update("prism-groq-ephemeral-fallback").digest();
+  }
+}
+function encryptApiKey(plaintext) {
+  const key = getCipherSecretKey();
+  const iv = crypto7.randomBytes(12);
+  const cipher = crypto7.createCipheriv("aes-256-gcm", key, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const tag = cipher.getAuthTag();
+  return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
+}
+function decryptApiKey(payload) {
+  if (!payload || typeof payload !== "string") return null;
+  const parts = payload.split(".");
+  if (parts.length !== 3) return null;
+  try {
+    const key = getCipherSecretKey();
+    const iv = Buffer.from(parts[0], "base64url");
+    const tag = Buffer.from(parts[1], "base64url");
+    const ciphertext = Buffer.from(parts[2], "base64url");
+    const decipher = crypto7.createDecipheriv("aes-256-gcm", key, iv);
+    decipher.setAuthTag(tag);
+    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+    return isPlaceholderOrEmptyGroqKey(decrypted) ? null : decrypted.trim();
+  } catch {
+    return null;
+  }
+}
+function getKvConfig5() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function loadSettingsFromDisk() {
+  if (globalRef3.__prismGroqSettingsCache) return globalRef3.__prismGroqSettingsCache;
+  try {
+    if (fs5.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs5.readFileSync(SETTINGS_FILE, "utf8"));
+      const merged = {
+        ...defaultStoredSettings(),
+        ...parsed,
+        defaultModel: isValidGroqModel(parsed.defaultModel) ? parsed.defaultModel : GROQ_DEFAULT_MODEL,
+        temperatureMilli: typeof parsed.temperatureMilli === "number" ? Math.min(1e3, Math.max(0, Math.round(parsed.temperatureMilli))) : Math.round(GROQ_DEFAULT_TEMPERATURE * 1e3),
+        maxTokens: typeof parsed.maxTokens === "number" ? Math.min(8192, Math.max(64, Math.round(parsed.maxTokens))) : GROQ_DEFAULT_MAX_TOKENS
+      };
+      globalRef3.__prismGroqSettingsCache = merged;
+      return merged;
+    }
+  } catch {
+  }
+  const fresh = defaultStoredSettings();
+  globalRef3.__prismGroqSettingsCache = fresh;
+  return fresh;
+}
+function persistSettingsToDisk(next) {
+  globalRef3.__prismGroqSettingsCache = next;
+  try {
+    if (!fs5.existsSync(DATA_DIR3)) {
+      fs5.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    }
+    const tmp = `${SETTINGS_FILE}.${crypto7.randomBytes(4).toString("hex")}.tmp`;
+    fs5.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
+    fs5.renameSync(tmp, SETTINGS_FILE);
+  } catch {
+  }
+}
+async function loadStoredGroqSettings() {
+  if (isCloudSqlConfigured()) {
+    try {
+      const db = await getDb();
+      const rows = await db.select().from(groqSettings).where(eq(groqSettings.id, "default")).limit(1);
+      if (rows[0]) {
+        const r = rows[0];
+        return {
+          enabled: Boolean(r.enabled),
+          defaultModel: isValidGroqModel(r.defaultModel) ? r.defaultModel : GROQ_DEFAULT_MODEL,
+          temperatureMilli: Math.min(1e3, Math.max(0, r.temperatureMilli)),
+          maxTokens: Math.min(8192, Math.max(64, r.maxTokens)),
+          encryptedApiKey: r.encryptedApiKey ?? null,
+          maskedKeyHint: r.maskedKeyHint ?? null,
+          updatedBy: r.updatedBy ?? null,
+          updatedAt: r.updatedAt instanceof Date ? r.updatedAt.toISOString() : (/* @__PURE__ */ new Date()).toISOString()
+        };
+      }
+      const seeded = defaultStoredSettings();
+      await db.insert(groqSettings).values({
+        id: "default",
+        enabled: seeded.enabled,
+        defaultModel: seeded.defaultModel,
+        temperatureMilli: seeded.temperatureMilli,
+        maxTokens: seeded.maxTokens,
+        updatedBy: "system",
+        updatedAt: /* @__PURE__ */ new Date()
+      }).onConflictDoNothing();
+      return seeded;
+    } catch {
+    }
+  }
+  const kv = getKvConfig5();
+  if (kv) {
+    try {
+      const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_GROQ_KEY)}`, {
+        headers: { Authorization: `Bearer ${kv.token}` }
+      });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (typeof data.result === "string" && data.result.length > 0) {
+          const parsed = JSON.parse(data.result);
+          globalRef3.__prismGroqSettingsCache = parsed;
+          return parsed;
+        }
+      }
+    } catch {
+    }
+  }
+  return loadSettingsFromDisk();
+}
+async function saveStoredGroqSettings(next) {
+  persistSettingsToDisk(next);
+  if (isCloudSqlConfigured()) {
+    const db = await getDb();
+    await db.insert(groqSettings).values({
+      id: "default",
+      enabled: next.enabled,
+      defaultModel: next.defaultModel,
+      temperatureMilli: next.temperatureMilli,
+      maxTokens: next.maxTokens,
+      encryptedApiKey: next.encryptedApiKey,
+      maskedKeyHint: next.maskedKeyHint,
+      updatedBy: next.updatedBy,
+      updatedAt: /* @__PURE__ */ new Date()
+    }).onConflictDoUpdate({
+      target: groqSettings.id,
+      set: {
+        enabled: next.enabled,
+        defaultModel: next.defaultModel,
+        temperatureMilli: next.temperatureMilli,
+        maxTokens: next.maxTokens,
+        encryptedApiKey: next.encryptedApiKey,
+        maskedKeyHint: next.maskedKeyHint,
+        updatedBy: next.updatedBy,
+        updatedAt: /* @__PURE__ */ new Date()
+      }
+    });
+  }
+  const kv = getKvConfig5();
+  if (kv) {
+    try {
+      await fetch(`${kv.url}/set/${encodeURIComponent(KV_GROQ_KEY)}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${kv.token}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(next)
+      });
+    } catch {
+    }
+  }
+  return next;
+}
+async function resolveEffectiveGroqConfig() {
+  const stored = await loadStoredGroqSettings();
+  const decryptedSavedKey = decryptApiKey(stored.encryptedApiKey);
+  const envKeyRaw = (process.env["GROQ_API_KEY"] || "").trim();
+  const hasStoredKey = Boolean(decryptedSavedKey);
+  const hasEnvKey = !isPlaceholderOrEmptyGroqKey(envKeyRaw);
+  if (decryptedSavedKey) {
+    return {
+      stored,
+      apiKey: decryptedSavedKey,
+      keySource: "admin_settings",
+      maskedKeyHint: stored.maskedKeyHint || maskGroqKeyHint(decryptedSavedKey),
+      hasStoredKey,
+      hasEnvKey
+    };
+  }
+  if (hasEnvKey) {
+    return {
+      stored,
+      apiKey: envKeyRaw,
+      keySource: "env",
+      maskedKeyHint: maskGroqKeyHint(envKeyRaw),
+      hasStoredKey,
+      hasEnvKey
+    };
+  }
+  return {
+    stored,
+    apiKey: null,
+    keySource: "none",
+    maskedKeyHint: null,
+    hasStoredKey,
+    hasEnvKey
+  };
+}
+async function getSanitizedGroqSettings(canEdit) {
+  const { stored, apiKey, keySource, maskedKeyHint, hasStoredKey, hasEnvKey } = await resolveEffectiveGroqConfig();
+  return {
+    enabled: stored.enabled,
+    defaultModel: stored.defaultModel,
+    temperature: Number((stored.temperatureMilli / 1e3).toFixed(2)),
+    maxTokens: stored.maxTokens,
+    hasStoredKey,
+    hasEnvKey,
+    configured: Boolean(apiKey),
+    keySource,
+    maskedKey: maskedKeyHint,
+    rateLimitPerMin: GROQ_RATE_LIMIT_PER_MIN,
+    updatedBy: stored.updatedBy,
+    updatedAt: stored.updatedAt,
+    availableModels: GROQ_MODELS,
+    canEdit
+  };
+}
+async function updateGroqAdminSettings(params) {
+  const current = await loadStoredGroqSettings();
+  const nextEnabled = typeof params.enabled === "boolean" ? params.enabled : current.enabled;
+  const nextModel = isValidGroqModel(params.defaultModel) ? params.defaultModel : current.defaultModel;
+  const nextTempMilli = typeof params.temperature === "number" && Number.isFinite(params.temperature) ? Math.min(1e3, Math.max(0, Math.round(params.temperature * 1e3))) : current.temperatureMilli;
+  const nextMaxTokens = typeof params.maxTokens === "number" && Number.isFinite(params.maxTokens) ? Math.min(8192, Math.max(64, Math.round(params.maxTokens))) : current.maxTokens;
+  let nextEncryptedKey = current.encryptedApiKey;
+  let nextMask = current.maskedKeyHint;
+  if (params.clearApiKey) {
+    nextEncryptedKey = null;
+    nextMask = null;
+  } else if (typeof params.apiKey === "string" && params.apiKey.trim()) {
+    const cleaned = params.apiKey.trim();
+    if (isPlaceholderOrEmptyGroqKey(cleaned)) {
+      throw new GroqServiceError(
+        "Please enter a valid Groq API key (not a placeholder).",
+        400,
+        "INVALID_GROQ_KEY_FORMAT"
+      );
+    }
+    nextEncryptedKey = encryptApiKey(cleaned);
+    nextMask = maskGroqKeyHint(cleaned);
+  }
+  await saveStoredGroqSettings({
+    enabled: nextEnabled,
+    defaultModel: nextModel,
+    temperatureMilli: nextTempMilli,
+    maxTokens: nextMaxTokens,
+    encryptedApiKey: nextEncryptedKey,
+    maskedKeyHint: nextMask,
+    updatedBy: params.actorName,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  return getSanitizedGroqSettings(true);
+}
+function classifyGroqError(err) {
+  const status = typeof err === "object" && err !== null && "status" in err ? Number(err.status) : void 0;
+  const rawMsg = err instanceof Error ? err.message : String(err || "");
+  if (status === 401 || status === 403 || /invalid api key|unauthorized/i.test(rawMsg)) {
+    return {
+      isAuthError: true,
+      isRateLimit: false,
+      safeReason: "Groq API key is invalid or unauthorized. Ask Priyatham to update it in Settings."
+    };
+  }
+  if (status === 429 || /rate[_\s-]*limit|too many requests|429/i.test(rawMsg)) {
+    return {
+      isAuthError: false,
+      isRateLimit: true,
+      safeReason: "Groq rate limit reached"
+    };
+  }
+  if (/timeout|timed out|abort/i.test(rawMsg)) {
+    return {
+      isAuthError: false,
+      isRateLimit: false,
+      safeReason: "Model timed out"
+    };
+  }
+  return {
+    isAuthError: false,
+    isRateLimit: false,
+    safeReason: status ? `Model error (HTTP ${status})` : "Temporary Groq model error"
+  };
+}
+function buildGroqMessages(prompt, options) {
+  const msgs = [
+    {
+      role: "system",
+      content: options.systemPrompt?.trim() || "You are PRISM AI running on Groq high-speed inference. Provide clear, accurate, grounded answers in clean Markdown."
+    }
+  ];
+  if (Array.isArray(options.history)) {
+    for (const h of options.history.slice(-14)) {
+      if ((h.role === "user" || h.role === "assistant") && h.content.trim()) {
+        msgs.push({ role: h.role, content: h.content.slice(0, 1e4) });
+      }
+    }
+  }
+  msgs.push({ role: "user", content: prompt });
+  return msgs;
+}
+async function askGroq(prompt, options = {}) {
+  const startedAt = Date.now();
+  const { stored, apiKey } = await resolveEffectiveGroqConfig();
+  if (!stored.enabled && !options.apiKeyOverride) {
+    throw new GroqServiceError(
+      "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+      403,
+      "GROQ_DISABLED"
+    );
+  }
+  const effectiveKey = options.apiKeyOverride && !isPlaceholderOrEmptyGroqKey(options.apiKeyOverride) ? options.apiKeyOverride.trim() : apiKey;
+  if (!effectiveKey) {
+    throw new GroqServiceError(
+      "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+      422,
+      "GROQ_NOT_CONFIGURED"
+    );
+  }
+  const temperature = typeof options.temperature === "number" && Number.isFinite(options.temperature) ? Math.min(1, Math.max(0, options.temperature)) : stored.temperatureMilli / 1e3;
+  const maxTokens = typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens) ? Math.min(8192, Math.max(64, Math.round(options.maxTokens))) : stored.maxTokens;
+  const fallbackOrder = buildGroqFallbackOrder(options.model || stored.defaultModel);
+  const initialModel = fallbackOrder[0];
+  const client = createGroqClient(effectiveKey);
+  const messages2 = buildGroqMessages(prompt, options);
+  const fallbackEvents = [];
+  for (let i = 0; i < fallbackOrder.length; i += 1) {
+    const candidateModel = fallbackOrder[i];
+    if (options.signal?.aborted) {
+      throw new GroqServiceError("Request cancelled.", 499, "ABORTED");
+    }
+    try {
+      const completion = await client.chat.completions.create(
+        {
+          model: candidateModel,
+          messages: messages2,
+          temperature,
+          max_tokens: maxTokens
+        },
+        options.signal ? { signal: options.signal } : void 0
+      );
+      const text2 = completion.choices?.[0]?.message?.content?.trim() || "";
+      if (!text2) {
+        throw new Error("Empty response returned by Groq model");
+      }
+      const tokensUsed = typeof completion.usage?.total_tokens === "number" ? completion.usage.total_tokens : Math.max(1, Math.round((prompt.length + text2.length) / 4));
+      return {
+        text: text2,
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed,
+        durationMs: Date.now() - startedAt,
+        status: "completed",
+        switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+        fallbackEvents
+      };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw new GroqServiceError("Request cancelled.", 499, "ABORTED");
+      }
+      const classified = classifyGroqError(err);
+      if (classified.isAuthError) {
+        throw new GroqServiceError(classified.safeReason, 401, "GROQ_AUTH_ERROR");
+      }
+      const nextModel = fallbackOrder[i + 1];
+      if (nextModel) {
+        const notice = "Groq rate limit reached, switching to fallback model...";
+        console.warn(`${notice} (${candidateModel} -> ${nextModel}: ${classified.safeReason})`);
+        fallbackEvents.push(`${notice} (${candidateModel} -> ${nextModel})`);
+        options.onFallback?.({
+          fromModel: candidateModel,
+          toModel: nextModel,
+          reason: classified.safeReason
+        });
+        continue;
+      }
+      throw new GroqServiceError(
+        classified.isRateLimit ? "All Groq fallback models are currently rate limited. Please try again in a moment." : "Groq AI service is temporarily unavailable. Please retry or switch provider.",
+        503,
+        classified.isRateLimit ? "GROQ_RATE_LIMITED" : "GROQ_UNAVAILABLE",
+        true
+      );
+    }
+  }
+  throw new GroqServiceError("Groq AI could not complete the request.", 503, "GROQ_UNAVAILABLE", true);
+}
+async function streamGroq(prompt, options = {}, onEvent) {
+  const startedAt = Date.now();
+  const { stored, apiKey } = await resolveEffectiveGroqConfig();
+  if (!stored.enabled && !options.apiKeyOverride) {
+    throw new GroqServiceError(
+      "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+      403,
+      "GROQ_DISABLED"
+    );
+  }
+  const effectiveKey = options.apiKeyOverride && !isPlaceholderOrEmptyGroqKey(options.apiKeyOverride) ? options.apiKeyOverride.trim() : apiKey;
+  if (!effectiveKey) {
+    throw new GroqServiceError(
+      "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+      422,
+      "GROQ_NOT_CONFIGURED"
+    );
+  }
+  const temperature = typeof options.temperature === "number" && Number.isFinite(options.temperature) ? Math.min(1, Math.max(0, options.temperature)) : stored.temperatureMilli / 1e3;
+  const maxTokens = typeof options.maxTokens === "number" && Number.isFinite(options.maxTokens) ? Math.min(8192, Math.max(64, Math.round(options.maxTokens))) : stored.maxTokens;
+  const fallbackOrder = buildGroqFallbackOrder(options.model || stored.defaultModel);
+  const initialModel = fallbackOrder[0];
+  const client = createGroqClient(effectiveKey);
+  const messages2 = buildGroqMessages(prompt, options);
+  const fallbackEvents = [];
+  for (let i = 0; i < fallbackOrder.length; i += 1) {
+    const candidateModel = fallbackOrder[i];
+    if (options.signal?.aborted) {
+      return {
+        text: "",
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed: 0,
+        durationMs: Date.now() - startedAt,
+        switchedFromModel: null,
+        fallbackEvents,
+        aborted: true
+      };
+    }
+    let fullText = "";
+    let exactTokens = 0;
+    try {
+      const stream = await client.chat.completions.create(
+        {
+          model: candidateModel,
+          messages: messages2,
+          temperature,
+          max_tokens: maxTokens,
+          stream: true
+        },
+        options.signal ? { signal: options.signal } : void 0
+      );
+      for await (const chunk of stream) {
+        if (options.signal?.aborted) {
+          return {
+            text: fullText,
+            modelUsed: candidateModel,
+            modelLabel: formatGroqModelLabel(candidateModel),
+            tokensUsed: exactTokens || Math.round((prompt.length + fullText.length) / 4),
+            durationMs: Date.now() - startedAt,
+            switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+            fallbackEvents,
+            aborted: true
+          };
+        }
+        const delta = chunk.choices?.[0]?.delta?.content || "";
+        if (delta) {
+          fullText += delta;
+          onEvent?.({ type: "delta", text: delta });
+        }
+        const usageCarrier = chunk;
+        const chunkTokens = usageCarrier.x_groq?.usage?.total_tokens ?? usageCarrier.usage?.total_tokens;
+        if (typeof chunkTokens === "number" && chunkTokens > 0) {
+          exactTokens = chunkTokens;
+        }
+      }
+      if (!fullText.trim()) {
+        throw new Error("Empty stream returned by Groq model");
+      }
+      const tokensUsed = exactTokens > 0 ? exactTokens : Math.max(1, Math.round((prompt.length + fullText.length) / 4));
+      return {
+        text: fullText,
+        modelUsed: candidateModel,
+        modelLabel: formatGroqModelLabel(candidateModel),
+        tokensUsed,
+        durationMs: Date.now() - startedAt,
+        switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+        fallbackEvents,
+        aborted: false
+      };
+    } catch (err) {
+      if (options.signal?.aborted) {
+        return {
+          text: fullText,
+          modelUsed: candidateModel,
+          modelLabel: formatGroqModelLabel(candidateModel),
+          tokensUsed: exactTokens || Math.round((prompt.length + fullText.length) / 4),
+          durationMs: Date.now() - startedAt,
+          switchedFromModel: candidateModel !== initialModel ? initialModel : null,
+          fallbackEvents,
+          aborted: true
+        };
+      }
+      if (fullText.length > 0) {
+        throw new GroqServiceError(
+          "Groq stream was interrupted mid-response. Please retry.",
+          503,
+          "GROQ_STREAM_INTERRUPTED",
+          true
+        );
+      }
+      const classified = classifyGroqError(err);
+      if (classified.isAuthError) {
+        throw new GroqServiceError(classified.safeReason, 401, "GROQ_AUTH_ERROR");
+      }
+      const nextModel = fallbackOrder[i + 1];
+      if (nextModel) {
+        const notice = "Groq rate limit reached, switching to fallback model...";
+        console.warn(`${notice} (${candidateModel} -> ${nextModel}: ${classified.safeReason})`);
+        fallbackEvents.push(`${notice} (${candidateModel} -> ${nextModel})`);
+        onEvent?.({ type: "status", message: notice, model: nextModel });
+        continue;
+      }
+      throw new GroqServiceError(
+        classified.isRateLimit ? "All Groq fallback models are currently rate limited. Please try again in a moment." : "Groq AI service is temporarily unavailable. Please retry.",
+        503,
+        classified.isRateLimit ? "GROQ_RATE_LIMITED" : "GROQ_UNAVAILABLE",
+        true
+      );
+    }
+  }
+  throw new GroqServiceError("Groq AI could not complete the request.", 503, "GROQ_UNAVAILABLE", true);
+}
+async function testGroqConnection(apiKeyOverride) {
+  const res = await askGroq("Hello", {
+    maxTokens: 32,
+    temperature: 0.1,
+    apiKeyOverride
+  });
+  return {
+    ok: true,
+    model: res.modelUsed,
+    modelLabel: res.modelLabel,
+    reply: res.text.slice(0, 120),
+    latencyMs: res.durationMs,
+    tokensUsed: res.tokensUsed
+  };
+}
+var GroqServiceError, isVercel3, DATA_DIR3, SETTINGS_FILE, CIPHER_SEED_FILE, KV_GROQ_KEY, globalRef3;
+var init_groqService = __esm({
+  "server/groqService.ts"() {
+    init_db();
+    init_schema();
+    init_groq();
+    GroqServiceError = class extends Error {
+      constructor(message, status, code, retryable = false) {
+        super(message);
+        this.name = "GroqServiceError";
+        this.status = status;
+        this.code = code;
+        this.retryable = retryable;
+      }
+    };
+    isVercel3 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR3 = isVercel3 ? "/tmp/prism-ai-data" : path5.resolve(process.cwd(), ".data");
+    SETTINGS_FILE = path5.join(DATA_DIR3, "prism-groq-settings.json");
+    CIPHER_SEED_FILE = path5.join(DATA_DIR3, "prism-groq-cipher.key");
+    KV_GROQ_KEY = "prism_ai:groq_settings:v1";
+    globalRef3 = globalThis;
+  }
+});
+
+// server/aiProviders.ts
+function hasValidEnvToken(name) {
+  const val = process.env[name];
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim();
+  if (!trimmed || trimmed.length < 10) return null;
+  return trimmed;
+}
+async function getAllAiProviderStatuses(forceGeminiCheck = false) {
+  const [geminiHealth, groqInfo] = await Promise.all([
+    checkAiHealth({ force: forceGeminiCheck }),
+    getSanitizedGroqSettings(false).catch(() => null)
+  ]);
+  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
+  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
+  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  const groqConfigured = Boolean(groqInfo?.configured && groqInfo?.enabled);
+  const groqModel = groqInfo?.defaultModel || GROQ_MODEL;
+  return [
+    {
+      id: "gemini",
+      label: "Google Gemini",
+      model: PRISM_AI_MODEL,
+      configured: geminiHealth.configured,
+      status: geminiHealth.state === "connecting" ? "ready" : geminiHealth.state,
+      message: geminiHealth.message,
+      ...typeof geminiHealth.latencyMs === "number" ? { latencyMs: geminiHealth.latencyMs } : {}
+    },
+    {
+      id: "groq",
+      label: "Groq",
+      model: groqModel,
+      configured: groqConfigured,
+      status: groqConfigured ? "ready" : "not_configured",
+      message: !groqInfo?.enabled ? "Groq is disabled by Super Admin in Settings." : groqConfigured ? `Ready (${groqModel})` : "Groq API Key not configured. Ask Priyatham to add key in Settings."
+    },
+    {
+      id: "openrouter",
+      label: "OpenRouter",
+      model: OPENROUTER_MODEL,
+      configured: Boolean(openRouterKey),
+      status: openRouterKey ? "ready" : "not_configured",
+      message: openRouterKey ? `Ready (${OPENROUTER_MODEL})` : "Add OPENROUTER_API_KEY on server to enable OpenRouter."
+    },
+    {
+      id: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: Boolean(cfToken && cfAccount),
+      status: cfToken && cfAccount ? "ready" : "not_configured",
+      message: cfToken && cfAccount ? `Ready (${CLOUDFLARE_MODEL})` : "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI."
+    }
+  ];
+}
+async function callOpenAiCompatibleProvider(params) {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("Provider timeout")), PROVIDER_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const messages2 = [
+      { role: "system", content: params.systemPrompt },
+      ...params.history.slice(-10).map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 6e3)
+      })),
+      { role: "user", content: params.userPrompt }
+    ];
+    const resp = await fetch(params.endpoint, {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${params.apiKey}`,
+        ...params.extraHeaders || {}
+      },
+      body: JSON.stringify({
+        model: params.model,
+        messages: messages2,
+        temperature: 0.25,
+        max_tokens: 1400
+      })
+    });
+    const durationMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      const errText = await resp.text().catch(() => "");
+      const cleanErr = resp.status === 401 || resp.status === 403 ? `${params.label} API key is invalid or unauthorized.` : resp.status === 429 ? `${params.label} rate limit exceeded. Please wait and retry.` : `${params.label} returned HTTP ${resp.status}${errText ? "." : "."}`;
+      return {
+        providerId: params.providerId,
+        label: params.label,
+        model: params.model,
+        configured: true,
+        status: "failed",
+        error: cleanErr,
+        durationMs
+      };
+    }
+    const data = await resp.json();
+    const text2 = data.choices?.[0]?.message?.content?.trim() || "";
+    if (!text2) {
+      return {
+        providerId: params.providerId,
+        label: params.label,
+        model: params.model,
+        configured: true,
+        status: "failed",
+        error: `${params.label} returned an empty response.`,
+        durationMs
+      };
+    }
+    return {
+      providerId: params.providerId,
+      label: params.label,
+      model: params.model,
+      configured: true,
+      status: "completed",
+      text: text2,
+      durationMs
+    };
+  } catch (err) {
+    return {
+      providerId: params.providerId,
+      label: params.label,
+      model: params.model,
+      configured: true,
+      status: "failed",
+      error: err instanceof Error && err.name === "AbortError" ? `${params.label} request timed out.` : `${params.label} service temporarily unavailable.`,
+      durationMs: Date.now() - startedAt
+    };
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+async function callCloudflareProvider(params) {
+  const startedAt = Date.now();
+  const controller = new AbortController();
+  const onCallerAbort = () => controller.abort();
+  params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("Cloudflare timeout")), PROVIDER_TIMEOUT_MS);
+  timer.unref?.();
+  try {
+    const messages2 = [
+      { role: "system", content: params.systemPrompt },
+      ...params.history.slice(-8).map((m) => ({
+        role: m.role,
+        content: m.content.slice(0, 4e3)
+      })),
+      { role: "user", content: params.userPrompt }
+    ];
+    const resp = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(params.accountId)}/ai/run/${CLOUDFLARE_MODEL}`,
+      {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${params.apiToken}`
+        },
+        body: JSON.stringify({ messages: messages2 })
+      }
+    );
+    const durationMs = Date.now() - startedAt;
+    if (!resp.ok) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: true,
+        status: "failed",
+        error: resp.status === 401 || resp.status === 403 ? "Cloudflare API token is invalid or lacks Workers AI permission." : `Cloudflare Workers AI returned HTTP ${resp.status}.`,
+        durationMs
+      };
+    }
+    const data = await resp.json();
+    const text2 = data.result?.response?.trim() || "";
+    if (!text2) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: true,
+        status: "failed",
+        error: "Cloudflare Workers AI returned an empty response.",
+        durationMs
+      };
+    }
+    return {
+      providerId: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: true,
+      status: "completed",
+      text: text2,
+      durationMs
+    };
+  } catch (err) {
+    return {
+      providerId: "cloudflare",
+      label: "Cloudflare Workers AI",
+      model: CLOUDFLARE_MODEL,
+      configured: true,
+      status: "failed",
+      error: err instanceof Error && err.name === "AbortError" ? "Cloudflare Workers AI request timed out." : "Cloudflare Workers AI temporarily unavailable.",
+      durationMs: Date.now() - startedAt
+    };
+  } finally {
+    clearTimeout(timer);
+    params.signal?.removeEventListener("abort", onCallerAbort);
+  }
+}
+async function orchestrateAiProviders(params) {
+  const startedAt = Date.now();
+  const requestId = createAiRequestId();
+  const geminiKey = getConfiguredApiKey();
+  const groqInfo = await getSanitizedGroqSettings(false).catch(() => null);
+  const openRouterKey = hasValidEnvToken("OPENROUTER_API_KEY");
+  const cfToken = hasValidEnvToken("CLOUDFLARE_API_TOKEN");
+  const cfAccount = hasValidEnvToken("CLOUDFLARE_ACCOUNT_ID");
+  const runGemini = async () => {
+    const pStart = Date.now();
+    if (!geminiKey) {
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "GEMINI_API_KEY is not configured.",
+        durationMs: 0
+      };
+    }
+    try {
+      const reply = await generatePrismReply({
+        prompt: `${params.systemPrompt}
+
+User request:
+${params.prompt}`,
+        mode: "code",
+        speed: "fast",
+        history: params.history,
+        attachments: [],
+        signal: params.signal,
+        requestId: `${requestId}_gem`,
+        endpoint: "/api/ai/providers/orchestrate"
+      });
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: true,
+        status: "completed",
+        text: reply.text,
+        durationMs: reply.durationMs
+      };
+    } catch (err) {
+      return {
+        providerId: "gemini",
+        label: "Google Gemini",
+        model: PRISM_AI_MODEL,
+        configured: true,
+        status: "failed",
+        error: err instanceof Error ? err.message : "Google Gemini request failed.",
+        durationMs: Date.now() - pStart
+      };
+    }
+  };
+  const runGroq = async () => {
+    if (!groqInfo?.configured || !groqInfo?.enabled) {
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: groqInfo?.defaultModel || GROQ_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: !groqInfo?.enabled ? "Groq is disabled in Settings." : "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+        durationMs: 0
+      };
+    }
+    try {
+      const res = await askGroq(params.prompt, {
+        systemPrompt: params.systemPrompt,
+        history: params.history,
+        signal: params.signal
+      });
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: res.modelUsed,
+        configured: true,
+        status: "completed",
+        text: res.text,
+        durationMs: res.durationMs
+      };
+    } catch (err) {
+      return {
+        providerId: "groq",
+        label: "Groq",
+        model: groqInfo.defaultModel,
+        configured: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? false : true,
+        status: err instanceof GroqServiceError && err.code === "GROQ_NOT_CONFIGURED" ? "not_configured" : "failed",
+        error: err instanceof Error ? err.message : "Groq execution failed.",
+        durationMs: 0
+      };
+    }
+  };
+  const runOpenRouter = async () => {
+    if (!openRouterKey) {
+      return {
+        providerId: "openrouter",
+        label: "OpenRouter",
+        model: OPENROUTER_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "Add OPENROUTER_API_KEY on server to enable OpenRouter.",
+        durationMs: 0
+      };
+    }
+    return callOpenAiCompatibleProvider({
+      providerId: "openrouter",
+      label: "OpenRouter",
+      endpoint: "https://openrouter.ai/api/v1/chat/completions",
+      apiKey: openRouterKey,
+      model: OPENROUTER_MODEL,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      extraHeaders: {
+        "X-Title": "PRISM AI Workspace"
+      },
+      signal: params.signal
+    });
+  };
+  const runCloudflare = async () => {
+    if (!cfToken || !cfAccount) {
+      return {
+        providerId: "cloudflare",
+        label: "Cloudflare Workers AI",
+        model: CLOUDFLARE_MODEL,
+        configured: false,
+        status: "not_configured",
+        error: "Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID on server to enable Cloudflare AI.",
+        durationMs: 0
+      };
+    }
+    return callCloudflareProvider({
+      accountId: cfAccount,
+      apiToken: cfToken,
+      systemPrompt: params.systemPrompt,
+      userPrompt: params.prompt,
+      history: params.history,
+      signal: params.signal
+    });
+  };
+  let results = [];
+  if (params.mode === "all") {
+    results = await Promise.all([runGemini(), runGroq(), runOpenRouter(), runCloudflare()]);
+  } else if (params.mode === "gemini") {
+    results = [await runGemini()];
+  } else if (params.mode === "groq") {
+    results = [await runGroq()];
+  } else if (params.mode === "openrouter") {
+    results = [await runOpenRouter()];
+  } else {
+    results = [await runCloudflare()];
+  }
+  const completed = results.filter((r) => r.status === "completed" && r.text);
+  if (completed.length === 0) {
+    const firstErr = results.find((r) => r.status === "failed")?.error || results[0]?.error;
+    const anyConfigured = results.some((r) => r.configured);
+    throw new AiServiceError(
+      firstErr || "No configured AI provider could complete this request.",
+      anyConfigured ? 503 : 422,
+      anyConfigured ? "AI_UPSTREAM_UNAVAILABLE" : "MISSING_API_KEY",
+      { retryable: anyConfigured }
+    );
+  }
+  let consolidatedText = completed[0].text;
+  if (params.mode === "all" && completed.length > 1 && geminiKey) {
+    try {
+      const synthesisPrompt = `Consolidate the insights from ${completed.length} AI models answering the same engineering prompt into one clear, accurate, non-redundant answer.
+
+Original request:
+${params.prompt.slice(0, 3e3)}
+
+${completed.map((c) => `### ${c.label} (${c.model}):
+${c.text.slice(0, 3500)}`).join("\n\n")}`;
+      const synth = await generatePrismReply({
+        prompt: synthesisPrompt,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        signal: params.signal,
+        requestId: `${requestId}_synth`,
+        endpoint: "/api/ai/providers/orchestrate"
+      });
+      if (synth.text.trim()) {
+        consolidatedText = synth.text.trim();
+      }
+    } catch {
+    }
+  }
+  const durationMs = Date.now() - startedAt;
+  logAiDiagnostic({
+    requestId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    endpoint: "/api/ai/providers/orchestrate",
+    model: params.mode === "all" ? `all(${completed.map((c) => c.providerId).join(",")})` : completed[0].model,
+    durationMs,
+    httpStatus: 200,
+    retryAttempts: 0,
+    errorCategory: null,
+    responseReceived: true
+  });
+  return {
+    mode: params.mode,
+    consolidatedText,
+    providers: results,
+    durationMs,
+    requestId
+  };
+}
+var PROVIDER_TIMEOUT_MS, GROQ_MODEL, OPENROUTER_MODEL, CLOUDFLARE_MODEL;
+var init_aiProviders = __esm({
+  "server/aiProviders.ts"() {
+    init_aiService();
+    init_groqService();
+    PROVIDER_TIMEOUT_MS = 22e3;
+    GROQ_MODEL = "llama-3.3-70b-versatile";
+    OPENROUTER_MODEL = "meta-llama/llama-3.3-70b-instruct:free";
+    CLOUDFLARE_MODEL = "@cf/meta/llama-3.1-8b-instruct";
+  }
+});
+
+// server/codeAnalysisEngine.ts
+import crypto8 from "node:crypto";
+function setCacheEntry(cacheKey, findings) {
+  if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
+    const firstKey = fileAnalysisCache.keys().next().value;
+    if (firstKey) fileAnalysisCache.delete(firstKey);
+  }
+  fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
+}
+function sha256Text(text2) {
+  return crypto8.createHash("sha256").update(text2).digest("hex");
+}
+function inferLanguageFromPath(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "typescript";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".json")) return "json";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
+  if (lower.endsWith(".css") || lower.endsWith(".scss")) return "css";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".sh") || lower.endsWith(".bash")) return "bash";
+  if (lower.endsWith(".md")) return "markdown";
+  if (lower.endsWith("dockerfile")) return "dockerfile";
+  return "text";
+}
+function isSupportedCodePath(filePath) {
+  const normalized = filePath.replace(/\\/g, "/").toLowerCase();
+  if (normalized.includes("node_modules/") || normalized.includes("/dist/") || normalized.startsWith("dist/") || normalized.includes("/build/") || normalized.startsWith("build/") || normalized.includes("/.git/") || normalized.startsWith(".git/") || normalized.includes("/.next/") || normalized.includes("__pycache__/") || normalized.includes("/vendor/")) {
+    return false;
+  }
+  const base = normalized.split("/").pop() || "";
+  if (base === "package-lock.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || normalized.endsWith(".min.js") || normalized.endsWith(".min.css") || normalized.endsWith(".map")) {
+    return false;
+  }
+  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|rb|php|sql|json|yaml|yml|html|htm|css|scss|sh|env\.example|toml|txt|md)$/i.test(
+    base
+  ) || base === "dockerfile" || base === "requirements.txt";
+}
+function shannonEntropy(str) {
+  if (!str) return 0;
+  const counts = /* @__PURE__ */ new Map();
+  for (let i = 0; i < str.length; i += 1) {
+    const ch = str[i];
+    counts.set(ch, (counts.get(ch) || 0) + 1);
+  }
+  let entropy = 0;
+  for (const count of counts.values()) {
+    const p = count / str.length;
+    entropy -= p * Math.log2(p);
+  }
+  return entropy;
+}
+function maskSecretLine(line) {
+  return line.replace(
+    /(['"`])([A-Za-z0-9_/+=-]{12,})\1/g,
+    (_m, quote, val) => `${quote}${val.slice(0, 4)}${"\u2022".repeat(Math.min(10, Math.max(4, val.length - 8)))}${val.slice(-4)}${quote}`
+  );
+}
+function isLikelyCommentLine(trimmed, lang) {
+  if (!trimmed) return true;
+  if (lang === "python" || lang === "bash" || lang === "yaml") {
+    return trimmed.startsWith("#");
+  }
+  return trimmed.startsWith("//") || trimmed.startsWith("/*") || trimmed.startsWith("* ") || trimmed === "*" || trimmed === "*/";
+}
+function makeFinding(params) {
+  const hash = crypto8.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  return {
+    id: `fnd_${hash}`,
+    ...params
+  };
+}
+function isPlaceholderSecret(val) {
+  const lower = val.toLowerCase();
+  return lower.includes("example") || lower.includes("placeholder") || lower.includes("changeme") || lower.includes("your_") || lower.includes("dummy") || lower.includes("test_only") || /^[x*•.-]+$/i.test(val);
+}
+function scanSingleFileAgents(file) {
+  const lines = file.content.split(/\r?\n/);
+  const security = [];
+  const performance = [];
+  const quality = [];
+  const isDocOrExample = file.language === "markdown" || file.path.toLowerCase().endsWith(".env.example");
+  let anyTypeCount = 0;
+  let todoCount = 0;
+  const lineBlockCounts = /* @__PURE__ */ new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    const isComment = isLikelyCommentLine(trimmed, file.language);
+    if (!isDocOrExample) {
+      for (const sp of SECRET_PATTERNS) {
+        const match = rawLine.match(sp.pattern);
+        if (!match) continue;
+        if (sp.needsEntropyCheck) {
+          const captured = match[1] || "";
+          if (!captured || isPlaceholderSecret(captured) || shannonEntropy(captured) < 3.25) {
+            continue;
+          }
+        }
+        security.push(
+          makeFinding({
+            agent: "security",
+            tool: "PRISM Secret Scanner (Gitleaks Rules)",
+            ruleId: sp.ruleId,
+            title: sp.title,
+            description: "Credential or secret pattern detected directly inside repository source code. Exposed keys in git history or client bundles can be abused immediately.",
+            severity: sp.severity,
+            confidence: sp.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: maskSecretLine(trimmed.slice(0, 220)),
+            recommendation: "Revoke/rotate this credential immediately and load it exclusively from server-side environment variables (process.env)."
+          })
+        );
+      }
+    }
+    if (isDocOrExample) continue;
+    for (const rule of SECURITY_SAST_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.excludePattern && rule.excludePattern.test(rawLine)) continue;
+      if (rule.pattern.test(rawLine)) {
+        security.push(
+          makeFinding({
+            agent: "security",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    for (const rule of PERFORMANCE_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.excludePattern && rule.excludePattern.test(rawLine)) continue;
+      if (rule.pattern.test(rawLine)) {
+        performance.push(
+          makeFinding({
+            agent: "performance",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    if (!isComment && /\b(for|while)\s*\(/.test(trimmed) && !/\bfor\s+await\b/.test(trimmed)) {
+      const lookaheadEnd = Math.min(lines.length, i + 14);
+      let braceDepth = (rawLine.match(/\{/g) || []).length - (rawLine.match(/\}/g) || []).length;
+      for (let j = i + 1; j < lookaheadEnd; j += 1) {
+        const inner = lines[j];
+        braceDepth += (inner.match(/\{/g) || []).length - (inner.match(/\}/g) || []).length;
+        if (/\bawait\b/.test(inner) && !isLikelyCommentLine(inner.trim(), file.language)) {
+          performance.push(
+            makeFinding({
+              agent: "performance",
+              tool: "PRISM Performance Analyzer",
+              ruleId: "PERF-AWAIT-LOOP-002",
+              title: "Sequential await inside loop body",
+              description: "Awaiting async I/O operations sequentially inside a loop multiplies total latency linearly.",
+              severity: "medium",
+              confidence: "medium",
+              filePath: file.path,
+              startLine: j + 1,
+              endLine: j + 1,
+              snippet: inner.trim().slice(0, 220),
+              recommendation: "Batch independent async calls with Promise.all() or bounded concurrency instead of serializing every iteration."
+            })
+          );
+          break;
+        }
+        if (braceDepth <= 0 && j > i + 1) break;
+      }
+    }
+    for (const rule of QUALITY_RULES) {
+      if (rule.skipComments && isComment) continue;
+      if (rule.languages && !rule.languages.includes(file.language)) continue;
+      if (rule.pattern.test(rawLine)) {
+        if (rule.ruleId === "QUAL-TS-ANY-003") {
+          anyTypeCount += 1;
+          if (anyTypeCount > 2) continue;
+        }
+        quality.push(
+          makeFinding({
+            agent: "quality",
+            tool: rule.tool,
+            ruleId: rule.ruleId,
+            title: rule.title,
+            description: rule.description,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            filePath: file.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            snippet: trimmed.slice(0, 220),
+            recommendation: rule.recommendation
+          })
+        );
+      }
+    }
+    if (/\b(TODO|FIXME|HACK)\b/.test(trimmed) && todoCount < 2) {
+      todoCount += 1;
+      quality.push(
+        makeFinding({
+          agent: "quality",
+          tool: "PRISM Quality Analyzer",
+          ruleId: "QUAL-DEBT-004",
+          title: "Unresolved technical debt marker (TODO/FIXME/HACK)",
+          description: "Pending engineering marker indicates incomplete edge-case handling or workaround.",
+          severity: "low",
+          confidence: "high",
+          filePath: file.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          snippet: trimmed.slice(0, 220),
+          recommendation: "Resolve the tracked note or convert it into an explicit issue before release."
+        })
+      );
+    }
+    if (i + 3 < lines.length && trimmed.length >= 18) {
+      const normalizedWindow = [lines[i], lines[i + 1], lines[i + 2], lines[i + 3]].map((l) => l.trim()).filter((l) => l.length > 0 && l !== "{" && l !== "}");
+      if (normalizedWindow.length === 4) {
+        const sig = normalizedWindow.join("\n");
+        if (sig.length >= 64) {
+          const hits = lineBlockCounts.get(sig) || [];
+          hits.push(lineNum);
+          lineBlockCounts.set(sig, hits);
+        }
+      }
+    }
+  }
+  for (const [sig, hitLines] of lineBlockCounts.entries()) {
+    if (hitLines.length >= 2 && hitLines[hitLines.length - 1] - hitLines[0] >= 5) {
+      quality.push(
+        makeFinding({
+          agent: "quality",
+          tool: "PRISM Quality Analyzer",
+          ruleId: "QUAL-DUP-005",
+          title: `Duplicated multi-line code block (lines ${hitLines[0]} and ${hitLines[1]})`,
+          description: "Repeated multi-line logic increases maintenance cost and risks inconsistent bug fixes.",
+          severity: "medium",
+          confidence: "medium",
+          filePath: file.path,
+          startLine: hitLines[1],
+          endLine: hitLines[1] + 3,
+          snippet: sig.split("\n")[0].slice(0, 220),
+          recommendation: "Extract the repeated logic into a shared helper function."
+        })
+      );
+      break;
+    }
+  }
+  if (!isDocOrExample && lines.length > 550) {
+    quality.push(
+      makeFinding({
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        ruleId: "QUAL-SIZE-006",
+        title: `Large module (${lines.length} lines)`,
+        description: "Very large source files are harder to review, test, and maintain cleanly.",
+        severity: "low",
+        confidence: "high",
+        filePath: file.path,
+        startLine: 1,
+        endLine: Math.min(10, lines.length),
+        snippet: `${file.path} (${lines.length} lines)`,
+        recommendation: "Split cohesive responsibilities into smaller focused modules."
+      })
+    );
+  }
+  return { security, performance, quality };
+}
+function cleanDependencyVersion(raw) {
+  const cleaned = raw.trim().replace(/^[\^~>=<=\s]+/, "").split(/\s+/)[0];
+  if (!cleaned || cleaned === "*" || cleaned === "latest" || cleaned.startsWith("workspace:")) {
+    return null;
+  }
+  if (/^\d+\.\d+(\.\d+)?/.test(cleaned)) {
+    return cleaned;
+  }
+  return null;
+}
+function findLineForString(content, needle) {
+  const lines = content.split(/\r?\n/);
+  const idx = lines.findIndex((l) => l.includes(needle));
+  return idx >= 0 ? idx + 1 : 1;
+}
+function mapCvssOrTextSeverity(vuln) {
+  const dbSev = (vuln.database_specific?.severity || "").toUpperCase();
+  if (dbSev === "CRITICAL") return "critical";
+  if (dbSev === "HIGH") return "high";
+  if (dbSev === "MODERATE" || dbSev === "MEDIUM") return "medium";
+  if (dbSev === "LOW") return "low";
+  return "high";
+}
+async function scanDependenciesWithOsv(files) {
+  const specs = [];
+  for (const file of files) {
+    const base = file.path.split("/").pop()?.toLowerCase() || "";
+    if (base === "package.json") {
+      try {
+        const parsed = JSON.parse(file.content);
+        const groups = [parsed.dependencies, parsed.devDependencies];
+        for (const group of groups) {
+          if (!group || typeof group !== "object") continue;
+          for (const [pkg, ver] of Object.entries(group)) {
+            if (typeof ver !== "string") continue;
+            const cleaned = cleanDependencyVersion(ver);
+            if (!cleaned) continue;
+            specs.push({
+              name: pkg,
+              version: cleaned,
+              ecosystem: "npm",
+              filePath: file.path,
+              line: findLineForString(file.content, `"${pkg}"`)
+            });
+          }
+        }
+      } catch {
+      }
+    } else if (base === "requirements.txt") {
+      const lines = file.content.split(/\r?\n/);
+      lines.forEach((line, idx) => {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith("#")) return;
+        const m = trimmed.match(/^([A-Za-z0-9_.-]+)==([A-Za-z0-9_.-]+)/);
+        if (m) {
+          specs.push({
+            name: m[1],
+            version: m[2],
+            ecosystem: "PyPI",
+            filePath: file.path,
+            line: idx + 1
+          });
+        }
+      });
+    }
+  }
+  if (specs.length === 0) {
+    return { status: "skipped", findings: [], advisories: [] };
+  }
+  const boundedSpecs = specs.slice(0, 60);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 5500);
+  timer.unref?.();
+  try {
+    const resp = await fetch("https://api.osv.dev/v1/querybatch", {
+      method: "POST",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json"
+      },
+      body: JSON.stringify({
+        queries: boundedSpecs.map((s) => ({
+          package: { name: s.name, ecosystem: s.ecosystem },
+          version: s.version
+        }))
+      })
+    });
+    if (!resp.ok) {
+      return { status: "unavailable", findings: [], advisories: [] };
+    }
+    const data = await resp.json();
+    const findings = [];
+    const advisories = [];
+    (data.results || []).forEach((resItem, idx) => {
+      const spec = boundedSpecs[idx];
+      if (!spec || !Array.isArray(resItem?.vulns) || resItem.vulns.length === 0) return;
+      for (const vuln of resItem.vulns.slice(0, 3)) {
+        const severity = mapCvssOrTextSeverity(vuln);
+        let fixedVersion;
+        for (const aff of vuln.affected || []) {
+          for (const rng of aff.ranges || []) {
+            for (const ev of rng.events || []) {
+              if (ev.fixed) {
+                fixedVersion = ev.fixed;
+                break;
+              }
+            }
+            if (fixedVersion) break;
+          }
+          if (fixedVersion) break;
+        }
+        const summary = (vuln.summary || vuln.details || "Known security vulnerability advisory.").replace(/\s+/g, " ").trim().slice(0, 200);
+        advisories.push({
+          packageName: spec.name,
+          version: spec.version,
+          ecosystem: spec.ecosystem,
+          severity,
+          advisoryId: vuln.id,
+          summary,
+          ...fixedVersion ? { fixedVersion } : {}
+        });
+        findings.push(
+          makeFinding({
+            agent: "dependencies",
+            tool: "OSV.dev Dependency Check",
+            ruleId: vuln.id,
+            title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
+            description: summary,
+            severity,
+            confidence: "high",
+            filePath: spec.filePath,
+            startLine: spec.line,
+            endLine: spec.line,
+            snippet: `"${spec.name}": "${spec.version}"`,
+            recommendation: fixedVersion ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.` : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`
+          })
+        );
+      }
+    });
+    return { status: "checked", findings, advisories };
+  } catch {
+    return { status: "unavailable", findings: [], advisories: [] };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function analyzeCodeProject(params) {
+  const startedAt = Date.now();
+  const scanId = `scan_${Date.now().toString(36)}_${crypto8.randomBytes(3).toString("hex")}`;
+  const normalizedFiles = [];
+  let totalChars = 0;
+  const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
+  for (const f of sortedInputs) {
+    if (!f || typeof f.path !== "string" || typeof f.content !== "string") continue;
+    const cleanPath = f.path.replace(/^\/+/, "").replace(/\\/g, "/").slice(0, 260);
+    if (!cleanPath || cleanPath.includes("..") || !isSupportedCodePath(cleanPath)) continue;
+    const clippedContent = f.content.slice(0, MAX_FILE_CHARS);
+    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) continue;
+    totalChars += clippedContent.length;
+    normalizedFiles.push({
+      path: cleanPath,
+      content: clippedContent,
+      language: inferLanguageFromPath(cleanPath),
+      sha256: sha256Text(clippedContent),
+      changed: Boolean(f.changed)
+    });
+    if (normalizedFiles.length >= MAX_ANALYZE_FILES) break;
+  }
+  let cacheHits = 0;
+  const changedCount = normalizedFiles.filter((f) => f.changed).length;
+  const [perFileResults, depResult] = await Promise.all([
+    Promise.all(
+      normalizedFiles.map(async (file) => {
+        const cacheKey = `${RULE_ENGINE_VERSION}:${file.path}:${file.sha256}`;
+        const cached = fileAnalysisCache.get(cacheKey);
+        if (cached && !file.changed) {
+          cacheHits += 1;
+          return cached.findings;
+        }
+        const results = await Promise.resolve().then(() => scanSingleFileAgents(file));
+        const combined = [...results.security, ...results.performance, ...results.quality];
+        setCacheEntry(cacheKey, combined);
+        return combined;
+      })
+    ),
+    scanDependenciesWithOsv(normalizedFiles)
+  ]);
+  const seenKeys = /* @__PURE__ */ new Set();
+  const allFindings = [];
+  for (const list of [...perFileResults, depResult.findings]) {
+    for (const item of list) {
+      const dedupeKey = `${item.filePath}:${item.startLine}:${item.ruleId}`;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      allFindings.push(item);
+    }
+  }
+  const changedSet = new Set(normalizedFiles.filter((f) => f.changed).map((f) => f.path));
+  allFindings.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK2[a.severity] - SEVERITY_RANK2[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    const changedDiff = Number(changedSet.has(b.filePath)) - Number(changedSet.has(a.filePath));
+    if (changedDiff !== 0) return changedDiff;
+    if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath);
+    return a.startLine - b.startLine;
+  });
+  const summaryCounts = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0
+  };
+  const byAgent = {
+    security: 0,
+    performance: 0,
+    quality: 0,
+    dependencies: 0
+  };
+  for (const f of allFindings) {
+    summaryCounts[f.severity] += 1;
+    byAgent[f.agent] += 1;
+  }
+  let aiSummary;
+  let aiPriorities;
+  if (params.includeAiSummary !== false && getConfiguredApiKey() && normalizedFiles.length > 0) {
+    try {
+      const topDigest = allFindings.slice(0, 18).map((f) => ({
+        severity: f.severity,
+        agent: f.agent,
+        tool: f.tool,
+        file: `${f.filePath}:${f.startLine}`,
+        title: f.title
+      }));
+      const summaryPrompt = `You are consolidating static-analysis scan results for a ${normalizedFiles.length}-file codebase (${params.sourceLabel || "Uploaded workspace"}).
+Severity totals: Critical=${summaryCounts.critical}, High=${summaryCounts.high}, Medium=${summaryCounts.medium}, Low=${summaryCounts.low}.
+Dependency scanner status: ${depResult.status}.
+Top findings from real static scanners:
+${topDigest.length > 0 ? JSON.stringify(topDigest, null, 2) : "No static issues flagged."}
+
+Return a JSON object (no markdown fences) with exact keys:
+- "summary": 2 concise, grounded sentences summarizing the overall security/performance/quality posture based strictly on these findings.
+- "priorities": array of up to 4 short actionable remediation strings citing exact file:line locations.`;
+      const aiRes = await generatePrismReply({
+        prompt: summaryPrompt,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        signal: params.signal,
+        endpoint: "/api/code/analyze"
+      });
+      const jsonMatch = aiRes.text.match(/\{[\s\S]*\}/);
+      if (jsonMatch) {
+        const parsed = JSON.parse(jsonMatch[0]);
+        if (typeof parsed.summary === "string" && parsed.summary.trim()) {
+          aiSummary = parsed.summary.trim();
+        }
+        if (Array.isArray(parsed.priorities)) {
+          aiPriorities = parsed.priorities.filter((p) => typeof p === "string" && p.trim().length > 0).slice(0, 4);
+        }
+      }
+    } catch {
+    }
+  }
+  const durationMs = Date.now() - startedAt;
+  logAiDiagnostic({
+    requestId: scanId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    endpoint: "/api/code/analyze",
+    model: PRISM_AI_MODEL,
+    durationMs,
+    httpStatus: 200,
+    retryAttempts: 0,
+    errorCategory: null,
+    responseReceived: true
+  });
+  return {
+    scanId,
+    analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    durationMs,
+    sourceLabel: params.sourceLabel || "Workspace",
+    filesScanned: normalizedFiles.length,
+    changedFilesPrioritized: changedCount,
+    cacheHits,
+    summaryCounts,
+    byAgent,
+    findings: allFindings.slice(0, 200),
+    dependencyAdvisories: depResult.advisories,
+    ...aiSummary ? { aiSummary } : {},
+    ...aiPriorities ? { aiPriorities } : {},
+    dependencyCheckStatus: depResult.status
+  };
+}
+async function generateCodeFixSuggestion(params) {
+  const requestId = createAiRequestId();
+  const lines = params.fileContent.split(/\r?\n/);
+  const windowStart = Math.max(1, params.finding.startLine - 12);
+  const windowEnd = Math.min(lines.length, params.finding.endLine + 12);
+  const contextLines = lines.slice(windowStart - 1, windowEnd).map((text2, idx) => `${windowStart + idx}: ${text2}`).join("\n");
+  const prompt = `Fix the following verified code issue precisely with minimal, idiomatic changes.
+File: ${params.filePath}
+Issue (${params.finding.ruleId}, severity ${params.finding.severity}): ${params.finding.title}
+Details: ${params.finding.description}
+Recommendation: ${params.finding.recommendation}
+Lines ${windowStart}-${windowEnd} (numbered):
+\`\`\`
+${contextLines}
+\`\`\`
+
+Return STRICT JSON only (no markdown code fences around the JSON) with these exact keys:
+{
+  "explanation": "1-2 sentences explaining why this change fixes the root cause at line ${params.finding.startLine}.",
+  "startLine": <1-indexed integer >= ${windowStart} and <= ${windowEnd}>,
+  "endLine": <1-indexed integer >= startLine and <= ${windowEnd}>,
+  "fixedSnippet": "exact replacement source lines (NO line number prefixes, preserve original indentation)"
+}`;
+  const reply = await generatePrismReply({
+    prompt,
+    mode: "code",
+    speed: "fast",
+    history: [],
+    attachments: [],
+    signal: params.signal,
+    requestId,
+    endpoint: "/api/code/fix"
+  });
+  const jsonMatch = reply.text.match(/\{[\s\S]*\}/);
+  if (!jsonMatch) {
+    throw new AiServiceError(
+      "AI returned an unparseable fix diff. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "INVALID_DIFF", retryable: true }
+    );
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(jsonMatch[0]);
+  } catch {
+    throw new AiServiceError(
+      "AI returned malformed JSON for the fix suggestion. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "INVALID_DIFF", retryable: true }
+    );
+  }
+  const startLine = Math.max(
+    1,
+    Math.min(lines.length, Math.round(Number(parsed.startLine) || params.finding.startLine))
+  );
+  const endLine = Math.max(
+    startLine,
+    Math.min(lines.length, Math.round(Number(parsed.endLine) || params.finding.endLine))
+  );
+  const fixedSnippet = typeof parsed.fixedSnippet === "string" ? parsed.fixedSnippet.replace(/\r\n/g, "\n") : "";
+  if (!fixedSnippet.trim()) {
+    throw new AiServiceError(
+      "AI returned an empty code fix. Please retry.",
+      502,
+      "INVALID_AI_RESPONSE",
+      { category: "EMPTY_DIFF", retryable: true }
+    );
+  }
+  const originalSnippet = lines.slice(startLine - 1, endLine).join("\n");
+  const nextLines = [
+    ...lines.slice(0, startLine - 1),
+    ...fixedSnippet.split("\n"),
+    ...lines.slice(endLine)
+  ];
+  return {
+    findingId: params.finding.id,
+    filePath: params.filePath,
+    startLine,
+    endLine,
+    explanation: typeof parsed.explanation === "string" && parsed.explanation.trim() || params.finding.recommendation,
+    originalSnippet,
+    fixedSnippet,
+    fixedFileContent: nextLines.join("\n"),
+    model: reply.model,
+    durationMs: reply.durationMs
+  };
+}
+function parseGitHubTarget2(input, explicitBranch, explicitPull) {
+  const trimmed = input.trim();
+  let owner = "";
+  let repo = "";
+  let branch = explicitBranch?.trim() || void 0;
+  let pullNumber = typeof explicitPull === "number" && Number.isInteger(explicitPull) && explicitPull > 0 ? explicitPull : void 0;
+  if (/^https?:\/\//i.test(trimmed)) {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(trimmed);
+    } catch {
+      throw new AiServiceError("Please enter a valid GitHub repository URL or owner/repo.", 400, "INVALID_GITHUB_REPO");
+    }
+    if (parsedUrl.hostname !== "github.com" && parsedUrl.hostname !== "www.github.com") {
+      throw new AiServiceError("Only github.com repositories are permitted.", 400, "INVALID_GITHUB_HOST");
+    }
+    const parts = parsedUrl.pathname.replace(/^\/+|\/+$/g, "").split("/");
+    if (parts.length < 2) {
+      throw new AiServiceError("GitHub URL must include owner and repository name.", 400, "INVALID_GITHUB_REPO");
+    }
+    owner = parts[0];
+    repo = parts[1].replace(/\.git$/i, "");
+    if (!pullNumber && parts[2] === "pull" && /^\d+$/.test(parts[3] || "")) {
+      pullNumber = Number(parts[3]);
+    } else if (!branch && parts[2] === "tree" && parts[3]) {
+      branch = parts.slice(3).join("/");
+    }
+  } else {
+    const clean = trimmed.replace(/\.git$/i, "").replace(/^\/+|\/+$/g, "");
+    const parts = clean.split("/");
+    if (parts.length !== 2) {
+      throw new AiServiceError('Use "owner/repo" or a full https://github.com/owner/repo URL.', 400, "INVALID_GITHUB_REPO");
+    }
+    [owner, repo] = parts;
+  }
+  const validSegment = /^[A-Za-z0-9_.-]{1,100}$/;
+  if (!validSegment.test(owner) || !validSegment.test(repo)) {
+    throw new AiServiceError("Repository owner or name contains unsupported characters.", 400, "INVALID_GITHUB_REPO");
+  }
+  return { owner, repo, branch, pullNumber };
+}
+async function importGitHubRepository(params) {
+  const target = parseGitHubTarget2(params.repository, params.branch, params.pullNumber);
+  const authToken = params.token?.trim() || process.env["GITHUB_IMPORT_TOKEN"]?.trim() || "";
+  const ghHeaders = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "PRISM-AI-Code-Studio",
+    "X-GitHub-Api-Version": "2022-11-28"
+  };
+  if (authToken) {
+    ghHeaders["Authorization"] = `Bearer ${authToken}`;
+  }
+  const controller = new AbortController();
+  const timeoutTimer = setTimeout(() => controller.abort(), 18e3);
+  timeoutTimer.unref?.();
+  try {
+    const repoResp = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`,
+      { headers: ghHeaders, signal: controller.signal }
+    );
+    if (repoResp.status === 404) {
+      throw new AiServiceError(
+        `GitHub repository "${target.owner}/${target.repo}" was not found or is private (provide a read-only GitHub token for private repos).`,
+        404,
+        "GITHUB_NOT_FOUND"
+      );
+    }
+    if (repoResp.status === 403 || repoResp.status === 429) {
+      throw new AiServiceError(
+        "GitHub API rate limit reached. Provide a GitHub personal access token or upload a project ZIP archive.",
+        429,
+        "GITHUB_RATE_LIMIT"
+      );
+    }
+    if (!repoResp.ok) {
+      throw new AiServiceError(
+        `GitHub API returned HTTP ${repoResp.status}. Please check repository details and retry.`,
+        502,
+        "GITHUB_UPSTREAM_ERROR"
+      );
+    }
+    const repoData = await repoResp.json();
+    let resolvedBranch = target.branch || repoData.default_branch || "main";
+    const changedFilesSet = /* @__PURE__ */ new Set();
+    if (target.pullNumber) {
+      const [prResp, prFilesResp] = await Promise.all([
+        fetch(
+          `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls/${target.pullNumber}`,
+          { headers: ghHeaders, signal: controller.signal }
+        ),
+        fetch(
+          `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/pulls/${target.pullNumber}/files?per_page=100`,
+          { headers: ghHeaders, signal: controller.signal }
+        )
+      ]);
+      if (!prResp.ok) {
+        throw new AiServiceError(
+          `Pull request #${target.pullNumber} was not found in ${target.owner}/${target.repo}.`,
+          prResp.status === 404 ? 404 : 502,
+          "GITHUB_PR_ERROR"
+        );
+      }
+      const prInfo = await prResp.json();
+      if (!target.branch && prInfo.head?.sha) {
+        resolvedBranch = prInfo.head.sha;
+      } else if (!target.branch && prInfo.head?.ref) {
+        resolvedBranch = prInfo.head.ref;
+      }
+      if (prFilesResp.ok) {
+        const prFiles = await prFilesResp.json();
+        for (const pf of prFiles) {
+          if (pf.filename && pf.status !== "removed") {
+            changedFilesSet.add(pf.filename);
+          }
+        }
+      }
+    }
+    const treeResp = await fetch(
+      `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/git/trees/${encodeURIComponent(resolvedBranch)}?recursive=1`,
+      { headers: ghHeaders, signal: controller.signal }
+    );
+    if (!treeResp.ok) {
+      throw new AiServiceError(
+        `Could not read file tree for ref "${resolvedBranch}". Verify the branch or PR exists.`,
+        treeResp.status === 404 ? 404 : 502,
+        "GITHUB_TREE_ERROR"
+      );
+    }
+    const treeData = await treeResp.json();
+    const candidates = (treeData.tree || []).filter(
+      (item) => item.type === "blob" && typeof item.path === "string" && isSupportedCodePath(item.path) && (typeof item.size !== "number" || item.size <= MAX_FILE_CHARS)
+    ).sort((a, b) => {
+      const aChanged = Number(changedFilesSet.has(a.path));
+      const bChanged = Number(changedFilesSet.has(b.path));
+      if (aChanged !== bChanged) return bChanged - aChanged;
+      const aScore = a.path.includes("package.json") ? 3 : a.path.startsWith("src/") || a.path.startsWith("server/") ? 2 : 1;
+      const bScore = b.path.includes("package.json") ? 3 : b.path.startsWith("src/") || b.path.startsWith("server/") ? 2 : 1;
+      return bScore - aScore || a.path.localeCompare(b.path);
+    });
+    const selected = candidates.slice(0, MAX_GITHUB_FILES);
+    const importedFiles = [];
+    let totalBytes = 0;
+    const CONCURRENCY = 6;
+    for (let i = 0; i < selected.length; i += CONCURRENCY) {
+      const batch = selected.slice(i, i + CONCURRENCY);
+      const batchResults = await Promise.all(
+        batch.map(async (item) => {
+          const encodedPath = item.path.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+          const rawUrl = `https://raw.githubusercontent.com/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}/${encodeURIComponent(resolvedBranch)}/${encodedPath}`;
+          const fResp = await fetch(rawUrl, {
+            headers: authToken ? { Authorization: `Bearer ${authToken}` } : void 0,
+            signal: controller.signal
+          });
+          if (!fResp.ok) return null;
+          const text2 = await fResp.text();
+          if (text2.includes("\0")) return null;
+          const clipped = text2.slice(0, MAX_FILE_CHARS);
+          return {
+            path: item.path,
+            name: item.path.split("/").pop() || item.path,
+            content: clipped,
+            language: inferLanguageFromPath(item.path),
+            size: clipped.length,
+            sha256: sha256Text(clipped),
+            changed: changedFilesSet.has(item.path)
+          };
+        })
+      );
+      for (const f of batchResults) {
+        if (!f) continue;
+        if (totalBytes + f.size > MAX_GITHUB_TOTAL_BYTES) break;
+        totalBytes += f.size;
+        importedFiles.push(f);
+      }
+      if (totalBytes >= MAX_GITHUB_TOTAL_BYTES) break;
+    }
+    return {
+      files: importedFiles,
+      metadata: {
+        owner: target.owner,
+        repo: target.repo,
+        branch: resolvedBranch,
+        ...target.pullNumber ? { pullNumber: target.pullNumber } : {},
+        sourceUrl: target.pullNumber ? `https://github.com/${target.owner}/${target.repo}/pull/${target.pullNumber}` : `https://github.com/${target.owner}/${target.repo}/tree/${resolvedBranch}`,
+        totalFilesFound: candidates.length,
+        importedFilesCount: importedFiles.length,
+        changedFilesCount: importedFiles.filter((f) => f.changed).length,
+        truncated: candidates.length > importedFiles.length
+      }
+    };
+  } catch (err) {
+    if (err instanceof AiServiceError) throw err;
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new AiServiceError("GitHub repository import timed out. Please retry.", 504, "GITHUB_TIMEOUT");
+    }
+    throw new AiServiceError("Unable to fetch repository from GitHub right now.", 502, "GITHUB_UPSTREAM_ERROR");
+  } finally {
+    clearTimeout(timeoutTimer);
+  }
+}
+function parseUnifiedDiffToFiles(diffText) {
+  const normalized = diffText.replace(/\r\n/g, "\n");
+  const lines = normalized.split("\n");
+  const filesMap = /* @__PURE__ */ new Map();
+  let currentPath = null;
+  let inHunk = false;
+  for (const line of lines) {
+    if (line.startsWith("diff --git ")) {
+      inHunk = false;
+      const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
+      if (m?.[1]) {
+        const clean = m[1].replace(/^\/+/, "").replace(/\\/g, "/");
+        if (clean && !clean.includes("..") && clean !== "/dev/null") {
+          currentPath = clean;
+          if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
+        }
+      }
+      continue;
+    }
+    if (line.startsWith("+++ ")) {
+      const rawTarget = line.slice(4).trim().replace(/^b\//, "");
+      if (rawTarget && rawTarget !== "/dev/null" && !rawTarget.includes("..")) {
+        currentPath = rawTarget.replace(/^\/+/, "").replace(/\\/g, "/");
+        if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
+      }
+      continue;
+    }
+    if (line.startsWith("--- ")) continue;
+    if (line.startsWith("@@ ")) {
+      inHunk = true;
+      continue;
+    }
+    if (!currentPath || !inHunk) continue;
+    if (line.startsWith("+")) {
+      filesMap.get(currentPath)?.push(line.slice(1));
+    } else if (line.startsWith(" ")) {
+      filesMap.get(currentPath)?.push(line.slice(1));
+    }
+  }
+  if (filesMap.size === 0 && normalized.trim().length > 0) {
+    const trimmed = normalized.slice(0, MAX_FILE_CHARS);
+    return [
+      {
+        path: "pasted-diff.ts",
+        name: "pasted-diff.ts",
+        content: trimmed,
+        language: "typescript",
+        size: trimmed.length,
+        sha256: sha256Text(trimmed),
+        changed: true
+      }
+    ];
+  }
+  const results = [];
+  for (const [filePath, contentLines] of filesMap.entries()) {
+    const content = contentLines.join("\n").slice(0, MAX_FILE_CHARS);
+    if (!content.trim()) continue;
+    results.push({
+      path: filePath,
+      name: filePath.split("/").pop() || filePath,
+      content,
+      language: inferLanguageFromPath(filePath),
+      size: content.length,
+      sha256: sha256Text(content),
+      changed: true
+    });
+    if (results.length >= MAX_ANALYZE_FILES) break;
+  }
+  return results;
+}
+var RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, SEVERITY_RANK2;
+var init_codeAnalysisEngine = __esm({
+  "server/codeAnalysisEngine.ts"() {
+    init_aiService();
+    RULE_ENGINE_VERSION = "2026-12-v1";
+    MAX_ANALYZE_FILES = 75;
+    MAX_FILE_CHARS = 9e4;
+    MAX_TOTAL_CHARS = 18e5;
+    MAX_CACHE_ENTRIES = 600;
+    MAX_GITHUB_FILES = 60;
+    MAX_GITHUB_TOTAL_BYTES = 15e5;
+    fileAnalysisCache = /* @__PURE__ */ new Map();
+    SECURITY_SAST_RULES = [
+      {
+        ruleId: "SEC-SQLI-001",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential SQL injection via dynamic string interpolation",
+        description: "Constructing SQL queries with template interpolation or string concatenation allows attackers to alter query logic.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(SELECT|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b.*(\$\{[^}]+\}|\+\s*(req\.|params\.|query\.|body\.|input|user))/i,
+        recommendation: "Use parameterized queries or prepared statements (e.g. $1 placeholders or ORM query builders) instead of interpolating variables.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CMD-002",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Command execution with dynamic input or shell enabled",
+        description: "Passing unsanitized input to shell-enabled process execution enables arbitrary OS command execution.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(execSync|exec|execFile)\s*\(.*(\$\{|req\.|params\.|query\.|body\.|\+)|(\bspawnSync|\bspawn|subprocess\.\w+)\s*\([^)]*shell\s*[:=]\s*(true|True)|\bos\.system\s*\(/,
+        recommendation: "Pass static argument arrays with shell: false, validate inputs against strict allowlists, or avoid shelling out altogether.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-EVAL-003",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Unsafe dynamic code evaluation or deserialization",
+        description: "Evaluating strings as executable code or loading untrusted serialized objects can lead to remote code execution.",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(eval|new\s+Function|pickle\.loads|marshal\.loads)\s*\(/,
+        excludePattern: /\/\/\s*safe|test/i,
+        recommendation: "Replace eval/new Function with structured JSON parsing or explicit dispatch maps; use yaml.safe_load / JSON instead of pickle.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-XSS-004",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential Cross-Site Scripting (XSS) HTML sink",
+        description: "Writing unescaped HTML directly into DOM sinks exposes users to script injection.",
+        severity: "high",
+        confidence: "high",
+        pattern: /(dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\.outerHTML\s*=|document\.write\s*\(|v-html\s*=)/,
+        recommendation: "Render plain text via framework bindings or sanitize untrusted markup with a strict HTML sanitizer (e.g. DOMPurify) first.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-PATH-005",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential path traversal via unvalidated file path input",
+        description: "Joining or reading file paths from request inputs without canonical root verification can leak sensitive server files.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(readFile|readFileSync|writeFile|writeFileSync|createReadStream|sendFile|path\.join|path\.resolve)\s*\([^)]*(req\.(query|params|body)|filePath|userPath|filename)/,
+        recommendation: "Resolve paths with path.resolve(baseDir, untrustedName) and verify resolved.startsWith(path.resolve(baseDir) + path.sep).",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-SSRF-006",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential Server-Side Request Forgery (SSRF)",
+        description: "Issuing outbound HTTP requests using a URL controlled by request parameters can expose internal metadata or private endpoints.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(fetch|axios\.(get|post|request)|http\.get|https\.get)\s*\(\s*(req\.(query|body|params)|url\b)/,
+        recommendation: "Validate target URLs against an explicit host/protocol allowlist and block loopback/private IP ranges.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-TLS-007",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "TLS certificate validation disabled",
+        description: "Disabling TLS verification allows man-in-the-middle attackers to intercept or tamper with encrypted traffic.",
+        severity: "high",
+        confidence: "high",
+        pattern: /(rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['"]0['"]|verify\s*=\s*False\b)/,
+        recommendation: "Keep TLS verification enabled and configure valid CA certificates instead of bypassing verification.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CORS-008",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Overly permissive wildcard CORS configuration",
+        description: "Allowing wildcard origins alongside credentials or authentication headers weakens cross-origin isolation.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /(Access-Control-Allow-Origin['"]?\s*[:,]\s*['"]\*['"]|origin\s*:\s*['"]\*['"]\s*,\s*credentials\s*:\s*true)/,
+        recommendation: "Restrict Access-Control-Allow-Origin to an explicit allowlist of trusted origins.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-CRYPTO-009",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Weak cryptographic hash algorithm (MD5/SHA-1)",
+        description: "MD5 and SHA-1 are vulnerable to collision attacks and unsuitable for integrity or credential hashing.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /(createHash\s*\(\s*['"](md5|sha1)['"]\s*\)|hashlib\.(md5|sha1)\s*\()/i,
+        recommendation: "Use SHA-256/SHA-512 for digests or scrypt/Argon2/bcrypt for password hashing.",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-RAND-010",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Non-cryptographic Math.random() used in security-sensitive context",
+        description: "Math.random() is predictable and should not generate tokens, session IDs, API keys, or verification codes.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /(token|secret|session|otp|nonce|apiKey|password|reset).*Math\.random\s*\(|Math\.random\s*\(.*(token|secret|session|otp|nonce|apiKey)/i,
+        recommendation: "Use crypto.randomBytes(), crypto.randomUUID(), or Web Crypto crypto.getRandomValues().",
+        skipComments: true
+      },
+      {
+        ruleId: "SEC-PROTO-011",
+        agent: "security",
+        tool: "PRISM SAST (Semgrep Rules)",
+        title: "Potential prototype pollution vector",
+        description: "Assigning properties using untrusted keys like __proto__ or constructor can mutate built-in object prototypes.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /(__proto__|\[['"]?constructor['"]?\]\s*\[)/,
+        recommendation: 'Guard dynamic object keys against "__proto__", "constructor", and "prototype", or use Map instead of plain objects.',
+        skipComments: true
+      }
+    ];
+    PERFORMANCE_RULES = [
+      {
+        ruleId: "PERF-SYNC-IO-001",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Synchronous blocking I/O call on runtime execution path",
+        description: "Synchronous filesystem or subprocess calls block the Node.js event loop and stall concurrent user requests.",
+        severity: "high",
+        confidence: "high",
+        pattern: /\b(readFileSync|writeFileSync|readdirSync|statSync|existsSync|appendFileSync|execSync)\s*\(/,
+        excludePattern: /flush|persistToDisk|loadFromDisk|vite\.config|cli/i,
+        recommendation: "Prefer async non-blocking fs/promises APIs (readFile, writeFile, stat) inside request handlers.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-SQL-STAR-002",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Unbounded SELECT * query without explicit column selection or LIMIT",
+        description: "Fetching all columns without row bounds can cause excessive memory consumption and slow database queries.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /SELECT\s+\*\s+FROM\s+[a-zA-Z0-9_."`]+(?![\s\S]{0,60}\bLIMIT\b)/i,
+        recommendation: "Select only needed columns and add an explicit LIMIT / pagination clause.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-CLONE-003",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Expensive JSON.parse(JSON.stringify(...)) deep clone",
+        description: "Serializing and reparsing entire objects via JSON is slow and blocks rendering on large state objects.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
+        recommendation: "Use structuredClone() or shallow immutable updates instead of JSON round-trip cloning.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-NESTED-SCAN-004",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Potential O(n\xB2) nested array scan (.find/.includes inside .map/.forEach)",
+        description: "Linear array lookups inside collection loops degrade quadratically as dataset sizes grow.",
+        severity: "medium",
+        confidence: "medium",
+        pattern: /\.(map|forEach|filter)\s*\([^)]*=>[^;]*\.(find|includes|some|indexOf)\s*\(/,
+        recommendation: "Pre-index the lookup collection in a Set or Map once before iterating for O(1) lookups.",
+        skipComments: true
+      },
+      {
+        ruleId: "PERF-REDOS-005",
+        agent: "performance",
+        tool: "PRISM Performance Analyzer",
+        title: "Potentially catastrophic nested regex quantifier (ReDoS risk)",
+        description: "Nested quantifiers like (.+)+ or (a+)* can trigger exponential backtracking on crafted input strings.",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\([^)]*[+*][^)]*\)[+*]/,
+        excludePattern: /https?:\/\//,
+        recommendation: "Simplify repeated group quantifiers or bound input length prior to regex evaluation.",
+        skipComments: true
+      }
+    ];
+    QUALITY_RULES = [
+      {
+        ruleId: "QUAL-CATCH-001",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: "Empty catch block silently swallows errors",
+        description: "Swallowing exceptions without logging or recovery hides failures and complicates debugging intermittent bugs.",
+        severity: "medium",
+        confidence: "high",
+        pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
+        recommendation: "Handle, recover, or log the failure context explicitly (without logging sensitive secrets).",
+        skipComments: true
+      },
+      {
+        ruleId: "QUAL-DEBUG-002",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: "Leftover debugger statement in source code",
+        description: "Active debugger statements pause execution when developer tools are open.",
+        severity: "low",
+        confidence: "high",
+        pattern: /^\s*debugger\s*;?\s*$/,
+        recommendation: "Remove debugger statements before shipping to production.",
+        skipComments: true
+      },
+      {
+        ruleId: "QUAL-TS-ANY-003",
+        agent: "quality",
+        tool: "PRISM Quality Analyzer",
+        title: 'Explicit "any" type escape bypasses TypeScript safety',
+        description: "Using any disables static type checking and can hide runtime property mismatches.",
+        severity: "low",
+        confidence: "medium",
+        pattern: /(:\s*any\b|\bas\s+any\b)/,
+        languages: ["typescript", "tsx"],
+        recommendation: "Replace any with unknown and explicit runtime narrowing or specific interfaces.",
+        skipComments: true
+      }
+    ];
+    SECRET_PATTERNS = [
+      {
+        ruleId: "SEC-GITLEAKS-001",
+        title: "Exposed Google / Gemini API key",
+        severity: "critical",
+        confidence: "high",
+        pattern: /AIza[0-9A-Za-z\-_]{35}/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-002",
+        title: "Exposed AWS Access Key ID",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-003",
+        title: "Exposed GitHub Personal Access Token",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-004",
+        title: "Exposed Stripe secret or restricted key",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\b(?:sk|rk)_(?:live|test)_[0-9a-zA-Z]{20,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-005",
+        title: "Exposed Slack token",
+        severity: "critical",
+        confidence: "high",
+        pattern: /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-006",
+        title: "Private cryptographic key embedded in source file",
+        severity: "critical",
+        confidence: "high",
+        pattern: /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/
+      },
+      {
+        ruleId: "SEC-GITLEAKS-007",
+        title: "Database connection string with embedded password",
+        severity: "critical",
+        confidence: "high",
+        pattern: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis):\/\/[^:\s'"`]+:[^@\s'"`]{4,}@[^/\s'"`]+/i
+      },
+      {
+        ruleId: "SEC-GITLEAKS-008",
+        title: "Hardcoded secret, password, or token literal",
+        severity: "high",
+        confidence: "medium",
+        pattern: /\b(?:api_?key|secret_?key|jwt_?secret|private_?key|access_?token|auth_?token|db_?password|password)\b\s*[:=]\s*['"`]([A-Za-z0-9_/+=-]{14,})['"`]/i,
+        needsEntropyCheck: true
+      }
+    ];
+    SEVERITY_RANK2 = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3
+    };
+  }
+});
+
+// firebase-applet-config.json
+var firebase_applet_config_default;
+var init_firebase_applet_config = __esm({
+  "firebase-applet-config.json"() {
+    firebase_applet_config_default = {
+      projectId: "modular-hangout-3t3g1",
+      appId: "1:134358556055:web:d7771b366d48d7be1838d2",
+      apiKey: "AIzaSyBsbaG-hk97JQ0Uwd1Ekan2Kw5vJPTduvo",
+      authDomain: "modular-hangout-3t3g1.firebaseapp.com",
+      firestoreDatabaseId: "ai-studio-prismaiintro-7cdf8229-b721-44cc-b2f3-77b4047120b8",
+      storageBucket: "modular-hangout-3t3g1.firebasestorage.app",
+      messagingSenderId: "134358556055",
+      measurementId: "",
+      oAuthClientId: "134358556055-ccsip2qblq7lecn0ih3292u51lpst6cl.apps.googleusercontent.com",
+      recaptchaSiteKey: ""
+    };
+  }
+});
+
+// src/lib/firebase-admin.ts
+import crypto9 from "node:crypto";
+function isFirebaseAdminConfigured() {
+  return Boolean(
+    firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
+  );
+}
+async function getLazyAdminAuth() {
+  if (!adminAuthPromise) {
+    adminAuthPromise = (async () => {
+      try {
+        const [{ getApp: getApp2, getApps, initializeApp }, { getAuth }] = await Promise.all([
+          import("firebase-admin/app"),
+          import("firebase-admin/auth")
+        ]);
+        const adminApp = getApps().length ? getApp2() : initializeApp({
+          projectId: firebase_applet_config_default.projectId
+        });
+        return getAuth(adminApp);
+      } catch (err) {
+        console.warn("firebase-admin unavailable at runtime, using public cert verifier:", err);
+        return null;
+      }
+    })();
+  }
+  return adminAuthPromise;
+}
+function parseCacheMaxAge(cacheControl) {
+  if (!cacheControl) return 3600;
+  const match = /max-age=(\d+)/i.exec(cacheControl);
+  if (!match) return 3600;
+  const parsed = Number.parseInt(match[1], 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 3600;
+}
+async function fetchGooglePublicCerts(forceRefresh = false) {
+  if (!forceRefresh && cachedCerts && cachedCerts.expiresAt > Date.now()) {
+    return cachedCerts.certs;
+  }
+  const resp = await fetch(GOOGLE_SECURETOKEN_CERTS_URL);
+  if (!resp.ok) {
+    throw new Error(`Failed to fetch Firebase public certificates (HTTP ${resp.status}).`);
+  }
+  const certs = await resp.json();
+  const maxAgeSec = parseCacheMaxAge(resp.headers.get("cache-control"));
+  cachedCerts = {
+    certs,
+    expiresAt: Date.now() + maxAgeSec * 1e3
+  };
+  return certs;
+}
+async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
+  const parts = idToken.split(".");
+  if (parts.length !== 3) {
+    throw new Error("Malformed Firebase ID token.");
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = JSON.parse(Buffer.from(headerB64, "base64url").toString("utf8"));
+  if (header.alg !== "RS256" || !header.kid) {
+    throw new Error("Invalid Firebase ID token header.");
+  }
+  let certs = await fetchGooglePublicCerts(false);
+  let pem = certs[header.kid];
+  if (!pem) {
+    certs = await fetchGooglePublicCerts(true);
+    pem = certs[header.kid];
+  }
+  if (!pem) {
+    throw new Error("Unknown Firebase signing key.");
+  }
+  const verifier = crypto9.createVerify("RSA-SHA256");
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
+  if (!validSig) {
+    throw new Error("Invalid Firebase ID token signature.");
+  }
+  const payload = JSON.parse(
+    Buffer.from(payloadB64, "base64url").toString("utf8")
+  );
+  const projectId = firebase_applet_config_default.projectId;
+  const nowSec = Math.floor(Date.now() / 1e3);
+  if (payload.aud !== projectId) {
+    throw new Error("Firebase ID token audience mismatch.");
+  }
+  if (payload.iss !== `https://securetoken.google.com/${projectId}`) {
+    throw new Error("Firebase ID token issuer mismatch.");
+  }
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) {
+    throw new Error("Firebase ID token has expired.");
+  }
+  if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) {
+    throw new Error("Firebase ID token issued-at timestamp is invalid.");
+  }
+  if (typeof payload.auth_time === "number" && payload.auth_time > nowSec + 300) {
+    throw new Error("Firebase ID token auth_time is invalid.");
+  }
+  if (typeof payload.sub !== "string" || !payload.sub.trim() || payload.sub.length > 128) {
+    throw new Error("Firebase ID token subject is invalid.");
+  }
+  return {
+    ...payload,
+    uid: payload.sub
+  };
+}
+async function verifyFirebaseIdToken(idToken) {
+  const adminAuth = await getLazyAdminAuth();
+  if (adminAuth) {
+    return adminAuth.verifyIdToken(idToken);
+  }
+  return verifyFirebaseIdTokenWithPublicCerts(idToken);
+}
+var GOOGLE_SECURETOKEN_CERTS_URL, adminAuthPromise, cachedCerts;
+var init_firebase_admin = __esm({
+  "src/lib/firebase-admin.ts"() {
+    init_firebase_applet_config();
+    GOOGLE_SECURETOKEN_CERTS_URL = "https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com";
+    adminAuthPromise = null;
+    cachedCerts = null;
+  }
+});
+
+// src/middleware/auth.ts
+async function verifyFirebaseBearerToken(token) {
+  const trimmed = token.trim();
+  if (!trimmed || trimmed.split(".").length !== 3) {
+    return null;
+  }
+  try {
+    return await verifyFirebaseIdToken(trimmed);
+  } catch {
+    return null;
+  }
+}
+var init_auth = __esm({
+  "src/middleware/auth.ts"() {
+    init_firebase_admin();
+  }
+});
+
+// server/teamUtils.ts
+import crypto10 from "node:crypto";
+import fs6 from "node:fs";
+import path6 from "node:path";
+import { unzipSync as unzipSync2 } from "fflate";
+function isValidTeamMemberKey(value) {
+  return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
+}
+function isValidTeamSubfolder(value) {
+  return typeof value === "string" && TEAM_SUBFOLDERS.includes(value);
+}
+function getMemberMeta(key) {
+  return TEAM_MEMBERS.find((m) => m.key === key) || TEAM_MEMBERS[0];
+}
+function buildMemberFolderPath(memberKey, subfolder) {
+  const meta = getMemberMeta(memberKey);
+  return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
+}
+function makeTeamId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto10.randomBytes(6).toString("hex")}`;
+}
+function sanitizeFileName(rawName, fallback = "document.md") {
+  const base = path6.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
+  return trimmed || fallback;
+}
+function sanitizePrUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (!parsed.hostname.includes(".")) return null;
+    return parsed.toString().slice(0, 400);
+  } catch {
+    return null;
+  }
+}
+function redactSecretsInText(input) {
+  let redactedCount = 0;
+  let text2 = input;
+  const applyReplace = (regex, replacement) => {
+    text2 = text2.replace(regex, (...args) => {
+      redactedCount += 1;
+      if (typeof replacement === "function") {
+        return replacement(...args);
+      }
+      return replacement;
+    });
+  };
+  applyReplace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  );
+  applyReplace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED_GOOGLE_API_KEY]");
+  applyReplace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
+  applyReplace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
+  applyReplace(
+    /\b(?:sk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9\-_]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
+    "[REDACTED_API_KEY]"
+  );
+  applyReplace(/\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*/gi, "Bearer [REDACTED_TOKEN]");
+  applyReplace(
+    /\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/([^:\s/]+):([^@\s]+)@/gi,
+    (_m, proto) => `${proto}://[REDACTED_CREDENTIALS]@`
+  );
+  applyReplace(
+    /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?secret|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(['"]?)([^\s'",;}{)\]]{6,})\3/gi,
+    (_m, keyName, sep, quote) => `${keyName}${sep}${quote}[REDACTED]${quote}`
+  );
+  return { text: text2, redactedCount };
+}
+function getTeamFilesystemBaseDir() {
+  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel5 ? path6.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path6.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+}
+function getTeamBlobDir() {
+  const isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel5 ? "/tmp/prism-ai-data/team-blobs" : path6.resolve(process.cwd(), ".data", "prism-team-blobs");
+}
+function ensureTeamDirectoryStructure() {
+  const rootDir = getTeamFilesystemBaseDir();
+  try {
+    if (!fs6.existsSync(rootDir)) {
+      fs6.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    }
+    for (const member of TEAM_MEMBERS) {
+      const memberDir = path6.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path6.sep)) continue;
+      if (!fs6.existsSync(memberDir)) {
+        fs6.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      }
+      for (const sub of TEAM_SUBFOLDERS) {
+        const subDir = path6.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path6.sep)) continue;
+        if (!fs6.existsSync(subDir)) {
+          fs6.mkdirSync(subDir, { recursive: true, mode: 488 });
+        }
+      }
+    }
+  } catch {
+  }
+  return rootDir;
+}
+function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
+  try {
+    const rootDir = ensureTeamDirectoryStructure();
+    const meta = getMemberMeta(memberKey);
+    const targetDir = path6.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path6.sep)) return;
+    const safeFile = sanitizeFileName(fileName);
+    const targetPath = path6.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path6.sep)) return;
+    fs6.writeFileSync(targetPath, data, { mode: 416 });
+  } catch {
+  }
+}
+function mirrorPromptArchiveToDisk(record) {
+  const safeExcerpt = record.responseExcerpt ? redactSecretsInText(record.responseExcerpt).text : "";
+  const md = [
+    `# Prompt Archive: ${record.id}`,
+    "",
+    `- **Member:** ${record.userName}`,
+    `- **Folder:** \`${record.folderPath}\``,
+    `- **Timestamp:** ${record.createdAt}`,
+    `- **Provider / Model:** ${record.provider} \xB7 \`${record.model}\``,
+    ...record.switchedFromModel ? [`- **Fallback Switched From:** \`${record.switchedFromModel}\``] : [],
+    `- **Status:** ${record.executionStatus}`,
+    `- **Project ID:** ${record.projectId || "None"}`,
+    `- **Task ID:** ${record.taskId || "None"}`,
+    `- **Duration:** ${record.durationMs != null ? `${record.durationMs}ms` : "N/A"}`,
+    `- **Tokens Used:** ${record.tokensUsed != null ? record.tokensUsed : "N/A"}`,
+    `- **Origin:** ${record.origin}`,
+    "",
+    "## Submitted Prompt",
+    "",
+    record.promptText,
+    "",
+    ...safeExcerpt ? ["## Response Reference", "", safeExcerpt, ""] : [],
+    ...record.errorMessage ? ["## Error", "", record.errorMessage, ""] : []
+  ].join("\n");
+  mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
+}
+function detectAllowedDocType(fileName, buffer) {
+  const ext = path6.extname(fileName).toLowerCase();
+  if (ext === ".pdf") {
+    if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+      return null;
+    }
+    return { docType: "pdf", mimeType: "application/pdf" };
+  }
+  if (ext === ".docx") {
+    if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
+      return null;
+    }
+    return {
+      docType: "docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    };
+  }
+  if (ext === ".md" || ext === ".markdown") {
+    return { docType: "markdown", mimeType: "text/markdown; charset=utf-8" };
+  }
+  if (ext === ".txt") {
+    return { docType: "txt", mimeType: "text/plain; charset=utf-8" };
+  }
+  return null;
+}
+function extractPreviewTextFromUpload(docType, buffer) {
+  if (docType === "markdown" || docType === "txt") {
+    return buffer.toString("utf8").slice(0, 1e5);
+  }
+  if (docType === "docx") {
+    try {
+      const files = unzipSync2(new Uint8Array(buffer));
+      const docXml = files["word/document.xml"];
+      if (docXml) {
+        const xml = Buffer.from(docXml).toString("utf8");
+        const extracted = xml.replace(/<\/w:p>/g, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\n{3,}/g, "\n\n").trim();
+        if (extracted) return extracted.slice(0, 1e5);
+      }
+    } catch {
+    }
+    return "Binary DOCX document uploaded. Use Download to inspect formatted document.";
+  }
+  return "PDF document uploaded. Use Download to inspect original PDF.";
+}
+var TEAM_MEMBERS, TEAM_SUBFOLDERS, TEAM_DOCS_ROOT_NAME, MAX_UPLOAD_BYTES;
+var init_teamUtils = __esm({
+  "server/teamUtils.ts"() {
+    TEAM_MEMBERS = [
+      {
+        key: "priyatham",
+        folderName: "Priyatham",
+        displayName: "Priyatham",
+        code: "P4",
+        role: "super_admin",
+        scopeSummary: "Super Admin \xB7 Architecture, Backend, Database, Security & Final Approvals"
+      },
+      {
+        key: "sujith",
+        folderName: "Sujith",
+        displayName: "Sujith",
+        code: "P1",
+        role: "member",
+        scopeSummary: "Person 1 (P1) \xB7 Intro Experience & Authentication Frontend"
+      },
+      {
+        key: "avinash",
+        folderName: "Avinash",
+        displayName: "Avinash",
+        code: "P2",
+        role: "member",
+        scopeSummary: "Person 2 (P2) \xB7 Main Frontend & Application Interface"
+      },
+      {
+        key: "vikas",
+        folderName: "Vikas",
+        displayName: "Vikas",
+        code: "P3",
+        role: "member",
+        scopeSummary: "Person 3 (P3) \xB7 AI Engine, Code Tools & Backend Processing"
+      }
+    ];
+    TEAM_SUBFOLDERS = [
+      "Documentation",
+      "Prompts",
+      "Tasks",
+      "Progress_Reports",
+      "Implementation_Reports",
+      "Submissions",
+      "Meeting_Notes"
+    ];
+    TEAM_DOCS_ROOT_NAME = "PRISM_AI_TEAM_DOCUMENTATION";
+    MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+  }
+});
+
+// server/teamDocsStore.ts
+import crypto11 from "node:crypto";
+import fs7 from "node:fs";
+import path7 from "node:path";
+function getEnvEmailsForMember(key) {
+  const map = {
+    priyatham: ["nani68629@gmail.com"],
+    sujith: [],
+    avinash: [],
+    vikas: []
+  };
+  const envNameMap = {
+    priyatham: "TEAM_PRIYATHAM_EMAILS",
+    sujith: "TEAM_SUJITH_EMAILS",
+    avinash: "TEAM_AVINASH_EMAILS",
+    vikas: "TEAM_VIKAS_EMAILS"
+  };
+  const raw = (process.env[envNameMap[key]] || "").trim();
+  const extra = raw ? raw.split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  const adminEnv = key === "priyatham" ? (process.env["PRISM_ADMIN_EMAILS"] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  return Array.from(/* @__PURE__ */ new Set([...map[key], ...extra, ...adminEnv]));
+}
+function getKvConfig6() {
+  const url = (process.env["KV_REST_API_URL"] || process.env["UPSTASH_REDIS_REST_URL"] || "").trim().replace(/\/+$/, "");
+  const token = (process.env["KV_REST_API_TOKEN"] || process.env["UPSTASH_REDIS_REST_TOKEN"] || "").trim();
+  if (!url || !token) return null;
+  return { url, token };
+}
+function seedBindingsIfMissing(store) {
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  for (const m of TEAM_MEMBERS) {
+    const existing = store.bindingsByKey.get(m.key);
+    const envEmails = getEnvEmailsForMember(m.key);
+    if (!existing) {
+      store.bindingsByKey.set(m.key, {
+        memberKey: m.key,
+        displayName: m.displayName,
+        code: m.code,
+        role: m.role,
+        emails: envEmails,
+        userIds: [],
+        updatedBy: "system",
+        updatedAt: now
+      });
+    } else if (envEmails.length > 0) {
+      const merged = Array.from(/* @__PURE__ */ new Set([...existing.emails, ...envEmails]));
+      if (merged.length !== existing.emails.length) {
+        existing.emails = merged;
+      }
+    }
+  }
+}
+function getStore5() {
+  if (!globalRef4.__prismTeamDocsStore) {
+    globalRef4.__prismTeamDocsStore = {
+      bindingsByKey: /* @__PURE__ */ new Map(),
+      documentsById: /* @__PURE__ */ new Map(),
+      versionsByDocId: /* @__PURE__ */ new Map(),
+      tasksById: /* @__PURE__ */ new Map(),
+      promptsById: /* @__PURE__ */ new Map(),
+      auditLogs: [],
+      blobsByKey: /* @__PURE__ */ new Map(),
+      initialized: false,
+      lastKvSyncAt: 0
+    };
+  }
+  const store = globalRef4.__prismTeamDocsStore;
+  if (!store.initialized) {
+    store.initialized = true;
+    ensureTeamDirectoryStructure();
+    loadFromDisk3(store);
+    seedBindingsIfMissing(store);
+  }
+  return store;
+}
+function serializeStore3(store) {
+  const versions = [];
+  for (const list of store.versionsByDocId.values()) {
+    versions.push(...list);
+  }
+  return {
+    bindings: Array.from(store.bindingsByKey.values()),
+    documents: Array.from(store.documentsById.values()),
+    versions,
+    tasks: Array.from(store.tasksById.values()),
+    prompts: Array.from(store.promptsById.values()),
+    auditLogs: store.auditLogs.slice(0, 1500)
+  };
+}
+function hydrateStore3(store, parsed) {
+  if (Array.isArray(parsed.bindings)) {
+    for (const b of parsed.bindings) {
+      if (b && isValidTeamMemberKey(b.memberKey)) {
+        store.bindingsByKey.set(b.memberKey, {
+          ...b,
+          emails: Array.isArray(b.emails) ? b.emails.map((e) => e.toLowerCase()) : [],
+          userIds: Array.isArray(b.userIds) ? b.userIds : []
+        });
+      }
+    }
+  }
+  if (Array.isArray(parsed.documents)) {
+    for (const d of parsed.documents) {
+      if (d?.id && isValidTeamMemberKey(d.memberKey) && isValidTeamSubfolder(d.subfolder)) {
+        store.documentsById.set(d.id, d);
+      }
+    }
+  }
+  if (Array.isArray(parsed.versions)) {
+    const grouped = /* @__PURE__ */ new Map();
+    for (const v of parsed.versions) {
+      if (v?.id && v?.documentId) {
+        const list = grouped.get(v.documentId) || [];
+        list.push(v);
+        grouped.set(v.documentId, list);
+      }
+    }
+    for (const [docId, list] of grouped.entries()) {
+      list.sort((a, b) => a.versionNumber - b.versionNumber);
+      store.versionsByDocId.set(docId, list);
+    }
+  }
+  if (Array.isArray(parsed.tasks)) {
+    for (const t of parsed.tasks) {
+      if (t?.id && isValidTeamMemberKey(t.memberKey)) {
+        store.tasksById.set(t.id, t);
+      }
+    }
+  }
+  if (Array.isArray(parsed.prompts)) {
+    for (const p of parsed.prompts) {
+      if (p?.id && isValidTeamMemberKey(p.memberKey)) {
+        store.promptsById.set(p.id, p);
+      }
+    }
+  }
+  if (Array.isArray(parsed.auditLogs)) {
+    store.auditLogs = parsed.auditLogs.slice(0, 1500);
+  }
+  seedBindingsIfMissing(store);
+}
+function loadFromDisk3(store) {
+  try {
+    if (!fs7.existsSync(DB_FILE3)) return;
+    const raw = fs7.readFileSync(DB_FILE3, "utf8");
+    hydrateStore3(store, JSON.parse(raw));
+  } catch {
+  }
+}
+function persistToDisk3(store) {
+  try {
+    const resolvedDb = path7.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR4 + path7.sep)) return;
+    if (!fs7.existsSync(DATA_DIR4)) {
+      fs7.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    }
+    const payload = serializeStore3(store);
+    const tmpFile = `${resolvedDb}.${crypto11.randomBytes(6).toString("hex")}.tmp`;
+    fs7.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs7.renameSync(tmpFile, resolvedDb);
+  } catch {
+  }
+}
+async function syncTeamStoreFromRemote(force = false) {
+  const kv = getKvConfig6();
+  if (!kv) return;
+  const store = getStore5();
+  const now = Date.now();
+  if (!force && now - store.lastKvSyncAt < 500) return;
+  try {
+    const resp = await fetch(`${kv.url}/get/${encodeURIComponent(KV_TEAM_KEY)}`, {
+      headers: { Authorization: `Bearer ${kv.token}` }
+    });
+    if (!resp.ok) return;
+    const data = await resp.json();
+    if (typeof data.result === "string" && data.result.length > 0) {
+      hydrateStore3(store, JSON.parse(data.result));
+    }
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+async function flushTeamStore() {
+  const store = getStore5();
+  persistToDisk3(store);
+  const kv = getKvConfig6();
+  if (!kv) return;
+  try {
+    const payload = JSON.stringify(serializeStore3(store));
+    await fetch(`${kv.url}/set/${encodeURIComponent(KV_TEAM_KEY)}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${kv.token}`,
+        "Content-Type": "application/json"
+      },
+      body: payload
+    });
+    store.lastKvSyncAt = Date.now();
+  } catch {
+  }
+}
+function byNewest2(a, b) {
+  return (Date.parse(b.updatedAt || b.createdAt) || 0) - (Date.parse(a.updatedAt || a.createdAt) || 0);
+}
+function fileListMemberBindings() {
+  const store = getStore5();
+  return TEAM_MEMBERS.map((m) => store.bindingsByKey.get(m.key));
+}
+async function fileUpdateMemberBinding(memberKey, patch) {
+  const store = getStore5();
+  const current = store.bindingsByKey.get(memberKey);
+  const next = {
+    ...current,
+    emails: patch.emails ? Array.from(new Set(patch.emails.map((e) => e.trim().toLowerCase()).filter(Boolean))) : current.emails,
+    userIds: patch.userIds ? Array.from(new Set(patch.userIds.map((u) => u.trim()).filter(Boolean))) : current.userIds,
+    updatedBy: patch.updatedBy,
+    updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.bindingsByKey.set(memberKey, next);
+  await flushTeamStore();
+  return next;
+}
+async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
+  const store = getStore5();
+  const dataBase64 = buffer.toString("base64");
+  store.blobsByKey.set(storageKey, { mimeType, dataBase64, size: buffer.length });
+  try {
+    const dir = getTeamBlobDir();
+    if (!fs7.existsSync(dir)) fs7.mkdirSync(dir, { recursive: true, mode: 448 });
+    const safeKey = sanitizeFileName(storageKey, "blob.bin");
+    const target = path7.resolve(dir, safeKey);
+    if (target.startsWith(dir + path7.sep)) {
+      fs7.writeFileSync(target, buffer, { mode: 384 });
+    }
+  } catch {
+  }
+}
+function fileGetDocumentBlob(storageKey) {
+  const store = getStore5();
+  const inMem = store.blobsByKey.get(storageKey);
+  if (inMem) {
+    return { mimeType: inMem.mimeType, buffer: Buffer.from(inMem.dataBase64, "base64") };
+  }
+  try {
+    const dir = getTeamBlobDir();
+    const safeKey = sanitizeFileName(storageKey, "blob.bin");
+    const target = path7.resolve(dir, safeKey);
+    if (target.startsWith(dir + path7.sep) && fs7.existsSync(target)) {
+      return { mimeType: "application/octet-stream", buffer: fs7.readFileSync(target) };
+    }
+  } catch {
+  }
+  return null;
+}
+function fileListDocuments(filter = {}) {
+  const store = getStore5();
+  const needle = (filter.q || "").trim().toLowerCase();
+  const fromTs = filter.fromDate ? Date.parse(filter.fromDate) : NaN;
+  const toTs = filter.toDate ? Date.parse(filter.toDate) : NaN;
+  return Array.from(store.documentsById.values()).filter((doc) => {
+    if (filter.memberKey && doc.memberKey !== filter.memberKey) return false;
+    if (filter.subfolder && doc.subfolder !== filter.subfolder) return false;
+    if (filter.docType && doc.docType !== filter.docType) return false;
+    if (filter.approvalStatus && doc.approvalStatus !== filter.approvalStatus) return false;
+    if (filter.origin && doc.origin !== filter.origin) return false;
+    if (filter.projectId && doc.linkedProjectId !== filter.projectId) return false;
+    if (filter.taskId && doc.linkedTaskId !== filter.taskId) return false;
+    if (Number.isFinite(fromTs) && Date.parse(doc.updatedAt) < fromTs) return false;
+    if (Number.isFinite(toTs) && Date.parse(doc.updatedAt) > toTs) return false;
+    if (needle) {
+      const hay = `${doc.title}
+${doc.fileName}
+${doc.content}
+${doc.createdByName}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  }).sort(byNewest2);
+}
+function fileGetDocument(docId) {
+  return getStore5().documentsById.get(docId) ?? null;
+}
+async function fileCreateDocument(input) {
+  const store = getStore5();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const id = input.id || makeTeamId("doc");
+  const docType = input.docType || "markdown";
+  const defaultExt = docType === "txt" ? ".txt" : ".md";
+  const fileName = sanitizeFileName(
+    input.fileName || `${input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "doc"}${defaultExt}`
+  );
+  const record = {
+    id,
+    memberKey: input.memberKey,
+    folderPath: buildMemberFolderPath(input.memberKey, input.subfolder),
+    subfolder: input.subfolder,
+    title: input.title.trim().slice(0, 160),
+    fileName,
+    docType,
+    mimeType: input.mimeType || (docType === "txt" ? "text/plain; charset=utf-8" : "text/markdown; charset=utf-8"),
+    content: input.content.slice(0, 2e5),
+    fileSize: typeof input.fileSize === "number" ? input.fileSize : Buffer.byteLength(input.content, "utf8"),
+    storageKey: input.storageKey ?? null,
+    origin: input.origin || "new",
+    sharedWithTeam: Boolean(input.sharedWithTeam),
+    approvalStatus: input.approvalStatus || "draft",
+    linkedProjectId: input.linkedProjectId ?? null,
+    linkedTaskId: input.linkedTaskId ?? null,
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    aiGeneratedLabel: input.aiGeneratedLabel ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    updatedByUserId: input.actorUserId,
+    updatedByName: input.actorName,
+    reviewedByName: null,
+    reviewComment: null,
+    reviewedAt: null,
+    versionCount: 1,
+    createdAt: now,
+    updatedAt: now
+  };
+  store.documentsById.set(record.id, record);
+  const v1 = {
+    id: makeTeamId("ver"),
+    documentId: record.id,
+    versionNumber: 1,
+    title: record.title,
+    content: record.content,
+    editedByUserId: input.actorUserId,
+    editedByName: input.actorName,
+    changeSummary: input.changeSummary || "Initial document created",
+    createdAt: now
+  };
+  store.versionsByDocId.set(record.id, [v1]);
+  if (docType === "markdown" || docType === "txt") {
+    mirrorDocumentToDisk(record.memberKey, record.subfolder, record.fileName, record.content);
+  }
+  await flushTeamStore();
+  return record;
+}
+async function fileUpdateDocument(docId, patch) {
+  const store = getStore5();
+  const doc = store.documentsById.get(docId);
+  if (!doc) return null;
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const titleChanged = typeof patch.title === "string" && patch.title.trim() !== doc.title;
+  const contentChanged = typeof patch.content === "string" && patch.content !== doc.content;
+  if (typeof patch.title === "string" && patch.title.trim()) {
+    doc.title = patch.title.trim().slice(0, 160);
+  }
+  if (typeof patch.content === "string") {
+    doc.content = patch.content.slice(0, 2e5);
+    if (!doc.storageKey) {
+      doc.fileSize = Buffer.byteLength(doc.content, "utf8");
+    }
+  }
+  if (patch.subfolder && isValidTeamSubfolder(patch.subfolder)) {
+    doc.subfolder = patch.subfolder;
+    doc.folderPath = buildMemberFolderPath(doc.memberKey, patch.subfolder);
+  }
+  if (typeof patch.sharedWithTeam === "boolean") {
+    doc.sharedWithTeam = patch.sharedWithTeam;
+  }
+  if (patch.linkedProjectId !== void 0) doc.linkedProjectId = patch.linkedProjectId;
+  if (patch.linkedTaskId !== void 0) doc.linkedTaskId = patch.linkedTaskId;
+  if (patch.linkedPrUrl !== void 0) doc.linkedPrUrl = patch.linkedPrUrl;
+  if (patch.approvalStatus !== void 0) doc.approvalStatus = patch.approvalStatus;
+  if (patch.reviewedByName !== void 0) doc.reviewedByName = patch.reviewedByName;
+  if (patch.reviewComment !== void 0) doc.reviewComment = patch.reviewComment;
+  if (patch.reviewedAt !== void 0) doc.reviewedAt = patch.reviewedAt;
+  doc.updatedByUserId = patch.actorUserId;
+  doc.updatedByName = patch.actorName;
+  doc.updatedAt = now;
+  if (patch.createVersion !== false && (titleChanged || contentChanged)) {
+    const existingVersions = store.versionsByDocId.get(doc.id) || [];
+    const nextVersionNumber = (existingVersions[existingVersions.length - 1]?.versionNumber || 0) + 1;
+    const version = {
+      id: makeTeamId("ver"),
+      documentId: doc.id,
+      versionNumber: nextVersionNumber,
+      title: doc.title,
+      content: doc.content,
+      editedByUserId: patch.actorUserId,
+      editedByName: patch.actorName,
+      changeSummary: patch.changeSummary || `Edited v${nextVersionNumber}`,
+      createdAt: now
+    };
+    existingVersions.push(version);
+    store.versionsByDocId.set(doc.id, existingVersions);
+    doc.versionCount = existingVersions.length;
+  }
+  if (doc.docType === "markdown" || doc.docType === "txt") {
+    mirrorDocumentToDisk(doc.memberKey, doc.subfolder, doc.fileName, doc.content);
+  }
+  await flushTeamStore();
+  return doc;
+}
+async function fileDeleteDocument(docId) {
+  const store = getStore5();
+  const existed = store.documentsById.delete(docId);
+  if (!existed) return false;
+  store.versionsByDocId.delete(docId);
+  await flushTeamStore();
+  return true;
+}
+function fileListDocumentVersions(docId) {
+  const list = getStore5().versionsByDocId.get(docId) || [];
+  return [...list].sort((a, b) => b.versionNumber - a.versionNumber);
+}
+function fileListTasks(memberKey) {
+  const store = getStore5();
+  return Array.from(store.tasksById.values()).filter((t) => !memberKey ? true : t.memberKey === memberKey).sort(byNewest2);
+}
+function fileGetTask(taskId) {
+  return getStore5().tasksById.get(taskId) ?? null;
+}
+async function fileCreateTask(input) {
+  const store = getStore5();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const task = {
+    id: makeTeamId("tsk"),
+    memberKey: input.memberKey,
+    title: input.title.trim().slice(0, 160),
+    description: (input.description || "").trim().slice(0, 8e3),
+    status: "todo",
+    priority: input.priority || "medium",
+    projectId: input.projectId ?? null,
+    linkedDocIds: Array.isArray(input.linkedDocIds) ? input.linkedDocIds.slice(0, 20) : [],
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    implementationReportDocId: null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    createdAt: now,
+    updatedAt: now,
+    completedAt: null
+  };
+  store.tasksById.set(task.id, task);
+  await flushTeamStore();
+  return task;
+}
+async function fileUpdateTask(taskId, patch) {
+  const store = getStore5();
+  const task = store.tasksById.get(taskId);
+  if (!task) return null;
+  if (typeof patch.title === "string" && patch.title.trim()) {
+    task.title = patch.title.trim().slice(0, 160);
+  }
+  if (typeof patch.description === "string") {
+    task.description = patch.description.trim().slice(0, 8e3);
+  }
+  if (patch.status) task.status = patch.status;
+  if (patch.priority) task.priority = patch.priority;
+  if (patch.projectId !== void 0) task.projectId = patch.projectId;
+  if (Array.isArray(patch.linkedDocIds)) task.linkedDocIds = patch.linkedDocIds.slice(0, 20);
+  if (patch.linkedPrUrl !== void 0) task.linkedPrUrl = patch.linkedPrUrl;
+  if (patch.implementationReportDocId !== void 0) {
+    task.implementationReportDocId = patch.implementationReportDocId;
+  }
+  if (patch.completedAt !== void 0) task.completedAt = patch.completedAt;
+  task.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  await flushTeamStore();
+  return task;
+}
+async function fileDeleteTask(taskId) {
+  const store = getStore5();
+  const deleted = store.tasksById.delete(taskId);
+  if (!deleted) return false;
+  await flushTeamStore();
+  return true;
+}
+function fileListPromptArchives(filter = {}) {
+  const store = getStore5();
+  const needle = (filter.q || "").trim().toLowerCase();
+  const fromTs = filter.fromDate ? Date.parse(filter.fromDate) : NaN;
+  const toTs = filter.toDate ? Date.parse(filter.toDate) : NaN;
+  return Array.from(store.promptsById.values()).filter((p) => {
+    if (filter.memberKey && p.memberKey !== filter.memberKey) return false;
+    if (filter.projectId && p.projectId !== filter.projectId) return false;
+    if (filter.taskId && p.taskId !== filter.taskId) return false;
+    if (filter.provider && p.provider !== filter.provider) return false;
+    if (filter.executionStatus && p.executionStatus !== filter.executionStatus) return false;
+    if (filter.origin && p.origin !== filter.origin) return false;
+    if (Number.isFinite(fromTs) && Date.parse(p.createdAt) < fromTs) return false;
+    if (Number.isFinite(toTs) && Date.parse(p.createdAt) > toTs) return false;
+    if (needle) {
+      const hay = `${p.promptText}
+${p.userName}
+${p.model}
+${p.responseExcerpt || ""}`.toLowerCase();
+      if (!hay.includes(needle)) return false;
+    }
+    return true;
+  }).sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0));
+}
+async function fileCreatePromptArchive(input) {
+  const store = getStore5();
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const record = {
+    ...input,
+    id: makeTeamId("prm"),
+    folderPath: buildMemberFolderPath(input.memberKey, "Prompts"),
+    createdAt: now,
+    updatedAt: now
+  };
+  store.promptsById.set(record.id, record);
+  mirrorPromptArchiveToDisk(record);
+  await flushTeamStore();
+  return record;
+}
+async function fileUpdatePromptArchive(promptId, patch) {
+  const store = getStore5();
+  const rec = store.promptsById.get(promptId);
+  if (!rec) return null;
+  Object.assign(rec, patch);
+  rec.updatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  mirrorPromptArchiveToDisk(rec);
+  await flushTeamStore();
+  return rec;
+}
+async function fileAppendAuditLog(input) {
+  const store = getStore5();
+  const entry = {
+    ...input,
+    id: makeTeamId("aud"),
+    createdAt: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  store.auditLogs.unshift(entry);
+  if (store.auditLogs.length > 1500) {
+    store.auditLogs.length = 1500;
+  }
+  await flushTeamStore();
+  return entry;
+}
+function fileListAuditLogs(memberKey, limitCount = 200) {
+  const store = getStore5();
+  return store.auditLogs.filter((l) => !memberKey ? true : l.targetMemberKey === memberKey || l.actorMemberKey === memberKey).slice(0, limitCount);
+}
+var KV_TEAM_KEY, isVercel4, DATA_DIR4, DB_FILE3, globalRef4;
+var init_teamDocsStore = __esm({
+  "server/teamDocsStore.ts"() {
+    init_teamUtils();
+    KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
+    isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path7.resolve(process.cwd(), ".data");
+    DB_FILE3 = path7.join(DATA_DIR4, "prism-team-db.json");
+    globalRef4 = globalThis;
+  }
+});
+
+// src/db/teamRepository.ts
+var teamRepository_exports = {};
+__export(teamRepository_exports, {
+  sqlAppendAuditLog: () => sqlAppendAuditLog,
+  sqlCreateDocument: () => sqlCreateDocument,
+  sqlCreatePromptArchive: () => sqlCreatePromptArchive,
+  sqlCreateTask: () => sqlCreateTask,
+  sqlDeleteDocument: () => sqlDeleteDocument,
+  sqlDeleteTask: () => sqlDeleteTask,
+  sqlGetDocument: () => sqlGetDocument,
+  sqlGetDocumentBlob: () => sqlGetDocumentBlob,
+  sqlGetTask: () => sqlGetTask,
+  sqlListAuditLogs: () => sqlListAuditLogs,
+  sqlListDocumentVersions: () => sqlListDocumentVersions,
+  sqlListDocuments: () => sqlListDocuments,
+  sqlListMemberBindings: () => sqlListMemberBindings,
+  sqlListPromptArchives: () => sqlListPromptArchives,
+  sqlListTasks: () => sqlListTasks,
+  sqlSaveDocumentBlob: () => sqlSaveDocumentBlob,
+  sqlUpdateDocument: () => sqlUpdateDocument,
+  sqlUpdateMemberBinding: () => sqlUpdateMemberBinding,
+  sqlUpdatePromptArchive: () => sqlUpdatePromptArchive,
+  sqlUpdateTask: () => sqlUpdateTask
+});
+import { and, desc, eq as eq2, gte, lte, or } from "drizzle-orm";
+function toIso(date) {
+  if (date instanceof Date) return date.toISOString();
+  if (typeof date === "string" && date.trim()) return date;
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function parseJsonStringArray(raw) {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x) => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+function getEnvEmailsForMember2(key) {
+  const base = {
+    priyatham: ["nani68629@gmail.com"],
+    sujith: [],
+    avinash: [],
+    vikas: []
+  };
+  const envNameMap = {
+    priyatham: "TEAM_PRIYATHAM_EMAILS",
+    sujith: "TEAM_SUJITH_EMAILS",
+    avinash: "TEAM_AVINASH_EMAILS",
+    vikas: "TEAM_VIKAS_EMAILS"
+  };
+  const extra = (process.env[envNameMap[key]] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  const adminEnv = key === "priyatham" ? (process.env["PRISM_ADMIN_EMAILS"] || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean) : [];
+  return Array.from(/* @__PURE__ */ new Set([...base[key], ...extra, ...adminEnv]));
+}
+function mapDocRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  const subfolder = isValidTeamSubfolder(row.subfolder) ? row.subfolder : "Documentation";
+  return {
+    id: row.id,
+    memberKey,
+    folderPath: buildMemberFolderPath(memberKey, subfolder),
+    subfolder,
+    title: row.title,
+    fileName: row.fileName,
+    docType: row.docType || "markdown",
+    mimeType: row.mimeType,
+    content: row.content,
+    fileSize: row.fileSize,
+    storageKey: row.storageKey ?? null,
+    origin: row.origin === "imported" ? "imported" : "new",
+    sharedWithTeam: Boolean(row.sharedWithTeam),
+    approvalStatus: row.approvalStatus || "draft",
+    linkedProjectId: row.linkedProjectId ?? null,
+    linkedTaskId: row.linkedTaskId ?? null,
+    linkedPrUrl: row.linkedPrUrl ?? null,
+    aiGeneratedLabel: row.aiGeneratedLabel ?? null,
+    createdByUserId: row.createdByUserId,
+    createdByName: row.createdByName,
+    updatedByUserId: row.updatedByUserId,
+    updatedByName: row.updatedByName,
+    reviewedByName: row.reviewedByName ?? null,
+    reviewComment: row.reviewComment ?? null,
+    reviewedAt: row.reviewedAt ? toIso(row.reviewedAt) : null,
+    versionCount: row.versionCount,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt)
+  };
+}
+function mapVersionRow(row) {
+  return {
+    id: row.id,
+    documentId: row.documentId,
+    versionNumber: row.versionNumber,
+    title: row.title,
+    content: row.content,
+    editedByUserId: row.editedByUserId,
+    editedByName: row.editedByName,
+    changeSummary: row.changeSummary,
+    createdAt: toIso(row.createdAt)
+  };
+}
+function mapTaskRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  return {
+    id: row.id,
+    memberKey,
+    title: row.title,
+    description: row.description,
+    status: row.status || "todo",
+    priority: row.priority || "medium",
+    projectId: row.projectId ?? null,
+    linkedDocIds: parseJsonStringArray(row.linkedDocIdsJson),
+    linkedPrUrl: row.linkedPrUrl ?? null,
+    implementationReportDocId: row.implementationReportDocId ?? null,
+    createdByUserId: row.createdByUserId,
+    createdByName: row.createdByName,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt),
+    completedAt: row.completedAt ? toIso(row.completedAt) : null
+  };
+}
+function mapPromptRow(row) {
+  const memberKey = isValidTeamMemberKey(row.memberKey) ? row.memberKey : "priyatham";
+  return {
+    id: row.id,
+    memberKey,
+    userId: row.userId,
+    userName: row.userName,
+    folderPath: row.folderPath,
+    promptText: row.promptText,
+    secretsRedactedCount: row.secretsRedactedCount,
+    projectId: row.projectId ?? null,
+    taskId: row.taskId ?? null,
+    provider: row.provider,
+    model: row.model,
+    executionStatus: row.executionStatus || "Submitted",
+    origin: row.origin === "imported" ? "imported" : "new",
+    conversationId: row.conversationId ?? null,
+    assistantMessageId: row.assistantMessageId ?? null,
+    responseExcerpt: row.responseExcerpt ?? null,
+    errorMessage: row.errorMessage ?? null,
+    durationMs: row.durationMs ?? null,
+    tokensUsed: row.tokensUsed ?? null,
+    switchedFromModel: row.switchedFromModel ?? null,
+    createdAt: toIso(row.createdAt),
+    updatedAt: toIso(row.updatedAt)
+  };
+}
+function mapAuditRow(row) {
+  let metadata;
+  if (row.metadataJson) {
+    try {
+      const parsed = JSON.parse(row.metadataJson);
+      if (typeof parsed === "object" && parsed !== null) {
+        metadata = parsed;
+      }
+    } catch {
+      metadata = void 0;
+    }
+  }
+  return {
+    id: row.id,
+    actorUserId: row.actorUserId,
+    actorName: row.actorName,
+    actorMemberKey: isValidTeamMemberKey(row.actorMemberKey) ? row.actorMemberKey : null,
+    action: row.action,
+    targetType: row.targetType || "document",
+    targetId: row.targetId,
+    targetMemberKey: isValidTeamMemberKey(row.targetMemberKey) ? row.targetMemberKey : null,
+    summary: row.summary,
+    ...metadata ? { metadata } : {},
+    createdAt: toIso(row.createdAt)
+  };
+}
+async function sqlListMemberBindings() {
+  const db = await getDb();
+  const rows = await db.select().from(teamMemberBindings);
+  const byKey = new Map(rows.map((r) => [r.memberKey, r]));
+  const result = [];
+  for (const meta of TEAM_MEMBERS) {
+    const envEmails = getEnvEmailsForMember2(meta.key);
+    const existing = byKey.get(meta.key);
+    if (!existing) {
+      const now = /* @__PURE__ */ new Date();
+      await db.insert(teamMemberBindings).values({
+        memberKey: meta.key,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        emailsJson: JSON.stringify(envEmails),
+        userIdsJson: "[]",
+        updatedBy: "system",
+        updatedAt: now
+      }).onConflictDoNothing();
+      result.push({
+        memberKey: meta.key,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        emails: envEmails,
+        userIds: [],
+        updatedBy: "system",
+        updatedAt: now.toISOString()
+      });
+    } else {
+      const emails = Array.from(
+        /* @__PURE__ */ new Set([...parseJsonStringArray(existing.emailsJson).map((e) => e.toLowerCase()), ...envEmails])
+      );
+      result.push({
+        memberKey: meta.key,
+        displayName: existing.displayName,
+        code: existing.code,
+        role: existing.role || meta.role,
+        emails,
+        userIds: parseJsonStringArray(existing.userIdsJson),
+        updatedBy: existing.updatedBy ?? null,
+        updatedAt: toIso(existing.updatedAt)
+      });
+    }
+  }
+  return result;
+}
+async function sqlUpdateMemberBinding(memberKey, patch) {
+  await sqlListMemberBindings();
+  const db = await getDb();
+  const [current] = await db.select().from(teamMemberBindings).where(eq2(teamMemberBindings.memberKey, memberKey)).limit(1);
+  const currentEmails = parseJsonStringArray(current?.emailsJson);
+  const currentUserIds = parseJsonStringArray(current?.userIdsJson);
+  const nextEmails = patch.emails ? Array.from(new Set(patch.emails.map((e) => e.trim().toLowerCase()).filter(Boolean))) : currentEmails;
+  const nextUserIds = patch.userIds ? Array.from(new Set(patch.userIds.map((u) => u.trim()).filter(Boolean))) : currentUserIds;
+  const now = /* @__PURE__ */ new Date();
+  const [updated] = await db.update(teamMemberBindings).set({
+    emailsJson: JSON.stringify(nextEmails),
+    userIdsJson: JSON.stringify(nextUserIds),
+    updatedBy: patch.updatedBy,
+    updatedAt: now
+  }).where(eq2(teamMemberBindings.memberKey, memberKey)).returning();
+  return {
+    memberKey,
+    displayName: updated.displayName,
+    code: updated.code,
+    role: updated.role || "member",
+    emails: nextEmails,
+    userIds: nextUserIds,
+    updatedBy: updated.updatedBy ?? null,
+    updatedAt: toIso(updated.updatedAt)
+  };
+}
+async function sqlSaveDocumentBlob(storageKey, mimeType, buffer) {
+  const db = await getDb();
+  await db.insert(teamDocumentBlobs).values({
+    storageKey,
+    mimeType,
+    dataBase64: buffer.toString("base64"),
+    size: buffer.length,
+    createdAt: /* @__PURE__ */ new Date()
+  }).onConflictDoUpdate({
+    target: teamDocumentBlobs.storageKey,
+    set: {
+      mimeType,
+      dataBase64: buffer.toString("base64"),
+      size: buffer.length
+    }
+  });
+}
+async function sqlGetDocumentBlob(storageKey) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocumentBlobs).where(eq2(teamDocumentBlobs.storageKey, storageKey)).limit(1);
+  if (!rows[0]) return null;
+  return {
+    mimeType: rows[0].mimeType,
+    buffer: Buffer.from(rows[0].dataBase64, "base64")
+  };
+}
+async function sqlListDocuments(filter = {}) {
+  const db = await getDb();
+  const conds = [];
+  if (filter.memberKey) conds.push(eq2(teamDocuments.memberKey, filter.memberKey));
+  if (filter.subfolder) conds.push(eq2(teamDocuments.subfolder, filter.subfolder));
+  if (filter.docType) conds.push(eq2(teamDocuments.docType, filter.docType));
+  if (filter.approvalStatus) conds.push(eq2(teamDocuments.approvalStatus, filter.approvalStatus));
+  if (filter.origin) conds.push(eq2(teamDocuments.origin, filter.origin));
+  if (filter.projectId) conds.push(eq2(teamDocuments.linkedProjectId, filter.projectId));
+  if (filter.taskId) conds.push(eq2(teamDocuments.linkedTaskId, filter.taskId));
+  if (filter.fromDate && Number.isFinite(Date.parse(filter.fromDate))) {
+    conds.push(gte(teamDocuments.updatedAt, new Date(filter.fromDate)));
+  }
+  if (filter.toDate && Number.isFinite(Date.parse(filter.toDate))) {
+    conds.push(lte(teamDocuments.updatedAt, new Date(filter.toDate)));
+  }
+  const rows = conds.length > 0 ? await db.select().from(teamDocuments).where(and(...conds)).orderBy(desc(teamDocuments.updatedAt)) : await db.select().from(teamDocuments).orderBy(desc(teamDocuments.updatedAt));
+  let mapped = rows.map(mapDocRow);
+  const needle = (filter.q || "").trim().toLowerCase();
+  if (needle) {
+    mapped = mapped.filter((doc) => {
+      const hay = `${doc.title}
+${doc.fileName}
+${doc.content}
+${doc.createdByName}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+  return mapped;
+}
+async function sqlGetDocument(docId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocuments).where(eq2(teamDocuments.id, docId)).limit(1);
+  return rows[0] ? mapDocRow(rows[0]) : null;
+}
+async function sqlCreateDocument(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const id = input.id || makeTeamId("doc");
+  const docType = input.docType || "markdown";
+  const defaultExt = docType === "txt" ? ".txt" : ".md";
+  const fileName = sanitizeFileName(
+    input.fileName || `${input.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 60) || "doc"}${defaultExt}`
+  );
+  const trimmedTitle = input.title.trim().slice(0, 160);
+  const clampedContent = input.content.slice(0, 2e5);
+  const fileSize = typeof input.fileSize === "number" ? input.fileSize : Buffer.byteLength(clampedContent, "utf8");
+  const [inserted] = await db.insert(teamDocuments).values({
+    id,
+    memberKey: input.memberKey,
+    subfolder: input.subfolder,
+    title: trimmedTitle,
+    fileName,
+    docType,
+    mimeType: input.mimeType || (docType === "txt" ? "text/plain; charset=utf-8" : "text/markdown; charset=utf-8"),
+    content: clampedContent,
+    fileSize,
+    storageKey: input.storageKey ?? null,
+    origin: input.origin || "new",
+    sharedWithTeam: Boolean(input.sharedWithTeam),
+    approvalStatus: input.approvalStatus || "draft",
+    linkedProjectId: input.linkedProjectId ?? null,
+    linkedTaskId: input.linkedTaskId ?? null,
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    aiGeneratedLabel: input.aiGeneratedLabel ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    updatedByUserId: input.actorUserId,
+    updatedByName: input.actorName,
+    versionCount: 1,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  await db.insert(teamDocumentVersions).values({
+    id: makeTeamId("ver"),
+    documentId: id,
+    versionNumber: 1,
+    title: trimmedTitle,
+    content: clampedContent,
+    editedByUserId: input.actorUserId,
+    editedByName: input.actorName,
+    changeSummary: input.changeSummary || "Initial document created",
+    createdAt: now
+  });
+  if (docType === "markdown" || docType === "txt") {
+    mirrorDocumentToDisk(input.memberKey, input.subfolder, fileName, clampedContent);
+  }
+  return mapDocRow(inserted);
+}
+async function sqlUpdateDocument(docId, patch) {
+  const db = await getDb();
+  const existingRows = await db.select().from(teamDocuments).where(eq2(teamDocuments.id, docId)).limit(1);
+  const existing = existingRows[0];
+  if (!existing) return null;
+  const now = /* @__PURE__ */ new Date();
+  const nextTitle = typeof patch.title === "string" && patch.title.trim() ? patch.title.trim().slice(0, 160) : existing.title;
+  const nextContent = typeof patch.content === "string" ? patch.content.slice(0, 2e5) : existing.content;
+  const titleChanged = nextTitle !== existing.title;
+  const contentChanged = nextContent !== existing.content;
+  const nextSubfolder = patch.subfolder && isValidTeamSubfolder(patch.subfolder) ? patch.subfolder : existing.subfolder;
+  let nextVersionCount = existing.versionCount;
+  if (patch.createVersion !== false && (titleChanged || contentChanged)) {
+    const existingVers = await db.select({ versionNumber: teamDocumentVersions.versionNumber }).from(teamDocumentVersions).where(eq2(teamDocumentVersions.documentId, docId)).orderBy(desc(teamDocumentVersions.versionNumber)).limit(1);
+    const nextNum = (existingVers[0]?.versionNumber || existing.versionCount || 0) + 1;
+    await db.insert(teamDocumentVersions).values({
+      id: makeTeamId("ver"),
+      documentId: docId,
+      versionNumber: nextNum,
+      title: nextTitle,
+      content: nextContent,
+      editedByUserId: patch.actorUserId,
+      editedByName: patch.actorName,
+      changeSummary: patch.changeSummary || `Edited v${nextNum}`,
+      createdAt: now
+    });
+    nextVersionCount = existing.versionCount + 1;
+  }
+  const nextFileSize = !existing.storageKey && typeof patch.content === "string" ? Buffer.byteLength(nextContent, "utf8") : existing.fileSize;
+  const [updated] = await db.update(teamDocuments).set({
+    title: nextTitle,
+    content: nextContent,
+    fileSize: nextFileSize,
+    subfolder: nextSubfolder,
+    sharedWithTeam: typeof patch.sharedWithTeam === "boolean" ? patch.sharedWithTeam : existing.sharedWithTeam,
+    linkedProjectId: patch.linkedProjectId !== void 0 ? patch.linkedProjectId : existing.linkedProjectId,
+    linkedTaskId: patch.linkedTaskId !== void 0 ? patch.linkedTaskId : existing.linkedTaskId,
+    linkedPrUrl: patch.linkedPrUrl !== void 0 ? patch.linkedPrUrl : existing.linkedPrUrl,
+    approvalStatus: patch.approvalStatus !== void 0 ? patch.approvalStatus : existing.approvalStatus,
+    reviewedByName: patch.reviewedByName !== void 0 ? patch.reviewedByName : existing.reviewedByName,
+    reviewComment: patch.reviewComment !== void 0 ? patch.reviewComment : existing.reviewComment,
+    reviewedAt: patch.reviewedAt !== void 0 ? patch.reviewedAt ? new Date(patch.reviewedAt) : null : existing.reviewedAt,
+    updatedByUserId: patch.actorUserId,
+    updatedByName: patch.actorName,
+    versionCount: nextVersionCount,
+    updatedAt: now
+  }).where(eq2(teamDocuments.id, docId)).returning();
+  if (existing.docType === "markdown" || existing.docType === "txt") {
+    const memberKey = isValidTeamMemberKey(updated.memberKey) ? updated.memberKey : "priyatham";
+    mirrorDocumentToDisk(memberKey, nextSubfolder, updated.fileName, nextContent);
+  }
+  return mapDocRow(updated);
+}
+async function sqlDeleteDocument(docId) {
+  const db = await getDb();
+  const deleted = await db.delete(teamDocuments).where(eq2(teamDocuments.id, docId)).returning({ id: teamDocuments.id });
+  return deleted.length > 0;
+}
+async function sqlListDocumentVersions(docId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamDocumentVersions).where(eq2(teamDocumentVersions.documentId, docId)).orderBy(desc(teamDocumentVersions.versionNumber));
+  return rows.map(mapVersionRow);
+}
+async function sqlListTasks(memberKey) {
+  const db = await getDb();
+  const rows = memberKey ? await db.select().from(teamTasks).where(eq2(teamTasks.memberKey, memberKey)).orderBy(desc(teamTasks.updatedAt)) : await db.select().from(teamTasks).orderBy(desc(teamTasks.updatedAt));
+  return rows.map(mapTaskRow);
+}
+async function sqlGetTask(taskId) {
+  const db = await getDb();
+  const rows = await db.select().from(teamTasks).where(eq2(teamTasks.id, taskId)).limit(1);
+  return rows[0] ? mapTaskRow(rows[0]) : null;
+}
+async function sqlCreateTask(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const [inserted] = await db.insert(teamTasks).values({
+    id: makeTeamId("tsk"),
+    memberKey: input.memberKey,
+    title: input.title.trim().slice(0, 160),
+    description: (input.description || "").trim().slice(0, 8e3),
+    status: "todo",
+    priority: input.priority || "medium",
+    projectId: input.projectId ?? null,
+    linkedDocIdsJson: JSON.stringify(
+      Array.isArray(input.linkedDocIds) ? input.linkedDocIds.slice(0, 20) : []
+    ),
+    linkedPrUrl: input.linkedPrUrl ?? null,
+    createdByUserId: input.actorUserId,
+    createdByName: input.actorName,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  return mapTaskRow(inserted);
+}
+async function sqlUpdateTask(taskId, patch) {
+  const db = await getDb();
+  const existingRows = await db.select().from(teamTasks).where(eq2(teamTasks.id, taskId)).limit(1);
+  const existing = existingRows[0];
+  if (!existing) return null;
+  const [updated] = await db.update(teamTasks).set({
+    title: typeof patch.title === "string" && patch.title.trim() ? patch.title.trim().slice(0, 160) : existing.title,
+    description: typeof patch.description === "string" ? patch.description.trim().slice(0, 8e3) : existing.description,
+    status: patch.status ?? existing.status,
+    priority: patch.priority ?? existing.priority,
+    projectId: patch.projectId !== void 0 ? patch.projectId : existing.projectId,
+    linkedDocIdsJson: Array.isArray(patch.linkedDocIds) ? JSON.stringify(patch.linkedDocIds.slice(0, 20)) : existing.linkedDocIdsJson,
+    linkedPrUrl: patch.linkedPrUrl !== void 0 ? patch.linkedPrUrl : existing.linkedPrUrl,
+    implementationReportDocId: patch.implementationReportDocId !== void 0 ? patch.implementationReportDocId : existing.implementationReportDocId,
+    completedAt: patch.completedAt !== void 0 ? patch.completedAt ? new Date(patch.completedAt) : null : existing.completedAt,
+    updatedAt: /* @__PURE__ */ new Date()
+  }).where(eq2(teamTasks.id, taskId)).returning();
+  return mapTaskRow(updated);
+}
+async function sqlDeleteTask(taskId) {
+  const db = await getDb();
+  const deleted = await db.delete(teamTasks).where(eq2(teamTasks.id, taskId)).returning({ id: teamTasks.id });
+  return deleted.length > 0;
+}
+async function sqlListPromptArchives(filter = {}) {
+  const db = await getDb();
+  const conds = [];
+  if (filter.memberKey) conds.push(eq2(teamPromptArchives.memberKey, filter.memberKey));
+  if (filter.projectId) conds.push(eq2(teamPromptArchives.projectId, filter.projectId));
+  if (filter.taskId) conds.push(eq2(teamPromptArchives.taskId, filter.taskId));
+  if (filter.provider) conds.push(eq2(teamPromptArchives.provider, filter.provider));
+  if (filter.executionStatus) {
+    conds.push(eq2(teamPromptArchives.executionStatus, filter.executionStatus));
+  }
+  if (filter.origin) conds.push(eq2(teamPromptArchives.origin, filter.origin));
+  if (filter.fromDate && Number.isFinite(Date.parse(filter.fromDate))) {
+    conds.push(gte(teamPromptArchives.createdAt, new Date(filter.fromDate)));
+  }
+  if (filter.toDate && Number.isFinite(Date.parse(filter.toDate))) {
+    conds.push(lte(teamPromptArchives.createdAt, new Date(filter.toDate)));
+  }
+  const rows = conds.length > 0 ? await db.select().from(teamPromptArchives).where(and(...conds)).orderBy(desc(teamPromptArchives.createdAt)) : await db.select().from(teamPromptArchives).orderBy(desc(teamPromptArchives.createdAt));
+  let mapped = rows.map(mapPromptRow);
+  const needle = (filter.q || "").trim().toLowerCase();
+  if (needle) {
+    mapped = mapped.filter((p) => {
+      const hay = `${p.promptText}
+${p.userName}
+${p.model}
+${p.responseExcerpt || ""}`.toLowerCase();
+      return hay.includes(needle);
+    });
+  }
+  return mapped;
+}
+async function sqlCreatePromptArchive(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const folderPath = buildMemberFolderPath(input.memberKey, "Prompts");
+  const [inserted] = await db.insert(teamPromptArchives).values({
+    id: makeTeamId("prm"),
+    memberKey: input.memberKey,
+    userId: input.userId,
+    userName: input.userName,
+    folderPath,
+    promptText: input.promptText,
+    secretsRedactedCount: input.secretsRedactedCount,
+    projectId: input.projectId ?? null,
+    taskId: input.taskId ?? null,
+    provider: input.provider,
+    model: input.model,
+    executionStatus: input.executionStatus,
+    origin: input.origin,
+    conversationId: input.conversationId ?? null,
+    assistantMessageId: input.assistantMessageId ?? null,
+    responseExcerpt: input.responseExcerpt ?? null,
+    errorMessage: input.errorMessage ?? null,
+    durationMs: input.durationMs ?? null,
+    tokensUsed: input.tokensUsed ?? null,
+    switchedFromModel: input.switchedFromModel ?? null,
+    createdAt: now,
+    updatedAt: now
+  }).returning();
+  const mapped = mapPromptRow(inserted);
+  mirrorPromptArchiveToDisk(mapped);
+  return mapped;
+}
+async function sqlUpdatePromptArchive(promptId, patch) {
+  const db = await getDb();
+  const [updated] = await db.update(teamPromptArchives).set({
+    ...patch.executionStatus !== void 0 ? { executionStatus: patch.executionStatus } : {},
+    ...patch.provider !== void 0 ? { provider: patch.provider } : {},
+    ...patch.model !== void 0 ? { model: patch.model } : {},
+    ...patch.conversationId !== void 0 ? { conversationId: patch.conversationId } : {},
+    ...patch.assistantMessageId !== void 0 ? { assistantMessageId: patch.assistantMessageId } : {},
+    ...patch.responseExcerpt !== void 0 ? { responseExcerpt: patch.responseExcerpt } : {},
+    ...patch.errorMessage !== void 0 ? { errorMessage: patch.errorMessage } : {},
+    ...patch.durationMs !== void 0 ? { durationMs: patch.durationMs } : {},
+    ...patch.tokensUsed !== void 0 ? { tokensUsed: patch.tokensUsed } : {},
+    ...patch.switchedFromModel !== void 0 ? { switchedFromModel: patch.switchedFromModel } : {},
+    updatedAt: /* @__PURE__ */ new Date()
+  }).where(eq2(teamPromptArchives.id, promptId)).returning();
+  if (!updated) return null;
+  const mapped = mapPromptRow(updated);
+  mirrorPromptArchiveToDisk(mapped);
+  return mapped;
+}
+async function sqlAppendAuditLog(input) {
+  const db = await getDb();
+  const now = /* @__PURE__ */ new Date();
+  const [inserted] = await db.insert(teamAuditLogs).values({
+    id: makeTeamId("aud"),
+    actorUserId: input.actorUserId,
+    actorName: input.actorName,
+    actorMemberKey: input.actorMemberKey ?? null,
+    action: input.action,
+    targetType: input.targetType,
+    targetId: input.targetId,
+    targetMemberKey: input.targetMemberKey ?? null,
+    summary: input.summary,
+    metadataJson: input.metadata ? JSON.stringify(input.metadata) : null,
+    createdAt: now
+  }).returning();
+  return mapAuditRow(inserted);
+}
+async function sqlListAuditLogs(memberKey, limitCount = 200) {
+  const db = await getDb();
+  const rows = memberKey ? await db.select().from(teamAuditLogs).where(
+    or(
+      eq2(teamAuditLogs.targetMemberKey, memberKey),
+      eq2(teamAuditLogs.actorMemberKey, memberKey)
+    )
+  ).orderBy(desc(teamAuditLogs.createdAt)).limit(limitCount) : await db.select().from(teamAuditLogs).orderBy(desc(teamAuditLogs.createdAt)).limit(limitCount);
+  return rows.map(mapAuditRow);
+}
+var init_teamRepository = __esm({
+  "src/db/teamRepository.ts"() {
+    init_db();
+    init_schema();
+    init_teamUtils();
+  }
+});
+
+// server/teamService.ts
+import fs8 from "node:fs";
+import path8 from "node:path";
+function getTeamRepo() {
+  if (!teamRepoPromise) {
+    teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
+  }
+  return teamRepoPromise;
+}
+async function listTeamMemberBindings() {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListMemberBindings();
+  }
+  await syncTeamStoreFromRemote();
+  return fileListMemberBindings();
+}
+async function updateTeamMemberBinding(memberKey, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateMemberBinding(memberKey, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateMemberBinding(memberKey, patch);
+}
+async function resolveTeamMemberIdentity(user) {
+  if (!user || user.isGuest) {
+    return {
+      isTeamMember: false,
+      isSuperAdmin: false,
+      memberKey: null,
+      folderName: null,
+      displayName: null,
+      code: null,
+      role: "guest"
+    };
+  }
+  const bindings = await listTeamMemberBindings();
+  const normalizedEmail = (user.email || "").trim().toLowerCase();
+  for (const b of bindings) {
+    const uidMatched = b.userIds.includes(user.id);
+    const verifiedEmailMatched = Boolean(user.emailVerified && normalizedEmail && b.emails.includes(normalizedEmail));
+    if (uidMatched || verifiedEmailMatched) {
+      const meta = getMemberMeta(b.memberKey);
+      return {
+        isTeamMember: true,
+        isSuperAdmin: meta.role === "super_admin",
+        memberKey: meta.key,
+        folderName: meta.folderName,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role
+      };
+    }
+  }
+  return {
+    isTeamMember: false,
+    isSuperAdmin: false,
+    memberKey: null,
+    folderName: null,
+    displayName: null,
+    code: null,
+    role: "unassigned"
+  };
+}
+function canReadDocument(identity, doc) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  if (doc.memberKey === identity.memberKey) return true;
+  return doc.sharedWithTeam === true;
+}
+function canModifyDocument(identity, doc) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  return doc.memberKey === identity.memberKey;
+}
+function canAccessTask(identity, task) {
+  if (!identity.isTeamMember) return false;
+  if (identity.isSuperAdmin) return true;
+  return task.memberKey === identity.memberKey;
+}
+async function saveTeamBlob(storageKey, mimeType, buffer) {
+  if (isCloudSqlConfigured()) {
+    await (await getTeamRepo()).sqlSaveDocumentBlob(storageKey, mimeType, buffer);
+    return;
+  }
+  await syncTeamStoreFromRemote();
+  await fileSaveDocumentBlob(storageKey, mimeType, buffer);
+}
+async function getTeamBlob(storageKey) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetDocumentBlob(storageKey);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetDocumentBlob(storageKey);
+}
+async function listTeamDocuments(filter = {}) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListDocuments(filter);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListDocuments(filter);
+}
+async function getTeamDocument(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetDocument(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetDocument(docId);
+}
+async function createTeamDocument(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreateDocument(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreateDocument(input);
+}
+async function updateTeamDocument(docId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateDocument(docId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateDocument(docId, patch);
+}
+async function deleteTeamDocument(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlDeleteDocument(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileDeleteDocument(docId);
+}
+async function listTeamDocumentVersions(docId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListDocumentVersions(docId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListDocumentVersions(docId);
+}
+async function listTeamTasks(memberKey) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListTasks(memberKey);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListTasks(memberKey);
+}
+async function getTeamTask(taskId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlGetTask(taskId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileGetTask(taskId);
+}
+async function createTeamTask(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreateTask(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreateTask(input);
+}
+async function updateTeamTask(taskId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdateTask(taskId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdateTask(taskId, patch);
+}
+async function deleteTeamTask(taskId) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlDeleteTask(taskId);
+  }
+  await syncTeamStoreFromRemote();
+  return fileDeleteTask(taskId);
+}
+async function listTeamPromptArchives(filter = {}) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListPromptArchives(filter);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListPromptArchives(filter);
+}
+async function createTeamPromptArchive(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlCreatePromptArchive(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileCreatePromptArchive(input);
+}
+async function updateTeamPromptArchive(promptId, patch) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlUpdatePromptArchive(promptId, patch);
+  }
+  await syncTeamStoreFromRemote();
+  return fileUpdatePromptArchive(promptId, patch);
+}
+async function appendTeamAuditLog(input) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlAppendAuditLog(input);
+  }
+  await syncTeamStoreFromRemote();
+  return fileAppendAuditLog(input);
+}
+async function listTeamAuditLogs(memberKey, limitCount = 200) {
+  if (isCloudSqlConfigured()) {
+    return (await getTeamRepo()).sqlListAuditLogs(memberKey, limitCount);
+  }
+  await syncTeamStoreFromRemote();
+  return fileListAuditLogs(memberKey, limitCount);
+}
+async function archiveSubmittedAiPrompt(params) {
+  try {
+    const identity = await resolveTeamMemberIdentity(params.user);
+    if (!identity.isTeamMember || !identity.memberKey) {
+      return null;
+    }
+    const { text: text2, redactedCount } = redactSecretsInText(params.rawPrompt);
+    const archived = await createTeamPromptArchive({
+      memberKey: identity.memberKey,
+      userId: params.user.id,
+      userName: `${identity.displayName || params.user.name} (${params.user.email})`,
+      promptText: text2,
+      secretsRedactedCount: redactedCount,
+      projectId: params.projectId ?? null,
+      taskId: params.taskId ?? null,
+      provider: params.provider,
+      model: params.model,
+      executionStatus: "Processing",
+      origin: "new",
+      conversationId: null,
+      assistantMessageId: null,
+      responseExcerpt: null,
+      errorMessage: null,
+      durationMs: null,
+      tokensUsed: null,
+      switchedFromModel: null
+    });
+    return archived.id;
+  } catch (err) {
+    console.warn("Prompt archive creation skipped due to storage error:", err);
+    return null;
+  }
+}
+async function finalizeArchivedAiPrompt(promptArchiveId, patch) {
+  if (!promptArchiveId) return;
+  try {
+    const cleanExcerpt = patch.responseText ? redactSecretsInText(patch.responseText).text.slice(0, 800) : null;
+    await updateTeamPromptArchive(promptArchiveId, {
+      executionStatus: patch.executionStatus,
+      ...patch.provider ? { provider: patch.provider } : {},
+      ...patch.model ? { model: patch.model } : {},
+      conversationId: patch.conversationId ?? null,
+      assistantMessageId: patch.assistantMessageId ?? null,
+      responseExcerpt: cleanExcerpt,
+      errorMessage: patch.errorMessage ? patch.errorMessage.slice(0, 400) : null,
+      durationMs: typeof patch.durationMs === "number" ? Math.round(patch.durationMs) : null,
+      tokensUsed: typeof patch.tokensUsed === "number" ? Math.max(0, Math.round(patch.tokensUsed)) : null,
+      ...patch.switchedFromModel !== void 0 ? { switchedFromModel: patch.switchedFromModel } : {}
+    });
+  } catch (err) {
+    console.warn("Prompt archive status update failed:", err);
+  }
+}
+async function generateTaskImplementationReport(params) {
+  const { task } = params;
+  const memberMeta = getMemberMeta(task.memberKey);
+  const [linkedPrompts, allDocs] = await Promise.all([
+    listTeamPromptArchives({ memberKey: task.memberKey, taskId: task.id }),
+    listTeamDocuments({ memberKey: task.memberKey })
+  ]);
+  const linkedDocs = allDocs.filter(
+    (d) => task.linkedDocIds.includes(d.id) || d.linkedTaskId === task.id
+  );
+  const label = "AI-Generated - Awaiting Verification";
+  const contextLines = [
+    `Member: ${memberMeta.displayName} (${memberMeta.code})`,
+    `Task ID: ${task.id}`,
+    `Task Title: ${task.title}`,
+    `Task Description: ${task.description || "No extra description provided."}`,
+    `Priority: ${task.priority}`,
+    `Linked PR URL: ${task.linkedPrUrl || "None linked"}`,
+    `Linked Documents (${linkedDocs.length}): ${linkedDocs.map((d) => `${d.title} (${d.folderPath})`).join(", ") || "None"}`,
+    `Archived Prompts Linked to Task (${linkedPrompts.length}):`,
+    ...linkedPrompts.slice(0, 10).map(
+      (p, idx) => `${idx + 1}. [${p.executionStatus} \xB7 ${p.model}] ${p.promptText.slice(0, 260).replace(/\s+/g, " ")}`
+    )
+  ].join("\n");
+  let reportBody = "";
+  const aiStatus = getAiEngineStatus();
+  if (aiStatus.configured) {
+    try {
+      const reply = await generatePrismReply({
+        prompt: `Draft a concise, factual Markdown Implementation Report for a completed engineering task based STRICTLY on the verified task record below. Never invent files, tests, commits, or metrics not present in the context. Include sections: Summary, Linked Work & Prompts, Verification Checklist (for Super Admin Priyatham review), and Pending Items.
+
+${contextLines}`,
+        mode: "analyze",
+        speed: "fast",
+        history: [],
+        attachments: [],
+        projectContext: null,
+        requestId: makeTeamId("rpt"),
+        endpoint: "/api/team/tasks"
+      });
+      reportBody = reply.text;
+    } catch {
+      reportBody = "";
+    }
+  }
+  if (!reportBody) {
+    reportBody = [
+      `## Implementation Summary`,
+      `Task **${task.title}** was marked completed by ${params.actorName} on ${(/* @__PURE__ */ new Date()).toISOString()}.`,
+      "",
+      `## Task Details`,
+      `- **Assignee:** ${memberMeta.displayName} (${memberMeta.code})`,
+      `- **Priority:** ${task.priority}`,
+      `- **Pull Request:** ${task.linkedPrUrl || "None attached"}`,
+      `- **Description:** ${task.description || "No additional description recorded."}`,
+      "",
+      `## Linked Documentation (${linkedDocs.length})`,
+      linkedDocs.length > 0 ? linkedDocs.map((d) => `- ${d.title} (\`${d.folderPath}/${d.fileName}\`)`).join("\n") : "- No linked documents attached.",
+      "",
+      `## Linked Prompt Activity (${linkedPrompts.length})`,
+      linkedPrompts.length > 0 ? linkedPrompts.slice(0, 10).map(
+        (p) => `- [${p.executionStatus} \xB7 ${p.model}] ${p.promptText.slice(0, 200).replace(/\s+/g, " ")}`
+      ).join("\n") : "- No prompts linked directly to this task ID.",
+      "",
+      `## Verification Checklist (Priyatham Review)`,
+      `- [ ] Confirm implementation matches linked Pull Request / code changes`,
+      `- [ ] Verify automated build/tests pass`,
+      `- [ ] Approve Implementation Report`
+    ].join("\n");
+  }
+  const fullMarkdown = `> **Status Label:** \`${label}\`
+
+# Implementation Report: ${task.title}
+
+${reportBody}`;
+  const doc = await createTeamDocument({
+    memberKey: task.memberKey,
+    subfolder: "Implementation_Reports",
+    title: `Implementation Report \u2014 ${task.title}`.slice(0, 160),
+    fileName: `impl-${task.title.toLowerCase().replace(/[^a-z0-9]+/g, "-").slice(0, 40) || task.id}.md`,
+    docType: "markdown",
+    mimeType: "text/markdown; charset=utf-8",
+    content: fullMarkdown,
+    origin: "new",
+    sharedWithTeam: false,
+    approvalStatus: "pending_review",
+    linkedProjectId: task.projectId,
+    linkedTaskId: task.id,
+    linkedPrUrl: task.linkedPrUrl,
+    aiGeneratedLabel: label,
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    changeSummary: `Auto-generated upon task completion (${label})`
+  });
+  await updateTeamTask(task.id, { implementationReportDocId: doc.id });
+  await appendTeamAuditLog({
+    actorUserId: params.actorUserId,
+    actorName: params.actorName,
+    actorMemberKey: task.memberKey,
+    action: "implementation_report_generated",
+    targetType: "document",
+    targetId: doc.id,
+    targetMemberKey: task.memberKey,
+    summary: `Generated "${label}" report for completed task "${task.title}"`,
+    metadata: { taskId: task.id }
+  });
+  return doc;
+}
+async function syncVerifiedRepoDocsIfNeeded() {
+  if (repoDocsSyncedOnce) return;
+  repoDocsSyncedOnce = true;
+  ensureTeamDirectoryStructure();
+  const repoRoot = path8.resolve(process.cwd());
+  const candidates = [
+    {
+      id: "imp_repo_team_partition",
+      relPath: "docs/TEAM_PARTITION.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Team Partition & Module Ownership (Imported)"
+    },
+    {
+      id: "imp_repo_project_arch",
+      relPath: "docs/PROJECT_ARCHITECTURE.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Project Architecture (Imported)"
+    },
+    {
+      id: "imp_repo_db_plan",
+      relPath: "docs/DATABASE_PLAN.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Database Plan (Imported)"
+    },
+    {
+      id: "imp_repo_api_contracts",
+      relPath: "docs/API_CONTRACTS.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "API Contracts (Imported)"
+    },
+    {
+      id: "imp_repo_deployment",
+      relPath: "docs/DEPLOYMENT_PLAN.md",
+      memberKey: "priyatham",
+      subfolder: "Documentation",
+      title: "Deployment Plan (Imported)"
+    },
+    {
+      id: "imp_repo_auth_integration",
+      relPath: "docs/AUTH_INTEGRATION.md",
+      memberKey: "sujith",
+      subfolder: "Documentation",
+      title: "Auth Integration Architecture (Imported)"
+    },
+    {
+      id: "imp_repo_testing_plan",
+      relPath: "docs/TESTING_PLAN.md",
+      memberKey: "vikas",
+      subfolder: "Documentation",
+      title: "Testing Plan (Imported)"
+    },
+    {
+      id: "imp_repo_ai_reliability_report",
+      relPath: "PRISM_AI_AI_RELIABILITY_REPORT.md",
+      memberKey: "priyatham",
+      subfolder: "Implementation_Reports",
+      title: "PRISM AI Reliability & Code Studio Report (Imported)"
+    },
+    {
+      id: "imp_repo_auth_fix_report",
+      relPath: "PRODUCTION_AUTH_FIX_REPORT.md",
+      memberKey: "priyatham",
+      subfolder: "Implementation_Reports",
+      title: "Production Auth Fix Report (Imported)"
+    }
+  ];
+  try {
+    const existingDocs = await listTeamDocuments({ origin: "imported" });
+    const existingIds = new Set(existingDocs.map((d) => d.id));
+    for (const item of candidates) {
+      if (existingIds.has(item.id)) continue;
+      const absPath = path8.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path8.sep) || !fs8.existsSync(absPath)) continue;
+      const rawContent = fs8.readFileSync(absPath, "utf8");
+      if (!rawContent.trim()) continue;
+      await createTeamDocument({
+        id: item.id,
+        memberKey: item.memberKey,
+        subfolder: item.subfolder,
+        title: item.title,
+        fileName: path8.basename(item.relPath),
+        docType: "markdown",
+        mimeType: "text/markdown; charset=utf-8",
+        content: rawContent,
+        origin: "imported",
+        sharedWithTeam: true,
+        approvalStatus: "approved",
+        actorUserId: "system_repo_import",
+        actorName: "Verified Repo Sync (Imported)",
+        changeSummary: `Imported existing repository document ${item.relPath}`
+      });
+    }
+  } catch (err) {
+    console.warn("Verified repo doc import skipped:", err);
+  }
+}
+function getCanonicalFolderTreeSummary(identity, docs, prompts) {
+  const membersToInclude = identity.isSuperAdmin ? TEAM_MEMBERS : TEAM_MEMBERS.filter((m) => m.key === identity.memberKey);
+  return {
+    rootFolder: TEAM_DOCS_ROOT_NAME,
+    members: membersToInclude.map((meta) => {
+      const memberDocs = docs.filter((d) => d.memberKey === meta.key);
+      const memberPrompts = prompts.filter((p) => p.memberKey === meta.key);
+      return {
+        memberKey: meta.key,
+        folderName: meta.folderName,
+        displayName: meta.displayName,
+        code: meta.code,
+        role: meta.role,
+        scopeSummary: meta.scopeSummary,
+        subfolders: TEAM_SUBFOLDERS.map((sub) => {
+          const count = sub === "Prompts" ? memberPrompts.length + memberDocs.filter((d) => d.subfolder === "Prompts").length : memberDocs.filter((d) => d.subfolder === sub).length;
+          return {
+            name: sub,
+            path: buildMemberFolderPath(meta.key, sub),
+            itemCount: count
+          };
+        })
+      };
+    })
+  };
+}
+var teamRepoPromise, repoDocsSyncedOnce;
+var init_teamService = __esm({
+  "server/teamService.ts"() {
+    init_aiService();
+    init_db();
+    init_teamUtils();
+    init_teamDocsStore();
+    teamRepoPromise = null;
+    repoDocsSyncedOnce = false;
+  }
+});
+
+// server/groqRoutes.ts
+function registerGroqRoutes(app, deps) {
+  const { requireAuth, requireSameOrigin, getSqlRepo: getSqlRepo2 } = deps;
+  app.get("/api/groq/settings", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      const settings = await getSanitizedGroqSettings(identity.isSuperAdmin);
+      res.json({ ok: true, settings });
+    } catch (err) {
+      console.error("Fetch Groq settings error:", err);
+      res.status(500).json({ error: "Unable to load Groq AI settings." });
+    }
+  });
+  app.patch("/api/groq/settings", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (!identity.isSuperAdmin) {
+        res.status(403).json({
+          error: "Only Super Admin (Priyatham) can configure Groq AI settings.",
+          code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+        });
+        return;
+      }
+      const enabled = typeof req.body?.enabled === "boolean" ? req.body.enabled : void 0;
+      const defaultModel = typeof req.body?.defaultModel === "string" && isValidGroqModel(req.body.defaultModel) ? req.body.defaultModel : void 0;
+      const temperature = typeof req.body?.temperature === "number" && Number.isFinite(req.body.temperature) ? req.body.temperature : void 0;
+      const maxTokens = typeof req.body?.maxTokens === "number" && Number.isFinite(req.body.maxTokens) ? req.body.maxTokens : void 0;
+      const apiKey = typeof req.body?.apiKey === "string" ? req.body.apiKey : void 0;
+      const clearApiKey = req.body?.clearApiKey === true;
+      const updated = await updateGroqAdminSettings({
+        enabled,
+        defaultModel,
+        temperature,
+        maxTokens,
+        apiKey,
+        clearApiKey,
+        actorName: identity.displayName || user.name
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "groq_settings_updated",
+        targetType: "groq_settings",
+        targetId: "default",
+        targetMemberKey: null,
+        summary: `Updated Groq settings (enabled=${updated.enabled}, model=${updated.defaultModel}, temp=${updated.temperature}, maxTokens=${updated.maxTokens}${apiKey ? ", key updated" : clearApiKey ? ", key cleared" : ""})`
+      });
+      res.json({ ok: true, settings: updated });
+    } catch (err) {
+      if (err instanceof GroqServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Update Groq settings error:", err);
+      res.status(500).json({ error: "Unable to update Groq settings." });
+    }
+  });
+  app.post("/api/groq/test", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (!identity.isSuperAdmin) {
+        res.status(403).json({
+          error: "Only Super Admin (Priyatham) can test Groq AI credentials.",
+          code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+        });
+        return;
+      }
+      const apiKeyOverride = typeof req.body?.apiKey === "string" && req.body.apiKey.trim() ? req.body.apiKey.trim() : void 0;
+      const result = await testGroqConnection(apiKeyOverride);
+      res.json({ ok: true, result });
+    } catch (err) {
+      if (err instanceof GroqServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("Test Groq connection error:", err);
+      res.status(503).json({ error: "Unable to reach Groq API right now." });
+    }
+  });
+  app.post("/api/groq/chat", requireSameOrigin, requireAuth, async (req, res) => {
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    const rateKey = `groq_chat:${identity.memberKey || user.id}`;
+    if (!checkRateLimit(rateKey, GROQ_RATE_LIMIT_PER_MIN, 6e4)) {
+      res.status(429).json({
+        error: "Groq rate limit exceeded (max 30 requests per minute per member). Please pause briefly.",
+        code: "GROQ_RATE_LIMIT_EXCEEDED",
+        retryable: true
+      });
+      return;
+    }
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!prompt) {
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT" });
+      return;
+    }
+    if (prompt.length > 16e3) {
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
+      return;
+    }
+    const requestedModel = typeof req.body?.model === "string" && isValidGroqModel(req.body.model) ? req.body.model : void 0;
+    const wantsStream = req.body?.stream !== false;
+    const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
+    const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
+    const cfg = await resolveEffectiveGroqConfig();
+    if (!cfg.stored.enabled) {
+      res.status(403).json({
+        error: "Groq AI is currently disabled. Ask Priyatham to enable Groq in Settings.",
+        code: "GROQ_DISABLED",
+        retryable: false
+      });
+      return;
+    }
+    if (!cfg.apiKey) {
+      res.status(422).json({
+        error: "Groq API Key not configured. Ask Priyatham to add key in Settings.",
+        code: "GROQ_NOT_CONFIGURED",
+        retryable: false
+      });
+      return;
+    }
+    let existingConv = null;
+    if (conversationId) {
+      existingConv = useSql ? await (await getSqlRepo2()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+      if (!existingConv && useSql) {
+        res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND" });
+        return;
+      }
+    }
+    const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
+    let projectNote = "";
+    if (resolvedProjectId) {
+      const proj = useSql ? await (await getSqlRepo2()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+      if (proj) {
+        projectNote = `
+Active Project: ${proj.name}${proj.description ? ` \u2014 ${proj.description}` : ""}${proj.notes ? `
+Notes:
+${proj.notes.slice(0, 3e3)}` : ""}`;
+      }
+    }
+    const rawAttachments = Array.isArray(req.body?.attachments) ? req.body.attachments : [];
+    const attachments = [];
+    let totalAttachChars = 0;
+    for (const raw of rawAttachments.slice(0, 4)) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const rec = raw;
+      const name = typeof rec["name"] === "string" ? rec["name"].trim().slice(0, 120) : "";
+      const content = typeof rec["content"] === "string" ? rec["content"] : "";
+      const mimeType = typeof rec["mimeType"] === "string" ? rec["mimeType"].slice(0, 80) : "text/plain";
+      if (!name || !content) continue;
+      totalAttachChars += content.length;
+      if (totalAttachChars > 13e4) break;
+      attachments.push({ name, mimeType, size: content.length, content });
+    }
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (role && content) clientHistory.push({ role, content: content.slice(0, 12e3) });
+    }
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
+    const attachmentContext = attachments.length > 0 ? `
+
+Attached Workspace / Code Files:
+${attachments.map((a) => `### ${a.name}
+${a.content.slice(0, 18e3)}`).join("\n\n")}` : "";
+    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering studio.${projectNote}${attachmentContext}`;
+    const initialModel = requestedModel || cfg.stored.defaultModel;
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: "groq",
+      model: initialModel,
+      projectId: resolvedProjectId,
+      taskId
+    });
+    if (!wantsStream) {
+      const abortController2 = new AbortController();
+      res.on("close", () => {
+        if (!res.writableEnded) abortController2.abort();
+      });
+      try {
+        const result = await askGroq(prompt, {
+          model: initialModel,
+          history,
+          systemPrompt,
+          memberId: identity.memberKey || user.id,
+          taskId,
+          signal: abortController2.signal
+        });
+        const modelTag = `groq:${result.modelUsed}`;
+        const saved = useSql ? await (await getSqlRepo2()).sqlAppendConversationExchange({
+          uid: user.id,
+          conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        }) : await appendConversationExchange({
+          userId: user.id,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Completed",
+          provider: "groq",
+          model: result.modelUsed,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed,
+          switchedFromModel: result.switchedFromModel
+        });
+        res.json({
+          ok: true,
+          modelUsed: result.modelUsed,
+          modelLabel: result.modelLabel,
+          tokensUsed: result.tokensUsed,
+          durationMs: result.durationMs,
+          switchedFromModel: result.switchedFromModel,
+          fallbackEvents: result.fallbackEvents,
+          reply: result.text,
+          conversation: saved.conversation,
+          userMessage: saved.userMessage,
+          assistantMessage: saved.assistantMessage
+        });
+      } catch (err) {
+        if (abortController2.signal.aborted) {
+          await finalizeArchivedAiPrompt(promptArchiveId, {
+            executionStatus: "Cancelled",
+            errorMessage: "Cancelled by user."
+          });
+          if (!res.writableEnded) res.end();
+          return;
+        }
+        const message = err instanceof Error ? err.message : "Groq AI request failed.";
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: message
+        });
+        if (err instanceof GroqServiceError) {
+          res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+          return;
+        }
+        console.error("Groq chat error:", err);
+        res.status(503).json({ error: "Groq AI service is temporarily unavailable. Please retry." });
+      }
+      return;
+    }
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    const abortController = new AbortController();
+    let streamClosed = false;
+    const sendSse = (payload) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}
+
+`);
+    };
+    const heartbeatTimer = setInterval(() => {
+      if (streamClosed || res.writableEnded) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 8e3);
+    heartbeatTimer.unref?.();
+    res.on("close", () => {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded) {
+        streamClosed = true;
+        abortController.abort();
+      }
+    });
+    try {
+      const result = await streamGroq(
+        prompt,
+        {
+          model: initialModel,
+          history,
+          systemPrompt,
+          memberId: identity.memberKey || user.id,
+          taskId,
+          signal: abortController.signal
+        },
+        (ev) => sendSse(ev)
+      );
+      if (result.text && !result.aborted) {
+        const modelTag = `groq:${result.modelUsed}`;
+        const saved = useSql ? await (await getSqlRepo2()).sqlAppendConversationExchange({
+          uid: user.id,
+          conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        }) : await appendConversationExchange({
+          userId: user.id,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
+          projectId: resolvedProjectId,
+          mode: "code",
+          userPrompt: prompt,
+          attachmentNames: attachments.map((a) => a.name),
+          assistantReply: result.text,
+          model: modelTag,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed
+        });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Completed",
+          provider: "groq",
+          model: result.modelUsed,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed,
+          switchedFromModel: result.switchedFromModel
+        });
+        sendSse({
+          type: "done",
+          aborted: false,
+          modelUsed: result.modelUsed,
+          modelLabel: result.modelLabel,
+          tokensUsed: result.tokensUsed,
+          durationMs: result.durationMs,
+          switchedFromModel: result.switchedFromModel,
+          fallbackEvents: result.fallbackEvents,
+          conversation: saved.conversation,
+          userMessage: saved.userMessage,
+          assistantMessage: saved.assistantMessage
+        });
+      } else if (result.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          provider: "groq",
+          model: result.modelUsed,
+          durationMs: result.durationMs,
+          tokensUsed: result.tokensUsed || null,
+          errorMessage: "Generation stopped by user."
+        });
+        sendSse({
+          type: "done",
+          aborted: true,
+          durationMs: result.durationMs,
+          modelUsed: result.modelUsed,
+          tokensUsed: result.tokensUsed
+        });
+      } else {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: "Empty Groq response."
+        });
+        sendSse({
+          type: "error",
+          error: "Groq returned an empty response. Please retry.",
+          code: "INVALID_AI_RESPONSE",
+          status: 502,
+          retryable: true
+        });
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Groq AI service temporarily unavailable.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        provider: "groq",
+        errorMessage: msg
+      });
+      if (err instanceof GroqServiceError) {
+        sendSse({
+          type: "error",
+          error: err.message,
+          code: err.code,
+          status: err.status,
+          retryable: err.retryable
+        });
+      } else {
+        console.error("Groq stream error:", err);
+        sendSse({
+          type: "error",
+          error: "Groq AI service temporarily unavailable. Please retry.",
+          code: "GROQ_UNAVAILABLE",
+          status: 503,
+          retryable: true
+        });
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
+      if (!res.writableEnded) res.end();
+    }
+  });
+}
+var init_groqRoutes = __esm({
+  "server/groqRoutes.ts"() {
+    init_authStore();
+    init_workspaceStore();
+    init_db();
+    init_groq();
+    init_groqService();
+    init_teamService();
+  }
+});
+
+// server/teamRoutes.ts
+function registerTeamRoutes(app, deps) {
+  const { requireAuth, requireSameOrigin } = deps;
+  ensureTeamDirectoryStructure();
+  async function requireTeamMember(_req, res, next) {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isTeamMember || !identity.memberKey) {
+      res.status(403).json({
+        error: "Team membership is required to access Team Documentation folders. Ask Super Admin Priyatham to bind your account.",
+        code: "FORBIDDEN_TEAM_MEMBER_REQUIRED"
+      });
+      return;
+    }
+    await syncVerifiedRepoDocsIfNeeded();
+    res.locals["teamIdentity"] = identity;
+    next();
+  }
+  function requireSuperAdmin(_req, res, next) {
+    const identity = res.locals["teamIdentity"];
+    if (!identity?.isSuperAdmin) {
+      res.status(403).json({
+        error: "Super Admin (Priyatham) access is required for this action.",
+        code: "FORBIDDEN_SUPER_ADMIN_ONLY"
+      });
+      return;
+    }
+    next();
+  }
+  app.get("/api/team/me", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      const identity = await resolveTeamMemberIdentity(user);
+      if (identity.isTeamMember) {
+        await syncVerifiedRepoDocsIfNeeded();
+      }
+      res.json({
+        ok: true,
+        identity,
+        membersPublic: TEAM_MEMBERS,
+        subfolders: TEAM_SUBFOLDERS
+      });
+    } catch (err) {
+      console.error("Team identity lookup error:", err);
+      res.status(500).json({ error: "Unable to resolve team identity." });
+    }
+  });
+  app.get("/api/team/members", requireAuth, requireTeamMember, async (_req, res) => {
+    const identity = res.locals["teamIdentity"];
+    try {
+      if (identity.isSuperAdmin) {
+        const bindings = await listTeamMemberBindings();
+        res.json({ ok: true, members: bindings, meta: TEAM_MEMBERS });
+        return;
+      }
+      res.json({
+        ok: true,
+        members: TEAM_MEMBERS.map((m) => ({
+          memberKey: m.key,
+          displayName: m.displayName,
+          code: m.code,
+          role: m.role,
+          emails: [],
+          userIds: [],
+          updatedBy: null,
+          updatedAt: ""
+        })),
+        meta: TEAM_MEMBERS
+      });
+    } catch (err) {
+      console.error("List team members error:", err);
+      res.status(500).json({ error: "Unable to load team members." });
+    }
+  });
+  app.patch(
+    "/api/team/members/:memberKey",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const rawKey = String(req.params["memberKey"] || "").toLowerCase();
+      if (!isValidTeamMemberKey(rawKey)) {
+        res.status(400).json({ error: "Invalid team member key." });
+        return;
+      }
+      const emails = Array.isArray(req.body?.emails) ? req.body.emails.filter((e) => typeof e === "string") : void 0;
+      const userIds = Array.isArray(req.body?.userIds) ? req.body.userIds.filter((u) => typeof u === "string") : void 0;
+      try {
+        const updated = await updateTeamMemberBinding(rawKey, {
+          emails,
+          userIds,
+          updatedBy: identity.displayName || user.name
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "member_binding_updated",
+          targetType: "member_binding",
+          targetId: rawKey,
+          targetMemberKey: rawKey,
+          summary: `Updated account bindings for ${updated.displayName} (${updated.emails.length} emails, ${updated.userIds.length} user IDs)`
+        });
+        res.json({ ok: true, binding: updated });
+      } catch (err) {
+        console.error("Update member binding error:", err);
+        res.status(500).json({ error: "Unable to update member account bindings." });
+      }
+    }
+  );
+  app.get("/api/team/folders", requireAuth, requireTeamMember, async (_req, res) => {
+    const identity = res.locals["teamIdentity"];
+    try {
+      const [allDocs, allPrompts] = await Promise.all([
+        listTeamDocuments(identity.isSuperAdmin ? {} : { memberKey: identity.memberKey }),
+        listTeamPromptArchives(identity.isSuperAdmin ? {} : { memberKey: identity.memberKey })
+      ]);
+      const tree = getCanonicalFolderTreeSummary(identity, allDocs, allPrompts);
+      res.json({ ok: true, tree });
+    } catch (err) {
+      console.error("Folder tree error:", err);
+      res.status(500).json({ error: "Unable to load documentation folders." });
+    }
+  });
+  app.get("/api/team/docs", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    const rawSubfolder = typeof req.query["subfolder"] === "string" ? req.query["subfolder"] : "";
+    const subfolder = isValidTeamSubfolder(rawSubfolder) ? rawSubfolder : void 0;
+    const rawDocType = typeof req.query["docType"] === "string" ? req.query["docType"] : void 0;
+    const docType = rawDocType === "markdown" || rawDocType === "txt" || rawDocType === "pdf" || rawDocType === "docx" ? rawDocType : void 0;
+    const approvalStatus = typeof req.query["approvalStatus"] === "string" && ["draft", "pending_review", "approved", "changes_requested"].includes(req.query["approvalStatus"]) ? req.query["approvalStatus"] : void 0;
+    const origin = req.query["origin"] === "new" || req.query["origin"] === "imported" ? req.query["origin"] : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey && subfolder === "Prompts") {
+      res.status(403).json({
+        error: "Prompts folders are private to each team member and Super Admin.",
+        code: "FORBIDDEN_CROSS_MEMBER_PROMPTS"
+      });
+      return;
+    }
+    try {
+      const docs = await listTeamDocuments({
+        memberKey: requestedMemberKey,
+        subfolder,
+        docType,
+        approvalStatus,
+        origin,
+        projectId: typeof req.query["projectId"] === "string" ? req.query["projectId"] : void 0,
+        taskId: typeof req.query["taskId"] === "string" ? req.query["taskId"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0,
+        fromDate: typeof req.query["fromDate"] === "string" ? req.query["fromDate"] : void 0,
+        toDate: typeof req.query["toDate"] === "string" ? req.query["toDate"] : void 0
+      });
+      const filtered = identity.isSuperAdmin ? docs : docs.filter((d) => canReadDocument(identity, d));
+      res.json({ ok: true, documents: filtered });
+    } catch (err) {
+      console.error("List team docs error:", err);
+      res.status(500).json({ error: "Unable to load team documents." });
+    }
+  });
+  app.get("/api/team/docs/:id", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const doc = await getTeamDocument(docId);
+      if (!doc) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, doc)) {
+        res.status(403).json({
+          error: "You do not have permission to view this private team document.",
+          code: "FORBIDDEN_DOCUMENT"
+        });
+        return;
+      }
+      res.json({ ok: true, document: doc });
+    } catch (err) {
+      console.error("Get team doc error:", err);
+      res.status(500).json({ error: "Unable to load document." });
+    }
+  });
+  app.get("/api/team/docs/:id/download", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const doc = await getTeamDocument(docId);
+      if (!doc) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, doc)) {
+        res.status(403).json({
+          error: "You do not have permission to download this document.",
+          code: "FORBIDDEN_DOCUMENT"
+        });
+        return;
+      }
+      const safeDownloadName = sanitizeFileName(doc.fileName, `${doc.id}.txt`);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Content-Disposition", `attachment; filename="${safeDownloadName}"`);
+      if (doc.storageKey) {
+        const blob = await getTeamBlob(doc.storageKey);
+        if (blob) {
+          res.setHeader("Content-Type", doc.mimeType || blob.mimeType);
+          res.send(blob.buffer);
+          return;
+        }
+      }
+      res.setHeader("Content-Type", doc.mimeType || "text/markdown; charset=utf-8");
+      res.send(Buffer.from(doc.content, "utf8"));
+    } catch (err) {
+      console.error("Download team doc error:", err);
+      res.status(500).json({ error: "Unable to download document." });
+    }
+  });
+  app.post("/api/team/docs", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+    if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({
+        error: "You can only create documents inside your own documentation folder.",
+        code: "FORBIDDEN_CROSS_MEMBER_WRITE"
+      });
+      return;
+    }
+    const subfolder = isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : "Documentation";
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    const content = typeof req.body?.content === "string" ? req.body.content : "";
+    const docType = req.body?.docType === "txt" ? "txt" : "markdown";
+    const sharedWithTeam = req.body?.sharedWithTeam === true;
+    const linkedProjectId = typeof req.body?.linkedProjectId === "string" && req.body.linkedProjectId.trim() ? req.body.linkedProjectId.trim() : null;
+    const linkedTaskId = typeof req.body?.linkedTaskId === "string" && req.body.linkedTaskId.trim() ? req.body.linkedTaskId.trim() : null;
+    const linkedPrUrl = sanitizePrUrl(req.body?.linkedPrUrl);
+    if (!title || title.length > 160) {
+      res.status(400).json({ error: "Document title must be between 1 and 160 characters." });
+      return;
+    }
+    try {
+      const doc = await createTeamDocument({
+        memberKey: requestedMemberKey,
+        subfolder,
+        title,
+        docType,
+        content,
+        origin: "new",
+        sharedWithTeam,
+        approvalStatus: "draft",
+        linkedProjectId,
+        linkedTaskId,
+        linkedPrUrl,
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        changeSummary: "Created document"
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_created",
+        targetType: "document",
+        targetId: doc.id,
+        targetMemberKey: doc.memberKey,
+        summary: `Created "${doc.title}" in ${doc.folderPath}`
+      });
+      res.status(201).json({ ok: true, document: doc });
+    } catch (err) {
+      console.error("Create team doc error:", err);
+      res.status(500).json({ error: "Unable to create document." });
+    }
+  });
+  app.post(
+    "/api/team/docs/upload",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+      if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+        res.status(403).json({
+          error: "You can only upload files into your own documentation folder.",
+          code: "FORBIDDEN_CROSS_MEMBER_WRITE"
+        });
+        return;
+      }
+      const fileName = typeof req.body?.fileName === "string" ? req.body.fileName.trim() : "";
+      const contentBase64 = typeof req.body?.contentBase64 === "string" ? req.body.contentBase64.trim() : "";
+      const subfolder = isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : "Documentation";
+      if (!fileName || !contentBase64) {
+        res.status(400).json({ error: "File name and file payload are required." });
+        return;
+      }
+      const cleanBase64 = contentBase64.replace(/^data:[^;]+;base64,/, "");
+      const buffer = Buffer.from(cleanBase64, "base64");
+      if (buffer.length === 0 || buffer.length > MAX_UPLOAD_BYTES) {
+        res.status(400).json({ error: "Uploaded file must be between 1 byte and 4 MB." });
+        return;
+      }
+      const detected = detectAllowedDocType(fileName, buffer);
+      if (!detected) {
+        res.status(400).json({
+          error: "Unsupported or invalid file format. Allowed formats: PDF, DOCX, Markdown (.md), and TXT (.txt)."
+        });
+        return;
+      }
+      const safeName = sanitizeFileName(fileName);
+      const title = typeof req.body?.title === "string" && req.body.title.trim() ? req.body.title.trim().slice(0, 160) : safeName.replace(/\.[^.]+$/, "");
+      const sharedWithTeam = req.body?.sharedWithTeam === true;
+      const linkedProjectId = typeof req.body?.linkedProjectId === "string" && req.body.linkedProjectId.trim() ? req.body.linkedProjectId.trim() : null;
+      const linkedTaskId = typeof req.body?.linkedTaskId === "string" && req.body.linkedTaskId.trim() ? req.body.linkedTaskId.trim() : null;
+      const linkedPrUrl = sanitizePrUrl(req.body?.linkedPrUrl);
+      try {
+        const storageKey = makeTeamId("blob");
+        await saveTeamBlob(storageKey, detected.mimeType, buffer);
+        const previewText = extractPreviewTextFromUpload(detected.docType, buffer);
+        const doc = await createTeamDocument({
+          memberKey: requestedMemberKey,
+          subfolder,
+          title,
+          fileName: safeName,
+          docType: detected.docType,
+          mimeType: detected.mimeType,
+          content: previewText,
+          fileSize: buffer.length,
+          storageKey,
+          origin: "new",
+          sharedWithTeam,
+          approvalStatus: "draft",
+          linkedProjectId,
+          linkedTaskId,
+          linkedPrUrl,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          changeSummary: `Uploaded ${safeName} (${detected.docType.toUpperCase()})`
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_uploaded",
+          targetType: "document",
+          targetId: doc.id,
+          targetMemberKey: doc.memberKey,
+          summary: `Uploaded "${doc.fileName}" (${doc.fileSize} bytes) to ${doc.folderPath}`
+        });
+        res.status(201).json({ ok: true, document: doc });
+      } catch (err) {
+        console.error("Upload team doc error:", err);
+        res.status(500).json({ error: "Unable to upload document." });
+      }
+    }
+  );
+  app.patch("/api/team/docs/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canModifyDocument(identity, existing)) {
+        res.status(403).json({
+          error: "Only the document owner or Super Admin Priyatham can modify this document.",
+          code: "FORBIDDEN_DOCUMENT_EDIT"
+        });
+        return;
+      }
+      const patch = {
+        title: typeof req.body?.title === "string" ? req.body.title : void 0,
+        content: typeof req.body?.content === "string" ? req.body.content : void 0,
+        subfolder: isValidTeamSubfolder(req.body?.subfolder) ? req.body.subfolder : void 0,
+        sharedWithTeam: typeof req.body?.sharedWithTeam === "boolean" ? req.body.sharedWithTeam : void 0,
+        linkedProjectId: req.body?.linkedProjectId === null ? null : typeof req.body?.linkedProjectId === "string" ? req.body.linkedProjectId.trim() || null : void 0,
+        linkedTaskId: req.body?.linkedTaskId === null ? null : typeof req.body?.linkedTaskId === "string" ? req.body.linkedTaskId.trim() || null : void 0,
+        linkedPrUrl: req.body?.linkedPrUrl === null ? null : req.body?.linkedPrUrl !== void 0 ? sanitizePrUrl(req.body.linkedPrUrl) : void 0,
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        changeSummary: typeof req.body?.changeSummary === "string" && req.body.changeSummary.trim() ? req.body.changeSummary.trim().slice(0, 120) : "Updated document"
+      };
+      const updated = await updateTeamDocument(docId, patch);
+      if (!updated) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_updated",
+        targetType: "document",
+        targetId: updated.id,
+        targetMemberKey: updated.memberKey,
+        summary: `Updated "${updated.title}" (v${updated.versionCount})`
+      });
+      res.json({ ok: true, document: updated });
+    } catch (err) {
+      console.error("Update team doc error:", err);
+      res.status(500).json({ error: "Unable to update document." });
+    }
+  });
+  app.delete("/api/team/docs/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canModifyDocument(identity, existing)) {
+        res.status(403).json({
+          error: "Only the document owner or Super Admin Priyatham can delete this document.",
+          code: "FORBIDDEN_DOCUMENT_DELETE"
+        });
+        return;
+      }
+      const deleted = await deleteTeamDocument(docId);
+      if (!deleted) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "document_deleted",
+        targetType: "document",
+        targetId: existing.id,
+        targetMemberKey: existing.memberKey,
+        summary: `Deleted "${existing.title}" from ${existing.folderPath}`
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete team doc error:", err);
+      res.status(500).json({ error: "Unable to delete document." });
+    }
+  });
+  app.get("/api/team/docs/:id/versions", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const docId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamDocument(docId);
+      if (!existing) {
+        res.status(404).json({ error: "Document not found." });
+        return;
+      }
+      if (!canReadDocument(identity, existing)) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+      const versions = await listTeamDocumentVersions(docId);
+      res.json({ ok: true, versions });
+    } catch (err) {
+      console.error("List doc versions error:", err);
+      res.status(500).json({ error: "Unable to load document version history." });
+    }
+  });
+  app.post(
+    "/api/team/docs/:id/revert/:versionId",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      const versionId = String(req.params["versionId"] || "");
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        if (!canModifyDocument(identity, existing)) {
+          res.status(403).json({ error: "Forbidden." });
+          return;
+        }
+        const versions = await listTeamDocumentVersions(docId);
+        const target = versions.find((v) => v.id === versionId);
+        if (!target) {
+          res.status(404).json({ error: "Version not found." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          title: target.title,
+          content: target.content,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          changeSummary: `Reverted to v${target.versionNumber}`
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_reverted",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `Reverted "${existing.title}" to version ${target.versionNumber}`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Revert doc version error:", err);
+        res.status(500).json({ error: "Unable to revert document version." });
+      }
+    }
+  );
+  app.post(
+    "/api/team/docs/:id/submit",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        if (!canModifyDocument(identity, existing)) {
+          res.status(403).json({ error: "Forbidden." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          approvalStatus: "pending_review",
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          createVersion: false
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: "document_submitted_for_review",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `Submitted "${existing.title}" for Super Admin Priyatham review`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Submit doc error:", err);
+        res.status(500).json({ error: "Unable to submit document for review." });
+      }
+    }
+  );
+  app.post(
+    "/api/team/docs/:id/review",
+    requireSameOrigin,
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const user = res.locals["user"];
+      const identity = res.locals["teamIdentity"];
+      const docId = String(req.params["id"] || "");
+      const decision = req.body?.decision;
+      if (decision !== "approved" && decision !== "changes_requested") {
+        res.status(400).json({ error: 'Decision must be "approved" or "changes_requested".' });
+        return;
+      }
+      const comment = typeof req.body?.comment === "string" ? req.body.comment.trim().slice(0, 600) : null;
+      try {
+        const existing = await getTeamDocument(docId);
+        if (!existing) {
+          res.status(404).json({ error: "Document not found." });
+          return;
+        }
+        const updated = await updateTeamDocument(docId, {
+          approvalStatus: decision,
+          reviewedByName: identity.displayName || user.name,
+          reviewComment: comment,
+          reviewedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          createVersion: false
+        });
+        await appendTeamAuditLog({
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name,
+          actorMemberKey: identity.memberKey,
+          action: decision === "approved" ? "document_approved" : "document_changes_requested",
+          targetType: "document",
+          targetId: docId,
+          targetMemberKey: existing.memberKey,
+          summary: `${decision === "approved" ? "Approved" : "Requested changes on"} "${existing.title}"`
+        });
+        res.json({ ok: true, document: updated });
+      } catch (err) {
+        console.error("Review doc error:", err);
+        res.status(500).json({ error: "Unable to review document." });
+      }
+    }
+  );
+  app.get("/api/team/tasks", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "You can only view your own tasks.", code: "FORBIDDEN_TASKS" });
+      return;
+    }
+    try {
+      const tasks = await listTeamTasks(
+        identity.isSuperAdmin ? requestedMemberKey : identity.memberKey
+      );
+      res.json({ ok: true, tasks });
+    } catch (err) {
+      console.error("List team tasks error:", err);
+      res.status(500).json({ error: "Unable to load tasks." });
+    }
+  });
+  app.post("/api/team/tasks", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const requestedMemberKey = typeof req.body?.memberKey === "string" && isValidTeamMemberKey(req.body.memberKey.toLowerCase()) ? req.body.memberKey.toLowerCase() : identity.memberKey;
+    if (!identity.isSuperAdmin && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "You can only create tasks for yourself." });
+      return;
+    }
+    const title = typeof req.body?.title === "string" ? req.body.title.trim() : "";
+    if (!title || title.length > 160) {
+      res.status(400).json({ error: "Task title must be between 1 and 160 characters." });
+      return;
+    }
+    const priority = req.body?.priority === "low" || req.body?.priority === "high" ? req.body.priority : "medium";
+    try {
+      const task = await createTeamTask({
+        memberKey: requestedMemberKey,
+        title,
+        description: typeof req.body?.description === "string" ? req.body.description : "",
+        priority,
+        projectId: typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null,
+        linkedDocIds: Array.isArray(req.body?.linkedDocIds) ? req.body.linkedDocIds.filter((x) => typeof x === "string") : [],
+        linkedPrUrl: sanitizePrUrl(req.body?.linkedPrUrl),
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name
+      });
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "task_created",
+        targetType: "task",
+        targetId: task.id,
+        targetMemberKey: task.memberKey,
+        summary: `Created task "${task.title}" (${task.priority})`
+      });
+      res.status(201).json({ ok: true, task });
+    } catch (err) {
+      console.error("Create task error:", err);
+      res.status(500).json({ error: "Unable to create task." });
+    }
+  });
+  app.patch("/api/team/tasks/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const taskId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamTask(taskId);
+      if (!existing) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      if (!canAccessTask(identity, existing)) {
+        res.status(403).json({ error: "You can only modify your own tasks." });
+        return;
+      }
+      const nextStatus = req.body?.status === "todo" || req.body?.status === "in_progress" || req.body?.status === "completed" ? req.body.status : void 0;
+      const transitioningToCompleted = nextStatus === "completed" && existing.status !== "completed";
+      const updated = await updateTeamTask(taskId, {
+        title: typeof req.body?.title === "string" ? req.body.title : void 0,
+        description: typeof req.body?.description === "string" ? req.body.description : void 0,
+        status: nextStatus,
+        priority: req.body?.priority === "low" || req.body?.priority === "medium" || req.body?.priority === "high" ? req.body.priority : void 0,
+        projectId: req.body?.projectId === null ? null : typeof req.body?.projectId === "string" ? req.body.projectId.trim() || null : void 0,
+        linkedDocIds: Array.isArray(req.body?.linkedDocIds) ? req.body.linkedDocIds.filter((x) => typeof x === "string") : void 0,
+        linkedPrUrl: req.body?.linkedPrUrl === null ? null : req.body?.linkedPrUrl !== void 0 ? sanitizePrUrl(req.body.linkedPrUrl) : void 0,
+        completedAt: transitioningToCompleted ? (/* @__PURE__ */ new Date()).toISOString() : nextStatus && nextStatus !== "completed" ? null : void 0
+      });
+      if (!updated) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      let implementationReport = null;
+      if (transitioningToCompleted && !updated.implementationReportDocId) {
+        implementationReport = await generateTaskImplementationReport({
+          task: updated,
+          actorUserId: user.id,
+          actorName: identity.displayName || user.name
+        });
+        updated.implementationReportDocId = implementationReport.id;
+      }
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: transitioningToCompleted ? "task_completed" : "task_updated",
+        targetType: "task",
+        targetId: updated.id,
+        targetMemberKey: updated.memberKey,
+        summary: transitioningToCompleted ? `Completed task "${updated.title}"` : `Updated task "${updated.title}" (${updated.status})`
+      });
+      res.json({ ok: true, task: updated, implementationReport });
+    } catch (err) {
+      console.error("Update task error:", err);
+      res.status(500).json({ error: "Unable to update task." });
+    }
+  });
+  app.delete("/api/team/tasks/:id", requireSameOrigin, requireAuth, requireTeamMember, async (req, res) => {
+    const user = res.locals["user"];
+    const identity = res.locals["teamIdentity"];
+    const taskId = String(req.params["id"] || "");
+    try {
+      const existing = await getTeamTask(taskId);
+      if (!existing) {
+        res.status(404).json({ error: "Task not found." });
+        return;
+      }
+      if (!canAccessTask(identity, existing)) {
+        res.status(403).json({ error: "Forbidden." });
+        return;
+      }
+      await deleteTeamTask(taskId);
+      await appendTeamAuditLog({
+        actorUserId: user.id,
+        actorName: identity.displayName || user.name,
+        actorMemberKey: identity.memberKey,
+        action: "task_deleted",
+        targetType: "task",
+        targetId: taskId,
+        targetMemberKey: existing.memberKey,
+        summary: `Deleted task "${existing.title}"`
+      });
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete task error:", err);
+      res.status(500).json({ error: "Unable to delete task." });
+    }
+  });
+  app.get("/api/team/prompts", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({
+        error: "You can only view prompts inside your own folder.",
+        code: "FORBIDDEN_CROSS_MEMBER_PROMPTS"
+      });
+      return;
+    }
+    try {
+      const prompts = await listTeamPromptArchives({
+        memberKey: identity.isSuperAdmin ? requestedMemberKey : identity.memberKey,
+        projectId: typeof req.query["projectId"] === "string" ? req.query["projectId"] : void 0,
+        taskId: typeof req.query["taskId"] === "string" ? req.query["taskId"] : void 0,
+        provider: typeof req.query["provider"] === "string" ? req.query["provider"] : void 0,
+        executionStatus: typeof req.query["executionStatus"] === "string" ? req.query["executionStatus"] : void 0,
+        origin: req.query["origin"] === "new" || req.query["origin"] === "imported" ? req.query["origin"] : void 0,
+        fromDate: typeof req.query["fromDate"] === "string" ? req.query["fromDate"] : void 0,
+        toDate: typeof req.query["toDate"] === "string" ? req.query["toDate"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0
+      });
+      res.json({ ok: true, prompts });
+    } catch (err) {
+      console.error("List prompt archives error:", err);
+      res.status(500).json({ error: "Unable to load prompt archive." });
+    }
+  });
+  app.get("/api/team/prompts/export", requireAuth, requireTeamMember, async (req, res) => {
+    const identity = res.locals["teamIdentity"];
+    const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+    const requestedMemberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+    const format = req.query["format"] === "csv" ? "csv" : "json";
+    if (!identity.isSuperAdmin && requestedMemberKey && requestedMemberKey !== identity.memberKey) {
+      res.status(403).json({ error: "Forbidden." });
+      return;
+    }
+    try {
+      const prompts = await listTeamPromptArchives({
+        memberKey: identity.isSuperAdmin ? requestedMemberKey : identity.memberKey,
+        provider: typeof req.query["provider"] === "string" ? req.query["provider"] : void 0,
+        executionStatus: typeof req.query["executionStatus"] === "string" ? req.query["executionStatus"] : void 0,
+        q: typeof req.query["q"] === "string" ? req.query["q"] : void 0
+      });
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      if (format === "csv") {
+        const csvEscape = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+        const header = [
+          "id",
+          "memberKey",
+          "userName",
+          "folderPath",
+          "provider",
+          "model",
+          "executionStatus",
+          "tokensUsed",
+          "durationMs",
+          "taskId",
+          "projectId",
+          "origin",
+          "createdAt",
+          "promptText"
+        ].join(",");
+        const lines = prompts.map(
+          (p) => [
+            p.id,
+            p.memberKey,
+            p.userName,
+            p.folderPath,
+            p.provider,
+            p.model,
+            p.executionStatus,
+            p.tokensUsed ?? "",
+            p.durationMs ?? "",
+            p.taskId ?? "",
+            p.projectId ?? "",
+            p.origin,
+            p.createdAt,
+            p.promptText
+          ].map(csvEscape).join(",")
+        );
+        res.setHeader("Content-Type", "text/csv; charset=utf-8");
+        res.setHeader("Content-Disposition", 'attachment; filename="prism-prompt-archive.csv"');
+        res.send([header, ...lines].join("\n"));
+        return;
+      }
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.setHeader("Content-Disposition", 'attachment; filename="prism-prompt-archive.json"');
+      res.send(JSON.stringify({ exportedAt: (/* @__PURE__ */ new Date()).toISOString(), count: prompts.length, prompts }, null, 2));
+    } catch (err) {
+      console.error("Export prompts error:", err);
+      res.status(500).json({ error: "Unable to export prompt archive." });
+    }
+  });
+  app.get(
+    "/api/team/overview",
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (_req, res) => {
+      try {
+        const [bindings, docs, prompts, tasks, auditLogs] = await Promise.all([
+          listTeamMemberBindings(),
+          listTeamDocuments(),
+          listTeamPromptArchives(),
+          listTeamTasks(),
+          listTeamAuditLogs(void 0, 80)
+        ]);
+        const members = TEAM_MEMBERS.map((meta) => {
+          const mDocs = docs.filter((d) => d.memberKey === meta.key);
+          const mPrompts = prompts.filter((p) => p.memberKey === meta.key);
+          const mTasks = tasks.filter((t) => t.memberKey === meta.key);
+          return {
+            memberKey: meta.key,
+            displayName: meta.displayName,
+            code: meta.code,
+            role: meta.role,
+            scopeSummary: meta.scopeSummary,
+            docsCount: mDocs.length,
+            promptsCount: mPrompts.length,
+            tasksOpenCount: mTasks.filter((t) => t.status !== "completed").length,
+            tasksCompletedCount: mTasks.filter((t) => t.status === "completed").length,
+            pendingApprovalsCount: mDocs.filter((d) => d.approvalStatus === "pending_review").length,
+            lastActivityAt: mPrompts[0]?.createdAt || mDocs[0]?.updatedAt || mTasks[0]?.updatedAt || null
+          };
+        });
+        res.json({
+          ok: true,
+          overview: {
+            totals: {
+              documents: docs.length,
+              prompts: prompts.length,
+              tasks: tasks.length,
+              pendingApprovals: docs.filter((d) => d.approvalStatus === "pending_review").length
+            },
+            members,
+            bindings,
+            pendingReviewDocs: docs.filter((d) => d.approvalStatus === "pending_review"),
+            auditLogs
+          }
+        });
+      } catch (err) {
+        console.error("Team overview error:", err);
+        res.status(500).json({ error: "Unable to load Super Admin team overview." });
+      }
+    }
+  );
+  app.get(
+    "/api/team/audit-logs",
+    requireAuth,
+    requireTeamMember,
+    requireSuperAdmin,
+    async (req, res) => {
+      const rawMemberKey = typeof req.query["memberKey"] === "string" ? req.query["memberKey"].toLowerCase() : "";
+      const memberKey = isValidTeamMemberKey(rawMemberKey) ? rawMemberKey : void 0;
+      try {
+        const logs = await listTeamAuditLogs(memberKey, 200);
+        res.json({ ok: true, logs });
+      } catch (err) {
+        console.error("Audit logs error:", err);
+        res.status(500).json({ error: "Unable to load audit logs." });
+      }
+    }
+  );
+}
+var init_teamRoutes = __esm({
+  "server/teamRoutes.ts"() {
+    init_teamUtils();
+    init_teamService();
+  }
+});
 
 // src/db/workspaceRepository.ts
-import crypto6 from "node:crypto";
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
-var MAX_PROJECTS_PER_USER2 = 60;
+var workspaceRepository_exports = {};
+__export(workspaceRepository_exports, {
+  sqlAppendConversationExchange: () => sqlAppendConversationExchange,
+  sqlClearUserConversations: () => sqlClearUserConversations,
+  sqlCreateProject: () => sqlCreateProject,
+  sqlCreateSavedItem: () => sqlCreateSavedItem,
+  sqlDeleteConversation: () => sqlDeleteConversation,
+  sqlDeleteProject: () => sqlDeleteProject,
+  sqlDeleteSavedItem: () => sqlDeleteSavedItem,
+  sqlGetConversation: () => sqlGetConversation,
+  sqlGetDashboardSummary: () => sqlGetDashboardSummary,
+  sqlGetProject: () => sqlGetProject,
+  sqlGetUserPreferences: () => sqlGetUserPreferences,
+  sqlListConversations: () => sqlListConversations,
+  sqlListProjects: () => sqlListProjects,
+  sqlListSavedItems: () => sqlListSavedItems,
+  sqlUpdateProject: () => sqlUpdateProject,
+  sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
+  syncSqlUser: () => syncSqlUser
+});
+import crypto12 from "node:crypto";
+import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto6.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto12.randomBytes(8).toString("hex")}`;
 }
-function toIso(date) {
+function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
   if (typeof date === "string" && date.trim()) return date;
   return (/* @__PURE__ */ new Date()).toISOString();
@@ -4447,10 +11367,11 @@ function mapMessageRow(row) {
     id: row.id,
     role: row.role === "assistant" ? "assistant" : "user",
     content: row.content,
-    createdAt: toIso(row.createdAt),
+    createdAt: toIso2(row.createdAt),
     ...row.model ? { model: row.model } : {},
     ...row.thoughts ? { thoughts: row.thoughts } : {},
     ...typeof row.durationMs === "number" ? { durationMs: row.durationMs } : {},
+    ...typeof row.tokensUsed === "number" ? { tokensUsed: row.tokensUsed } : {},
     ...attachmentNames && attachmentNames.length > 0 ? { attachmentNames } : {},
     ...processSteps && processSteps.length > 0 ? { processSteps } : {}
   };
@@ -4460,6 +11381,7 @@ async function syncSqlUser(input) {
     const safeName = (input.name || input.email.split("@")[0] || "Prism User").trim().slice(0, 80);
     const safeEmail = (input.email || `${input.uid}@local.invalid`).trim().slice(0, 254);
     const now = /* @__PURE__ */ new Date();
+    const db = await getDb();
     const result = await db.insert(users).values({
       uid: input.uid,
       email: safeEmail,
@@ -4480,7 +11402,8 @@ async function syncSqlUser(input) {
 }
 async function resolveSqlUser(uid) {
   try {
-    const rows = await db.select().from(users).where(eq(users.uid, uid)).limit(1);
+    const db = await getDb();
+    const rows = await db.select().from(users).where(eq3(users.uid, uid)).limit(1);
     return rows[0] ?? null;
   } catch (error) {
     console.error("Database user lookup failed:", error);
@@ -4489,6 +11412,7 @@ async function resolveSqlUser(uid) {
 }
 async function sqlListProjects(uid) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: projects.id,
       name: projects.name,
@@ -4496,15 +11420,15 @@ async function sqlListProjects(uid) {
       notes: projects.notes,
       createdAt: projects.createdAt,
       updatedAt: projects.updatedAt
-    }).from(projects).innerJoin(users, eq(projects.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(projects.updatedAt));
+    }).from(projects).innerJoin(users, eq3(projects.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(projects.updatedAt));
     return rows.map((r) => ({
       id: r.id,
       userId: uid,
       name: r.name,
       description: r.description,
       notes: r.notes,
-      createdAt: toIso(r.createdAt),
-      updatedAt: toIso(r.updatedAt)
+      createdAt: toIso2(r.createdAt),
+      updatedAt: toIso2(r.updatedAt)
     }));
   } catch (error) {
     console.error("Database list projects failed:", error);
@@ -4513,6 +11437,7 @@ async function sqlListProjects(uid) {
 }
 async function sqlGetProject(uid, projectId) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: projects.id,
       name: projects.name,
@@ -4520,7 +11445,7 @@ async function sqlGetProject(uid, projectId) {
       notes: projects.notes,
       createdAt: projects.createdAt,
       updatedAt: projects.updatedAt
-    }).from(projects).innerJoin(users, eq(projects.userId, users.id)).where(and(eq(users.uid, uid), eq(projects.id, projectId))).limit(1);
+    }).from(projects).innerJoin(users, eq3(projects.userId, users.id)).where(and2(eq3(users.uid, uid), eq3(projects.id, projectId))).limit(1);
     const row = rows[0];
     if (!row) return null;
     return {
@@ -4529,8 +11454,8 @@ async function sqlGetProject(uid, projectId) {
       name: row.name,
       description: row.description,
       notes: row.notes,
-      createdAt: toIso(row.createdAt),
-      updatedAt: toIso(row.updatedAt)
+      createdAt: toIso2(row.createdAt),
+      updatedAt: toIso2(row.updatedAt)
     };
   } catch (error) {
     console.error("Database get project failed:", error);
@@ -4549,6 +11474,7 @@ async function sqlCreateProject(uid, input) {
   try {
     const id = makeId("prj");
     const now = /* @__PURE__ */ new Date();
+    const db = await getDb();
     const [inserted] = await db.insert(projects).values({
       id,
       userId: userRow.id,
@@ -4564,8 +11490,8 @@ async function sqlCreateProject(uid, input) {
       name: inserted.name,
       description: inserted.description,
       notes: inserted.notes,
-      createdAt: toIso(inserted.createdAt),
-      updatedAt: toIso(inserted.updatedAt)
+      createdAt: toIso2(inserted.createdAt),
+      updatedAt: toIso2(inserted.updatedAt)
     };
   } catch (error) {
     console.error("Database create project failed:", error);
@@ -4576,14 +11502,15 @@ async function sqlUpdateProject(uid, projectId, patch) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return null;
   try {
-    const existing = await db.select().from(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).limit(1);
+    const db = await getDb();
+    const existing = await db.select().from(projects).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).limit(1);
     if (!existing[0]) return null;
     const [updated] = await db.update(projects).set({
       name: patch.name !== void 0 ? patch.name.trim().slice(0, 80) : existing[0].name,
       description: patch.description !== void 0 ? patch.description.trim().slice(0, 400) : existing[0].description,
       notes: patch.notes !== void 0 ? patch.notes.trim().slice(0, 8e3) : existing[0].notes,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).returning();
+    }).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).returning();
     if (!updated) return null;
     return {
       id: updated.id,
@@ -4591,8 +11518,8 @@ async function sqlUpdateProject(uid, projectId, patch) {
       name: updated.name,
       description: updated.description,
       notes: updated.notes,
-      createdAt: toIso(updated.createdAt),
-      updatedAt: toIso(updated.updatedAt)
+      createdAt: toIso2(updated.createdAt),
+      updatedAt: toIso2(updated.updatedAt)
     };
   } catch (error) {
     console.error("Database update project failed:", error);
@@ -4603,10 +11530,11 @@ async function sqlDeleteProject(uid, projectId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
-    const deleted = await db.delete(projects).where(and(eq(projects.id, projectId), eq(projects.userId, userRow.id))).returning({ id: projects.id });
+    const db = await getDb();
+    const deleted = await db.delete(projects).where(and2(eq3(projects.id, projectId), eq3(projects.userId, userRow.id))).returning({ id: projects.id });
     if (deleted.length === 0) return false;
     if (userRow.defaultProjectId === projectId) {
-      await db.update(users).set({ defaultProjectId: null, updatedAt: /* @__PURE__ */ new Date() }).where(eq(users.id, userRow.id));
+      await db.update(users).set({ defaultProjectId: null, updatedAt: /* @__PURE__ */ new Date() }).where(eq3(users.id, userRow.id));
     }
     return true;
   } catch (error) {
@@ -4616,6 +11544,7 @@ async function sqlDeleteProject(uid, projectId) {
 }
 async function sqlListConversations(uid, searchQuery) {
   try {
+    const db = await getDb();
     const convRows = await db.select({
       id: conversations.id,
       title: conversations.title,
@@ -4623,7 +11552,7 @@ async function sqlListConversations(uid, searchQuery) {
       mode: conversations.mode,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt
-    }).from(conversations).innerJoin(users, eq(conversations.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(conversations.updatedAt));
+    }).from(conversations).innerJoin(users, eq3(conversations.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(conversations.updatedAt));
     if (convRows.length === 0) return [];
     const convIds = convRows.map((c) => c.id);
     const msgRows = await db.select().from(messages).where(inArray(messages.conversationId, convIds)).orderBy(asc(messages.createdAt), asc(messages.id));
@@ -4640,8 +11569,8 @@ async function sqlListConversations(uid, searchQuery) {
       projectId: c.projectId,
       mode: normalizeMode(c.mode),
       messages: msgsByConv.get(c.id) || [],
-      createdAt: toIso(c.createdAt),
-      updatedAt: toIso(c.updatedAt)
+      createdAt: toIso2(c.createdAt),
+      updatedAt: toIso2(c.updatedAt)
     }));
     const needle = (searchQuery || "").trim().toLowerCase();
     if (needle) {
@@ -4657,6 +11586,7 @@ async function sqlListConversations(uid, searchQuery) {
 }
 async function sqlGetConversation(uid, conversationId) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: conversations.id,
       title: conversations.title,
@@ -4664,10 +11594,10 @@ async function sqlGetConversation(uid, conversationId) {
       mode: conversations.mode,
       createdAt: conversations.createdAt,
       updatedAt: conversations.updatedAt
-    }).from(conversations).innerJoin(users, eq(conversations.userId, users.id)).where(and(eq(users.uid, uid), eq(conversations.id, conversationId))).limit(1);
+    }).from(conversations).innerJoin(users, eq3(conversations.userId, users.id)).where(and2(eq3(users.uid, uid), eq3(conversations.id, conversationId))).limit(1);
     const conv = rows[0];
     if (!conv) return null;
-    const msgRows = await db.select().from(messages).where(eq(messages.conversationId, conv.id)).orderBy(asc(messages.createdAt), asc(messages.id));
+    const msgRows = await db.select().from(messages).where(eq3(messages.conversationId, conv.id)).orderBy(asc(messages.createdAt), asc(messages.id));
     return {
       id: conv.id,
       userId: uid,
@@ -4675,8 +11605,8 @@ async function sqlGetConversation(uid, conversationId) {
       projectId: conv.projectId,
       mode: normalizeMode(conv.mode),
       messages: msgRows.map(mapMessageRow),
-      createdAt: toIso(conv.createdAt),
-      updatedAt: toIso(conv.updatedAt)
+      createdAt: toIso2(conv.createdAt),
+      updatedAt: toIso2(conv.updatedAt)
     };
   } catch (error) {
     console.error("Database get conversation failed:", error);
@@ -4689,21 +11619,40 @@ async function sqlAppendConversationExchange(input) {
     throw new Error("User record not initialized.");
   }
   try {
+    const db = await getDb();
     const now = /* @__PURE__ */ new Date();
     const replyTime = new Date(now.getTime() + 1);
     let convId = input.conversationId || "";
     let existingConv = null;
     if (convId) {
-      const found = await db.select().from(conversations).where(and(eq(conversations.id, convId), eq(conversations.userId, userRow.id))).limit(1);
+      const found = await db.select().from(conversations).where(and2(eq3(conversations.id, convId), eq3(conversations.userId, userRow.id))).limit(1);
       existingConv = found[0] ?? null;
     }
     if (existingConv) {
       convId = existingConv.id;
+      if (input.replaceFromMessageId) {
+        const anchor = await db.select({ createdAt: messages.createdAt }).from(messages).where(
+          and2(
+            eq3(messages.id, input.replaceFromMessageId),
+            eq3(messages.conversationId, convId),
+            eq3(messages.userId, userRow.id)
+          )
+        ).limit(1);
+        if (anchor[0]) {
+          await db.delete(messages).where(
+            and2(
+              eq3(messages.conversationId, convId),
+              eq3(messages.userId, userRow.id),
+              gte2(messages.createdAt, anchor[0].createdAt)
+            )
+          );
+        }
+      }
       await db.update(conversations).set({
         projectId: input.projectId ?? existingConv.projectId,
         mode: input.mode,
         updatedAt: replyTime
-      }).where(eq(conversations.id, convId));
+      }).where(eq3(conversations.id, convId));
     } else {
       convId = makeId("cnv");
       await db.insert(conversations).values({
@@ -4717,8 +11666,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto6.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto6.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto12.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto12.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -4738,6 +11687,7 @@ async function sqlAppendConversationExchange(input) {
         model: input.model,
         thoughts: input.thoughts || null,
         durationMs: typeof input.durationMs === "number" && Number.isFinite(input.durationMs) ? Math.max(0, Math.round(input.durationMs)) : null,
+        tokensUsed: typeof input.tokensUsed === "number" && Number.isFinite(input.tokensUsed) ? Math.max(0, Math.round(input.tokensUsed)) : null,
         processStepsJson: input.processSteps && input.processSteps.length > 0 ? JSON.stringify(input.processSteps) : null,
         createdAt: replyTime
       }
@@ -4760,7 +11710,8 @@ async function sqlDeleteConversation(uid, conversationId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
-    const deleted = await db.delete(conversations).where(and(eq(conversations.id, conversationId), eq(conversations.userId, userRow.id))).returning({ id: conversations.id });
+    const db = await getDb();
+    const deleted = await db.delete(conversations).where(and2(eq3(conversations.id, conversationId), eq3(conversations.userId, userRow.id))).returning({ id: conversations.id });
     return deleted.length > 0;
   } catch (error) {
     console.error("Database delete conversation failed:", error);
@@ -4771,7 +11722,8 @@ async function sqlClearUserConversations(uid) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return 0;
   try {
-    const deleted = await db.delete(conversations).where(eq(conversations.userId, userRow.id)).returning({ id: conversations.id });
+    const db = await getDb();
+    const deleted = await db.delete(conversations).where(eq3(conversations.userId, userRow.id)).returning({ id: conversations.id });
     return deleted.length;
   } catch (error) {
     console.error("Database clear conversations failed:", error);
@@ -4780,6 +11732,7 @@ async function sqlClearUserConversations(uid) {
 }
 async function sqlListSavedItems(uid) {
   try {
+    const db = await getDb();
     const rows = await db.select({
       id: savedItems.id,
       title: savedItems.title,
@@ -4787,7 +11740,7 @@ async function sqlListSavedItems(uid) {
       conversationId: savedItems.conversationId,
       projectId: savedItems.projectId,
       createdAt: savedItems.createdAt
-    }).from(savedItems).innerJoin(users, eq(savedItems.userId, users.id)).where(eq(users.uid, uid)).orderBy(desc(savedItems.createdAt));
+    }).from(savedItems).innerJoin(users, eq3(savedItems.userId, users.id)).where(eq3(users.uid, uid)).orderBy(desc2(savedItems.createdAt));
     return rows.map((r) => ({
       id: r.id,
       userId: uid,
@@ -4795,7 +11748,7 @@ async function sqlListSavedItems(uid) {
       content: r.content,
       conversationId: r.conversationId,
       projectId: r.projectId,
-      createdAt: toIso(r.createdAt)
+      createdAt: toIso2(r.createdAt)
     }));
   } catch (error) {
     console.error("Database list saved items failed:", error);
@@ -4809,6 +11762,7 @@ async function sqlCreateSavedItem(uid, input) {
   }
   try {
     const id = makeId("sav");
+    const db = await getDb();
     const [inserted] = await db.insert(savedItems).values({
       id,
       userId: userRow.id,
@@ -4825,7 +11779,7 @@ async function sqlCreateSavedItem(uid, input) {
       content: inserted.content,
       conversationId: inserted.conversationId,
       projectId: inserted.projectId,
-      createdAt: toIso(inserted.createdAt)
+      createdAt: toIso2(inserted.createdAt)
     };
   } catch (error) {
     console.error("Database create saved item failed:", error);
@@ -4836,7 +11790,8 @@ async function sqlDeleteSavedItem(uid, itemId) {
   const userRow = await resolveSqlUser(uid);
   if (!userRow) return false;
   try {
-    const deleted = await db.delete(savedItems).where(and(eq(savedItems.id, itemId), eq(savedItems.userId, userRow.id))).returning({ id: savedItems.id });
+    const db = await getDb();
+    const deleted = await db.delete(savedItems).where(and2(eq3(savedItems.id, itemId), eq3(savedItems.userId, userRow.id))).returning({ id: savedItems.id });
     return deleted.length > 0;
   } catch (error) {
     console.error("Database delete saved item failed:", error);
@@ -4866,12 +11821,13 @@ async function sqlUpdateUserPreferences(uid, patch) {
     const nextTheme = patch.theme === "light" || patch.theme === "dark" ? patch.theme : userRow.theme === "light" ? "light" : "dark";
     const nextDefaultProjectId = patch.defaultProjectId !== void 0 ? patch.defaultProjectId : userRow.defaultProjectId;
     const nextName = typeof patch.name === "string" && patch.name.trim().length >= 2 ? patch.name.trim().slice(0, 80) : userRow.name;
+    const db = await getDb();
     await db.update(users).set({
       theme: nextTheme,
       defaultProjectId: nextDefaultProjectId,
       name: nextName,
       updatedAt: /* @__PURE__ */ new Date()
-    }).where(eq(users.id, userRow.id));
+    }).where(eq3(users.id, userRow.id));
     return {
       theme: nextTheme,
       defaultProjectId: nextDefaultProjectId ?? null
@@ -4925,8 +11881,29 @@ async function sqlGetDashboardSummary(uid, aiStatus) {
     aiStatus
   };
 }
+var MAX_PROJECTS_PER_USER2;
+var init_workspaceRepository = __esm({
+  "src/db/workspaceRepository.ts"() {
+    init_db();
+    init_schema();
+    MAX_PROJECTS_PER_USER2 = 60;
+  }
+});
 
 // server/createAuthApp.ts
+var createAuthApp_exports = {};
+__export(createAuthApp_exports, {
+  createAuthApp: () => createAuthApp
+});
+import "dotenv/config";
+import express from "express";
+import cookieParser from "cookie-parser";
+function getSqlRepo() {
+  if (!sqlRepoPromise) {
+    sqlRepoPromise = Promise.resolve().then(() => (init_workspaceRepository(), workspaceRepository_exports));
+  }
+  return sqlRepoPromise;
+}
 function isHttpsRequest(req) {
   const protoHeader = req.headers["x-forwarded-proto"];
   const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader;
@@ -4960,24 +11937,42 @@ function extractSessionToken(req) {
   return void 0;
 }
 function createAuthApp() {
-  const app2 = express();
-  app2.set("trust proxy", 1);
-  app2.disable("x-powered-by");
+  const app = express();
+  app.set("trust proxy", 1);
+  app.disable("x-powered-by");
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "1mb" });
+  const codeStudioJsonParser = express.json({ limit: "2mb" });
+  const teamUploadJsonParser = express.json({ limit: "6mb" });
   const largeImportJsonParser = express.json({ limit: "24mb" });
-  app2.use((req, res, next) => {
+  app.use((req, res, next) => {
     if (req.path.startsWith("/api/imports")) {
       largeImportJsonParser(req, res, next);
-    } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path === "/api/saved" || req.path.startsWith("/api/projects") || req.path.startsWith("/api/github") || req.path.startsWith("/api/reviews")) {
+    } else if (req.path === "/api/team/docs/upload") {
+      teamUploadJsonParser(req, res, next);
+    } else if (req.path.startsWith("/api/code/") || req.path === "/api/ai/providers/orchestrate") {
+      codeStudioJsonParser(req, res, next);
+    } else if (req.path === "/api/ai/chat" || req.path === "/api/ai/chat/stream" || req.path.startsWith("/api/groq/") || req.path.startsWith("/api/team/") || req.path === "/api/saved" || req.path.startsWith("/api/projects") || req.path.startsWith("/api/github") || req.path.startsWith("/api/reviews")) {
       workspaceJsonParser(req, res, next);
     } else {
       smallJsonParser(req, res, next);
     }
   });
-  app2.use(express.urlencoded({ extended: false, limit: "16kb" }));
-  app2.use(cookieParser());
-  app2.use(["/api", "/auth/callback"], (_req, res, next) => {
+  app.use(express.urlencoded({ extended: false, limit: "16kb" }));
+  app.use(cookieParser());
+  app.use(["/api", "/auth/callback"], (req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    if (requestOrigin && isAllowedRequestOrigin(requestOrigin, req)) {
+      res.setHeader("Access-Control-Allow-Origin", requestOrigin);
+      res.setHeader("Access-Control-Allow-Credentials", "true");
+      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
+      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept");
+      res.setHeader("Vary", "Origin");
+    }
+    if (req.method === "OPTIONS") {
+      res.status(204).end();
+      return;
+    }
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
     next();
   });
@@ -5020,7 +12015,8 @@ function createAuthApp() {
     }
     if (isCloudSqlConfigured()) {
       try {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name
@@ -5034,8 +12030,9 @@ function createAuthApp() {
     res.locals["user"] = user;
     next();
   }
-  app2.get(["/api", "/api/health"], (req, res) => {
+  app.get(["/api", "/api/health"], (req, res) => {
     const storage = getStorageStatus();
+    const aiStatus = getAiEngineStatus();
     res.json({
       ok: true,
       service: "prism-ai-auth",
@@ -5043,10 +12040,14 @@ function createAuthApp() {
       origin: getAppUrl(req),
       storage,
       authSecretConfigured: isAuthSecretConfigured(),
-      emailDeliveryConfigured: isEmailDeliveryConfigured()
+      emailDeliveryConfigured: isEmailDeliveryConfigured(),
+      ai: {
+        configured: aiStatus.configured,
+        model: aiStatus.model
+      }
     });
   });
-  app2.get("/api/auth/providers", (req, res) => {
+  app.get("/api/auth/providers", (req, res) => {
     const providers = getAllProviderStatuses(req);
     if (isFirebaseAdminConfigured() && providers.google) {
       providers.google = { ...providers.google, configured: true };
@@ -5057,7 +12058,7 @@ function createAuthApp() {
       storage: getStorageStatus()
     });
   });
-  app2.get("/api/auth/me", async (req, res) => {
+  app.get("/api/auth/me", async (req, res) => {
     await syncStoreFromRemote();
     const sid = extractSessionToken(req);
     const user = getSessionPublicUser(sid);
@@ -5067,14 +12068,14 @@ function createAuthApp() {
     }
     res.json({ authenticated: true, user });
   });
-  app2.get("/api/app/session", requireAuth, (_req, res) => {
+  app.get("/api/app/session", requireAuth, (_req, res) => {
     const user = res.locals["user"];
     res.json({
       authenticated: true,
       user
     });
   });
-  app2.get("/api/auth/oauth/:provider/url", (req, res) => {
+  app.get("/api/auth/oauth/:provider/url", (req, res) => {
     const rawProvider = String(req.params["provider"] || "").toLowerCase();
     if (!isOAuthProviderId(rawProvider)) {
       res.status(400).json({ error: "Unsupported authentication provider." });
@@ -5094,7 +12095,12 @@ function createAuthApp() {
       return;
     }
     const meta = getProviderMeta(rawProvider);
-    const { state, nonce, codeChallenge } = createOAuthState(rawProvider, meta.usePkce);
+    const redirectUri = getRedirectUri(rawProvider, req);
+    const { state, nonce, codeChallenge } = createOAuthState(
+      rawProvider,
+      meta.usePkce,
+      redirectUri
+    );
     res.cookie(STATE_COOKIE_NAME, nonce, {
       ...getCookieOptions(req, "/auth/callback"),
       maxAge: 10 * 60 * 1e3
@@ -5143,6 +12149,7 @@ function createAuthApp() {
         provider: rawProvider,
         code,
         codeVerifier: stateCheck.codeVerifier,
+        redirectUriOverride: stateCheck.redirectUri,
         appleUserJson,
         req
       });
@@ -5154,14 +12161,14 @@ function createAuthApp() {
       });
       res.status(200).type("html").send(renderOAuthCallbackHtml(true, rawProvider));
     } catch (err) {
-      console.error(`OAuth callback error (${rawProvider}):`, err);
-      const msg = err instanceof Error ? err.message : "Unable to complete authentication with provider.";
-      res.status(500).type("html").send(renderOAuthCallbackHtml(false, rawProvider, msg));
+      const safeErrMsg = err instanceof Error ? err.message : "Unable to complete authentication with provider.";
+      console.error(`OAuth callback error (${rawProvider}):`, safeErrMsg);
+      res.status(500).type("html").send(renderOAuthCallbackHtml(false, rawProvider, safeErrMsg));
     }
   }
-  app2.get(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
-  app2.post(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
-  app2.post("/api/auth/signup", requireSameOrigin, async (req, res) => {
+  app.get(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
+  app.post(["/auth/callback/:provider", "/auth/callback/:provider/"], handleOAuthCallback);
+  app.post("/api/auth/signup", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`signup:${ip}`, 15, 15 * 60 * 1e3)) {
@@ -5255,7 +12262,7 @@ This link expires in 1 hour.`,
       res.status(500).json({ error: "Unable to create account right now. Please try again." });
     }
   });
-  app2.post("/api/auth/verify-email", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/verify-email", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
     if (!token) {
@@ -5279,7 +12286,7 @@ This link expires in 1 hour.`,
     });
     res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
-  app2.post("/api/auth/resend-verification", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/resend-verification", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`resend:${ip}`, 6, 15 * 60 * 1e3)) {
@@ -5332,7 +12339,7 @@ This link expires in 1 hour.`,
       ...!isProduction && !mailResult.providerConfigured ? { previewVerifyUrl: verifyUrl } : {}
     });
   });
-  app2.post("/api/auth/login", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/login", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     const email = typeof req.body?.email === "string" ? normalizeEmail(req.body.email) : "";
@@ -5378,7 +12385,7 @@ This link expires in 1 hour.`,
     });
     res.json({ ok: true, user: toPublicUser(user), sessionToken });
   });
-  app2.post("/api/auth/forgot-password", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/forgot-password", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const ip = getClientIp(req);
     if (!checkRateLimit(`forgot:${ip}`, 8, 15 * 60 * 1e3)) {
@@ -5433,7 +12440,7 @@ This link expires in 30 minutes.`,
       ...previewResetUrl ? { previewResetUrl } : {}
     });
   });
-  app2.post("/api/auth/reset-password", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/reset-password", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote(true);
     const token = typeof req.body?.token === "string" ? req.body.token.trim() : "";
     const password = typeof req.body?.password === "string" ? req.body.password : "";
@@ -5468,7 +12475,7 @@ This link expires in 30 minutes.`,
       message: "Your password has been updated. You can now sign in with your new password."
     });
   });
-  app2.post("/api/auth/guest", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/guest", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const ip = getClientIp(req);
     if (!checkRateLimit(`guest:${ip}`, 30, 15 * 60 * 1e3)) {
@@ -5488,7 +12495,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to create guest session right now. Please try again." });
     }
   });
-  app2.post("/api/auth/firebase", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/firebase", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const ip = getClientIp(req);
     if (!checkRateLimit(`firebase_auth:${ip}`, 30, 15 * 60 * 1e3)) {
@@ -5500,12 +12507,20 @@ This link expires in 30 minutes.`,
       res.status(400).json({ error: "A valid Firebase ID token is required." });
       return;
     }
+    let decoded;
     try {
-      const decoded = await adminAuth.verifyIdToken(idToken);
-      if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
-        res.status(401).json({ error: "Please sign in with a verified Google account." });
-        return;
-      }
+      decoded = await verifyFirebaseIdToken(idToken);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("Firebase token verification error:", msg);
+      res.status(401).json({ error: "Unable to verify Firebase credentials." });
+      return;
+    }
+    if (!decoded.uid || !decoded.email || decoded.email_verified !== true) {
+      res.status(401).json({ error: "Please sign in with a verified Google account." });
+      return;
+    }
+    try {
       const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || decoded.email.split("@")[0] || "Prism User";
       const avatarUrl = typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null;
       const user = await upsertOAuthUser({
@@ -5518,7 +12533,8 @@ This link expires in 30 minutes.`,
         avatarUrl
       });
       if (isCloudSqlConfigured()) {
-        await syncSqlUser({
+        const sqlRepo = await getSqlRepo();
+        await sqlRepo.syncSqlUser({
           uid: user.id,
           email: user.email,
           name: user.name
@@ -5531,22 +12547,24 @@ This link expires in 30 minutes.`,
       });
       res.status(200).json({ ok: true, user: toPublicUser(user), sessionToken });
     } catch (err) {
-      console.error("Firebase token verification error:", err);
-      res.status(401).json({ error: "Unable to verify Firebase credentials." });
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error("Firebase session initialization error:", msg);
+      res.status(500).json({ error: "Unable to establish authenticated session. Please try again." });
     }
   });
-  app2.post("/api/auth/logout", requireSameOrigin, async (req, res) => {
+  app.post("/api/auth/logout", requireSameOrigin, async (req, res) => {
     await syncStoreFromRemote();
     const sid = extractSessionToken(req);
     await destroySession(sid);
     res.clearCookie(SESSION_COOKIE_NAME, getCookieOptions(req, "/"));
     res.json({ ok: true });
   });
-  app2.get("/api/workspace/summary", requireAuth, async (_req, res) => {
+  app.get("/api/workspace/summary", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        const summary2 = await sqlGetDashboardSummary(user.id, getAiEngineStatus());
+        const sqlRepo = await getSqlRepo();
+        const summary2 = await sqlRepo.sqlGetDashboardSummary(user.id, getAiEngineStatus());
         res.json({ ok: true, summary: summary2 });
         return;
       }
@@ -5558,64 +12576,409 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load workspace summary." });
     }
   });
-  app2.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
+  app.get("/api/ai/health", requireAuth, async (req, res) => {
+    const force = req.query["refresh"] === "1" || req.query["refresh"] === "true";
+    try {
+      const health = await checkAiHealth({ force });
+      res.json({ ok: true, health });
+    } catch {
+      res.status(503).json({
+        ok: false,
+        error: "Unable to check AI service status right now."
+      });
+    }
+  });
+  app.get("/api/ai/providers", requireAuth, async (req, res) => {
+    const force = req.query["refresh"] === "1" || req.query["refresh"] === "true";
+    try {
+      const providers = await getAllAiProviderStatuses(force);
+      res.json({ ok: true, providers });
+    } catch {
+      res.status(503).json({ ok: false, error: "Unable to verify AI provider readiness." });
+    }
+  });
+  app.post("/api/ai/providers/orchestrate", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
-    const user = res.locals["user"];
-    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1e3)) {
-      res.status(429).json({ error: "Too many AI requests in a short window. Please pause a moment." });
+    if (!checkRateLimit(`ai_orch:${user.id}`, 25, 5 * 60 * 1e3)) {
+      res.status(429).json({
+        error: "Too many multi-provider requests in a short window. Please wait a moment.",
+        code: "RATE_LIMITED",
+        retryable: true
+      });
       return;
     }
+    const rawMode = typeof req.body?.providerMode === "string" ? req.body.providerMode : "gemini";
+    const validModes = ["all", "gemini", "groq", "openrouter", "cloudflare"];
+    const providerMode = validModes.includes(rawMode) ? rawMode : "gemini";
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!prompt) {
-      res.status(400).json({ error: "Please enter a message before sending." });
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT" });
       return;
     }
     if (prompt.length > 16e3) {
       res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
       return;
     }
+    const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const history = [];
+    for (const item of rawHistory.slice(-14)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (role && content) history.push({ role, content: content.slice(0, 12e3) });
+    }
+    const codeContext = typeof req.body?.codeContext === "string" ? req.body.codeContext.trim().slice(0, 48e3) : "";
+    const systemPrompt = codeContext ? `You are PRISM AI inside an integrated code review and software engineering studio.
+
+Active Workspace Code Context:
+${codeContext}` : "You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.";
+    const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: providerMode,
+      model: providerMode === "gemini" ? getAiEngineStatus().model : providerMode,
+      projectId,
+      taskId
+    });
+    try {
+      const result = await orchestrateAiProviders({
+        mode: providerMode,
+        prompt,
+        systemPrompt,
+        history,
+        signal: abortController.signal
+      });
+      const modelLabel = providerMode === "all" ? `All Providers (${result.providers.filter((p) => p.status === "completed").map((p) => p.label).join(" + ")})` : result.providers[0]?.model || providerMode;
+      const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
+        uid: user.id,
+        conversationId,
+        projectId,
+        mode: "code",
+        userPrompt: prompt,
+        assistantReply: result.consolidatedText,
+        model: modelLabel,
+        durationMs: result.durationMs
+      }) : await appendConversationExchange({
+        userId: user.id,
+        conversationId,
+        priorMessages: history,
+        projectId,
+        mode: "code",
+        userPrompt: prompt,
+        assistantReply: result.consolidatedText,
+        model: modelLabel,
+        durationMs: result.durationMs
+      });
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Completed",
+        provider: providerMode,
+        model: modelLabel,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: result.consolidatedText,
+        durationMs: result.durationMs
+      });
+      res.json({
+        ok: true,
+        result,
+        conversation: saved.conversation,
+        userMessage: saved.userMessage,
+        assistantMessage: saved.assistantMessage
+      });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          errorMessage: "Cancelled by user."
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : "Unable to execute AI provider request.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable
+        });
+        return;
+      }
+      console.error("Multi-provider orchestration error:", err);
+      res.status(500).json({ error: "Unable to execute AI provider request right now." });
+    }
+  });
+  app.post("/api/code/github/import", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`gh_import:${user.id}`, 15, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many GitHub imports. Please pause a moment." });
+      return;
+    }
+    const repository = typeof req.body?.repository === "string" ? req.body.repository.trim() : "";
+    const branch = typeof req.body?.branch === "string" ? req.body.branch.trim() : void 0;
+    const rawPull = req.body?.pullNumber;
+    const pullNumber = typeof rawPull === "number" && Number.isInteger(rawPull) && rawPull > 0 ? rawPull : typeof rawPull === "string" && /^\d+$/.test(rawPull.trim()) ? Number(rawPull.trim()) : void 0;
+    const token = typeof req.body?.token === "string" ? req.body.token.trim() : void 0;
+    if (!repository) {
+      res.status(400).json({ error: "Enter a GitHub URL or owner/repo." });
+      return;
+    }
+    try {
+      const imported = await importGitHubRepository({ repository, branch, pullNumber, token });
+      res.json({ ok: true, ...imported });
+    } catch (err) {
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code });
+        return;
+      }
+      console.error("GitHub import error:", err);
+      res.status(502).json({ error: "Unable to import repository from GitHub." });
+    }
+  });
+  app.post("/api/code/diff/parse", requireSameOrigin, requireAuth, async (req, res) => {
+    const diffText = typeof req.body?.diffText === "string" ? req.body.diffText : "";
+    if (!diffText.trim()) {
+      res.status(400).json({ error: "Paste a unified git diff or code patch first." });
+      return;
+    }
+    const files = parseUnifiedDiffToFiles(diffText);
+    res.json({ ok: true, files });
+  });
+  app.post("/api/code/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    await syncWorkspaceFromRemote();
+    if (!checkRateLimit(`code_scan:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many code review scans. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 80);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Import or open at least one code file before running review." });
+      return;
+    }
+    const sourceLabel = typeof req.body?.sourceLabel === "string" && req.body.sourceLabel.trim() ? req.body.sourceLabel.trim().slice(0, 120) : "Active Workspace";
+    const includeAiSummary = req.body?.includeAiSummary !== false;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const report = await analyzeCodeProject({
+        files,
+        sourceLabel,
+        includeAiSummary,
+        signal: abortController.signal
+      });
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        ...report.aiSummary ? { aiSummary: report.aiSummary } : {}
+      });
+      res.json({ ok: true, report });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Code analysis error:", err);
+      res.status(500).json({ error: "Unable to complete code review scan." });
+    }
+  });
+  app.post("/api/code/fix", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_fix:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many fix generation requests. Please pause a moment." });
+      return;
+    }
+    const filePath = typeof req.body?.filePath === "string" ? req.body.filePath.trim() : "";
+    const fileContent = typeof req.body?.fileContent === "string" ? req.body.fileContent : "";
+    const finding = req.body?.finding;
+    if (!filePath || !fileContent || !finding || typeof finding["title"] !== "string") {
+      res.status(400).json({ error: "File content and finding details are required to generate a fix." });
+      return;
+    }
+    const validSeverities = ["critical", "high", "medium", "low"];
+    const severity = validSeverities.includes(finding["severity"]) ? finding["severity"] : "medium";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const fix = await generateCodeFixSuggestion({
+        filePath,
+        fileContent: fileContent.slice(0, 9e4),
+        finding: {
+          id: typeof finding["id"] === "string" ? finding["id"] : "fnd",
+          ruleId: typeof finding["ruleId"] === "string" ? finding["ruleId"] : "RULE",
+          title: finding["title"],
+          description: typeof finding["description"] === "string" ? finding["description"] : "",
+          severity,
+          startLine: Math.max(1, Number(finding["startLine"]) || 1),
+          endLine: Math.max(1, Number(finding["endLine"]) || Number(finding["startLine"]) || 1),
+          recommendation: typeof finding["recommendation"] === "string" ? finding["recommendation"] : ""
+        },
+        signal: abortController.signal
+      });
+      res.json({ ok: true, fix });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      if (err instanceof AiServiceError) {
+        res.status(err.status).json({ error: err.message, code: err.code, retryable: err.retryable });
+        return;
+      }
+      console.error("Code fix generation error:", err);
+      res.status(500).json({ error: "Unable to generate a code fix right now." });
+    }
+  });
+  app.get("/api/code/reviews", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    try {
+      await syncWorkspaceFromRemote();
+      res.json({ ok: true, reviews: listUserCodeReviews(user.id) });
+    } catch (err) {
+      console.error("List code reviews error:", err);
+      res.status(500).json({ error: "Unable to load review history." });
+    }
+  });
+  app.delete("/api/code/reviews/:id", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const scanId = String(req.params["id"] || "");
+    try {
+      await syncWorkspaceFromRemote();
+      const deleted = await deleteUserCodeReview(user.id, scanId);
+      if (!deleted) {
+        res.status(404).json({ error: "Review record not found." });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      console.error("Delete code review error:", err);
+      res.status(500).json({ error: "Unable to delete review record." });
+    }
+  });
+  app.post("/api/ai/chat", requireSameOrigin, requireAuth, async (req, res) => {
+    const useSql = isCloudSqlConfigured();
+    if (!useSql) await syncWorkspaceFromRemote();
+    const user = res.locals["user"];
+    const requestId = createAiRequestId();
+    res.setHeader("X-Request-Id", requestId);
+    if (!checkRateLimit(`ai_chat:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({
+        error: "Too many AI requests in a short window. Please pause a moment.",
+        code: "RATE_LIMITED",
+        retryable: true,
+        requestId
+      });
+      return;
+    }
+    const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
+    if (!prompt) {
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT", requestId });
+      return;
+    }
+    if (prompt.length > 16e3) {
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters).", code: "PROMPT_TOO_LONG", requestId });
+      return;
+    }
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : "general";
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : "fast";
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24e3) });
+    }
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
     let existingConv = null;
     try {
       if (conversationId) {
-        existingConv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: "Conversation not found." });
+        existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
       }
     } catch (err) {
       console.error("Conversation lookup error:", err);
-      res.status(500).json({ error: "Unable to load conversation." });
+      res.status(500).json({ error: "Unable to load conversation.", requestId });
       return;
     }
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
     try {
       if (resolvedProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: "Selected project not found." });
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+        if (!proj && useSql) {
+          res.status(404).json({ error: "Selected project not found.", code: "PROJECT_NOT_FOUND", requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes
+          };
+        }
       }
     } catch (err) {
       console.error("Project lookup error:", err);
-      res.status(500).json({ error: "Unable to load selected project." });
+      res.status(500).json({ error: "Unable to load selected project.", requestId });
       return;
     }
-    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res);
+    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res, requestId);
     if (!attachments) return;
-    const history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : [];
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        abortController.abort();
+      }
+    });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: "gemini",
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId
+    });
     try {
       const reply = await generatePrismReply({
         prompt,
@@ -5623,11 +12986,15 @@ This link expires in 30 minutes.`,
         speed,
         history,
         attachments,
-        projectContext
+        projectContext,
+        signal: abortController.signal,
+        requestId,
+        endpoint: "/api/ai/chat"
       });
-      const saved = useSql ? await sqlAppendConversationExchange({
+      const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
         uid: user.id,
         conversationId: existingConv?.id ?? null,
+        replaceFromMessageId,
         projectId: resolvedProjectId,
         mode,
         userPrompt: prompt,
@@ -5637,7 +13004,10 @@ This link expires in 30 minutes.`,
         durationMs: reply.durationMs
       }) : await appendConversationExchange({
         userId: user.id,
-        conversationId: existingConv?.id ?? null,
+        conversationId: existingConv?.id ?? conversationId ?? null,
+        conversationTitle,
+        priorMessages: existingConv ? void 0 : clientHistory,
+        replaceFromMessageId,
         projectId: resolvedProjectId,
         mode,
         userPrompt: prompt,
@@ -5646,80 +13016,145 @@ This link expires in 30 minutes.`,
         model: reply.model,
         durationMs: reply.durationMs
       });
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Completed",
+        provider: "gemini",
+        model: reply.model,
+        conversationId: saved.conversation.id,
+        assistantMessageId: saved.assistantMessage.id,
+        responseText: reply.text,
+        durationMs: reply.durationMs
+      });
       res.json({
         ok: true,
+        requestId: reply.requestId,
         conversation: saved.conversation,
         userMessage: saved.userMessage,
         assistantMessage: saved.assistantMessage
       });
     } catch (err) {
+      if (abortController.signal.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          errorMessage: "Cancelled by user."
+        });
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      const errMsg = err instanceof Error ? err.message : "PRISM AI request failed.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
       if (err instanceof AiServiceError) {
-        res.status(err.status).json({ error: err.message, code: err.code });
+        res.status(err.status).json({
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          requestId
+        });
         return;
       }
       console.error("Unexpected AI route error:", err);
-      res.status(500).json({ error: "PRISM AI could not process your request right now." });
+      res.status(500).json({ error: "PRISM AI could not process your request right now.", requestId });
     }
   });
-  app2.post("/api/ai/chat/stream", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/ai/chat/stream", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
+    const requestId = createAiRequestId();
+    res.setHeader("X-Request-Id", requestId);
     if (!checkRateLimit(`ai_chat:${user.id}`, 45, 5 * 60 * 1e3)) {
-      res.status(429).json({ error: "Too many AI requests in a short window. Please pause a moment." });
+      res.status(429).json({
+        error: "Too many AI requests in a short window. Please pause a moment.",
+        code: "RATE_LIMITED",
+        retryable: true,
+        requestId
+      });
       return;
     }
     const prompt = typeof req.body?.prompt === "string" ? req.body.prompt.trim() : "";
     if (!prompt) {
-      res.status(400).json({ error: "Please enter a message before sending." });
+      res.status(400).json({ error: "Please enter a message before sending.", code: "EMPTY_PROMPT", requestId });
       return;
     }
     if (prompt.length > 16e3) {
-      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters)." });
+      res.status(400).json({ error: "Prompt is too long (maximum 16,000 characters).", code: "PROMPT_TOO_LONG", requestId });
       return;
     }
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : "general";
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : "fast";
     const voiceMode = req.body?.voiceMode === true;
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
+    const replaceFromMessageId = typeof req.body?.replaceFromMessageId === "string" && req.body.replaceFromMessageId.trim() ? req.body.replaceFromMessageId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
+    const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
+    if (!getAiEngineStatus().configured) {
+      res.status(422).json({
+        error: "AI configuration is missing.",
+        code: "MISSING_API_KEY",
+        retryable: false,
+        requestId
+      });
+      return;
+    }
+    const rawClientHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+    const clientHistory = [];
+    for (const item of rawClientHistory.slice(-24)) {
+      if (typeof item !== "object" || item === null) continue;
+      const rec = item;
+      const role = rec["role"] === "user" || rec["role"] === "assistant" ? rec["role"] : null;
+      const content = typeof rec["content"] === "string" ? rec["content"].trim() : "";
+      if (!role || !content) continue;
+      clientHistory.push({ role, content: content.slice(0, 24e3) });
+    }
+    const conversationTitle = typeof req.body?.conversationTitle === "string" ? req.body.conversationTitle.trim() : void 0;
     let existingConv = null;
     try {
       if (conversationId) {
-        existingConv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv) {
-          res.status(404).json({ error: "Conversation not found." });
+        existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        if (!existingConv && useSql) {
+          res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
       }
     } catch (err) {
       console.error("Stream conversation lookup error:", err);
-      res.status(500).json({ error: "Unable to load conversation." });
+      res.status(500).json({ error: "Unable to load conversation.", requestId });
       return;
     }
     let projectContext = null;
     const resolvedProjectId = projectId ?? existingConv?.projectId ?? null;
     try {
       if (resolvedProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
-        if (!proj) {
-          res.status(404).json({ error: "Selected project not found." });
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, resolvedProjectId) : getUserProject(user.id, resolvedProjectId);
+        if (!proj && useSql) {
+          res.status(404).json({ error: "Selected project not found.", code: "PROJECT_NOT_FOUND", requestId });
           return;
         }
-        projectContext = {
-          name: proj.name,
-          description: proj.description,
-          notes: proj.notes
-        };
+        if (proj) {
+          projectContext = {
+            name: proj.name,
+            description: proj.description,
+            notes: proj.notes
+          };
+        }
       }
     } catch (err) {
       console.error("Stream project lookup error:", err);
-      res.status(500).json({ error: "Unable to load selected project." });
+      res.status(500).json({ error: "Unable to load selected project.", requestId });
       return;
     }
-    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res);
+    const attachments = await resolveChatAttachmentsWithImport(user.id, req.body, res, requestId);
     if (!attachments) return;
-    const history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : [];
+    let history = existingConv ? existingConv.messages.map((m) => ({ role: m.role, content: m.content })) : clientHistory;
+    if (existingConv && replaceFromMessageId) {
+      const cutIdx = existingConv.messages.findIndex((m) => m.id === replaceFromMessageId);
+      if (cutIdx >= 0) {
+        history = existingConv.messages.slice(0, cutIdx).map((m) => ({ role: m.role, content: m.content }));
+      }
+    }
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache, no-transform");
     res.setHeader("Connection", "keep-alive");
@@ -5733,11 +13168,32 @@ This link expires in 30 minutes.`,
 
 `);
     };
-    req.on("close", () => {
+    const heartbeatTimer = setInterval(() => {
+      if (streamClosed || res.writableEnded) {
+        clearInterval(heartbeatTimer);
+        return;
+      }
+      try {
+        res.write(": keepalive\n\n");
+      } catch {
+        clearInterval(heartbeatTimer);
+      }
+    }, 8e3);
+    heartbeatTimer.unref?.();
+    res.on("close", () => {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         streamClosed = true;
         abortController.abort();
       }
+    });
+    const promptArchiveId = await archiveSubmittedAiPrompt({
+      user,
+      rawPrompt: prompt,
+      provider: voiceMode ? "gemini-voice" : "gemini",
+      model: getAiEngineStatus().model,
+      projectId: resolvedProjectId,
+      taskId
     });
     try {
       const result = await streamPrismReply({
@@ -5749,12 +13205,15 @@ This link expires in 30 minutes.`,
         attachments,
         projectContext,
         signal: abortController.signal,
+        requestId,
+        endpoint: "/api/ai/chat/stream",
         onEvent: (ev) => sendSse(ev)
       });
       if (result.text) {
-        const saved = useSql ? await sqlAppendConversationExchange({
+        const saved = useSql ? await (await getSqlRepo()).sqlAppendConversationExchange({
           uid: user.id,
           conversationId: existingConv?.id ?? null,
+          replaceFromMessageId,
           projectId: resolvedProjectId,
           mode,
           userPrompt: prompt,
@@ -5766,7 +13225,10 @@ This link expires in 30 minutes.`,
           durationMs: result.durationMs
         }) : await appendConversationExchange({
           userId: user.id,
-          conversationId: existingConv?.id ?? null,
+          conversationId: existingConv?.id ?? conversationId ?? null,
+          conversationTitle,
+          priorMessages: existingConv ? void 0 : clientHistory,
+          replaceFromMessageId,
           projectId: resolvedProjectId,
           mode,
           userPrompt: prompt,
@@ -5777,43 +13239,88 @@ This link expires in 30 minutes.`,
           thoughts: result.thoughts || void 0,
           durationMs: result.durationMs
         });
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: result.aborted ? "Cancelled" : "Completed",
+          provider: voiceMode ? "gemini-voice" : "gemini",
+          model: result.model,
+          conversationId: saved.conversation.id,
+          assistantMessageId: saved.assistantMessage.id,
+          responseText: result.text,
+          durationMs: result.durationMs
+        });
         sendSse({
           type: "done",
+          requestId: result.requestId,
           aborted: result.aborted,
           durationMs: result.durationMs,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
           assistantMessage: saved.assistantMessage
         });
+      } else if (!result.aborted) {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Failed",
+          errorMessage: "AI returned an invalid response."
+        });
+        sendSse({
+          type: "error",
+          error: "AI returned an invalid response. Please retry.",
+          code: "INVALID_AI_RESPONSE",
+          retryable: true,
+          status: 502,
+          requestId
+        });
       } else {
+        await finalizeArchivedAiPrompt(promptArchiveId, {
+          executionStatus: "Cancelled",
+          durationMs: result.durationMs,
+          errorMessage: "Generation stopped by user."
+        });
         sendSse({
           type: "done",
-          aborted: result.aborted,
+          requestId: result.requestId,
+          aborted: true,
           durationMs: result.durationMs
         });
       }
     } catch (err) {
+      const errMsg = err instanceof Error ? err.message : "AI service temporarily unavailable.";
+      await finalizeArchivedAiPrompt(promptArchiveId, {
+        executionStatus: "Failed",
+        errorMessage: errMsg
+      });
       if (err instanceof AiServiceError) {
-        sendSse({ type: "error", error: err.message, code: err.code, status: err.status });
+        sendSse({
+          type: "error",
+          error: err.message,
+          code: err.code,
+          retryable: err.retryable,
+          status: err.status,
+          requestId
+        });
       } else {
         console.error("Unexpected AI stream route error:", err);
         sendSse({
           type: "error",
-          error: "PRISM AI could not complete that request right now.",
-          status: 500
+          error: "AI service temporarily unavailable. Please retry.",
+          code: "AI_UPSTREAM_UNAVAILABLE",
+          retryable: true,
+          status: 503,
+          requestId
         });
       }
     } finally {
+      clearInterval(heartbeatTimer);
       if (!res.writableEnded) {
         res.end();
       }
     }
   });
-  app2.get("/api/projects", requireAuth, async (_req, res) => {
+  app.get("/api/projects", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, projects: await sqlListProjects(user.id) });
+        res.json({ ok: true, projects: await (await getSqlRepo()).sqlListProjects(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -5823,7 +13330,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load projects." });
     }
   });
-  app2.post("/api/projects", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/projects", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const name = typeof req.body?.name === "string" ? req.body.name.trim() : "";
     const description = typeof req.body?.description === "string" ? req.body.description : "";
@@ -5834,7 +13341,7 @@ This link expires in 30 minutes.`,
     }
     try {
       if (isCloudSqlConfigured()) {
-        const project2 = await sqlCreateProject(user.id, { name, description, notes });
+        const project2 = await (await getSqlRepo()).sqlCreateProject(user.id, { name, description, notes });
         res.status(201).json({ ok: true, project: project2 });
         return;
       }
@@ -5850,7 +13357,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to create project." });
     }
   });
-  app2.patch("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.patch("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const projectId = String(req.params["id"] || "");
     const name = typeof req.body?.name === "string" ? req.body.name : void 0;
@@ -5861,7 +13368,7 @@ This link expires in 30 minutes.`,
       return;
     }
     try {
-      const updated = isCloudSqlConfigured() ? await sqlUpdateProject(user.id, projectId, { name, description, notes }) : (await syncWorkspaceFromRemote(), await updateUserProject(user.id, projectId, { name, description, notes }));
+      const updated = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlUpdateProject(user.id, projectId, { name, description, notes }) : (await syncWorkspaceFromRemote(), await updateUserProject(user.id, projectId, { name, description, notes }));
       if (!updated) {
         res.status(404).json({ error: "Project not found." });
         return;
@@ -5872,11 +13379,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to update project." });
     }
   });
-  app2.delete("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/projects/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const projectId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteProject(user.id, projectId) : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteProject(user.id, projectId) : (await syncWorkspaceFromRemote(), await deleteUserProject(user.id, projectId));
       if (!deleted) {
         res.status(404).json({ error: "Project not found." });
         return;
@@ -5887,12 +13394,12 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete project." });
     }
   });
-  app2.get("/api/conversations", requireAuth, async (req, res) => {
+  app.get("/api/conversations", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const q = typeof req.query["q"] === "string" ? req.query["q"] : void 0;
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, conversations: await sqlListConversations(user.id, q) });
+        res.json({ ok: true, conversations: await (await getSqlRepo()).sqlListConversations(user.id, q) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -5902,11 +13409,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load conversations." });
     }
   });
-  app2.get("/api/conversations/:id", requireAuth, async (req, res) => {
+  app.get("/api/conversations/:id", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const convId = String(req.params["id"] || "");
     try {
-      const conv = isCloudSqlConfigured() ? await sqlGetConversation(user.id, convId) : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
+      const conv = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlGetConversation(user.id, convId) : (await syncWorkspaceFromRemote(), getUserConversation(user.id, convId));
       if (!conv) {
         res.status(404).json({ error: "Conversation not found." });
         return;
@@ -5917,11 +13424,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load conversation." });
     }
   });
-  app2.delete("/api/conversations/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/conversations/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const convId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteConversation(user.id, convId) : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteConversation(user.id, convId) : (await syncWorkspaceFromRemote(), await deleteUserConversation(user.id, convId));
       if (!deleted) {
         res.status(404).json({ error: "Conversation not found." });
         return;
@@ -5932,21 +13439,21 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete conversation." });
     }
   });
-  app2.delete("/api/history", requireSameOrigin, requireAuth, async (_req, res) => {
+  app.delete("/api/history", requireSameOrigin, requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
-      const deletedCount = isCloudSqlConfigured() ? await sqlClearUserConversations(user.id) : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
+      const deletedCount = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlClearUserConversations(user.id) : (await syncWorkspaceFromRemote(), await clearUserConversations(user.id));
       res.json({ ok: true, deletedCount });
     } catch (err) {
       console.error("Clear history error:", err);
       res.status(500).json({ error: "Unable to clear conversation history." });
     }
   });
-  app2.get("/api/saved", requireAuth, async (_req, res) => {
+  app.get("/api/saved", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
       if (isCloudSqlConfigured()) {
-        res.json({ ok: true, items: await sqlListSavedItems(user.id) });
+        res.json({ ok: true, items: await (await getSqlRepo()).sqlListSavedItems(user.id) });
         return;
       }
       await syncWorkspaceFromRemote();
@@ -5956,7 +13463,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load saved items." });
     }
   });
-  app2.post("/api/saved", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/saved", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -5970,20 +13477,20 @@ This link expires in 30 minutes.`,
     }
     try {
       if (projectId) {
-        const proj = useSql ? await sqlGetProject(user.id, projectId) : getUserProject(user.id, projectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, projectId) : getUserProject(user.id, projectId);
         if (!proj) {
           res.status(404).json({ error: "Referenced project not found." });
           return;
         }
       }
       if (conversationId) {
-        const conv = useSql ? await sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
+        const conv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
         if (!conv) {
           res.status(404).json({ error: "Referenced conversation not found." });
           return;
         }
       }
-      const item = useSql ? await sqlCreateSavedItem(user.id, {
+      const item = useSql ? await (await getSqlRepo()).sqlCreateSavedItem(user.id, {
         title: title || content.slice(0, 60),
         content,
         conversationId,
@@ -6000,11 +13507,11 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to save item." });
     }
   });
-  app2.delete("/api/saved/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/saved/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const itemId = String(req.params["id"] || "");
     try {
-      const deleted = isCloudSqlConfigured() ? await sqlDeleteSavedItem(user.id, itemId) : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
+      const deleted = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlDeleteSavedItem(user.id, itemId) : (await syncWorkspaceFromRemote(), await deleteUserSavedItem(user.id, itemId));
       if (!deleted) {
         res.status(404).json({ error: "Saved item not found." });
         return;
@@ -6015,10 +13522,10 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to delete saved item." });
     }
   });
-  app2.get("/api/settings", requireAuth, async (_req, res) => {
+  app.get("/api/settings", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
     try {
-      const preferences = isCloudSqlConfigured() ? await sqlGetUserPreferences(user.id) : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
+      const preferences = isCloudSqlConfigured() ? await (await getSqlRepo()).sqlGetUserPreferences(user.id) : (await syncWorkspaceFromRemote(), getUserPreferences(user.id));
       res.json({
         ok: true,
         preferences,
@@ -6029,7 +13536,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to load settings." });
     }
   });
-  app2.patch("/api/settings", requireSameOrigin, requireAuth, async (req, res) => {
+  app.patch("/api/settings", requireSameOrigin, requireAuth, async (req, res) => {
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals["user"];
@@ -6037,7 +13544,7 @@ This link expires in 30 minutes.`,
     const defaultProjectId = req.body?.defaultProjectId === null ? null : typeof req.body?.defaultProjectId === "string" ? req.body.defaultProjectId.trim() || null : void 0;
     try {
       if (defaultProjectId) {
-        const proj = useSql ? await sqlGetProject(user.id, defaultProjectId) : getUserProject(user.id, defaultProjectId);
+        const proj = useSql ? await (await getSqlRepo()).sqlGetProject(user.id, defaultProjectId) : getUserProject(user.id, defaultProjectId);
         if (!proj) {
           res.status(404).json({ error: "Selected default project not found." });
           return;
@@ -6052,7 +13559,7 @@ This link expires in 30 minutes.`,
         }
         nextName = trimmed;
       }
-      const preferences = useSql ? await sqlUpdateUserPreferences(user.id, {
+      const preferences = useSql ? await (await getSqlRepo()).sqlUpdateUserPreferences(user.id, {
         ...theme ? { theme } : {},
         ...defaultProjectId !== void 0 ? { defaultProjectId } : {},
         ...nextName ? { name: nextName } : {}
@@ -6080,7 +13587,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to update settings." });
     }
   });
-  app2.get("/api/github/status", requireAuth, async (req, res) => {
+  app.get("/api/github/status", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const status = await getGitHubConnectionStatus(user.id, req);
@@ -6090,7 +13597,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to inspect GitHub connection status." });
     }
   });
-  app2.get("/api/github/oauth/url", requireAuth, (req, res) => {
+  app.get("/api/github/oauth/url", requireAuth, (req, res) => {
     const user = res.locals["user"];
     try {
       const { url, stateNonce, callbackUrl } = buildGitHubConnectUrl(req, user.id);
@@ -6107,7 +13614,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to initialize GitHub connection." });
     }
   });
-  app2.get("/api/github/callback", async (req, res) => {
+  app.get("/api/github/callback", async (req, res) => {
     const code = typeof req.query["code"] === "string" ? req.query["code"].trim() : "";
     const stateToken = typeof req.query["state"] === "string" ? req.query["state"].trim() : "";
     const oauthErr = typeof req.query["error"] === "string" ? req.query["error"] : "";
@@ -6136,7 +13643,7 @@ This link expires in 30 minutes.`,
       res.status(400).send(renderOAuthCallbackHtml(false, "github", msg));
     }
   });
-  app2.post("/api/github/disconnect", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/github/disconnect", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       await disconnectGitHubAccount(user.id);
@@ -6147,7 +13654,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to disconnect GitHub account." });
     }
   });
-  app2.get("/api/github/repos", requireAuth, async (req, res) => {
+  app.get("/api/github/repos", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const query = typeof req.query["q"] === "string" ? req.query["q"] : "";
@@ -6169,7 +13676,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to load GitHub repositories." });
     }
   });
-  app2.get("/api/github/branches", requireAuth, async (req, res) => {
+  app.get("/api/github/branches", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const repo = typeof req.query["repo"] === "string" ? req.query["repo"] : "";
     const page = Number(req.query["page"] || 1);
@@ -6184,7 +13691,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to fetch repository branches." });
     }
   });
-  app2.get("/api/github/commits", requireAuth, async (req, res) => {
+  app.get("/api/github/commits", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const repo = typeof req.query["repo"] === "string" ? req.query["repo"] : "";
     const branch = typeof req.query["branch"] === "string" ? req.query["branch"] : void 0;
@@ -6200,7 +13707,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to fetch repository commits." });
     }
   });
-  app2.get("/api/github/pulls", requireAuth, async (req, res) => {
+  app.get("/api/github/pulls", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const repo = typeof req.query["repo"] === "string" ? req.query["repo"] : "";
     const rawState = typeof req.query["state"] === "string" ? req.query["state"] : "open";
@@ -6217,7 +13724,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to fetch pull requests." });
     }
   });
-  app2.post("/api/github/import", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/github/import", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     if (!checkRateLimit(`github_import:${user.id}`, 30, 5 * 60 * 1e3)) {
       res.status(429).json({ error: "Too many repository imports. Please wait a moment." });
@@ -6248,7 +13755,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to import from GitHub right now." });
     }
   });
-  app2.post("/api/github/pulls/:number/comment", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/github/pulls/:number/comment", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const prNumber = Number(req.params["number"]);
     const repoFullName = typeof req.body?.repoFullName === "string" ? req.body.repoFullName : "";
@@ -6293,7 +13800,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to publish PR comment." });
     }
   });
-  app2.get("/api/imports", requireAuth, async (req, res) => {
+  app.get("/api/imports", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const list = await listUserImports(user.id);
@@ -6303,7 +13810,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to load imported workspaces." });
     }
   });
-  app2.get("/api/imports/:id", requireAuth, async (req, res) => {
+  app.get("/api/imports/:id", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const importId = String(req.params["id"] || "");
     const found = await getUserImport(user.id, importId);
@@ -6313,7 +13820,7 @@ This link expires in 30 minutes.`,
     }
     res.json({ importDetail: found });
   });
-  app2.post("/api/imports/zip", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/imports/zip", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     if (!checkRateLimit(`zip_import:${user.id}`, 20, 5 * 60 * 1e3)) {
       res.status(429).json({ error: "Too many ZIP uploads in a short period." });
@@ -6334,7 +13841,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to extract ZIP archive." });
     }
   });
-  app2.post("/api/imports/files", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/imports/files", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const label = typeof req.body?.label === "string" ? req.body.label : void 0;
@@ -6359,7 +13866,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to import uploaded files." });
     }
   });
-  app2.post("/api/imports/diff", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/imports/diff", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const label = typeof req.body?.label === "string" ? req.body.label : void 0;
@@ -6379,7 +13886,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to parse attached diff." });
     }
   });
-  app2.post("/api/imports/paste", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/imports/paste", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     try {
       const filename = typeof req.body?.filename === "string" ? req.body.filename.trim() || "snippet.ts" : "snippet.ts";
@@ -6405,7 +13912,7 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Failed to save pasted code." });
     }
   });
-  app2.delete("/api/imports/:id", requireSameOrigin, requireAuth, async (req, res) => {
+  app.delete("/api/imports/:id", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const deleted = await deleteUserImport(user.id, String(req.params["id"] || ""));
     if (!deleted) {
@@ -6414,7 +13921,7 @@ This link expires in 30 minutes.`,
     }
     res.json({ ok: true });
   });
-  app2.post("/api/reviews/run", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/reviews/run", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     if (!checkRateLimit(`code_review:${user.id}`, 25, 5 * 60 * 1e3)) {
       res.status(429).json({ error: "Too many review runs in a short window. Please wait a moment." });
@@ -6448,12 +13955,12 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Multi-agent review coordinator failed." });
     }
   });
-  app2.get("/api/reviews", requireAuth, async (req, res) => {
+  app.get("/api/reviews", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const reviews = await listUserReviews(user.id);
     res.json({ reviews });
   });
-  app2.get("/api/reviews/:id", requireAuth, async (req, res) => {
+  app.get("/api/reviews/:id", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const report = await getUserReview(user.id, String(req.params["id"] || ""));
     if (!report) {
@@ -6462,7 +13969,7 @@ This link expires in 30 minutes.`,
     }
     res.json({ report });
   });
-  app2.patch("/api/reviews/:id/findings/:findingId", requireSameOrigin, requireAuth, async (req, res) => {
+  app.patch("/api/reviews/:id/findings/:findingId", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const reviewId = String(req.params["id"] || "");
     const findingId = String(req.params["findingId"] || "");
@@ -6482,7 +13989,7 @@ This link expires in 30 minutes.`,
     }
     res.json({ ok: true, report: updated });
   });
-  app2.post("/api/reviews/:id/findings/:findingId/explain", requireSameOrigin, requireAuth, async (req, res) => {
+  app.post("/api/reviews/:id/findings/:findingId/explain", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const reviewId = String(req.params["id"] || "");
     const findingId = String(req.params["findingId"] || "");
@@ -6534,10 +14041,12 @@ This link expires in 30 minutes.`,
       res.status(500).json({ error: "Unable to generate AI finding explanation." });
     }
   });
-  app2.use("/api", (_req, res) => {
+  registerGroqRoutes(app, { requireAuth, requireSameOrigin, getSqlRepo });
+  registerTeamRoutes(app, { requireAuth, requireSameOrigin });
+  app.use("/api", (_req, res) => {
     res.status(404).json({ error: "API endpoint not found." });
   });
-  app2.use((err, req, res, _next) => {
+  app.use((err, req, res, _next) => {
     if (typeof err === "object" && err !== null && "type" in err) {
       const errType = err.type;
       if (errType === "entity.parse.failed") {
@@ -6556,11 +14065,12 @@ This link expires in 30 minutes.`,
     }
     res.status(500).type("text/plain").send("Internal Server Error");
   });
-  return app2;
+  return app;
 }
-async function resolveChatAttachmentsWithImport(userId, body, res) {
+async function resolveChatAttachmentsWithImport(userId, body, res, requestId) {
   const rawAttachments = Array.isArray(body?.["attachments"]) ? body["attachments"] : [];
   const attachments = [];
+  let totalAttachmentChars = 0;
   for (const raw of rawAttachments.slice(0, 4)) {
     if (typeof raw !== "object" || raw === null) continue;
     const rec = raw;
@@ -6569,7 +14079,16 @@ async function resolveChatAttachmentsWithImport(userId, body, res) {
     const mimeType = typeof rec["mimeType"] === "string" ? rec["mimeType"].slice(0, 80) : "text/plain";
     if (!name || !content) continue;
     if (content.length > 1e5) {
-      res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.` });
+      res.status(400).json({ error: `Attachment "${name}" exceeds the 100KB text limit.`, requestId });
+      return null;
+    }
+    totalAttachmentChars += content.length;
+    if (totalAttachmentChars > 13e4) {
+      res.status(413).json({
+        error: "Combined attachments are too large. Keep total attached text under 130KB.",
+        code: "CONTEXT_TOO_LARGE",
+        requestId
+      });
       return null;
     }
     attachments.push({ name, mimeType, size: content.length, content });
@@ -6600,10 +14119,59 @@ ${f.patch.slice(0, 2e3)}
   }
   return attachments;
 }
+var sqlRepoPromise;
+var init_createAuthApp = __esm({
+  "server/createAuthApp.ts"() {
+    init_authStore();
+    init_oauthProviders();
+    init_emailDelivery();
+    init_aiService();
+    init_githubService();
+    init_importStore();
+    init_reviewCoordinator();
+    init_zipImportService();
+    init_workspaceStore();
+    init_aiProviders();
+    init_codeAnalysisEngine();
+    init_firebase_admin();
+    init_auth();
+    init_db();
+    init_groqRoutes();
+    init_teamRoutes();
+    init_teamService();
+    sqlRepoPromise = null;
+  }
+});
 
 // server/vercelEntry.ts
-var app = createAuthApp();
-var vercelEntry_default = app;
+var cachedAppPromise = null;
+async function getApp() {
+  if (!cachedAppPromise) {
+    cachedAppPromise = Promise.resolve().then(() => (init_createAuthApp(), createAuthApp_exports)).then((mod) => mod.createAuthApp()).catch((err) => {
+      cachedAppPromise = null;
+      throw err;
+    });
+  }
+  return cachedAppPromise;
+}
+async function handler(req, res) {
+  try {
+    const app = await getApp();
+    app(req, res);
+  } catch (err) {
+    console.error("Vercel serverless initialization error:", err);
+    if (!res.headersSent) {
+      res.statusCode = 500;
+      res.setHeader("Content-Type", "application/json; charset=utf-8");
+      res.end(
+        JSON.stringify({
+          ok: false,
+          error: "Authentication server failed to initialize."
+        })
+      );
+    }
+  }
+}
 export {
-  vercelEntry_default as default
+  handler as default
 };

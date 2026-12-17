@@ -25,6 +25,7 @@ export interface AiMessage {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }
 
 export interface AiConversation {
@@ -75,11 +76,28 @@ export interface DashboardSummary {
   aiStatus: AiEngineStatus;
 }
 
+export interface CodeReviewRecord {
+  scanId: string;
+  userId: string;
+  sourceLabel: string;
+  analyzedAt: string;
+  durationMs: number;
+  filesScanned: number;
+  summaryCounts: {
+    critical: number;
+    high: number;
+    medium: number;
+    low: number;
+  };
+  aiSummary?: string;
+}
+
 interface PersistedWorkspaceDb {
   projects: PrismProject[];
   conversations: AiConversation[];
   savedItems: SavedItem[];
   preferences: Array<{ userId: string; prefs: UserPreferences }>;
+  codeReviews?: CodeReviewRecord[];
 }
 
 interface GlobalWorkspaceStore {
@@ -87,6 +105,7 @@ interface GlobalWorkspaceStore {
   conversationsById: Map<string, AiConversation>;
   savedById: Map<string, SavedItem>;
   prefsByUserId: Map<string, UserPreferences>;
+  codeReviewsById: Map<string, CodeReviewRecord>;
   initialized: boolean;
   lastKvSyncAt: number;
 }
@@ -100,6 +119,7 @@ const MAX_PROJECTS_PER_USER = 60;
 const MAX_CONVERSATIONS_PER_USER = 100;
 const MAX_MESSAGES_PER_CONVERSATION = 100;
 const MAX_SAVED_PER_USER = 120;
+const MAX_REVIEWS_PER_USER = 25;
 
 const globalRef = globalThis as typeof globalThis & {
   __prismWorkspaceStore?: GlobalWorkspaceStore;
@@ -112,11 +132,15 @@ function getStore(): GlobalWorkspaceStore {
       conversationsById: new Map(),
       savedById: new Map(),
       prefsByUserId: new Map(),
+      codeReviewsById: new Map(),
       initialized: false,
       lastKvSyncAt: 0,
     };
   }
   const store = globalRef.__prismWorkspaceStore;
+  if (!store.codeReviewsById) {
+    store.codeReviewsById = new Map();
+  }
   if (!store.initialized) {
     store.initialized = true;
     loadFromDisk(store);
@@ -150,6 +174,7 @@ function serializeStore(store: GlobalWorkspaceStore): PersistedWorkspaceDb {
       userId,
       prefs,
     })),
+    codeReviews: Array.from(store.codeReviewsById.values()),
   };
 }
 
@@ -179,6 +204,13 @@ function hydrateStore(store: GlobalWorkspaceStore, parsed: Partial<PersistedWork
     for (const entry of parsed.preferences) {
       if (entry?.userId && entry?.prefs) {
         store.prefsByUserId.set(entry.userId, entry.prefs);
+      }
+    }
+  }
+  if (Array.isArray(parsed.codeReviews)) {
+    for (const rev of parsed.codeReviews) {
+      if (rev?.scanId && rev?.userId) {
+        store.codeReviewsById.set(rev.scanId, rev);
       }
     }
   }
@@ -391,6 +423,9 @@ export function getUserConversation(userId: string, conversationId: string): AiC
 export async function appendConversationExchange(params: {
   userId: string;
   conversationId?: string | null;
+  conversationTitle?: string;
+  priorMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
+  replaceFromMessageId?: string | null;
   projectId?: string | null;
   mode: AiWorkspaceMode;
   userPrompt: string;
@@ -400,6 +435,7 @@ export async function appendConversationExchange(params: {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }): Promise<{
   conversation: AiConversation;
   userMessage: AiMessage;
@@ -425,13 +461,29 @@ export async function appendConversationExchange(params: {
       if (oldest) store.conversationsById.delete(oldest.id);
     }
 
+    const safeConversationId =
+      params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId)
+        ? params.conversationId
+        : `cnv_${crypto.randomBytes(8).toString('hex')}`;
+
+    const rehydratedMessages: AiMessage[] = Array.isArray(params.priorMessages)
+      ? params.priorMessages.slice(-24).map((turn, idx) => ({
+          id: `msg_prev_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+          role: turn.role,
+          content: turn.content,
+          createdAt: now,
+        }))
+      : [];
+
     conversation = {
-      id: `cnv_${crypto.randomBytes(8).toString('hex')}`,
+      id: safeConversationId,
       userId: params.userId,
-      title: buildConversationTitle(params.userPrompt),
+      title:
+        (params.conversationTitle && params.conversationTitle.trim().slice(0, 80)) ||
+        buildConversationTitle(rehydratedMessages[0]?.content || params.userPrompt),
       projectId: params.projectId ?? null,
       mode: params.mode,
-      messages: [],
+      messages: rehydratedMessages,
       createdAt: now,
       updatedAt: now,
     };
@@ -440,6 +492,12 @@ export async function appendConversationExchange(params: {
     conversation.mode = params.mode;
     if (params.projectId !== undefined) {
       conversation.projectId = params.projectId;
+    }
+    if (params.replaceFromMessageId) {
+      const cutIdx = conversation.messages.findIndex((m) => m.id === params.replaceFromMessageId);
+      if (cutIdx >= 0) {
+        conversation.messages = conversation.messages.slice(0, cutIdx);
+      }
     }
   }
 
@@ -464,6 +522,7 @@ export async function appendConversationExchange(params: {
       : {}),
     ...(params.thoughts ? { thoughts: params.thoughts } : {}),
     ...(typeof params.durationMs === 'number' ? { durationMs: params.durationMs } : {}),
+    ...(typeof params.tokensUsed === 'number' ? { tokensUsed: params.tokensUsed } : {}),
   };
 
   conversation.messages.push(userMessage, assistantMessage);
@@ -637,3 +696,45 @@ export function getDashboardSummary(userId: string, aiStatus: AiEngineStatus): D
     aiStatus,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Code Review Scan History (strictly user-scoped)
+// ---------------------------------------------------------------------------
+
+export function listUserCodeReviews(userId: string): CodeReviewRecord[] {
+  const store = getStore();
+  return Array.from(store.codeReviewsById.values())
+    .filter((r) => r.userId === userId)
+    .sort((a, b) => (Date.parse(b.analyzedAt) || 0) - (Date.parse(a.analyzedAt) || 0));
+}
+
+export async function saveUserCodeReview(
+  userId: string,
+  review: Omit<CodeReviewRecord, 'userId'>,
+): Promise<CodeReviewRecord> {
+  const store = getStore();
+  const existing = listUserCodeReviews(userId);
+  if (existing.length >= MAX_REVIEWS_PER_USER) {
+    const oldest = existing[existing.length - 1];
+    if (oldest) store.codeReviewsById.delete(oldest.scanId);
+  }
+  const record: CodeReviewRecord = {
+    ...review,
+    userId,
+    sourceLabel: review.sourceLabel.slice(0, 120),
+    ...(review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}),
+  };
+  store.codeReviewsById.set(record.scanId, record);
+  await flushWorkspaceStore();
+  return record;
+}
+
+export async function deleteUserCodeReview(userId: string, scanId: string): Promise<boolean> {
+  const store = getStore();
+  const record = store.codeReviewsById.get(scanId);
+  if (!record || record.userId !== userId) return false;
+  store.codeReviewsById.delete(scanId);
+  await flushWorkspaceStore();
+  return true;
+}
+

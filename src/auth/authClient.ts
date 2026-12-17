@@ -270,31 +270,38 @@ function isValidAuthUser(value: unknown): value is AuthUser {
   );
 }
 
-export async function fetchCurrentUser(): Promise<{ authenticated: boolean; user: AuthUser | null }> {
+export async function fetchCurrentUser(): Promise<{
+  authenticated: boolean;
+  user: AuthUser | null;
+  status: number;
+  error?: string | null;
+}> {
   const result = await requestAuthApi<{ authenticated?: boolean; user?: unknown }>('/api/auth/me');
   if (!result.ok || !result.data) {
-    return { authenticated: false, user: null };
+    return { authenticated: false, user: null, status: result.status, error: result.error };
   }
   if (result.data.authenticated === true && isValidAuthUser(result.data.user)) {
-    return { authenticated: true, user: result.data.user };
+    return { authenticated: true, user: result.data.user, status: result.status, error: null };
   }
-  return { authenticated: false, user: null };
+  return { authenticated: false, user: null, status: result.status, error: null };
 }
 
 export async function fetchProtectedSession(): Promise<{
   authenticated: boolean;
   user: AuthUser | null;
+  status: number;
+  error?: string | null;
 }> {
   const result = await requestAuthApi<{ authenticated?: boolean; user?: unknown }>(
     '/api/app/session',
   );
   if (!result.ok || !result.data) {
-    return { authenticated: false, user: null };
+    return { authenticated: false, user: null, status: result.status, error: result.error };
   }
   if (result.data.authenticated === true && isValidAuthUser(result.data.user)) {
-    return { authenticated: true, user: result.data.user };
+    return { authenticated: true, user: result.data.user, status: result.status, error: null };
   }
-  return { authenticated: false, user: null };
+  return { authenticated: false, user: null, status: result.status, error: null };
 }
 
 export async function fetchAuthProviders(): Promise<ProvidersResponse> {
@@ -571,7 +578,7 @@ export async function continueAsGuest(): Promise<{
   const result = await requestAuthApi<{
     ok?: boolean;
     user?: unknown;
-    sessionToken?: string;
+    sessionToken?: unknown;
     error?: string;
   }>('/api/auth/guest', {
     method: 'POST',
@@ -579,25 +586,36 @@ export async function continueAsGuest(): Promise<{
     body: '{}',
   });
 
-  if (!result.ok || !result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
+  if (!result.ok) {
     return {
       ok: false,
       error: result.error || 'Unable to start a guest session right now.',
     };
   }
 
-  const guestUser = result.data.user;
-  if (!guestUser.isGuest && !guestUser.providers.includes('guest')) {
+  if (!result.data || result.data.ok !== true || !isValidAuthUser(result.data.user)) {
     return {
       ok: false,
-      error: 'Received an invalid guest session response from the server.',
+      error: 'Received an invalid guest session response from the server. Please try again.',
     };
   }
 
-  if (typeof result.data.sessionToken === 'string') {
-    setInMemorySessionToken(result.data.sessionToken);
+  const returnedUser = result.data.user;
+  const isGuestAccount =
+    returnedUser.isGuest === true ||
+    (Array.isArray(returnedUser.providers) && returnedUser.providers.includes('guest'));
+  const sessionToken =
+    typeof result.data.sessionToken === 'string' ? result.data.sessionToken.trim() : '';
+
+  if (!isGuestAccount || !sessionToken) {
+    return {
+      ok: false,
+      error: 'Guest session response was incomplete or invalid. Please try again.',
+    };
   }
-  return { ok: true, user: guestUser };
+
+  setInMemorySessionToken(sessionToken);
+  return { ok: true, user: { ...returnedUser, isGuest: true } };
 }
 
 export async function exchangeFirebaseIdToken(idToken: string): Promise<{
@@ -666,13 +684,16 @@ export async function signInWithFirebaseGoogle(): Promise<{
       };
     }
     if (code === 'auth/unauthorized-domain') {
-      const host = typeof window !== 'undefined' ? window.location.hostname : '';
-      const isAiStudioPreview = host.startsWith('ais-dev-') || host.startsWith('ais-pre-');
+      const currentHost =
+        typeof window !== 'undefined' && window.location.hostname
+          ? window.location.hostname
+          : 'this domain';
+      const isAiStudioPreview = currentHost.startsWith('ais-dev-') || currentHost.startsWith('ais-pre-');
       return {
         ok: false,
         error: isAiStudioPreview
           ? 'This preview domain is not yet authorized in Firebase Auth. Please try again from the primary app URL.'
-          : `Domain "${host || 'current host'}" is not yet authorized in Firebase Auth. Add it under Firebase Console -> Authentication -> Settings -> Authorized domains.`,
+          : `Domain "${currentHost}" is not authorized in Firebase Auth (project modular-hangout-3t3g1). Add "${currentHost}" under Firebase Console → Authentication → Settings → Authorized domains.`,
       };
     }
     return {

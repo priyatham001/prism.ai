@@ -17,7 +17,13 @@ export type AppSectionId =
   | 'history'
   | 'saved'
   | 'settings'
-  | 'help';
+  | 'help'
+  | 'team_docs'
+  | 'team_prompts'
+  | 'team_tasks'
+  | 'team_reports'
+  | 'admin_team_docs'
+  | 'admin_prompt_archive';
 
 export type OAuthProviderId = 'google' | 'github' | 'apple' | 'microsoft';
 export type AuthProviderId = OAuthProviderId | 'email' | 'guest';
@@ -70,6 +76,7 @@ export interface AiMessage {
   processSteps?: AiProcessStep[];
   thoughts?: string;
   durationMs?: number;
+  tokensUsed?: number;
 }
 
 export interface AiConversation {
@@ -120,12 +127,153 @@ export interface DashboardSummary {
   aiStatus: AiEngineStatus;
 }
 
+export type AiHealthState =
+  | 'connected'
+  | 'connecting'
+  | 'temporarily_unavailable'
+  | 'configuration_error';
+
 export interface AiEngineStatus {
   configured: boolean;
   provider: string;
   model: string;
   problemStatementLoaded: boolean;
   message: string;
+}
+
+export interface AiHealthReport {
+  state: AiHealthState;
+  configured: boolean;
+  provider: string;
+  model: string;
+  message: string;
+  checkedAt: string;
+  latencyMs?: number;
+  errorCode?: string;
+}
+
+export type CodeFindingAgent = 'security' | 'performance' | 'quality' | 'dependencies';
+export type CodeFindingSeverity = 'critical' | 'high' | 'medium' | 'low';
+export type CodeFindingConfidence = 'high' | 'medium' | 'low';
+
+export interface CodeProjectFile {
+  path: string;
+  name: string;
+  content: string;
+  language: string;
+  size: number;
+  sha256?: string;
+  changed?: boolean;
+}
+
+export interface CodeFinding {
+  id: string;
+  agent: CodeFindingAgent;
+  tool: string;
+  ruleId: string;
+  title: string;
+  description: string;
+  severity: CodeFindingSeverity;
+  confidence: CodeFindingConfidence;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  snippet: string;
+  recommendation: string;
+}
+
+export interface DependencyAdvisory {
+  packageName: string;
+  version: string;
+  ecosystem: string;
+  severity: CodeFindingSeverity;
+  advisoryId: string;
+  summary: string;
+  fixedVersion?: string;
+}
+
+export interface CodeReviewReport {
+  scanId: string;
+  analyzedAt: string;
+  durationMs: number;
+  sourceLabel: string;
+  filesScanned: number;
+  changedFilesPrioritized: number;
+  cacheHits: number;
+  summaryCounts: Record<CodeFindingSeverity, number>;
+  byAgent: Record<CodeFindingAgent, number>;
+  findings: CodeFinding[];
+  dependencyAdvisories: DependencyAdvisory[];
+  aiSummary?: string;
+  aiPriorities?: string[];
+  dependencyCheckStatus: 'checked' | 'skipped' | 'unavailable';
+}
+
+export interface CodeFixSuggestion {
+  findingId: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+  explanation: string;
+  originalSnippet: string;
+  fixedSnippet: string;
+  fixedFileContent: string;
+  model: string;
+  durationMs: number;
+}
+
+export interface GitHubImportMetadata {
+  owner: string;
+  repo: string;
+  branch: string;
+  pullNumber?: number;
+  sourceUrl: string;
+  totalFilesFound: number;
+  importedFilesCount: number;
+  changedFilesCount: number;
+  truncated: boolean;
+}
+
+export type ExternalAiProviderId = 'gemini' | 'groq' | 'openrouter' | 'cloudflare';
+export type ProviderExecutionMode = 'all' | ExternalAiProviderId;
+
+export interface AiProviderDescriptor {
+  id: ExternalAiProviderId;
+  label: string;
+  model: string;
+  configured: boolean;
+  status: 'connected' | 'ready' | 'not_configured' | 'temporarily_unavailable' | 'configuration_error';
+  message: string;
+  latencyMs?: number;
+}
+
+export interface ProviderExecutionResult {
+  providerId: ExternalAiProviderId;
+  label: string;
+  model: string;
+  configured: boolean;
+  status: 'completed' | 'not_configured' | 'failed';
+  text?: string;
+  error?: string;
+  durationMs: number;
+}
+
+export interface MultiProviderResponse {
+  mode: ProviderExecutionMode;
+  consolidatedText: string;
+  providers: ProviderExecutionResult[];
+  durationMs: number;
+  requestId: string;
+}
+
+export interface CodeReviewHistoryEntry {
+  scanId: string;
+  sourceLabel: string;
+  analyzedAt: string;
+  durationMs: number;
+  filesScanned: number;
+  summaryCounts: Record<CodeFindingSeverity, number>;
+  aiSummary?: string;
 }
 
 /**
@@ -140,6 +288,147 @@ export interface PrismToolSlot {
   summary: string;
   owner: 'P3';
   endpoint: string | null;
+}
+
+// Groq API Integration Contracts
+export type GroqModelId =
+  | 'llama-3.3-70b-versatile'
+  | 'llama-3.1-8b-instant'
+  | 'mixtral-8x7b-32768'
+  | 'gemma2-9b-it';
+
+export interface GroqModelDefinition {
+  id: GroqModelId;
+  label: string;
+  tier: 'primary' | 'fallback';
+  note: string;
+}
+
+export interface GroqSettingsPublic {
+  enabled: boolean;
+  defaultModel: GroqModelId;
+  temperature: number;
+  maxTokens: number;
+  hasStoredKey: boolean;
+  hasEnvKey: boolean;
+  configured: boolean;
+  keySource: 'admin_settings' | 'env' | 'none';
+  maskedKey: string | null;
+  rateLimitPerMin: number;
+  updatedAt: string;
+  updatedBy: string | null;
+  availableModels: GroqModelDefinition[];
+}
+
+export interface GroqTestResult {
+  ok: boolean;
+  model: GroqModelId;
+  modelLabel: string;
+  reply: string;
+  latencyMs: number;
+  tokensUsed: number;
+}
+
+// PRISM AI Team Documentation & Prompt Archive Contracts
+export type TeamMemberKey = 'priyatham' | 'sujith' | 'avinash' | 'vikas';
+export type TeamSubfolder =
+  | 'Documentation'
+  | 'Prompts'
+  | 'Tasks'
+  | 'Progress_Reports'
+  | 'Implementation_Reports'
+  | 'Submissions'
+  | 'Meeting_Notes';
+export type TeamMemberRole = 'super_admin' | 'member' | 'guest';
+export type TeamApprovalStatus = 'draft' | 'pending_review' | 'approved' | 'changes_requested';
+export type TeamDocOrigin = 'new' | 'imported';
+export type TeamDocType = 'markdown' | 'txt' | 'pdf' | 'docx';
+export type TeamTaskStatus = 'todo' | 'in_progress' | 'completed';
+export type TeamTaskPriority = 'low' | 'medium' | 'high';
+export type PromptExecutionStatus =
+  | 'Submitted'
+  | 'Processing'
+  | 'Completed'
+  | 'Failed'
+  | 'Cancelled';
+
+export interface TeamMemberMeta {
+  key: TeamMemberKey;
+  folderName: string;
+  displayName: string;
+  code: 'P1' | 'P2' | 'P3' | 'P4';
+  role: 'super_admin' | 'member';
+  scopeSummary: string;
+}
+
+export interface TeamMemberIdentity {
+  isTeamMember: boolean;
+  isSuperAdmin: boolean;
+  memberKey: TeamMemberKey | null;
+  folderName: string | null;
+  displayName: string | null;
+  code: 'P1' | 'P2' | 'P3' | 'P4' | null;
+  role: TeamMemberRole;
+}
+
+export interface TeamMemberBinding {
+  memberKey: TeamMemberKey;
+  displayName: string;
+  code: 'P1' | 'P2' | 'P3' | 'P4';
+  role: 'super_admin' | 'member';
+  emails: string[];
+  userIds: string[];
+  updatedBy: string | null;
+  updatedAt: string;
+}
+
+export interface TeamDocumentRecord {
+  id: string;
+  memberKey: TeamMemberKey;
+  subfolder: TeamSubfolder;
+  folderPath: string;
+  title: string;
+  fileName: string;
+  docType: TeamDocType;
+  mimeType: string;
+  content: string;
+  fileSize: number;
+  storageKey: string | null;
+  origin: TeamDocOrigin;
+  sharedWithTeam: boolean;
+  approvalStatus: TeamApprovalStatus;
+  reviewedByName: string | null;
+  reviewComment: string | null;
+  reviewedAt: string | null;
+  linkedProjectId: string | null;
+  linkedTaskId: string | null;
+  linkedPrUrl: string | null;
+  aiGeneratedLabel: string | null;
+  createdByUserId: string;
+  createdByName: string;
+  updatedByName: string;
+  versionCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ImportedWorkspaceSummary {
+  id: string;
+  userId: string;
+  sourceType: ImportSourceType;
+  label: string;
+  repoFullName?: string;
+  branch?: string;
+  commitSha?: string;
+  prNumber?: number;
+  prTitle?: string;
+  totalFiles: number;
+  includedFiles: number;
+  skippedFiles: number;
+  skippedReasons: string[];
+  totalBytes: number;
+  createdAt: string;
+  updatedAt: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -166,25 +455,7 @@ export interface ImportedFileEntry {
   truncated?: boolean;
 }
 
-export interface ImportedWorkspaceSummary {
-  id: string;
-  userId: string;
-  sourceType: ImportSourceType;
-  label: string;
-  repoFullName?: string;
-  branch?: string;
-  commitSha?: string;
-  prNumber?: number;
-  prTitle?: string;
-  totalFiles: number;
-  includedFiles: number;
-  skippedFiles: number;
-  skippedReasons: string[];
-  totalBytes: number;
-  createdAt: string;
-  updatedAt: string;
-}
-
+// Re-anchor note: TeamDocumentRecord closes cleanly below
 export interface ImportedWorkspaceDetail extends ImportedWorkspaceSummary {
   files: ImportedFileEntry[];
   rawDiff?: string;
@@ -323,4 +594,116 @@ export interface ReviewReport {
   publishedComments: PublishedPrCommentRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface TeamDocumentVersionRecord {
+  id: string;
+  docId: string;
+  versionNumber: number;
+  title: string;
+  content: string;
+  changeSummary: string;
+  editedByUserId: string;
+  editedByName: string;
+  createdAt: string;
+}
+
+export interface TeamTaskRecord {
+  id: string;
+  memberKey: TeamMemberKey;
+  folderPath: string;
+  title: string;
+  description: string;
+  status: TeamTaskStatus;
+  priority: TeamTaskPriority;
+  projectId: string | null;
+  linkedDocIds: string[];
+  linkedPrUrl: string | null;
+  implementationReportDocId: string | null;
+  createdByUserId: string;
+  createdByName: string;
+  completedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamPromptArchiveRecord {
+  id: string;
+  memberKey: TeamMemberKey;
+  folderPath: string;
+  userId: string;
+  userName: string;
+  promptText: string;
+  secretsRedactedCount: number;
+  projectId: string | null;
+  taskId: string | null;
+  provider: string;
+  model: string;
+  switchedFromModel?: string | null;
+  executionStatus: PromptExecutionStatus;
+  origin: TeamDocOrigin;
+  conversationId: string | null;
+  assistantMessageId: string | null;
+  responseExcerpt: string | null;
+  errorMessage: string | null;
+  durationMs: number | null;
+  tokensUsed?: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TeamAuditLogRecord {
+  id: string;
+  actorUserId: string;
+  actorName: string;
+  actorMemberKey: TeamMemberKey | null;
+  action: string;
+  targetType: 'document' | 'task' | 'prompt' | 'member_binding' | 'groq_settings';
+  targetId: string;
+  targetMemberKey: TeamMemberKey | null;
+  summary: string;
+  metadata?: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface TeamFolderTreeSummary {
+  rootFolder: string;
+  members: Array<{
+    memberKey: TeamMemberKey;
+    folderName: string;
+    displayName: string;
+    code: 'P1' | 'P2' | 'P3' | 'P4';
+    role: 'super_admin' | 'member';
+    scopeSummary: string;
+    subfolders: Array<{
+      name: TeamSubfolder;
+      path: string;
+      itemCount: number;
+    }>;
+  }>;
+}
+
+export interface TeamAdminOverview {
+  totals: {
+    documents: number;
+    prompts: number;
+    tasks: number;
+    pendingApprovals: number;
+  };
+  members: Array<{
+    memberKey: TeamMemberKey;
+    displayName: string;
+    code: 'P1' | 'P2' | 'P3' | 'P4';
+    role: 'super_admin' | 'member';
+    scopeSummary: string;
+    docsCount: number;
+    promptsCount: number;
+    tasksOpenCount: number;
+    tasksCompletedCount: number;
+    pendingApprovalsCount: number;
+    lastActivityAt: string | null;
+  }>;
+  bindings: TeamMemberBinding[];
+  pendingReviewDocs: TeamDocumentRecord[];
+  auditLogs: TeamAuditLogRecord[];
 }

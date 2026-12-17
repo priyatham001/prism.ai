@@ -7,7 +7,10 @@ import * as THREE from 'three';
  * sheet lightning illumination during the opening storm, and filmic anti-banding grain.
  * Smoothly darkens into a pure obsidian optical darkroom as the prism forms.
  */
-export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
+export type ShaderQualityMode = 'high' | 'optimized';
+
+export function createMonsoonBackdropMaterial(quality: ShaderQualityMode = 'high'): THREE.ShaderMaterial {
+  const isLite = quality === 'optimized';
   return new THREE.ShaderMaterial({
     depthWrite: false,
     depthTest: false,
@@ -26,7 +29,8 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
       }
     `,
     fragmentShader: /* glsl */ `
-      precision highp float;
+      ${isLite ? '#define LITE_SHADER 1' : ''}
+      precision ${isLite ? 'mediump' : 'highp'} float;
 
       varying vec2 vUv;
       uniform float uTime;
@@ -58,7 +62,12 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
         float val = 0.0;
         float amp = 0.52;
         mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-        for (int i = 0; i < 5; i++) {
+        #ifdef LITE_SHADER
+          const int OCTAVES = 3;
+        #else
+          const int OCTAVES = 5;
+        #endif
+        for (int i = 0; i < OCTAVES; i++) {
           val += amp * gnoise(p);
           p = rot * p * 2.03 + vec2(1.7, 9.2);
           amp *= 0.5;
@@ -67,13 +76,17 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
       }
 
       float cloudDensity(vec2 p, float drift) {
-        vec2 q = vec2(
-          fbm5(p * 1.15 + vec2(drift * 0.75, 0.12)),
-          fbm5(p * 1.15 + vec2(-drift * 0.45, 2.41))
-        );
-        float base = fbm5(p * 1.75 + 1.15 * q + vec2(drift * 0.55, -drift * 0.10));
-        float detail = fbm5(p * 3.85 - 0.75 * q + vec2(drift * 1.15, 0.35));
-        return base * 0.72 + detail * 0.34;
+        #ifdef LITE_SHADER
+          return fbm5(p * 1.65 + vec2(drift * 0.55, -drift * 0.10)) * 0.96;
+        #else
+          vec2 q = vec2(
+            fbm5(p * 1.15 + vec2(drift * 0.75, 0.12)),
+            fbm5(p * 1.15 + vec2(-drift * 0.45, 2.41))
+          );
+          float base = fbm5(p * 1.75 + 1.15 * q + vec2(drift * 0.55, -drift * 0.10));
+          float detail = fbm5(p * 3.85 - 0.75 * q + vec2(drift * 1.15, 0.35));
+          return base * 0.72 + detail * 0.34;
+        #endif
       }
 
       float filmGrain(vec2 uv, float t) {
@@ -85,17 +98,14 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
         float aspect = uResolution.x / max(uResolution.y, 1.0);
         vec2 p = (uv - 0.5) * vec2(aspect, 1.0);
 
-        // Realistic curved liquid-lens barrel distortion when camera enters the droplet
         float r2 = dot(p, p);
         vec2 distortedP = p * (1.0 - r2 * 0.28 * uInsideAmount);
         vec2 distortedUv = uv + (distortedP - p) * 0.48;
 
-        // Perspective-foreshortened sky coordinates so overhead storm clouds recede into real depth
         float skyDepth = mix(0.62, 1.48, smoothstep(0.0, 1.0, distortedUv.y));
         vec2 cloudCoord = vec2(distortedP.x * skyDepth, distortedP.y * (1.35 - distortedUv.y * 0.35));
         float drift = uTime * 0.032;
 
-        // Natural deep slate-charcoal monsoon atmosphere gradient (realistic overcast storm sky)
         vec3 horizonMist = vec3(0.055, 0.062, 0.072);
         vec3 midSky = vec3(0.115, 0.126, 0.142);
         vec3 overcastBreak = vec3(0.36, 0.39, 0.43);
@@ -104,16 +114,18 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
         float silverBreak = exp(-length((distortedUv - vec2(0.46, 0.78)) * vec2(1.05, 1.95)) * 1.55);
         sky = mix(sky, overcastBreak, silverBreak * 0.56);
 
-        // Directional-lit sculpted volumetric storm cloud deck (sample slight offset toward light for 3D self-shadowing)
         float dCenter = cloudDensity(cloudCoord, drift);
-        float dLight = cloudDensity(cloudCoord + vec2(-0.08, 0.11), drift);
+        #ifdef LITE_SHADER
+          float dLight = dCenter * 0.94;
+        #else
+          float dLight = cloudDensity(cloudCoord + vec2(-0.08, 0.11), drift);
+        #endif
 
         float upperDeck = smoothstep(0.08, 0.92, distortedUv.y);
         float horizonBank = smoothstep(0.15, 0.92, abs(distortedUv.x - 0.5) * 1.42) * 0.35;
         float mask = clamp(upperDeck * 0.94 + horizonBank + 0.14, 0.0, 1.0);
 
         float shape = smoothstep(0.32, 0.78, dCenter) * mask;
-        // Beer-Lambert style directional silver lining: lit where density thins toward upper-left daylight
         float slopeLit = clamp((dCenter - dLight) * 3.8 + 0.45, 0.0, 1.0);
         float silverLining = smoothstep(0.36, 0.74, slopeLit) * smoothstep(0.28, 0.92, distortedUv.y);
         float thinEdgeGlow = exp(-pow((dCenter - 0.46) * 4.5, 2.0)) * silverBreak * 0.55;
@@ -125,25 +137,23 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
         vec3 cloudCol = mix(cloudBelly, cloudBody, smoothstep(0.26, 0.74, dCenter));
         cloudCol = mix(cloudCol, cloudCrest, silverLining * 0.58 + thinEdgeGlow * 0.45);
 
-        // Subtle natural distant sheet-lightning illuminating the inner cloud bank (never harsh/flashy)
         float boltCenter = exp(-length((distortedUv - vec2(0.38, 0.76)) * vec2(1.4, 2.3)) * 2.1);
         float boltScatter = boltCenter * (0.35 + smoothstep(0.35, 0.75, dCenter) * 0.85);
         cloudCol += vec3(0.58, 0.65, 0.76) * boltScatter * uLightning * 0.55;
 
         vec3 col = mix(sky, cloudCol, clamp(shape * 0.94, 0.0, 0.96));
 
-        // Soft slanting monsoon rain curtains (virga) descending from the dark clouds
-        vec2 virgaUv = vec2(distortedP.x * 7.5 + distortedP.y * 0.85 + drift * 0.8, distortedP.y * 0.95 + uTime * 0.34);
-        float virga = fbm5(virgaUv);
-        float virgaMask = smoothstep(0.76, 0.12, distortedUv.y) * smoothstep(0.42, 0.76, virga);
-        col = mix(col, vec3(0.21, 0.23, 0.26), virgaMask * 0.16);
+        #ifndef LITE_SHADER
+          vec2 virgaUv = vec2(distortedP.x * 7.5 + distortedP.y * 0.85 + drift * 0.8, distortedP.y * 0.95 + uTime * 0.34);
+          float virga = fbm5(virgaUv);
+          float virgaMask = smoothstep(0.76, 0.12, distortedUv.y) * smoothstep(0.42, 0.76, virga);
+          col = mix(col, vec3(0.21, 0.23, 0.26), virgaMask * 0.16);
 
-        // Soft volumetric atmospheric light shafts filtering down through the overcast break
-        float shaftAngle = distortedP.x * 3.6 + distortedP.y * 0.75;
-        float shafts = smoothstep(0.38, 0.78, gnoise(vec2(shaftAngle + drift * 0.4, 1.4))) * silverBreak;
-        col += vec3(0.20, 0.22, 0.25) * shafts * 0.14 * (1.0 - uStudioDarken);
+          float shaftAngle = distortedP.x * 3.6 + distortedP.y * 0.75;
+          float shafts = smoothstep(0.38, 0.78, gnoise(vec2(shaftAngle + drift * 0.4, 1.4))) * silverBreak;
+          col += vec3(0.20, 0.22, 0.25) * shafts * 0.14 * (1.0 - uStudioDarken);
+        #endif
 
-        // Inside-droplet clear water refraction & subtle optical caustics (when camera enters the droplet)
         if (uInsideAmount > 0.004) {
           float c1 = fbm5(p * 2.8 + vec2(uTime * 0.22, -uTime * 0.16));
           float c2 = fbm5(p * 5.2 - vec2(uTime * 0.19, uTime * 0.14));
@@ -153,22 +163,20 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
           col = mix(col, liquidInterior, uInsideAmount * 0.84);
         }
 
-        // Seamless atmospheric transition -> dark obsidian optical studio for the prism & 7 beams
         vec3 studioObsidian = mix(
           vec3(0.015, 0.017, 0.021),
           vec3(0.044, 0.048, 0.056),
           smoothstep(0.0, 1.0, uv.y) * 0.65
         );
-        // Subtle residual moody cloud texture lingering faintly in the upper dark studio
         studioObsidian += vec3(0.026, 0.029, 0.035) * shape * 0.42;
         col = mix(col, studioObsidian, uStudioDarken);
 
-        // Soft cinematic anamorphic lens vignette
         float vig = smoothstep(1.52, 0.30, length((uv - 0.5) * vec2(1.12, 1.06)));
         col *= mix(0.52, 1.0, vig);
 
-        // Ultra-fine filmic dither grain (eliminates 8-bit sky banding on dark monitors)
-        col += filmGrain(uv * uResolution, uTime) * 0.011;
+        #ifndef LITE_SHADER
+          col += filmGrain(uv * uResolution, uTime) * 0.011;
+        #endif
 
         gl_FragColor = vec4(max(col, vec3(0.0)), 1.0);
       }
@@ -181,7 +189,12 @@ export function createMonsoonBackdropMaterial(): THREE.ShaderMaterial {
  * Smooth feathered edges (zero hard plane boundaries) with backlit overcast silver crests
  * and natural dark undersides for real 3D camera parallax depth.
  */
-export function createMonsoonCloudPuffMaterial(seed: number, brightness: number): THREE.ShaderMaterial {
+export function createMonsoonCloudPuffMaterial(
+  seed: number,
+  brightness: number,
+  quality: ShaderQualityMode = 'high',
+): THREE.ShaderMaterial {
+  const isLite = quality === 'optimized';
   return new THREE.ShaderMaterial({
     transparent: true,
     depthWrite: false,
@@ -201,7 +214,8 @@ export function createMonsoonCloudPuffMaterial(seed: number, brightness: number)
       }
     `,
     fragmentShader: /* glsl */ `
-      precision highp float;
+      ${isLite ? '#define LITE_SHADER 1' : ''}
+      precision ${isLite ? 'mediump' : 'highp'} float;
       varying vec2 vUv;
       uniform float uTime;
       uniform float uSeed;
@@ -229,7 +243,12 @@ export function createMonsoonCloudPuffMaterial(seed: number, brightness: number)
         float v = 0.0;
         float a = 0.52;
         mat2 rot = mat2(0.80, 0.60, -0.60, 0.80);
-        for (int i = 0; i < 4; i++) {
+        #ifdef LITE_SHADER
+          const int OCTAVES = 2;
+        #else
+          const int OCTAVES = 4;
+        #endif
+        for (int i = 0; i < OCTAVES; i++) {
           v += a * gnoise(p);
           p = rot * p * 2.04 + vec2(3.1, 1.9);
           a *= 0.5;
@@ -239,15 +258,19 @@ export function createMonsoonCloudPuffMaterial(seed: number, brightness: number)
 
       void main() {
         vec2 centered = vUv - 0.5;
-        // Soft elliptical envelope guaranteeing zero visible quad edges
         float dist = length(centered * vec2(1.05, 1.55));
         float radial = smoothstep(0.49, 0.06, dist);
         if (radial <= 0.001) discard;
 
         vec2 flow = vec2(uTime * 0.042 + uSeed, uSeed * 0.71);
         float n1 = fbm4(vUv * 2.8 + flow);
-        float n2 = fbm4(vUv * 5.6 - flow * 0.65);
-        float nLight = fbm4((vUv + vec2(-0.045, 0.065)) * 2.8 + flow);
+        #ifdef LITE_SHADER
+          float n2 = n1 * 0.8;
+          float nLight = fbm4((vUv + vec2(-0.045, 0.065)) * 2.8 + flow);
+        #else
+          float n2 = fbm4(vUv * 5.6 - flow * 0.65);
+          float nLight = fbm4((vUv + vec2(-0.045, 0.065)) * 2.8 + flow);
+        #endif
 
         float shape = smoothstep(0.22, 0.76, radial * (0.58 + n1 * 0.52 + n2 * 0.24));
         float litSlope = clamp((n1 - nLight) * 3.4 + 0.45, 0.0, 1.0);

@@ -54,6 +54,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
   const [speechSupported] = useState(() => Boolean(getSpeechRecognitionCtor()));
 
   const activeConvIdRef = useRef<string | null>(conversationId);
+  const voiceHistoryRef = useRef<Array<{ role: 'user' | 'assistant'; content: string }>>([]);
   const recognitionRef = useRef<SpeechRecognitionInstance | null>(null);
   const abortRef = useRef<AbortController | null>(null);
   const mutedRef = useRef(false);
@@ -66,6 +67,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
 
   useEffect(() => {
     activeConvIdRef.current = conversationId;
+    if (!conversationId) {
+      voiceHistoryRef.current = [];
+    }
   }, [conversationId]);
 
   useEffect(() => {
@@ -215,6 +219,10 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
             speed: 'fast',
             voiceMode: true,
             conversationId: activeConvIdRef.current,
+            history:
+              voiceHistoryRef.current.length > 0
+                ? voiceHistoryRef.current.slice(-24)
+                : undefined,
             projectId,
           },
           {
@@ -240,6 +248,9 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
 
         if (result.conversation) {
           activeConvIdRef.current = result.conversation.id;
+          voiceHistoryRef.current = result.conversation.messages
+            .slice(-24)
+            .map((m) => ({ role: m.role, content: m.content }));
           onConversationUpdated(result.conversation);
           onSelectConversation(result.conversation.id);
           onWorkspaceMutated();
