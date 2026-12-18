@@ -268,10 +268,13 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
       }
       return changed ? next : prev;
     });
-    const el = lineRefs.current[targetLine];
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
+    const rafId = window.requestAnimationFrame(() => {
+      const el = lineRefs.current[targetLine];
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+    return () => window.cancelAnimationFrame(rafId);
   }, [highlightLine, activeSearchLine, file.path, editMode, foldRanges]);
 
   // Ctrl+F / Cmd+F and Ctrl+S / Cmd+S inside editor container

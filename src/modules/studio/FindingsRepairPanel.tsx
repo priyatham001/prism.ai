@@ -2,15 +2,18 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertOctagon,
   AlertTriangle,
+  Ban,
   Check,
   ChevronDown,
   ChevronUp,
   Eye,
   FileCode2,
+  GitBranch,
   History,
   Info,
   Loader2,
   MessageSquareCode,
+  PanelRightClose,
   RefreshCw,
   RotateCcw,
   Search,
@@ -44,7 +47,7 @@ import {
   formatRepairOutcomeLabel,
   getEffectiveRepairStatus,
 } from './repairUtils';
-import type { EndgameVisualSession } from './uploadMetadata';
+import type { EndgameVisualSession, ProjectDependencyEdge } from './uploadMetadata';
 import type { UploadProgressState } from './ImportModals';
 
 export type RepairStatusFilter =
@@ -62,11 +65,13 @@ export type FindingSortField = 'severity' | 'confidence';
 
 interface FindingsRepairPanelProps {
   files: CodeProjectFile[];
+  projectEdges?: ProjectDependencyEdge[];
   repairedFilePaths: Set<string>;
   report: CodeReviewReport | null;
   analyzing: boolean;
   demoLoading?: boolean;
   analysisError: string | null;
+  visualStagePhase?: EndgameVisualSession['stagePhase'] | null;
   uploadProgress?: UploadProgressState | null;
   liveStream: {
     activeAgents: EndgameVisualSession['activeAgents'];
@@ -79,6 +84,8 @@ interface FindingsRepairPanelProps {
   onAgentFilterChange: (next: 'all' | CodeFindingAgent) => void;
   selectedFinding: CodeFinding | null;
   onSelectFinding: (finding: CodeFinding) => void;
+  onOpenFile?: (path: string) => void;
+  onCollapsePanel?: () => void;
   decisions: Record<string, CodeFindingDecision>;
   onSetDecision: (findingId: string, decision: CodeFindingDecision) => void;
   fixLedger: Record<string, CodeFixItemState>;
@@ -189,11 +196,13 @@ function sanitizeAgentToolLabel(value?: string): string {
 
 export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   files,
+  projectEdges = [],
   repairedFilePaths,
   report,
   analyzing,
   demoLoading = false,
   analysisError,
+  visualStagePhase = null,
   uploadProgress = null,
   liveStream,
   severityFilter,
@@ -202,6 +211,8 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   onAgentFilterChange,
   selectedFinding,
   onSelectFinding,
+  onOpenFile,
+  onCollapsePanel,
   decisions,
   onSetDecision,
   fixLedger,
@@ -251,17 +262,57 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
     }
   }, [selectedFinding?.id]);
 
+  // Active dataset: completed report findings when available (and not mid-rescan), otherwise live streaming findings
+  const activeFindingsSource = useMemo(() => {
+    if (report && !analyzing) return report.findings;
+    if (analyzing && liveStream) return liveStream.liveFindings;
+    if (visualStagePhase === 'cancelled' && liveStream && liveStream.liveFindings.length > 0) {
+      return liveStream.liveFindings;
+    }
+    return report?.findings || liveStream?.liveFindings || [];
+  }, [analyzing, liveStream, report, visualStagePhase]);
+
+  const severityCountsForFilter = useMemo(() => {
+    const counts = { total: activeFindingsSource.length, critical: 0, high: 0, medium: 0, low: 0 };
+    for (const f of activeFindingsSource) {
+      counts[f.severity] += 1;
+    }
+    return counts;
+  }, [activeFindingsSource]);
+
+  const agentCountsForFilter = useMemo(() => {
+    const counts = { security: 0, performance: 0, quality: 0, dependencies: 0 };
+    for (const f of activeFindingsSource) {
+      counts[f.agent] = (counts[f.agent] || 0) + 1;
+    }
+    return counts;
+  }, [activeFindingsSource]);
+
+  const relatedFilesByPath = useMemo(() => {
+    const map = new Map<string, string[]>();
+    for (const edge of projectEdges) {
+      const fromArr = map.get(edge.fromPath) || [];
+      if (!fromArr.includes(edge.toPath)) fromArr.push(edge.toPath);
+      map.set(edge.fromPath, fromArr);
+
+      const toArr = map.get(edge.toPath) || [];
+      if (!toArr.includes(edge.fromPath)) toArr.push(edge.fromPath);
+      map.set(edge.toPath, toArr);
+    }
+    return map;
+  }, [projectEdges]);
+
   const uniqueFindingFiles = useMemo(() => {
     const set = new Set<string>();
-    for (const f of report?.findings || []) {
+    for (const f of activeFindingsSource) {
       set.add(f.filePath);
     }
     return Array.from(set).sort();
-  }, [report?.findings]);
+  }, [activeFindingsSource]);
 
   const filteredFindings = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = (report?.findings || []).filter((f) => {
+    const list = activeFindingsSource.filter((f) => {
       if (severityFilter !== 'all' && f.severity !== severityFilter) return false;
       if (agentFilter !== 'all' && f.agent !== agentFilter) return false;
       if (fileFilter !== 'all' && f.filePath !== fileFilter) return false;
@@ -312,12 +363,13 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
       return cb - ca;
     });
   }, [
+    activeFindingsSource,
     agentFilter,
     decisions,
     fileFilter,
     files,
     fixLedger,
-    report?.findings,
+    report?.dependencyAdvisories,
     searchQuery,
     severityFilter,
     sortBy,
@@ -372,67 +424,81 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
       className="flex flex-col h-full min-h-0 bg-white dark:bg-[#0D1016] border-zinc-200 dark:border-[#242A34]"
     >
       {/* Panel Header & Repair Summary */}
-      <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/90 dark:bg-[#11151C] space-y-2.5 shrink-0">
+      <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/90 dark:bg-[#11151C] space-y-2 shrink-0">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
-            <ShieldAlert className="w-4 h-4 text-zinc-700 dark:text-zinc-300 shrink-0" />
+            <ShieldAlert className="w-4 h-4 text-cyan-500 shrink-0" />
             <h2 className="text-xs font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
-              Findings &amp; AI Repair
+              Error Analysis
             </h2>
-            {report && (
+            {(report || activeFindingsSource.length > 0) && (
               <span className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
-                · {metrics.totalUnresolved} active
-                {metrics.verifiedFixedCount > 0 ? ` (${metrics.verifiedFixedCount} verified fixed)` : ''}
+                · {analyzing ? `${activeFindingsSource.length} live` : `${metrics.totalUnresolved} active`}
+                {metrics.verifiedFixedCount > 0 && !analyzing ? ` (${metrics.verifiedFixedCount} verified)` : ''}
               </span>
             )}
           </div>
 
-          {report && report.findings.length > 0 && (
-            <div className="flex items-center gap-1.5 shrink-0">
-              {repairBatchProgress?.active ? (
-                onCancelRepairBatch && (
-                  <button
-                    type="button"
-                    onClick={onCancelRepairBatch}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/20 cursor-pointer"
-                  >
-                    <X className="w-3 h-3" />
-                    <span>Cancel</span>
-                  </button>
-                )
-              ) : (
-                <>
-                  {metrics.generatedCount > 0 && onOpenBatchPreviewModal && (
+          <div className="flex items-center gap-1.5 shrink-0">
+            {report && report.findings.length > 0 && !analyzing && (
+              <>
+                {repairBatchProgress?.active ? (
+                  onCancelRepairBatch && (
                     <button
                       type="button"
-                      onClick={onOpenBatchPreviewModal}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#2A313D] bg-white dark:bg-[#161B24] text-zinc-800 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#1D232E] cursor-pointer"
+                      onClick={onCancelRepairBatch}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/20 cursor-pointer"
                     >
-                      <Eye className="w-3 h-3" />
-                      <span>Preview Batch ({metrics.generatedCount})</span>
+                      <X className="w-3 h-3" />
+                      <span>Cancel</span>
                     </button>
-                  )}
-                  {onStartFixAllWorkflow && (
-                    <button
-                      type="button"
-                      data-testid="fix-all-button"
-                      disabled={analyzing || Boolean(generatingFixId) || metrics.eligibleCount === 0}
-                      onClick={onStartFixAllWorkflow}
-                      title={
-                        metrics.eligibleCount === 0
-                          ? 'No auto-fixable findings remaining'
-                          : 'Generate patches for eligible findings and review before applying'
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
-                    >
-                      <Wrench className="w-3 h-3" />
-                      <span>FIX ALL ERRORS ({metrics.eligibleCount})</span>
-                    </button>
-                  )}
-                </>
-              )}
-            </div>
-          )}
+                  )
+                ) : (
+                  <>
+                    {metrics.generatedCount > 0 && onOpenBatchPreviewModal && (
+                      <button
+                        type="button"
+                        onClick={onOpenBatchPreviewModal}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#2A313D] bg-white dark:bg-[#161B24] text-zinc-800 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#1D232E] cursor-pointer"
+                      >
+                        <Eye className="w-3 h-3" />
+                        <span>Batch ({metrics.generatedCount})</span>
+                      </button>
+                    )}
+                    {onStartFixAllWorkflow && (
+                      <button
+                        type="button"
+                        data-testid="fix-all-button"
+                        disabled={analyzing || Boolean(generatingFixId) || metrics.eligibleCount === 0}
+                        onClick={onStartFixAllWorkflow}
+                        title={
+                          metrics.eligibleCount === 0
+                            ? 'No auto-fixable findings remaining'
+                            : 'Generate patches for eligible findings and review before applying'
+                        }
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                      >
+                        <Wrench className="w-3 h-3" />
+                        <span>FIX ALL ({metrics.eligibleCount})</span>
+                      </button>
+                    )}
+                  </>
+                )}
+              </>
+            )}
+
+            {onCollapsePanel && (
+              <button
+                type="button"
+                onClick={onCollapsePanel}
+                title="Collapse Error Analysis panel"
+                aria-label="Collapse Error Analysis panel"
+                className="hidden lg:inline-flex p-1 rounded-md text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#1A202B] cursor-pointer"
+              >
+                <PanelRightClose className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Concise inline repair summary strip (no duplicate KPI card grid) */}
@@ -515,66 +581,58 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
         </div>
       )}
 
-      {analyzing && !report ? (
-        <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-          <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.05] px-3.5 py-3 flex items-center gap-2.5 text-xs text-sky-900 dark:text-sky-100">
-            <Loader2 className="w-4 h-4 text-sky-500 animate-spin shrink-0" />
-            <div className="min-w-0">
-              <p className="font-semibold">
-                {demoLoading ? 'Preparing demo codebase review...' : 'Multi-agent review running'}
+      {!report && !analyzing && activeFindingsSource.length === 0 ? (
+        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2.5 text-xs text-zinc-500 dark:text-[#9BA4B0]">
+          {visualStagePhase === 'cancelled' ? (
+            <>
+              <Ban className="w-7 h-7 text-amber-500" />
+              <p className="font-medium text-zinc-800 dark:text-[#F4F6F8]">
+                Analysis cancelled before findings arrived
               </p>
-              <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] mt-0.5">
-                Inspect files in the editor while findings stream in below.
+              <p className="max-w-xs text-[11px] leading-relaxed">
+                Click <strong>Run Review</strong> in the top toolbar to start a fresh multi-agent analysis.
               </p>
-            </div>
-          </div>
-
-          {liveStream && liveStream.liveFindings.length > 0 && (
-            <div className="space-y-1.5">
-              <p className="text-[11px] font-medium text-zinc-500 dark:text-[#9BA4B0]">
-                Live detected issues ({liveStream.liveFindings.length})
+            </>
+          ) : (
+            <>
+              <ShieldCheck className="w-7 h-7 text-zinc-400 dark:text-zinc-600" />
+              <p className="font-medium text-zinc-800 dark:text-[#F4F6F8]">
+                No analysis report loaded for this workspace
               </p>
-              <div className="divide-y divide-zinc-200/80 dark:divide-[#242A34] rounded-xl border border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] overflow-hidden">
-                {liveStream.liveFindings.map((f) => (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => {
-                      onSelectFinding(f);
-                      setExpandedFindingId(f.id);
-                    }}
-                    className="w-full text-left px-3 py-2 hover:bg-zinc-50 dark:hover:bg-[#141923] transition-colors cursor-pointer"
-                  >
-                    <div className="flex items-center gap-1.5">
-                      <span className={`w-2 h-2 rounded-full shrink-0 ${SEVERITY_DOT[f.severity]}`} />
-                      <span className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] truncate">
-                        {f.title}
-                      </span>
-                      <span className="ml-auto text-[10.5px] font-mono-dev text-zinc-500 dark:text-[#8E98A8] shrink-0">
-                        {f.filePath}:{f.startLine}
-                      </span>
-                    </div>
-                  </button>
-                ))}
+              <p className="max-w-xs text-[11px] leading-relaxed">
+                Click <strong>Run Review</strong> in the top toolbar to inspect security, secret, performance, quality, and dependency vulnerabilities.
+              </p>
+            </>
+          )}
+        </div>
+      ) : (
+        /* FINDINGS LIST VIEW (SUPPORTS BOTH LIVE STREAMING AND COMPLETED REPORT) */
+        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+          {analyzing && (
+            <div className="px-3.5 py-2 border-b border-cyan-500/25 bg-cyan-500/[0.06] flex items-center gap-2.5 text-xs text-cyan-900 dark:text-cyan-100 shrink-0">
+              <Loader2 className="w-3.5 h-3.5 text-cyan-500 animate-spin shrink-0" />
+              <div className="min-w-0 flex-1">
+                <p className="font-semibold text-[11.5px]">
+                  {demoLoading ? 'Preparing demo codebase review...' : 'Background analysis running'}
+                </p>
+                <p className="text-[10.5px] text-zinc-600 dark:text-[#9BA4B0] truncate">
+                  {activeFindingsSource.length > 0
+                    ? `${activeFindingsSource.length} findings streamed so far — inspect or filter below.`
+                    : 'Waiting for agent findings...'}
+                </p>
               </div>
             </div>
           )}
-        </div>
-      ) : !report ? (
-        <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-2.5 text-xs text-zinc-500 dark:text-[#9BA4B0]">
-          <ShieldCheck className="w-7 h-7 text-zinc-400 dark:text-zinc-600" />
-          <p className="font-medium text-zinc-800 dark:text-[#F4F6F8]">
-            No analysis report loaded for this workspace
-          </p>
-          <p className="max-w-xs text-[11px] leading-relaxed">
-            Click <strong>Run Review</strong> in the top toolbar to inspect security, secret, performance, quality, and dependency vulnerabilities.
-          </p>
-        </div>
-      ) : (
-        /* FINDINGS LIST VIEW (GROUPED BY SEVERITY + FILTERS + SORTING) */
-        <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+
+          {visualStagePhase === 'cancelled' && !report && activeFindingsSource.length > 0 && (
+            <div className="px-3.5 py-2 border-b border-amber-500/25 bg-amber-500/[0.08] flex items-center gap-2 text-[11px] text-amber-800 dark:text-amber-200 shrink-0">
+              <Ban className="w-3.5 h-3.5 shrink-0" />
+              <span>Analysis cancelled — showing {activeFindingsSource.length} partial findings captured before stop.</span>
+            </div>
+          )}
+
           {/* Transparent Agent Execution Status Strip */}
-          {(report.agentStatuses || report.coordinatorStatus) && (
+          {report && (report.agentStatuses || report.coordinatorStatus) && (
             <div className="px-3.5 py-1.5 border-b border-zinc-200/75 dark:border-[#242A34] bg-zinc-50/60 dark:bg-[#0B0E14] flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] shrink-0">
               <div className="flex flex-wrap items-center gap-2.5 text-zinc-600 dark:text-[#9BA4B0]">
                 {[...(report.agentStatuses || []), ...(report.coordinatorStatus ? [report.coordinatorStatus] : [])]
@@ -641,7 +699,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
             </div>
           )}
 
-          {report.aiNotice && (
+          {report?.aiNotice && (
             <div className="px-3.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 bg-amber-500/[0.08] border-b border-amber-500/20 flex items-center gap-1.5 shrink-0">
               <Info className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate" title={report.aiNotice}>
@@ -670,8 +728,38 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
             </div>
           )}
 
-          {/* Search, Filters & Sort Controls */}
+          {/* Quick Severity Filter Bar + Search + Agent/File/Status Filters */}
           <div className="px-3.5 py-2 border-b border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#0D1016] space-y-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-1" role="group" aria-label="Filter findings by severity">
+              {(
+                [
+                  { id: 'all' as const, label: 'All', count: severityCountsForFilter.total, activeClass: 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] border-zinc-900 dark:border-[#F4F6F8]' },
+                  { id: 'critical' as const, label: 'Critical', count: severityCountsForFilter.critical, activeClass: 'bg-rose-500/18 text-rose-700 dark:text-rose-300 border-rose-500/45' },
+                  { id: 'high' as const, label: 'High', count: severityCountsForFilter.high, activeClass: 'bg-orange-500/18 text-orange-700 dark:text-orange-300 border-orange-500/45' },
+                  { id: 'medium' as const, label: 'Medium', count: severityCountsForFilter.medium, activeClass: 'bg-amber-500/18 text-amber-800 dark:text-amber-300 border-amber-500/45' },
+                  { id: 'low' as const, label: 'Low', count: severityCountsForFilter.low, activeClass: 'bg-sky-500/18 text-sky-700 dark:text-sky-300 border-sky-500/45' },
+                ]
+              ).map((sevBtn) => {
+                const active = severityFilter === sevBtn.id;
+                return (
+                  <button
+                    key={sevBtn.id}
+                    type="button"
+                    data-testid={`severity-filter-${sevBtn.id}`}
+                    aria-pressed={active}
+                    onClick={() => onSeverityFilterChange(sevBtn.id)}
+                    className={`px-2 py-0.5 rounded-md border text-[10.5px] font-medium tabular-nums transition-colors cursor-pointer ${
+                      active
+                        ? sevBtn.activeClass
+                        : 'border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white'
+                    }`}
+                  >
+                    {sevBtn.label} ({sevBtn.count})
+                  </button>
+                );
+              })}
+            </div>
+
             <div className="flex items-center gap-1.5">
               <div className="relative flex-1 min-w-0">
                 <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-zinc-400 pointer-events-none" />
@@ -681,7 +769,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search findings, files, or rule IDs..."
                   aria-label="Search findings"
-                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-xs text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 focus:outline-none focus:border-sky-500/60"
+                  className="w-full pl-8 pr-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-xs text-zinc-900 dark:text-[#F4F6F8] placeholder:text-zinc-400 focus:outline-none focus:border-cyan-500/60"
                 />
               </div>
 
@@ -703,11 +791,11 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                 aria-label="Filter by agent"
                 className="px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-zinc-800 dark:text-[#F4F6F8] focus:outline-none truncate"
               >
-                <option value="all">All Agents ({report.findings.length})</option>
-                <option value="security">Security ({report.byAgent.security || 0})</option>
-                <option value="performance">Performance ({report.byAgent.performance || 0})</option>
-                <option value="quality">Quality ({report.byAgent.quality || 0})</option>
-                <option value="dependencies">Dependencies ({report.byAgent.dependencies || 0})</option>
+                <option value="all">All Agents ({activeFindingsSource.length})</option>
+                <option value="security">Security ({agentCountsForFilter.security})</option>
+                <option value="performance">Performance ({agentCountsForFilter.performance})</option>
+                <option value="quality">Code Quality ({agentCountsForFilter.quality})</option>
+                <option value="dependencies">Dependencies ({agentCountsForFilter.dependencies})</option>
               </select>
 
               <select
@@ -741,26 +829,12 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                 <option value="conflict">Conflict</option>
               </select>
             </div>
-
-            {severityFilter !== 'all' && (
-              <div className="flex items-center justify-between text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
-                <span>
-                  Filtered to <strong className={SEVERITY_TEXT[severityFilter]}>{severityFilter.toUpperCase()}</strong>
-                </span>
-                <button
-                  type="button"
-                  onClick={() => onSeverityFilterChange('all')}
-                  className="text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-                >
-                  Show all severities
-                </button>
-              </div>
-            )}
           </div>
 
           {/* Scrollable Grouped Findings List */}
-          <div className="flex-1 overflow-y-auto">
-            {(report.coordinatorAssessment || report.aiSummary) &&
+          <div className="flex-1 min-h-0 overflow-y-auto">
+            {report &&
+              (report.coordinatorAssessment || report.aiSummary) &&
               agentFilter === 'all' &&
               severityFilter === 'all' &&
               !searchQuery && (
@@ -801,9 +875,11 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
 
             {filteredFindings.length === 0 ? (
               <div className="px-4 py-10 text-center text-xs text-zinc-500 dark:text-[#9BA4B0]">
-                {report.findings.length === 0
-                  ? 'No security, quality, performance, or dependency issues detected.'
-                  : 'No findings match the current search or filter criteria.'}
+                {analyzing
+                  ? 'Analyzing codebase — detected issues will appear here in real time.'
+                  : activeFindingsSource.length === 0
+                    ? 'No security, quality, performance, or dependency issues detected.'
+                    : 'No findings match the current search or filter criteria.'}
               </div>
             ) : (
               SEVERITY_ORDER.map((sev) => {
@@ -848,18 +924,21 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                         const isManual =
                           classification.eligibility === 'manual_review' ||
                           repairStatus === 'manual_review_required';
+                        const relatedFiles = relatedFilesByPath.get(finding.filePath) || [];
+                        const shortExplanation = finding.explanation || finding.description;
 
                         return (
                           <div
                             key={finding.id}
+                            data-testid={`finding-card-${finding.id}`}
                             ref={(el) => {
                               cardRefs.current[finding.id] = el;
                             }}
                             className={`transition-colors ${
                               isExpanded
-                                ? 'bg-sky-500/[0.05] dark:bg-sky-500/[0.07]'
+                                ? 'bg-cyan-500/[0.05] dark:bg-cyan-500/[0.07]'
                                 : isSelected
-                                  ? 'bg-sky-500/[0.04]'
+                                  ? 'bg-cyan-500/[0.04]'
                                   : ''
                             }`}
                           >
@@ -875,6 +954,11 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   <p className="text-xs font-medium text-zinc-950 dark:text-[#F4F6F8] leading-snug">
                                     {finding.title}
                                   </p>
+                                  {shortExplanation && (
+                                    <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] line-clamp-1">
+                                      {shortExplanation}
+                                    </p>
+                                  )}
                                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
                                     <span
                                       className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9.5px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[finding.severity]}`}
@@ -882,7 +966,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                       <SevIcon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                       <span>{finding.severity}</span>
                                     </span>
-                                    <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[200px]">
+                                    <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[190px]">
                                       {finding.filePath}:{finding.startLine}
                                     </span>
                                     <span className="uppercase">{finding.agent}</span>
@@ -929,12 +1013,12 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                             {/* Inline Expanded Details & Actions */}
                             {isExpanded && (
                               <div className="px-3.5 pb-3.5 pt-1 space-y-3 text-xs border-t border-zinc-200/60 dark:border-[#242A34]/80">
-                                {/* Quick Metadata & Jump-to-Line */}
+                                {/* Quick Metadata, Analyzer & Confidence */}
                                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-[#8E98A8]">
                                   <button
                                     type="button"
                                     onClick={() => onSelectFinding(finding)}
-                                    className="inline-flex items-center gap-1 font-mono-dev text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                                    className="inline-flex items-center gap-1 font-mono-dev text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
                                   >
                                     <FileCode2 className="w-3 h-3 shrink-0" />
                                     <span>
@@ -943,15 +1027,15 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                     </span>
                                   </button>
                                   <span className="font-mono-dev text-[10.5px]">
-                                    {sanitizeAgentToolLabel(finding.source || finding.tool)} · {finding.ruleId}
+                                    {sanitizeAgentToolLabel(finding.source || finding.tool)} · {finding.ruleId} · {confidencePct}% confidence
                                   </span>
                                 </div>
 
-                                {/* Technical Explanation, Impact & Recommendation */}
+                                {/* Technical Explanation, Impact, Context, Related Files & Recommendation */}
                                 <div className="space-y-2 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#11151C] p-2.5">
                                   <div>
                                     <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                                      Explanation
+                                      Why Issue Exists
                                     </p>
                                     <p className="mt-0.5 text-xs text-zinc-800 dark:text-[#E5E9F0] leading-relaxed">
                                       {finding.explanation || finding.description}
@@ -969,7 +1053,42 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   )}
                                   <div>
                                     <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                                      Suggested Fix
+                                      Relevant Context
+                                    </p>
+                                    <p className="mt-0.5 text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
+                                      Category: <span className="text-zinc-800 dark:text-[#D5DCE6]">{finding.category}</span> · Lines{' '}
+                                      <span className="font-mono-dev text-zinc-800 dark:text-[#D5DCE6]">
+                                        {finding.startLine}–{Math.max(finding.startLine, finding.endLine)}
+                                      </span>{' '}
+                                      · Analyzer:{' '}
+                                      <span className="text-zinc-800 dark:text-[#D5DCE6]">
+                                        {sanitizeAgentToolLabel(finding.source || finding.tool)}
+                                      </span>
+                                    </p>
+                                  </div>
+                                  {relatedFiles.length > 0 && (
+                                    <div>
+                                      <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                        Related Files
+                                      </p>
+                                      <div className="mt-1 flex flex-wrap gap-1">
+                                        {relatedFiles.slice(0, 5).map((relPath) => (
+                                          <button
+                                            key={relPath}
+                                            type="button"
+                                            onClick={() => (onOpenFile ? onOpenFile(relPath) : onSelectFinding({ ...finding, filePath: relPath, startLine: 1 }))}
+                                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0D1016] hover:border-cyan-500/45 text-[10.5px] font-mono-dev text-cyan-700 dark:text-cyan-300 cursor-pointer"
+                                          >
+                                            <GitBranch className="w-2.5 h-2.5" />
+                                            <span>{relPath}</span>
+                                          </button>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                      Suggested Correction
                                     </p>
                                     <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
                                       {finding.recommendation}

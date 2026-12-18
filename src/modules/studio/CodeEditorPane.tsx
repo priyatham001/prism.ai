@@ -3,13 +3,13 @@ import {
   Archive,
   Check,
   ChevronDown,
-  ChevronRight,
   ClipboardPaste,
   Code2,
   Download,
   FileCode2,
   FolderGit2,
   FolderKanban,
+  FolderTree,
   FolderUp,
   GitBranch,
   GitCompare,
@@ -17,6 +17,9 @@ import {
   Layers,
   Loader2,
   MoreHorizontal,
+  PanelLeftClose,
+  PanelLeftOpen,
+  PanelRightOpen,
   Play,
   Plus,
   Printer,
@@ -45,10 +48,12 @@ import type {
   RepairBatchProgress,
 } from '../../types/contracts';
 import { AgentDetailModal } from './AgentDetailModal';
-import { AgentIntelligenceBoard, type PrimaryAgentId } from './AgentIntelligenceBoard';
+import type { PrimaryAgentId } from './AgentIntelligenceBoard';
+import { AnalysisDashboardDrawer } from './AnalysisDashboardDrawer';
 import { AnalysisProgressWidget } from './AnalysisProgressWidget';
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
+import { FileExplorerTree } from './FileExplorerTree';
 import { FindingsRepairPanel } from './FindingsRepairPanel';
 import { FixAllPreviewModal } from './FixAllPreviewModal';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
@@ -107,6 +112,7 @@ interface CodeEditorPaneProps {
   preferredAgentFilter?: 'all' | CodeFindingAgent;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
+  onRemoveFile?: (path: string) => void;
   onUpdateFileContent: (path: string, nextContent: string) => void;
   dirtyPaths?: string[];
   onSaveFile?: (path: string) => void;
@@ -314,6 +320,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   preferredAgentFilter,
   onSelectTab,
   onCloseTab,
+  onRemoveFile,
   onUpdateFileContent,
   dirtyPaths = [],
   onSaveFile,
@@ -359,10 +366,14 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [prSubmittedNotice, setPrSubmittedNotice] = useState<string | null>(null);
   const [compareModalOpen, setCompareModalOpen] = useState(false);
   const [constellationOpen, setConstellationOpen] = useState(false);
-  const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [mobilePane, setMobilePane] = useState<'editor' | 'findings'>('editor');
-  const [editorSplitPct, setEditorSplitPct] = useState(60);
+  const [mobilePane, setMobilePane] = useState<'files' | 'editor' | 'findings'>('editor');
+  const [tabletLeftOpen, setTabletLeftOpen] = useState(false);
+  const [tabletRightOpen, setTabletRightOpen] = useState(true);
+  const [leftSplitPct, setLeftSplitPct] = useState(20);
+  const [rightSplitPct, setRightSplitPct] = useState(26);
+  const [leftCollapsed, setLeftCollapsed] = useState(false);
+  const [rightCollapsed, setRightCollapsed] = useState(false);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
   const [selectedAgentId, setSelectedAgentId] = useState<PrimaryAgentId | null>(null);
 
@@ -532,7 +543,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     window.print();
   };
 
-  const startSplitResize = (e: React.PointerEvent<HTMLDivElement>) => {
+  const startLeftResize = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
     const container = splitContainerRef.current;
     if (!container) return;
@@ -542,14 +553,40 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     const onMove = (moveEv: PointerEvent) => {
       const relX = moveEv.clientX - rect.left;
       const pct = (relX / rect.width) * 100;
-      setEditorSplitPct(Math.min(74, Math.max(40, Math.round(pct * 10) / 10)));
+      const maxLeft = Math.max(18, Math.min(32, 100 - (rightCollapsed ? 6 : rightSplitPct) - 34));
+      setLeftSplitPct(Math.min(maxLeft, Math.max(14, Math.round(pct * 10) / 10)));
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
     };
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+
+  const startRightResize = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const container = splitContainerRef.current;
+    if (!container) return;
+    const rect = container.getBoundingClientRect();
+    if (rect.width <= 0) return;
+
+    const onMove = (moveEv: PointerEvent) => {
+      const rightPx = rect.right - moveEv.clientX;
+      const pct = (rightPx / rect.width) * 100;
+      const maxRight = Math.max(22, Math.min(42, 100 - (leftCollapsed ? 6 : leftSplitPct) - 34));
+      setRightSplitPct(Math.min(maxRight, Math.max(18, Math.round(pct * 10) / 10)));
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   };
 
   const importActions: Array<{
@@ -1063,221 +1100,50 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         )}
 
-        {/* Agent-First Intelligence Board (4 interactive agents) */}
-        <AgentIntelligenceBoard
+        {/* STAGE 1 AI ANALYSIS DASHBOARD + STAGE 2 DRAGGABLE TOP BAR */}
+        <AnalysisDashboardDrawer
+          sourceLabel={sourceLabel}
+          githubMeta={githubMeta}
+          files={files}
+          languageSummary={languageSummary}
           analyzing={analyzing}
           report={report}
           visualSession={visualSession}
           analysisError={analysisError}
+          presentationKey={
+            visualSession && !visualSession.active ? visualSession.operationId : null
+          }
           selectedAgentId={selectedAgentId}
           onSelectAgent={(id) => setSelectedAgentId(id)}
           onCancelAnalysis={onCancelVisualSession}
+          metricsTotalUnresolved={metrics.totalUnresolved}
+          unresolvedCounts={metrics.unresolvedCounts}
+          verifiedFixedCount={metrics.verifiedFixedCount}
+          onSelectSeverityChip={(sev) => {
+            setSeverityFilter(sev);
+            setRightCollapsed(false);
+            setMobilePane('findings');
+          }}
         />
 
-        {/* Language & Repository Context Strip (Real Detected Languages + Context Edges) */}
-        <div
-          data-testid="language-context-strip"
-          className="px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-white/80 dark:bg-[#0D1118] shrink-0"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 text-zinc-600 dark:text-[#9BA4B0]">
-              <span className="font-semibold text-zinc-800 dark:text-[#E5E9F0] uppercase tracking-wider text-[10px]">
-                Languages
-              </span>
-              {languageSummary.slice(0, 5).map((item) => (
-                <span
-                  key={item.language}
-                  className="inline-flex items-center gap-1 font-mono-dev text-[11px] text-zinc-800 dark:text-[#D5DCE6] tabular-nums"
-                >
-                  <span className="capitalize font-sans font-medium">{item.language}</span>
-                  <span className="text-zinc-400 dark:text-[#6E788A]">·</span>
-                  <span>{item.fileCount}</span>
-                  {item.findingCount > 0 && (
-                    <span className="text-amber-600 dark:text-amber-300">
-                      ({item.findingCount} {item.findingCount === 1 ? 'issue' : 'issues'})
-                    </span>
-                  )}
-                </span>
-              ))}
-              {languageSummary.length > 5 && (
-                <span className="text-[10.5px] text-zinc-400">
-                  +{languageSummary.length - 5} more
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-3 shrink-0 tabular-nums text-[11px] text-zinc-500 dark:text-[#8E98A8]">
-              <span className="hidden sm:inline">
-                {projectStructure.folders.length}{' '}
-                {projectStructure.folders.length === 1 ? 'folder' : 'folders'} ·{' '}
-                {report?.contextSummary
-                  ? `${report.contextSummary.dependencyEdgesCount} edges · ${report.contextSummary.symbolsIndexedCount} symbols`
-                  : `${projectStructure.edges.length} module links`}
-              </span>
-              <button
-                type="button"
-                aria-expanded={contextPanelOpen}
-                onClick={() => setContextPanelOpen((v) => !v)}
-                className="inline-flex items-center gap-1 font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-              >
-                {contextPanelOpen ? (
-                  <ChevronDown className="w-3.5 h-3.5" />
-                ) : (
-                  <ChevronRight className="w-3.5 h-3.5" />
-                )}
-                <span>{contextPanelOpen ? 'Hide Context' : 'Context Graph'}</span>
-              </button>
-            </div>
-          </div>
-
-          {contextPanelOpen && (
-            <div className="mt-2 pt-2 border-t border-zinc-200/70 dark:border-[#242A34] grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]">
-              <div className="space-y-1.5">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                  Detected Languages &amp; Active Findings
-                </p>
-                <div className="flex flex-wrap gap-1.5">
-                  {languageSummary.map((item) => (
-                    <span
-                      key={item.language}
-                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-zinc-800 dark:text-[#E5E9F0] tabular-nums"
-                    >
-                      <span className="font-medium capitalize">{item.language}</span>
-                      <span className="text-zinc-500 dark:text-[#8E98A8]">
-                        {item.fileCount} {item.fileCount === 1 ? 'file' : 'files'}
-                      </span>
-                      {item.findingCount > 0 && (
-                        <span className="text-amber-600 dark:text-amber-300 font-medium">
-                          · {item.findingCount} active
-                        </span>
-                      )}
-                    </span>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-1.5">
-                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                  Real Project Imports &amp; Module Links ({projectStructure.edges.length})
-                </p>
-                {projectStructure.edges.length > 0 ? (
-                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
-                    {projectStructure.edges.slice(0, 8).map((edge) => (
-                      <button
-                        key={`${edge.fromPath}->${edge.toPath}`}
-                        type="button"
-                        onClick={() => onSelectTab(edge.toPath)}
-                        title={`Open ${edge.toPath}`}
-                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] hover:border-sky-500/45 text-[10.5px] font-mono-dev text-zinc-700 dark:text-[#C8D0DC] cursor-pointer"
-                      >
-                        <span className="truncate max-w-[110px]">
-                          {edge.fromPath.split('/').pop()}
-                        </span>
-                        <span className="text-sky-500">→</span>
-                        <span className="truncate max-w-[110px]">
-                          {edge.toPath.split('/').pop()}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                ) : (
-                  <p className="text-zinc-500 dark:text-[#8E98A8]">
-                    Standalone files loaded ({projectStructure.nodes.length} indexed).
-                  </p>
-                )}
-              </div>
-            </div>
-          )}
-        </div>
-
-        {/* B. COMPACT ANALYSIS OVERVIEW — 5 SEVERITY SUMMARY CARDS */}
-        <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#0B0E14] shrink-0">
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
-            {(
-              [
-                {
-                  id: 'all' as const,
-                  label: 'Total Findings',
-                  count: metrics.totalUnresolved,
-                  subtext:
-                    metrics.verifiedFixedCount > 0
-                      ? `${metrics.verifiedFixedCount} verified fixed`
-                      : report
-                        ? `${report.filesScanned} files scanned`
-                        : 'Run review',
-                  tone: 'border-cyan-500/25 bg-cyan-500/[0.06] text-cyan-700 dark:text-cyan-300',
-                  activeRing: 'ring-1 ring-inset ring-cyan-500/75 border-cyan-500/55',
-                },
-                {
-                  id: 'critical' as const,
-                  label: 'Critical',
-                  count: metrics.unresolvedCounts.critical,
-                  subtext: 'Immediate risk',
-                  tone: 'border-rose-500/25 bg-rose-500/[0.07] text-rose-600 dark:text-rose-400',
-                  activeRing: 'ring-1 ring-inset ring-rose-500/80 border-rose-500/60',
-                },
-                {
-                  id: 'high' as const,
-                  label: 'High',
-                  count: metrics.unresolvedCounts.high,
-                  subtext: 'Priority fix',
-                  tone: 'border-orange-500/25 bg-orange-500/[0.07] text-orange-600 dark:text-orange-400',
-                  activeRing: 'ring-1 ring-inset ring-orange-500/80 border-orange-500/60',
-                },
-                {
-                  id: 'medium' as const,
-                  label: 'Medium',
-                  count: metrics.unresolvedCounts.medium,
-                  subtext: 'Moderate risk',
-                  tone: 'border-amber-500/25 bg-amber-500/[0.07] text-amber-700 dark:text-amber-300',
-                  activeRing: 'ring-1 ring-inset ring-amber-500/80 border-amber-500/60',
-                },
-                {
-                  id: 'low' as const,
-                  label: 'Low',
-                  count: metrics.unresolvedCounts.low,
-                  subtext: 'Hardening',
-                  tone: 'border-blue-500/25 bg-blue-500/[0.07] text-blue-600 dark:text-blue-400',
-                  activeRing: 'ring-1 ring-inset ring-blue-500/80 border-blue-500/60',
-                },
-              ]
-            ).map((card) => {
-              const isActive = severityFilter === card.id;
-              return (
-                <button
-                  key={card.id}
-                  type="button"
-                  onClick={() => {
-                    const next = card.id === 'all' || severityFilter === card.id ? 'all' : card.id;
-                    setSeverityFilter(next);
-                    setMobilePane('findings');
-                  }}
-                  aria-pressed={isActive}
-                  className={`rounded-xl border px-3 py-2 text-left transition-all cursor-pointer ${card.tone} ${
-                    isActive ? card.activeRing : 'hover:brightness-105'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[10.5px] font-medium uppercase tracking-wider opacity-80">
-                      {card.label}
-                    </span>
-                    <span className="text-base font-semibold tabular-nums leading-none">
-                      {report ? card.count : '—'}
-                    </span>
-                  </div>
-                  <p className="text-[10px] text-zinc-500 dark:text-[#8E98A8] mt-1 truncate">
-                    {card.subtext}
-                  </p>
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Mobile / Tablet Pane Switcher */}
-        <div className="lg:hidden px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0F131A] flex items-center gap-1.5 shrink-0">
+        {/* Mobile (< md) 3-Tab Switcher */}
+        <div className="md:hidden px-3 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0F131A] flex items-center gap-1.5 shrink-0">
           <button
             type="button"
+            data-testid="mobile-tab-files"
+            onClick={() => setMobilePane('files')}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
+              mobilePane === 'files'
+                ? 'bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
+                : 'text-zinc-600 dark:text-[#9BA4B0]'
+            }`}
+          >
+            <FolderTree className="w-3.5 h-3.5" />
+            <span>Files ({files.length})</span>
+          </button>
+          <button
+            type="button"
+            data-testid="mobile-tab-code"
             onClick={() => setMobilePane('editor')}
             className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
               mobilePane === 'editor'
@@ -1286,10 +1152,11 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             }`}
           >
             <Code2 className="w-3.5 h-3.5" />
-            <span>Source Editor</span>
+            <span>Code</span>
           </button>
           <button
             type="button"
+            data-testid="mobile-tab-findings"
             onClick={() => setMobilePane('findings')}
             className={`flex-1 inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg text-xs font-medium cursor-pointer ${
               mobilePane === 'findings'
@@ -1298,21 +1165,143 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             }`}
           >
             <ShieldAlert className="w-3.5 h-3.5" />
-            <span>Findings ({metrics.totalUnresolved})</span>
+            <span>
+              Findings ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
+            </span>
           </button>
         </div>
 
-        {/* C. MAIN WORKSPACE — RESIZABLE TWO-PANEL SPLIT LAYOUT */}
+        {/* Tablet (md to lg) Collapsible Structure & Findings Bar */}
+        <div className="hidden md:flex lg:hidden px-3 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0F131A] items-center justify-between gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setTabletLeftOpen((v) => !v)}
+            aria-expanded={tabletLeftOpen}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer ${
+              tabletLeftOpen
+                ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                : 'border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] text-zinc-700 dark:text-[#D5DCE6]'
+            }`}
+          >
+            <FolderTree className="w-3.5 h-3.5" />
+            <span>{tabletLeftOpen ? 'Hide Files' : `Files (${files.length})`}</span>
+          </button>
+
+          <span className="text-[11px] font-mono-dev text-zinc-500 dark:text-[#8E98A8] truncate">
+            {activeFile?.path || 'Select a file'}
+          </span>
+
+          <button
+            type="button"
+            onClick={() => setTabletRightOpen((v) => !v)}
+            aria-expanded={tabletRightOpen}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-xs font-medium cursor-pointer ${
+              tabletRightOpen
+                ? 'border-cyan-500/40 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                : 'border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] text-zinc-700 dark:text-[#D5DCE6]'
+            }`}
+          >
+            <ShieldAlert className="w-3.5 h-3.5" />
+            <span>
+              Findings ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
+            </span>
+          </button>
+        </div>
+
+        {/* STAGE 2: THREE-PANEL IDE WORKSPACE */}
         <div
           ref={splitContainerRef}
-          className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden"
+          data-testid="stage2-ide-workspace"
+          className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden bg-white dark:bg-[#080B10]"
         >
-          {/* LEFT PANEL: SOURCE CODE EDITOR */}
+          {/* LEFT PANEL: PROJECT STRUCTURE (~20% Desktop, collapsible & resizable) */}
+          {leftCollapsed ? (
+            <div className="hidden lg:flex w-9 shrink-0 flex-col items-center py-2.5 gap-2 border-r border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50 dark:bg-[#0A0E14]">
+              <button
+                type="button"
+                onClick={() => setLeftCollapsed(false)}
+                title="Expand Project Structure"
+                aria-label="Expand Project Structure"
+                className="p-1.5 rounded-md text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-[#171D28] cursor-pointer"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+              <span className="[writing-mode:vertical-rl] rotate-180 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#7E899B] select-none">
+                Project Files ({files.length})
+              </span>
+            </div>
+          ) : (
+            <aside
+              data-testid="ide-left-structure-panel"
+              aria-label="Project Structure"
+              style={{ ['--left-w' as string]: `${leftSplitPct}%` }}
+              className={`${
+                mobilePane === 'files' ? 'flex' : 'hidden'
+              } ${
+                tabletLeftOpen ? 'md:flex md:w-[230px]' : 'md:hidden'
+              } lg:flex lg:w-[var(--left-w)] lg:min-w-[200px] min-h-0 flex-1 md:flex-none flex-col overflow-hidden border-r border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50/95 dark:bg-[#0A0E14]`}
+            >
+              <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-[#1E2532] flex items-center justify-between gap-2 shrink-0">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <FolderTree className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
+                  <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-800 dark:text-[#E5E9F0] truncate">
+                    {sourceLabel || 'Project'}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <span className="text-[10.5px] font-mono-dev text-zinc-500 dark:text-[#8E98A8] tabular-nums">
+                    {files.length}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLeftCollapsed(true)}
+                    title="Collapse Project Structure"
+                    aria-label="Collapse Project Structure"
+                    className="hidden lg:inline-flex p-1 rounded-md text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#171D28] cursor-pointer"
+                  >
+                    <PanelLeftClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 p-2 overflow-hidden flex flex-col">
+                <FileExplorerTree
+                  fillHeight={true}
+                  files={files}
+                  activeFilePath={activeFilePath}
+                  findings={
+                    report && !analyzing
+                      ? report.findings
+                      : visualSession?.liveFindings || report?.findings || []
+                  }
+                  onSelectFile={(fp) => {
+                    onSelectTab(fp);
+                    setMobilePane('editor');
+                  }}
+                  onRemoveFile={onRemoveFile}
+                />
+              </div>
+            </aside>
+          )}
+
+          {/* LEFT RESIZE HANDLE */}
+          {!leftCollapsed && (
+            <div
+              onPointerDown={startLeftResize}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize project structure and editor panels"
+              title="Drag horizontally to resize Project Structure"
+              className="hidden lg:flex w-1 shrink-0 items-center justify-center bg-zinc-200/60 dark:bg-[#161C26] hover:bg-cyan-500/70 transition-colors cursor-col-resize select-none"
+            />
+          )}
+
+          {/* CENTRE PANEL: SOURCE CODE EDITOR (~54% Desktop, flex-1) */}
           <div
-            style={{ ['--split-w' as string]: `${editorSplitPct}%` }}
+            data-testid="ide-center-editor-panel"
             className={`${
-              mobilePane === 'editor' ? 'flex' : 'hidden lg:flex'
-            } lg:w-[var(--split-w)] min-w-0 min-h-0 flex-1 lg:flex-none flex-col overflow-hidden bg-white dark:bg-[#080B10]`}
+              mobilePane === 'editor' ? 'flex' : 'hidden md:flex'
+            } flex-1 min-w-0 min-h-0 flex-col overflow-hidden bg-white dark:bg-[#080B10]`}
           >
             {/* Open File Tabs + Overflow File Switcher */}
             {openTabs.length > 0 && (
@@ -1568,62 +1557,91 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             </div>
           </div>
 
-          {/* ADJUSTABLE HORIZONTAL SPLIT HANDLE */}
-          <div
-            onPointerDown={startSplitResize}
-            role="separator"
-            aria-orientation="vertical"
-            aria-label="Resize editor and findings panels"
-            title="Drag horizontally to resize panels"
-            className="hidden lg:flex w-1.5 shrink-0 items-center justify-center bg-zinc-200/75 dark:bg-[#1E242E] hover:bg-sky-500/70 transition-colors cursor-col-resize select-none"
-          >
-            <span className="w-[2px] h-10 rounded-full bg-zinc-400/60 dark:bg-zinc-600/80" />
-          </div>
-
-          {/* RIGHT PANEL: DEDICATED FINDINGS, INSPECTION & REPAIR PANEL */}
-          <div
-            className={`${
-              mobilePane === 'findings' ? 'flex' : 'hidden lg:flex'
-            } flex-1 min-w-0 min-h-0 flex-col overflow-hidden`}
-          >
-            <FindingsRepairPanel
-              files={files}
-              repairedFilePaths={repairedFilePaths}
-              report={report}
-              analyzing={analyzing}
-              demoLoading={demoLoading}
-              analysisError={analysisError}
-              uploadProgress={uploadProgress}
-              liveStream={liveStream}
-              severityFilter={severityFilter}
-              onSeverityFilterChange={setSeverityFilter}
-              agentFilter={agentFilter}
-              onAgentFilterChange={setAgentFilter}
-              selectedFinding={selectedFinding}
-              onSelectFinding={onSelectFinding}
-              decisions={decisions}
-              onSetDecision={handleSetDecision}
-              fixLedger={fixLedger}
-              generatingFixId={generatingFixId}
-              verifyingFindingId={verifyingFindingId}
-              fixError={fixError}
-              repairBatchProgress={repairBatchProgress}
-              metrics={metrics}
-              githubMeta={githubMeta}
-              onRequestFix={onRequestFix}
-              onConfirmApplyFix={onConfirmApplyFix}
-              onVerifyFix={onVerifyFix}
-              onRejectFix={onRejectFix}
-              onDiscardFixError={onDiscardFix}
-              onPreviewStoredFix={onPreviewStoredFix}
-              onStartFixAllWorkflow={onRepairAllFindings}
-              onOpenBatchPreviewModal={() => setBatchModalOpen(true)}
-              onCancelRepairBatch={onCancelRepairBatch}
-              onRevertFileToOriginal={onRevertFileToOriginal}
-              onAskAiAboutFinding={onAskAiAboutFinding}
-              onPublishPrReview={onPublishPrReview}
+          {/* RIGHT RESIZE HANDLE */}
+          {!rightCollapsed && (
+            <div
+              onPointerDown={startRightResize}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize editor and findings panels"
+              title="Drag horizontally to resize Error Analysis"
+              className="hidden lg:flex w-1 shrink-0 items-center justify-center bg-zinc-200/60 dark:bg-[#161C26] hover:bg-cyan-500/70 transition-colors cursor-col-resize select-none"
             />
-          </div>
+          )}
+
+          {/* RIGHT PANEL: ERROR ANALYSIS (~26% Desktop, collapsible & resizable) */}
+          {rightCollapsed ? (
+            <div className="hidden lg:flex w-9 shrink-0 flex-col items-center py-2.5 gap-2 border-l border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50 dark:bg-[#0A0E14]">
+              <button
+                type="button"
+                onClick={() => setRightCollapsed(false)}
+                title="Expand Error Analysis panel"
+                aria-label="Expand Error Analysis panel"
+                className="p-1.5 rounded-md text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-[#171D28] cursor-pointer"
+              >
+                <PanelRightOpen className="w-4 h-4" />
+              </button>
+              <span className="[writing-mode:vertical-rl] text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#7E899B] select-none tabular-nums">
+                Findings ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
+              </span>
+            </div>
+          ) : (
+            <aside
+              data-testid="ide-right-findings-panel"
+              aria-label="Error Analysis"
+              style={{ ['--right-w' as string]: `${rightSplitPct}%` }}
+              className={`${
+                mobilePane === 'findings' ? 'flex' : 'hidden'
+              } ${
+                tabletRightOpen ? 'md:flex md:w-[310px]' : 'md:hidden'
+              } lg:flex lg:w-[var(--right-w)] lg:min-w-[260px] flex-1 md:flex-none min-w-0 min-h-0 flex-col overflow-hidden border-l border-zinc-200/80 dark:border-[#1E2532]`}
+            >
+              <FindingsRepairPanel
+                files={files}
+                projectEdges={projectStructure.edges}
+                repairedFilePaths={repairedFilePaths}
+                report={report}
+                analyzing={analyzing}
+                demoLoading={demoLoading}
+                analysisError={analysisError}
+                visualStagePhase={visualSession?.stagePhase ?? null}
+                uploadProgress={uploadProgress}
+                liveStream={liveStream}
+                severityFilter={severityFilter}
+                onSeverityFilterChange={setSeverityFilter}
+                agentFilter={agentFilter}
+                onAgentFilterChange={setAgentFilter}
+                selectedFinding={selectedFinding}
+                onSelectFinding={onSelectFinding}
+                onOpenFile={(fp) => {
+                  onSelectTab(fp);
+                  setMobilePane('editor');
+                }}
+                onCollapsePanel={() => setRightCollapsed(true)}
+                decisions={decisions}
+                onSetDecision={handleSetDecision}
+                fixLedger={fixLedger}
+                generatingFixId={generatingFixId}
+                verifyingFindingId={verifyingFindingId}
+                fixError={fixError}
+                repairBatchProgress={repairBatchProgress}
+                metrics={metrics}
+                githubMeta={githubMeta}
+                onRequestFix={onRequestFix}
+                onConfirmApplyFix={onConfirmApplyFix}
+                onVerifyFix={onVerifyFix}
+                onRejectFix={onRejectFix}
+                onDiscardFixError={onDiscardFix}
+                onPreviewStoredFix={onPreviewStoredFix}
+                onStartFixAllWorkflow={onRepairAllFindings}
+                onOpenBatchPreviewModal={() => setBatchModalOpen(true)}
+                onCancelRepairBatch={onCancelRepairBatch}
+                onRevertFileToOriginal={onRevertFileToOriginal}
+                onAskAiAboutFinding={onAskAiAboutFinding}
+                onPublishPrReview={onPublishPrReview}
+              />
+            </aside>
+          )}
         </div>
 
         {/* Batch Fix All Step 3–5 Preview & Application Modal */}
@@ -1776,7 +1794,6 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
         />
       )}
-      {!isVisualOverlayActive && progressWidget}
     </div>
   );
 };

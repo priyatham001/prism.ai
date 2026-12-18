@@ -190,7 +190,16 @@ interface FileExplorerTreeProps {
   onSelectFile: (path: string) => void;
   onRemoveFile?: (path: string) => void;
   compact?: boolean;
+  fillHeight?: boolean;
 }
+
+type FlatTreeRow =
+  | { kind: 'folder'; node: TreeFolderNode; depth: number; isCollapsed: boolean }
+  | { kind: 'file'; node: TreeFileNode; depth: number };
+
+const VIRTUAL_ROW_THRESHOLD = 100;
+const VIRTUAL_ROW_HEIGHT = 28;
+const VIRTUAL_OVERSCAN = 14;
 
 export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
   files,
@@ -199,9 +208,13 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
   onSelectFile,
   onRemoveFile,
   compact = false,
+  fillHeight = false,
 }) => {
   const [filter, setFilter] = useState('');
   const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(520);
+  const scrollRef = React.useRef<HTMLDivElement | null>(null);
 
   const filteredFiles = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -225,6 +238,41 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
     return paths;
   }, [tree]);
 
+  const flatRows = useMemo(() => {
+    const rows: FlatTreeRow[] = [];
+    const hasFilter = Boolean(filter.trim());
+    const walk = (nodes: TreeNode[], depth: number) => {
+      for (const node of nodes) {
+        if (node.kind === 'folder') {
+          const isCollapsed = hasFilter ? false : Boolean(collapsedFolders[node.path]);
+          rows.push({ kind: 'folder', node, depth, isCollapsed });
+          if (!isCollapsed) {
+            walk(node.children, depth + 1);
+          }
+        } else {
+          rows.push({ kind: 'file', node, depth });
+        }
+      }
+    };
+    walk(tree, 0);
+    return rows;
+  }, [collapsedFolders, filter, tree]);
+
+  React.useEffect(() => {
+    const el = scrollRef.current;
+    if (!el || typeof ResizeObserver === 'undefined') return;
+    setViewportHeight(el.clientHeight || 520);
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        if (entry.contentRect.height > 0) {
+          setViewportHeight(entry.contentRect.height);
+        }
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
   const anyExpanded = allFolderPaths.some((p) => !collapsedFolders[p]);
 
   const toggleAll = () => {
@@ -244,92 +292,89 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
     }));
   };
 
-  const renderNodes = (nodes: TreeNode[], depth = 0): React.ReactNode => {
-    return nodes.map((node) => {
-      if (node.kind === 'folder') {
-        const isCollapsed = filter.trim() ? false : Boolean(collapsedFolders[node.path]);
-        return (
-          <div key={`folder:${node.path}`}>
-            <button
-              type="button"
-              onClick={() => toggleFolder(node.path)}
-              style={{ paddingLeft: `${8 + depth * 12}px` }}
-              className="w-full pr-2 py-1 rounded-md flex items-center gap-1.5 text-left text-[12px] text-zinc-700 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/50 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
-              title={node.path}
-            >
-              {isCollapsed ? (
-                <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
-              )}
-              {isCollapsed ? (
-                <Folder className="w-3.5 h-3.5 text-amber-500/80 shrink-0" />
-              ) : (
-                <FolderOpen className="w-3.5 h-3.5 text-amber-500/90 shrink-0" />
-              )}
-              <span className="truncate flex-1 font-medium">{node.name}</span>
-              {node.findingCount > 0 && (
-                <span className="text-[10px] tabular-nums px-1.5 py-0.2 rounded bg-zinc-200/80 dark:bg-[#171B22] text-zinc-700 dark:text-[#9BA4B0] shrink-0">
-                  {node.findingCount}
-                </span>
-              )}
-            </button>
-            {!isCollapsed && <div>{renderNodes(node.children, depth + 1)}</div>}
-          </div>
-        );
-      }
-
-      const active = node.path === activeFilePath;
+  const renderRow = (row: FlatTreeRow) => {
+    if (row.kind === 'folder') {
+      const { node, depth, isCollapsed } = row;
       return (
-        <div
-          key={`file:${node.path}`}
-          className={`group flex items-center gap-0.5 rounded-md transition-all duration-150 ${
-            active
-              ? 'bg-indigo-500/12 dark:bg-indigo-500/16 text-zinc-950 dark:text-[#F4F6F8] font-medium ring-1 ring-inset ring-indigo-500/25'
-              : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/45 dark:hover:bg-[#171B22]/75'
-          }`}
+        <button
+          key={`folder:${node.path}`}
+          type="button"
+          onClick={() => toggleFolder(node.path)}
+          style={{ paddingLeft: `${8 + depth * 12}px` }}
+          className="w-full h-[28px] pr-2 rounded-md flex items-center gap-1.5 text-left text-[12px] text-zinc-700 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/50 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
+          title={node.path}
         >
+          {isCollapsed ? (
+            <ChevronRight className="w-3.5 h-3.5 shrink-0 opacity-70" />
+          ) : (
+            <ChevronDown className="w-3.5 h-3.5 shrink-0 opacity-70" />
+          )}
+          {isCollapsed ? (
+            <Folder className="w-3.5 h-3.5 text-amber-500/80 shrink-0" />
+          ) : (
+            <FolderOpen className="w-3.5 h-3.5 text-amber-500/90 shrink-0" />
+          )}
+          <span className="truncate flex-1 font-medium">{node.name}</span>
+          {node.findingCount > 0 && (
+            <span className="text-[10px] tabular-nums px-1.5 py-0.2 rounded bg-zinc-200/80 dark:bg-[#171B22] text-zinc-700 dark:text-[#9BA4B0] shrink-0">
+              {node.findingCount}
+            </span>
+          )}
+        </button>
+      );
+    }
+
+    const { node, depth } = row;
+    const active = node.path === activeFilePath;
+    return (
+      <div
+        key={`file:${node.path}`}
+        className={`group h-[28px] flex items-center gap-0.5 rounded-md transition-colors duration-150 ${
+          active
+            ? 'bg-cyan-500/12 dark:bg-cyan-500/16 text-zinc-950 dark:text-[#F4F6F8] font-medium ring-1 ring-inset ring-cyan-500/35'
+            : 'text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/45 dark:hover:bg-[#171B22]/75'
+        }`}
+      >
+        <button
+          type="button"
+          onClick={() => onSelectFile(node.path)}
+          style={{ paddingLeft: `${22 + depth * 12}px` }}
+          title={node.path}
+          className="flex-1 min-w-0 h-full pr-1 flex items-center gap-2 text-left text-[12px] cursor-pointer"
+        >
+          {renderLanguageIcon(node.file.language)}
+          <span className="truncate flex-1 font-mono-dev text-[11.5px]">{node.name}</span>
+          {node.file.changed && (
+            <span
+              title="Modified in workspace"
+              className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+            />
+          )}
+          {node.findingCount > 0 && (
+            <span className="inline-flex items-center gap-1 shrink-0">
+              <span className={`w-1.5 h-1.5 rounded-full ${getSeverityDotClass(node.maxSeverity)}`} />
+              <span className="text-[10px] tabular-nums text-zinc-500 dark:text-[#9BA4B0]">
+                {node.findingCount}
+              </span>
+            </span>
+          )}
+        </button>
+        {onRemoveFile && (
           <button
             type="button"
-            onClick={() => onSelectFile(node.path)}
-            style={{ paddingLeft: `${22 + depth * 12}px` }}
-            title={node.path}
-            className="flex-1 min-w-0 pr-1 py-1.5 flex items-center gap-2 text-left text-[12px] cursor-pointer"
+            onClick={(e) => {
+              e.stopPropagation();
+              onRemoveFile(node.path);
+            }}
+            title={`Remove ${node.name} from workspace`}
+            aria-label={`Remove ${node.name}`}
+            className="p-1 mr-1 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-200/80 dark:hover:bg-white/[0.08] transition-opacity cursor-pointer shrink-0"
           >
-            {renderLanguageIcon(node.file.language)}
-            <span className="truncate flex-1 font-mono-dev text-[11.5px]">{node.name}</span>
-            {node.file.changed && (
-              <span
-                title="Modified in workspace"
-                className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-              />
-            )}
-            {node.findingCount > 0 && (
-              <span className="inline-flex items-center gap-1 shrink-0">
-                <span className={`w-1.5 h-1.5 rounded-full ${getSeverityDotClass(node.maxSeverity)}`} />
-                <span className="text-[10px] tabular-nums text-zinc-500 dark:text-[#9BA4B0]">
-                  {node.findingCount}
-                </span>
-              </span>
-            )}
+            <X className="w-3 h-3" />
           </button>
-          {onRemoveFile && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                onRemoveFile(node.path);
-              }}
-              title={`Remove ${node.name} from workspace`}
-              aria-label={`Remove ${node.name}`}
-              className="p-1 mr-1 rounded opacity-0 group-hover:opacity-100 focus:opacity-100 text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-zinc-200/80 dark:hover:bg-white/[0.08] transition-opacity cursor-pointer shrink-0"
-            >
-              <X className="w-3 h-3" />
-            </button>
-          )}
-        </div>
-      );
-    });
+        )}
+      </div>
+    );
   };
 
   if (files.length === 0) {
@@ -340,20 +385,47 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
     );
   }
 
+  const useVirtualization = flatRows.length > VIRTUAL_ROW_THRESHOLD;
+  const startIdx = useVirtualization
+    ? Math.max(0, Math.floor(scrollTop / VIRTUAL_ROW_HEIGHT) - VIRTUAL_OVERSCAN)
+    : 0;
+  const visibleCount = useVirtualization
+    ? Math.ceil(viewportHeight / VIRTUAL_ROW_HEIGHT) + VIRTUAL_OVERSCAN * 2
+    : flatRows.length;
+  const endIdx = useVirtualization
+    ? Math.min(flatRows.length, startIdx + visibleCount)
+    : flatRows.length;
+  const visibleRows = useVirtualization ? flatRows.slice(startIdx, endIdx) : flatRows;
+  const topPad = useVirtualization ? startIdx * VIRTUAL_ROW_HEIGHT : 0;
+  const bottomPad = useVirtualization ? Math.max(0, (flatRows.length - endIdx) * VIRTUAL_ROW_HEIGHT) : 0;
+
   return (
-    <div className="space-y-1.5">
+    <div className={fillHeight ? 'flex flex-col h-full min-h-0 gap-2' : 'space-y-1.5'}>
       {!compact && (
-        <div className="flex items-center gap-1.5">
+        <div className="flex items-center gap-1.5 shrink-0">
           <div className="relative flex-1">
             <Search className="w-3 h-3 text-zinc-400 dark:text-[#9BA4B0] absolute left-2 top-1/2 -translate-y-1/2 pointer-events-none" />
             <input
               type="text"
               value={filter}
-              onChange={(e) => setFilter(e.target.value)}
+              onChange={(e) => {
+                setFilter(e.target.value);
+                setScrollTop(0);
+              }}
               placeholder="Filter files..."
               aria-label="Filter project files"
-              className="w-full pl-6 pr-2 py-1 rounded-md border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] text-[11px] text-zinc-800 dark:text-[#F4F6F8] placeholder:text-zinc-400 dark:placeholder:text-[#9BA4B0]/70 focus:outline-none focus:border-sky-500/60"
+              className="w-full pl-6 pr-6 py-1 rounded-md border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] text-[11px] text-zinc-800 dark:text-[#F4F6F8] placeholder:text-zinc-400 dark:placeholder:text-[#9BA4B0]/70 focus:outline-none focus:border-cyan-500/60"
             />
+            {filter && (
+              <button
+                type="button"
+                onClick={() => setFilter('')}
+                aria-label="Clear file filter"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
           </div>
           {allFolderPaths.length > 0 && (
             <button
@@ -361,7 +433,7 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
               onClick={toggleAll}
               title={anyExpanded ? 'Collapse all folders' : 'Expand all folders'}
               aria-label={anyExpanded ? 'Collapse all folders' : 'Expand all folders'}
-              className="p-1.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-900 dark:hover:text-[#F4F6F8] cursor-pointer"
+              className="p-1.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-900 dark:hover:text-[#F4F6F8] cursor-pointer shrink-0"
             >
               <ChevronsUpDown className="w-3 h-3" />
             </button>
@@ -369,9 +441,29 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
         </div>
       )}
 
-      <div className="space-y-0.5 pr-0.5">
-        {tree.length > 0 ? (
-          renderNodes(tree)
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          if (useVirtualization) {
+            setScrollTop(e.currentTarget.scrollTop);
+          }
+        }}
+        className={
+          fillHeight
+            ? 'flex-1 min-h-0 overflow-y-auto pr-0.5 space-y-0.5'
+            : useVirtualization
+              ? 'max-h-[420px] overflow-y-auto pr-0.5 space-y-0.5'
+              : 'space-y-0.5 pr-0.5'
+        }
+      >
+        {flatRows.length > 0 ? (
+          useVirtualization ? (
+            <div style={{ paddingTop: `${topPad}px`, paddingBottom: `${bottomPad}px` }}>
+              {visibleRows.map((row) => renderRow(row))}
+            </div>
+          ) : (
+            visibleRows.map((row) => renderRow(row))
+          )
         ) : (
           <p className="px-2 py-1.5 text-[11px] text-zinc-500 dark:text-[#9BA4B0]">
             No files match &quot;{filter}&quot;

@@ -327,19 +327,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
                   <span className="inline-flex items-center gap-1 font-semibold text-zinc-900 dark:text-zinc-100">
                     <ShieldAlert className="w-3.5 h-3.5 text-sky-500" aria-hidden="true" />
-                    <span>{codeReport.summary.total} Total</span>
+                    <span>
+                      {codeReport.summaryCounts.critical +
+                        codeReport.summaryCounts.high +
+                        codeReport.summaryCounts.medium +
+                        codeReport.summaryCounts.low}{' '}
+                      Total
+                    </span>
                   </span>
                   <span className="px-2 py-0.5 rounded border border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-medium">
-                    {codeReport.summary.critical} Critical
+                    {codeReport.summaryCounts.critical} Critical
                   </span>
                   <span className="px-2 py-0.5 rounded border border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-300 font-medium">
-                    {codeReport.summary.high} High
+                    {codeReport.summaryCounts.high} High
                   </span>
                   <span className="px-2 py-0.5 rounded border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-medium">
-                    {codeReport.summary.medium} Medium
+                    {codeReport.summaryCounts.medium} Medium
                   </span>
                   <span className="px-2 py-0.5 rounded border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-medium">
-                    {codeReport.summary.low} Low
+                    {codeReport.summaryCounts.low} Low
                   </span>
                 </div>
               ) : (

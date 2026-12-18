@@ -960,7 +960,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       activeOperationIdRef.current = opId;
       setVisualSession({
         operationId: opId,
-        active: true,
+        active: false,
         uploadKind: classified.uploadKind,
         objectTitle: classified.objectTitle,
         objectSubtitle: classified.objectSubtitle,
@@ -1042,7 +1042,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setUploadProgress(null);
     setActiveTaskCount(0);
     setProcessingStatusLabel(null);
-    setVisualSession(null);
+    setVisualSession((prev) => {
+      if (!prev || prev.files.length === 0) return null;
+      return {
+        ...prev,
+        active: false,
+        stagePhase: 'cancelled',
+        activeAgents: [],
+      };
+    });
   }, []);
 
   const handleEnterWorkspaceFromVisual = useCallback(() => {
@@ -4014,6 +4022,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   preferredAgentFilter={preferredAgentFilter}
                   onSelectTab={(path) => openFileTab(path)}
                   onCloseTab={closeFileTab}
+                  onRemoveFile={handleRemoveCodeFile}
                   onUpdateFileContent={(path, nextContent) => {
                     setCodeFiles((prev) =>
                       prev.map((f) =>
