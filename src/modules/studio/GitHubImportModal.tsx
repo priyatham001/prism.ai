@@ -36,6 +36,7 @@ import type {
   GitHubRepoDetails,
   GitHubRepoItem,
 } from '../../types/contracts';
+import { openPendingOAuthPopup } from '../../auth/authClient';
 import {
   WorkspaceApiError,
   disconnectGitHub,
@@ -51,6 +52,8 @@ import {
 interface GitHubImportModalProps {
   open: boolean;
   defaultTab?: 'browser' | 'pull_request';
+  initialConnectError?: string | null;
+  onClearInitialConnectError?: () => void;
   onClose: () => void;
   onImported: (result: {
     files: CodeProjectFile[];
@@ -87,6 +90,8 @@ function formatRelativeDate(iso: string | null | undefined): string {
 export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
   open,
   defaultTab = 'browser',
+  initialConnectError = null,
+  onClearInitialConnectError,
   onClose,
   onImported,
 }) => {
@@ -153,12 +158,17 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const connectInFlightRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open) {
       setActiveTab(defaultTab);
+      if (initialConnectError) {
+        setConnError({ message: initialConnectError });
+        onClearInitialConnectError?.();
+      }
     }
-  }, [open, defaultTab]);
+  }, [open, defaultTab, initialConnectError, onClearInitialConnectError]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -263,6 +273,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
           pollTimerRef.current = null;
         }
         popupRef.current = null;
+        connectInFlightRef.current = false;
         setConnectingOAuth(false);
         setConnError(null);
         setReposError(null);
@@ -273,6 +284,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
           pollTimerRef.current = null;
         }
         popupRef.current = null;
+        connectInFlightRef.current = false;
         setConnectingOAuth(false);
         setConnError({
           message: data.error || 'GitHub authorization did not complete.',
@@ -284,43 +296,74 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
   }, [open, loadConnection]);
 
   const handleConnectGitHub = async () => {
+    if (connectInFlightRef.current || connectingOAuth) return;
+    connectInFlightRef.current = true;
     setConnError(null);
     setConnectingOAuth(true);
+
+    // Open blank popup synchronously on the user's click gesture BEFORE awaiting /api/github/connect/url
+    const popup = openPendingOAuthPopup(
+      'prism-github-connect',
+      'Connect GitHub to PRISM AI',
+      'Preparing GitHub repository authorization...',
+    );
+
     try {
       const { url } = await getGitHubConnectUrl();
-      const width = 620;
-      const height = 740;
-      const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-      const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
 
-      const popup = window.open(
-        url,
-        'prism-github-connect',
-        `width=${width},height=${height},left=${left},top=${top},resizable=yes,scrollbars=yes`,
-      );
-      if (!popup) {
-        setConnectingOAuth(false);
-        setConnError({
-          message:
-            'Popup was blocked by your browser. Please allow popups for this site and click Connect GitHub again.',
-        });
+      // If browser blocked the popup, fall back cleanly to same-tab navigation
+      if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        try {
+          window.sessionStorage.setItem('prism_github_connect_return', 'modal');
+        } catch {
+          // Non-fatal
+        }
+        window.location.assign(url);
         return;
       }
 
       popupRef.current = popup;
+      try {
+        popup.location.replace(url);
+        popup.focus?.();
+      } catch {
+        try {
+          window.sessionStorage.setItem('prism_github_connect_return', 'modal');
+        } catch {
+          // Non-fatal
+        }
+        window.location.assign(url);
+        return;
+      }
+
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = window.setInterval(() => {
-        if (popup.closed) {
-          if (pollTimerRef.current) {
-            window.clearInterval(pollTimerRef.current);
-            pollTimerRef.current = null;
-          }
-          popupRef.current = null;
-          setConnectingOAuth(false);
-          void loadConnection();
+      pollTimerRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        if (pollTimerRef.current) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        popupRef.current = null;
+        connectInFlightRef.current = false;
+        setConnectingOAuth(false);
+        const updated = await loadConnection();
+        if (!updated?.connected || !updated.tokenValid) {
+          setConnError((prev) =>
+            prev ?? {
+              message: 'GitHub authorization was cancelled before completing.',
+            },
+          );
         }
       }, 450);
     } catch (err) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+      connectInFlightRef.current = false;
       setConnectingOAuth(false);
       const apiErr = err instanceof WorkspaceApiError ? err : null;
       setConnError({
@@ -512,9 +555,14 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             {/* GitHub Account Connection Badge */}
-            {connLoading && !connection ? (
+            {connectingOAuth ? (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-sky-500/30 bg-sky-500/10 text-[11px] text-sky-600 dark:text-sky-300">
+                <Loader2 className="w-3 h-3 animate-spin" />
+                <span>Connecting...</span>
+              </span>
+            ) : connLoading && !connection ? (
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] text-zinc-500">
                 <Loader2 className="w-3 h-3 animate-spin" />
                 <span>Checking GitHub...</span>
@@ -529,7 +577,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                   />
                 )}
                 <span className="font-medium text-emerald-700 dark:text-emerald-300">
-                  @{connection.account.login}
+                  Connected · @{connection.account.login}
                 </span>
                 {connection.grantAccessUrl && (
                   <a
@@ -537,23 +585,41 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                     target="_blank"
                     rel="noreferrer"
                     className="inline-flex items-center gap-0.5 text-[10px] text-zinc-600 dark:text-zinc-300 hover:underline"
-                    title="Manage organization or private repository access on GitHub"
+                    title="Manage repository access on GitHub"
                   >
-                    <span>Org Access</span>
+                    <span>Manage repository access</span>
                     <ExternalLink className="w-2.5 h-2.5" />
                   </a>
                 )}
                 <button
                   type="button"
+                  disabled={connectingOAuth || importing}
+                  onClick={() => void handleConnectGitHub()}
+                  className="text-[10px] text-zinc-600 dark:text-zinc-300 hover:underline cursor-pointer disabled:opacity-40"
+                  title="Reconnect GitHub account"
+                >
+                  Reconnect
+                </button>
+                <button
+                  type="button"
                   disabled={disconnecting || importing}
                   onClick={() => void handleDisconnectGitHub()}
                   className="inline-flex items-center gap-1 text-zinc-500 hover:text-rose-600 dark:hover:text-rose-400 cursor-pointer disabled:opacity-40"
-                  title="Disconnect GitHub account from repository importer"
+                  title="Disconnect GitHub account"
+                  aria-label="Disconnect GitHub"
                 >
                   <Unlink className="w-3 h-3" />
                 </button>
               </div>
-            ) : null}
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] text-zinc-500">
+                <span>
+                  {connection?.statusState === 'expired'
+                    ? 'Connection expired'
+                    : 'Not connected'}
+                </span>
+              </span>
+            )}
 
             {/* Mode Switcher */}
             <div className="hidden sm:flex items-center rounded-xl border border-zinc-200 dark:border-[#272D36] p-0.5 bg-white dark:bg-[#111419]">
@@ -877,11 +943,22 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
               </div>
 
               <div className="space-y-1.5">
+                <span className="inline-flex items-center px-2.5 py-0.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                  {connectingOAuth
+                    ? 'Connecting'
+                    : connection?.statusState === 'expired' ||
+                        connError?.code === 'GITHUB_TOKEN_EXPIRED'
+                      ? 'Connection expired'
+                      : 'Not connected'}
+                </span>
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
-                  Connect your GitHub account to import repositories.
+                  {connection?.statusState === 'expired' ||
+                  connError?.code === 'GITHUB_TOKEN_EXPIRED'
+                    ? 'Your GitHub authorization expired. Reconnect to continue.'
+                    : 'Connect your GitHub account to import repositories.'}
                 </h3>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                  Authorize PRISM AI separately from your PRISM AI login session. You will return directly to this dialog to browse personal & organization repositories, pick branches, and import full source trees.
+                  Authorize PRISM AI separately from your PRISM AI login session. You will return directly to this dialog to browse public & private repositories, choose branches, and import full source trees.
                 </p>
               </div>
 
@@ -911,8 +988,26 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                   ) : (
                     <Github className="w-4 h-4" />
                   )}
-                  <span>{connectingOAuth ? 'Waiting for GitHub...' : 'Connect GitHub'}</span>
+                  <span>
+                    {connectingOAuth
+                      ? 'Connecting...'
+                      : connection?.statusState === 'expired'
+                        ? 'Reconnect GitHub'
+                        : 'Connect GitHub'}
+                  </span>
                 </button>
+
+                {connection?.installUrl && (
+                  <a
+                    href={connection.installUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1.5 px-4 h-11 rounded-xl border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-white/[0.06]"
+                  >
+                    <span>Install GitHub App</span>
+                    <ExternalLink className="w-3.5 h-3.5" />
+                  </a>
+                )}
 
                 {connection && !connection.tokenValid && connection.connected && (
                   <button

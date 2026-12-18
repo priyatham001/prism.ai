@@ -9,6 +9,7 @@ import { AlertCircle, Loader2, RefreshCw } from 'lucide-react';
 import {
   AuthUser,
   consumeFirebaseRedirectResult,
+  consumePendingOAuthProvider,
   continueAsGuest,
   exchangeFirebaseIdToken,
   fetchCurrentUser,
@@ -160,6 +161,14 @@ function AppContent() {
       const introDone = hasCompletedIntro();
 
       if (serverSession.authenticated && serverSession.user) {
+        const pendingProvider = consumePendingOAuthProvider();
+        if (pendingProvider) {
+          try {
+            window.localStorage.setItem('prism_last_auth_provider', pendingProvider);
+          } catch {
+            // Ignore storage failure
+          }
+        }
         if (firebaseUser && firebaseUser.emailVerified && !serverSession.user.isGuest) {
           void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
         }

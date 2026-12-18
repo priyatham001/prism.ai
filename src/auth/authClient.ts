@@ -76,6 +76,76 @@ export function isTrustedOAuthOrigin(origin: string): boolean {
   return origin === window.location.origin;
 }
 
+const PENDING_OAUTH_STORAGE_KEY = 'prism_pending_oauth_provider';
+
+export function setPendingOAuthProvider(provider: OAuthProviderId | null): void {
+  try {
+    if (provider) {
+      window.sessionStorage.setItem(PENDING_OAUTH_STORAGE_KEY, provider);
+    } else {
+      window.sessionStorage.removeItem(PENDING_OAUTH_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export function consumePendingOAuthProvider(): OAuthProviderId | null {
+  try {
+    const val = window.sessionStorage.getItem(PENDING_OAUTH_STORAGE_KEY);
+    window.sessionStorage.removeItem(PENDING_OAUTH_STORAGE_KEY);
+    if (val === 'google' || val === 'github' || val === 'apple' || val === 'microsoft') {
+      return val;
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+  return null;
+}
+
+/**
+ * Opens an OAuth popup window synchronously inside a click handler before async work
+ * so browsers do not classify window.open() as an unrequested popup.
+ */
+export function openPendingOAuthPopup(
+  windowName: string,
+  title: string,
+  subtitle: string,
+): Window | null {
+  try {
+    const width = 560;
+    const height = 700;
+    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+    const popup = window.open(
+      'about:blank',
+      windowName,
+      `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes`,
+    );
+    if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+      return null;
+    }
+    try {
+      const esc = (s: string) =>
+        s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      popup.document.open();
+      popup.document.write(
+        `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(
+          title,
+        )}</title><style>body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#07080d;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;text-align:center;padding:24px;}h1{font-size:15px;font-weight:600;margin:0 0 8px;}p{font-size:13px;color:#94a3b8;margin:0;max-width:300px;line-height:1.5;}</style></head><body><h1>${esc(
+          title,
+        )}</h1><p>${esc(subtitle)}</p></body></html>`,
+      );
+      popup.document.close();
+    } catch {
+      // Cross-origin or sandbox restrictions on about:blank write are non-fatal
+    }
+    return popup;
+  } catch {
+    return null;
+  }
+}
+
 export function validateEmailFormat(email: string): boolean {
   return /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email.trim());
 }

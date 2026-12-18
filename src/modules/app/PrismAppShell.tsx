@@ -295,6 +295,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [adminDrawerOpen, setAdminDrawerOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
   const [adminTab, setAdminTab] = useState<'providers' | 'audit'>('providers');
+  const [githubConnectNotice, setGithubConnectNotice] = useState<{
+    status: 'success' | 'error';
+    message: string;
+  } | null>(null);
+  const [githubModalConnectError, setGithubModalConnectError] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [projects, setProjects] = useState<PrismProject[]>([]);
@@ -539,6 +544,59 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   useEffect(() => {
     void loadWorkspaceData();
   }, [loadWorkspaceData]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const status = params.get('github_connect');
+      if (!status) return;
+      const login = params.get('github_login') || '';
+      const errMsg = params.get('github_error') || '';
+      params.delete('github_connect');
+      params.delete('github_login');
+      params.delete('github_error');
+      const nextSearch = params.toString();
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ''}${window.location.hash || '#/app'}`,
+      );
+
+      let returnTarget = 'modal';
+      try {
+        returnTarget = window.sessionStorage.getItem('prism_github_connect_return') || 'modal';
+        window.sessionStorage.removeItem('prism_github_connect_return');
+      } catch {
+        // Non-fatal
+      }
+
+      if (returnTarget === 'integration') {
+        setActiveTab('github_integration');
+        setGithubConnectNotice(
+          status === 'success'
+            ? {
+                status: 'success',
+                message: login
+                  ? `Connected GitHub account @${login}.`
+                  : 'GitHub account connected successfully.',
+              }
+            : {
+                status: 'error',
+                message: errMsg || 'GitHub authorization could not be completed.',
+              },
+        );
+      } else {
+        setGithubModalPrMode(false);
+        setGithubModalOpen(true);
+        if (status !== 'success') {
+          setGithubModalConnectError(errMsg || 'GitHub authorization could not be completed.');
+        }
+      }
+    } catch {
+      // Non-fatal URL parse error
+    }
+  }, []);
 
   useEffect(() => {
     if (!modelMenuOpen) return;
@@ -4090,6 +4148,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   mode={activeTab}
                   githubMeta={githubMeta}
                   files={codeFiles}
+                  connectNotice={githubConnectNotice}
+                  onClearConnectNotice={() => setGithubConnectNotice(null)}
                   onImportGitHub={(prMode) => {
                     setGithubModalPrMode(Boolean(prMode));
                     setGithubModalOpen(true);
@@ -4355,6 +4415,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       <GitHubImportModal
         open={githubModalOpen}
         defaultTab={githubModalPrMode ? 'pull_request' : 'browser'}
+        initialConnectError={githubModalConnectError}
+        onClearInitialConnectError={() => setGithubModalConnectError(null)}
         onClose={() => setGithubModalOpen(false)}
         onImported={(result) => void handleGitHubImported(result)}
       />

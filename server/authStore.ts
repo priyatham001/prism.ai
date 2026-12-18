@@ -1055,35 +1055,98 @@ function getExtraAllowedOrigins(): string[] {
   return origins;
 }
 
+function isLocalhostHost(hostOrUrl: string): boolean {
+  try {
+    const parsed = hostOrUrl.includes('://')
+      ? new URL(hostOrUrl)
+      : new URL(`https://${hostOrUrl}`);
+    return (
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === '::1'
+    );
+  } catch {
+    return true;
+  }
+}
+
+function isVercelPreviewOrigin(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    const prodHost = (process.env['VERCEL_PROJECT_PRODUCTION_URL'] || '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '')
+      .toLowerCase();
+    const currentPreviewHost = (process.env['VERCEL_URL'] || '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '')
+      .toLowerCase();
+    if (prodHost && host === prodHost) return false;
+    if (currentPreviewHost && host === currentPreviewHost && currentPreviewHost !== prodHost) {
+      return true;
+    }
+    return /-git-[a-z0-9-]+\.vercel\.app$/i.test(host);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolves the canonical public base URL for OAuth redirect_uri and email links.
  * - In AI Studio / Cloud Run: ALWAYS uses process.env.APP_URL (never unreliable Nginx Host header).
- * - On Vercel (Production & Preview): uses APP_URL if set, else the verified Vercel host or VERCEL_PROJECT_PRODUCTION_URL.
+ * - On Vercel Production: prefers canonical APP_URL or VERCEL_PROJECT_PRODUCTION_URL and never leaks preview or localhost URLs.
+ * - On Vercel Preview: uses verified x-forwarded-host or VERCEL_URL.
  * - Locally: http://localhost:3000.
  */
 export function getAppUrl(req?: RequestLike): string {
-  // On Vercel, prefer the exact edge-verified x-forwarded-host if APP_URL is not explicitly pinned
   const configuredAppUrl = getConfiguredAppUrl();
+  const isVercelProd = process.env['VERCEL_ENV'] === 'production';
+
+  if (isVercelProd) {
+    if (
+      configuredAppUrl &&
+      !isLocalhostHost(configuredAppUrl) &&
+      !isVercelPreviewOrigin(configuredAppUrl)
+    ) {
+      return configuredAppUrl.replace(/^http:\/\//i, 'https://').replace(/\/+$/, '');
+    }
+    const prodHost = (process.env['VERCEL_PROJECT_PRODUCTION_URL'] || '')
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/+$/, '');
+    if (prodHost && !isLocalhostHost(prodHost)) {
+      return `https://${prodHost}`;
+    }
+  }
+
   if (!isVercel && configuredAppUrl) {
-    return configuredAppUrl;
+    return configuredAppUrl.replace(/\/+$/, '');
   }
 
   if (isVercel) {
-    // On Vercel, x-forwarded-host is overwritten by Vercel's edge router with the actual deployment/custom domain
-    const forwardedHost = normalizeHostHeader(req?.headers?.['x-forwarded-host'] || req?.headers?.['host']);
-    if (forwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(forwardedHost)) {
-      return `https://${forwardedHost}`;
+    const forwardedHost = normalizeHostHeader(
+      req?.headers?.['x-forwarded-host'] || req?.headers?.['host'],
+    );
+    if (
+      forwardedHost &&
+      /^[a-z0-9.-]+(?::\d+)?$/.test(forwardedHost) &&
+      (!isVercelProd || (!isLocalhostHost(forwardedHost) && !isVercelPreviewOrigin(`https://${forwardedHost}`)))
+    ) {
+      return `https://${forwardedHost}`.replace(/\/+$/, '');
     }
     if (configuredAppUrl) {
-      return configuredAppUrl;
+      return configuredAppUrl.replace(/\/+$/, '');
     }
     const vercelOrigins = getVercelKnownOrigins();
     if (vercelOrigins.length > 0) {
-      return vercelOrigins[0];
+      return vercelOrigins[0].replace(/\/+$/, '');
     }
   }
 
-  return configuredAppUrl || 'http://localhost:3000';
+  return (configuredAppUrl || 'http://localhost:3000').replace(/\/+$/, '');
 }
 
 export function getExpectedOrigin(req?: RequestLike): string {
@@ -1184,7 +1247,27 @@ export function isAllowedRequestOrigin(
 }
 
 export function getRedirectUri(provider: OAuthProviderId, req?: RequestLike): string {
-  return `${getAppUrl(req)}/auth/callback/${provider}`;
+  if (provider === 'github') {
+    const explicit = (process.env['GITHUB_LOGIN_REDIRECT_URI'] || '').trim().replace(/\/+$/, '');
+    if (explicit) {
+      try {
+        const parsed = new URL(explicit);
+        const isProd =
+          process.env['VERCEL_ENV'] === 'production' || process.env['NODE_ENV'] === 'production';
+        const validProd =
+          !isProd ||
+          (parsed.protocol === 'https:' && !isLocalhostHost(explicit) && !isVercelPreviewOrigin(explicit));
+        if (validProd && !parsed.pathname.includes('/api/integrations/github/callback')) {
+          return parsed.toString().replace(/\/+$/, '');
+        }
+      } catch {
+        // Ignore malformed explicit override and use canonical URL
+      }
+    }
+  }
+
+  const baseUrl = getAppUrl(req).replace(/\/+$/, '');
+  return `${baseUrl}/auth/callback/${provider}`;
 }
 
 export function renderOAuthCallbackHtml(
@@ -1230,11 +1313,19 @@ export function renderOAuthCallbackHtml(
     <script>
       (function () {
         var msg = ${safeJson};
-        if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
-          window.close();
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        if (msg.type === 'OAUTH_AUTH_SUCCESS') {
+          window.location.href = '/#/app';
         } else {
-          window.location.href = msg.type === 'OAUTH_AUTH_SUCCESS' ? '/#/app' : '/#/auth';
+          var q = '?oauth_error=' + encodeURIComponent(msg.error || 'Authentication failed') +
+            '&oauth_provider=' + encodeURIComponent(msg.provider || '');
+          window.location.href = '/' + q + '#/auth';
         }
       })();
     </script>

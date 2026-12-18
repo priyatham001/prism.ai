@@ -31,10 +31,11 @@ import {
   fetchCurrentUser,
   isTrustedOAuthOrigin,
   loginWithEmail,
+  openPendingOAuthPopup,
   requestOAuthUrl,
   requestPasswordReset,
   resendVerificationEmail,
-  signInWithFirebaseGitHub,
+  setPendingOAuthProvider,
   signInWithFirebaseGoogle,
   signupWithEmail,
   submitPasswordReset,
@@ -214,6 +215,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
+  const oauthInFlightRef = useRef<boolean>(false);
 
   // Shared feedback banners
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -300,9 +302,28 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     [onAuthenticated],
   );
 
-  // Load real provider readiness status
+  // Load real provider readiness status and surface any returned same-tab OAuth error
   useEffect(() => {
     let active = true;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const oauthErr = params.get('oauth_error');
+      if (oauthErr) {
+        setPendingOAuthProvider(null);
+        setErrorMessage(oauthErr);
+        params.delete('oauth_error');
+        params.delete('oauth_provider');
+        const nextQuery = params.toString();
+        window.history.replaceState(
+          null,
+          '',
+          `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}${window.location.hash || '#/auth'}`,
+        );
+      }
+    } catch {
+      // Non-fatal query cleanup error
+    }
+
     fetchAuthProviders()
       .then((res) => {
         if (active) setProviderStatuses(res.providers);
@@ -367,6 +388,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         const finishedProvider = activeOAuthProvider || undefined;
         stopPopupPolling();
         popupRef.current = null;
+        oauthInFlightRef.current = false;
         try {
           const me = await fetchCurrentUser();
           setActiveOAuthProvider(null);
@@ -384,6 +406,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       } else if (data?.type === 'OAUTH_AUTH_ERROR') {
         stopPopupPolling();
         popupRef.current = null;
+        oauthInFlightRef.current = false;
         setActiveOAuthProvider(null);
         setErrorMessage(data.error || 'Authentication failed. Please try again.');
       }
@@ -396,9 +419,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({
     };
   }, [activeOAuthProvider, completeAuthentication, stopPopupPolling]);
 
-  // Real OAuth provider click handler (Google & GitHub use Firebase Auth with server OAuth fallback)
+  // Synchronous-gesture OAuth handler with automatic same-tab navigation fallback when popups are blocked
   const handleOAuthClick = async (provider: OAuthProviderId) => {
-    if (activeOAuthProvider || loginLoading || skippingSignIn) return;
+    if (oauthInFlightRef.current || activeOAuthProvider || loginLoading || skippingSignIn) return;
+    oauthInFlightRef.current = true;
     clearFeedback();
     setActiveOAuthProvider(provider);
 
@@ -406,13 +430,17 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       try {
         const res = await signInWithFirebaseGoogle();
         if (res.redirecting) return;
+        oauthInFlightRef.current = false;
         setActiveOAuthProvider(null);
         if (res.ok && res.user) {
           completeAuthentication(res.user, 'google');
-        } else if (!res.cancelled) {
+        } else if (res.cancelled) {
+          setErrorMessage('Google sign-in was cancelled.');
+        } else {
           setErrorMessage(res.error || 'Unable to sign in with Google right now.');
         }
       } catch (err) {
+        oauthInFlightRef.current = false;
         setActiveOAuthProvider(null);
         setErrorMessage(
           err instanceof Error ? err.message : 'Unable to sign in with Google right now.',
@@ -421,32 +449,31 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       return;
     }
 
-    if (provider === 'github') {
-      try {
-        const res = await signInWithFirebaseGitHub();
-        if (res.redirecting) return;
-        if (res.ok && res.user) {
-          setActiveOAuthProvider(null);
-          completeAuthentication(res.user, 'github');
-          return;
-        }
-        if (res.cancelled) {
-          setActiveOAuthProvider(null);
-          return;
-        }
-        if (!res.fallbackToServerOAuth) {
-          setActiveOAuthProvider(null);
-          setErrorMessage(res.error || 'Unable to sign in with GitHub right now.');
-          return;
-        }
-      } catch {
-        // Fall through to server OAuth URL if configured
-      }
-    }
+    const providerLabel =
+      providerStatuses?.[provider]?.label ||
+      (provider === 'github' ? 'GitHub' : provider === 'apple' ? 'Apple' : 'Microsoft');
+    const knownUnconfigured = providerStatuses?.[provider]?.configured === false;
+
+    // Open blank popup synchronously on the click gesture BEFORE awaiting the server OAuth URL
+    const popup = knownUnconfigured
+      ? null
+      : openPendingOAuthPopup(
+          'prism_oauth_popup',
+          `Connecting to ${providerLabel}`,
+          'Preparing secure PRISM AI authentication...',
+        );
 
     try {
       const result = await requestOAuthUrl(provider);
       if (!result.ok) {
+        if (popup && !popup.closed) {
+          try {
+            popup.close();
+          } catch {
+            // Ignore cross-origin close error
+          }
+        }
+        oauthInFlightRef.current = false;
         setActiveOAuthProvider(null);
         if (result.configNotice) {
           setConfigNotice(result.configNotice);
@@ -456,37 +483,51 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         return;
       }
 
-      const popup = window.open(
-        result.url,
-        'prism_oauth_popup',
-        'width=560,height=680,menubar=no,toolbar=no,location=yes,status=no',
-      );
-      if (!popup) {
-        setActiveOAuthProvider(null);
-        setErrorMessage(
-          'Pop-up window was blocked by your browser. Please allow pop-ups for this site and try again.',
-        );
+      // If browser blocked the popup, seamlessly fall back to same-tab navigation (never strand user)
+      if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        setPendingOAuthProvider(provider);
+        window.location.assign(result.url);
         return;
       }
 
       popupRef.current = popup;
+      try {
+        popup.location.replace(result.url);
+        popup.focus?.();
+      } catch {
+        setPendingOAuthProvider(provider);
+        window.location.assign(result.url);
+        return;
+      }
+
       stopPopupPolling();
       pollTimerRef.current = window.setInterval(async () => {
         if (!popup.closed) return;
         stopPopupPolling();
         popupRef.current = null;
+        oauthInFlightRef.current = false;
         setActiveOAuthProvider(null);
 
         try {
           const me = await fetchCurrentUser();
           if (me.authenticated && me.user) {
             completeAuthentication(me.user, provider);
+          } else {
+            setErrorMessage(`${providerLabel} sign-in was cancelled.`);
           }
         } catch {
-          // User manually closed popup — leave calmly on login page
+          setErrorMessage(`${providerLabel} sign-in was cancelled.`);
         }
       }, 450);
     } catch (err) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+      oauthInFlightRef.current = false;
       setActiveOAuthProvider(null);
       setErrorMessage(
         err instanceof Error ? err.message : 'Unable to reach authentication server.',
@@ -825,21 +866,32 @@ export const AuthPage: React.FC<AuthPageProps> = ({
       />
 
       {/* Top Utility Controls */}
-      <header className="relative z-20 w-full max-w-[1260px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4 flex items-center justify-end gap-2">
+      <header className="relative z-20 w-full max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 pt-3 sm:pt-4 flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 lg:opacity-0 lg:pointer-events-none select-none">
+          <PrismLogoMark className="w-6 h-6 shrink-0" />
+          <span
+            className={`font-display text-xs font-semibold tracking-[0.22em] ${
+              isLight ? 'text-slate-900' : 'text-white'
+            }`}
+          >
+            PRISM AI
+          </span>
+        </div>
+
         {/* Top-Right Accessibility & Theme Controls */}
         <div className="flex items-center gap-2">
           {onReplayIntro && (
             <button
               type="button"
               onClick={onReplayIntro}
-              className={`hidden sm:inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
+              className={`hidden sm:inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
                 isLight
                   ? 'text-slate-600 hover:text-slate-900 hover:bg-slate-900/5 focus-visible:ring-blue-500'
                   : 'text-slate-300/85 hover:text-white hover:bg-white/[0.06] focus-visible:ring-cyan-400'
               }`}
             >
               <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Intro</span>
+              <span>Replay introduction</span>
             </button>
           )}
 
@@ -848,7 +900,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             onClick={handleToggleReduceMotion}
             aria-pressed={reduceMotion}
             title={reduceMotion ? 'Resume animations' : 'Reduce motion animations'}
-            className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
+            className={`inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
               isLight
                 ? 'bg-white/75 hover:bg-white border-slate-300/80 text-slate-700 focus-visible:ring-blue-500'
                 : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.12] text-slate-200 focus-visible:ring-cyan-400'
@@ -867,7 +919,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             onClick={toggleTheme}
             aria-label={isLight ? 'Switch to dark space theme' : 'Switch to light theme'}
             title={isLight ? 'Switch to dark mode' : 'Switch to light mode'}
-            className={`inline-flex items-center justify-center w-[38px] h-[38px] rounded-lg border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
+            className={`inline-flex items-center justify-center w-[36px] h-[36px] rounded-lg border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
               isLight
                 ? 'bg-white/75 hover:bg-white border-slate-300/80 text-slate-700 focus-visible:ring-blue-500'
                 : 'bg-white/[0.05] hover:bg-white/[0.09] border-white/[0.12] text-slate-200 focus-visible:ring-cyan-400'
@@ -882,38 +934,47 @@ export const AuthPage: React.FC<AuthPageProps> = ({
         </div>
       </header>
 
-      {/* Main Studio Split-Screen Stage */}
-      <div className="relative z-10 w-full max-w-[1260px] mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6 flex-1 flex items-center justify-center">
-        <div
-          className={`w-full rounded-[28px] border p-3 sm:p-5 lg:p-6 transition-colors ${
-            isLight
-              ? 'bg-white/90 border-slate-200/90 shadow-[0_28px_72px_-20px_rgba(15,23,42,0.16)]'
-              : 'bg-[#0E1014]/95 border-white/[0.08] shadow-[0_32px_90px_-18px_rgba(0,0,0,0.88)]'
-          }`}
-        >
-          <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-stretch">
-            {/* =============================================================== */}
-            {/* LEFT HERO PANEL: Dark Charcoal Showcase + White 3D Robot Mascot */}
-            {/* =============================================================== */}
-            <motion.section
-              initial={reduceMotion ? false : { opacity: 0, scale: 0.985 }}
-              animate={isExiting ? { opacity: 0, x: -16 } : { opacity: 1, scale: 1 }}
-              transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
-              className="lg:col-span-6 order-1 flex"
-              aria-label="PRISM AI Companion"
+      {/* Main Split-Screen Auth Stage */}
+      <div className="relative z-10 w-full max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 py-3 sm:py-6 flex-1 flex items-center justify-center">
+        <div className="w-full grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-10 items-center">
+          {/* =============================================================== */}
+          {/* LEFT BRANDING COLUMN: PRISM AI + Tagline + Compact Robot Mascot */}
+          {/* =============================================================== */}
+          <motion.section
+            initial={reduceMotion ? false : { opacity: 0, y: 10 }}
+            animate={isExiting ? { opacity: 0, x: -16 } : { opacity: 1, y: 0 }}
+            transition={{ duration: 0.42, ease: [0.16, 1, 0.3, 1] }}
+            className="lg:col-span-5 order-1 flex flex-col justify-center"
+            aria-label="PRISM AI Overview"
+          >
+            {/* Mobile Compact Brand + 76px Mascot Header */}
+            <div
+              className={`lg:hidden flex items-center justify-between gap-3 rounded-2xl border px-4 py-3 ${
+                isLight
+                  ? 'bg-white/85 border-slate-200/90 shadow-sm'
+                  : 'bg-[#0B0F1A]/80 border-white/[0.08] backdrop-blur-md'
+              }`}
             >
-              <div className="relative w-full h-[250px] sm:h-[320px] lg:h-full lg:min-h-[580px] rounded-[22px] bg-[#1A1C21] border border-white/[0.06] overflow-hidden flex items-center justify-center">
-                {/* Subtle studio ambient key spotlight behind robot */}
-                <div
-                  className="pointer-events-none absolute inset-0"
-                  style={{
-                    background:
-                      'radial-gradient(circle at 50% 42%, rgba(56, 189, 248, 0.08) 0%, rgba(255, 255, 255, 0.03) 34%, rgba(16, 18, 22, 0.45) 78%, rgba(14, 16, 20, 0.72) 100%)',
-                  }}
-                  aria-hidden="true"
-                />
-
-                {/* 3D White Friendly Robot Mascot */}
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <PrismLogoMark className="w-6 h-6 shrink-0" />
+                  <span
+                    className={`font-display text-sm font-semibold tracking-[0.22em] ${
+                      isLight ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
+                    PRISM AI
+                  </span>
+                </div>
+                <p
+                  className={`mt-1.5 text-[10.5px] font-semibold tracking-[0.16em] uppercase ${
+                    isLight ? 'text-blue-700' : 'text-cyan-300/90'
+                  }`}
+                >
+                  ONE LIGHT. INFINITE POSSIBILITIES.
+                </p>
+              </div>
+              <div className="relative w-[74px] h-[80px] shrink-0 flex items-center justify-center rounded-xl bg-white/[0.03] border border-white/[0.06] overflow-hidden">
                 <HeroRobot3D
                   reduceMotion={reduceMotion}
                   focusZone={focusZone}
@@ -921,80 +982,147 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                   typingPulse={typingPulse}
                   authState={prismAuthState}
                   theme={theme}
-                  className="w-full h-full max-w-[440px]"
+                  className="w-[72px] h-[78px]"
                 />
               </div>
-            </motion.section>
+            </div>
 
-            {/* =============================================================== */}
-            {/* RIGHT AUTH SECTION: PRISM AI Branding + Auth Providers & Forms  */}
-            {/* =============================================================== */}
-            <motion.section
-              initial={reduceMotion ? false : { opacity: 0, y: 14, scale: 0.99 }}
-              animate={
-                isExiting
-                  ? { opacity: 0, y: -6, scale: 0.96 }
-                  : { opacity: 1, y: 0, scale: 1 }
-              }
-              transition={{ duration: isExiting ? 0.36 : 0.44, ease: [0.16, 1, 0.3, 1] }}
-              className="lg:col-span-6 order-2 flex items-center justify-center py-3 sm:py-6 px-2 sm:px-6 lg:px-8"
-              aria-label="Sign in card"
-            >
-              <div
-                ref={glassCardRef}
-                className="w-full max-w-[400px] relative"
-              >
-                {/* Centered-Left PRISM AI Studio Lockup */}
-                <div className="mb-6 flex items-center gap-3">
-                  <div className="relative flex items-center justify-center w-9 h-9 shrink-0">
-                    <PrismLogoMark className="relative w-8 h-8 shrink-0" />
-                  </div>
-                  <div className="leading-none">
-                    <span
-                      className={`font-display block text-lg font-semibold tracking-[0.22em] ${
-                        isLight ? 'text-slate-900' : 'text-white'
-                      }`}
-                    >
-                      PRISM AI
-                    </span>
-                    <span
-                      className={`mt-1 block text-[10.5px] font-medium tracking-[0.18em] uppercase ${
-                        isLight ? 'text-slate-500' : 'text-zinc-400'
-                      }`}
-                    >
-                      Studio Workspace
-                    </span>
-                  </div>
+            {/* Desktop Spacious Brand Showcase with Compact 164px Mascot */}
+            <div className="hidden lg:flex flex-col items-start text-left space-y-6 pr-2">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl border border-white/[0.1] bg-white/[0.04] flex items-center justify-center shadow-[0_0_24px_rgba(56,189,248,0.14)]">
+                  <PrismLogoMark className="w-7 h-7 shrink-0" />
                 </div>
+                <div>
+                  <span
+                    className={`font-display block text-xl font-semibold tracking-[0.24em] ${
+                      isLight ? 'text-slate-900' : 'text-white'
+                    }`}
+                  >
+                    PRISM AI
+                  </span>
+                  <span
+                    className={`block text-[10.5px] font-medium tracking-[0.2em] uppercase ${
+                      isLight ? 'text-slate-500' : 'text-slate-400'
+                    }`}
+                  >
+                    Studio Workspace
+                  </span>
+                </div>
+              </div>
 
-                <AnimatePresence mode="wait">
-                  {/* ======================================================= */}
-                  {/* VIEW 1: UNIFIED LOGIN (Google -> GitHub -> Email)       */}
-                  {/* ======================================================= */}
-                  {view === 'login' && (
-                    <motion.div
-                      key="login"
-                      initial={reduceMotion ? false : { opacity: 0, y: 6 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      exit={reduceMotion ? undefined : { opacity: 0, y: -6 }}
-                      transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                    >
-                      <div className="mb-5">
-                        <h1
-                          className={`font-display text-2xl sm:text-[1.75rem] font-semibold tracking-tight ${
-                            isLight ? 'text-slate-900' : 'text-white'
+              <div className="space-y-2.5 max-w-[380px]">
+                <h2
+                  className={`font-display text-2xl xl:text-[1.75rem] font-semibold leading-tight tracking-[0.06em] ${
+                    isLight ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  ONE LIGHT.
+                  <br />
+                  <span className={isLight ? 'text-blue-600' : 'text-transparent bg-clip-text bg-gradient-to-r from-cyan-300 via-sky-200 to-violet-300'}>
+                    INFINITE POSSIBILITIES.
+                  </span>
+                </h2>
+                <p
+                  className={`text-sm leading-relaxed ${
+                    isLight ? 'text-slate-600' : 'text-slate-400'
+                  }`}
+                >
+                  Multi-agent code review, live GitHub repository intelligence, and interactive architecture inside one focused studio.
+                </p>
+              </div>
+
+              {/* Compact 164px Robot Companion Frame with Ample Breathing Room */}
+              <div className="pt-2">
+                <div
+                  className={`relative w-[176px] h-[184px] rounded-2xl border overflow-hidden flex items-center justify-center ${
+                    isLight
+                      ? 'bg-slate-900/[0.04] border-slate-200/90'
+                      : 'bg-[#0B0F1A]/75 border-white/[0.08] shadow-[0_18px_48px_-16px_rgba(15,23,42,0.85)]'
+                  }`}
+                >
+                  <div
+                    className="pointer-events-none absolute inset-0"
+                    style={{
+                      background:
+                        'radial-gradient(circle at 50% 44%, rgba(56, 189, 248, 0.14) 0%, rgba(139, 92, 246, 0.08) 44%, transparent 78%)',
+                    }}
+                    aria-hidden="true"
+                  />
+                  <HeroRobot3D
+                    reduceMotion={reduceMotion}
+                    focusZone={focusZone}
+                    passwordVisible={activePasswordVisible}
+                    typingPulse={typingPulse}
+                    authState={prismAuthState}
+                    theme={theme}
+                    className="w-[164px] h-[174px]"
+                  />
+                </div>
+              </div>
+            </div>
+          </motion.section>
+
+          {/* =============================================================== */}
+          {/* RIGHT AUTH CARD: Primary Focal Point Dark Glass Sign-In Card    */}
+          {/* =============================================================== */}
+          <motion.section
+            initial={reduceMotion ? false : { opacity: 0, y: 14, scale: 0.99 }}
+            animate={
+              isExiting
+                ? { opacity: 0, y: -6, scale: 0.96 }
+                : { opacity: 1, y: 0, scale: 1 }
+            }
+            transition={{ duration: isExiting ? 0.36 : 0.44, ease: [0.16, 1, 0.3, 1] }}
+            className="lg:col-span-7 order-2 flex items-center justify-center lg:justify-end"
+            aria-label="Sign in card"
+          >
+            <div
+              ref={glassCardRef}
+              className={`w-full max-w-[420px] relative rounded-2xl border p-5 sm:p-7 backdrop-blur-xl transition-colors ${
+                isLight
+                  ? 'bg-white/95 border-slate-200/95 shadow-[0_24px_64px_-20px_rgba(15,23,42,0.16)]'
+                  : 'bg-[#0C101B]/90 border-white/[0.11] shadow-[0_28px_80px_-18px_rgba(0,0,0,0.88),inset_0_1px_0_rgba(255,255,255,0.06)]'
+              }`}
+            >
+              <AnimatePresence mode="wait">
+                {/* ======================================================= */}
+                {/* VIEW 1: UNIFIED LOGIN (Google -> GitHub -> Email)       */}
+                {/* ======================================================= */}
+                {view === 'login' && (
+                  <motion.div
+                    key="login"
+                    initial={reduceMotion ? false : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduceMotion ? undefined : { opacity: 0, y: -6 }}
+                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                  >
+                    <div className="mb-5">
+                      <div className="flex items-center gap-2.5 mb-3">
+                        <PrismLogoMark className="w-6 h-6 shrink-0" />
+                        <span
+                          className={`text-[11px] font-semibold tracking-[0.18em] uppercase ${
+                            isLight ? 'text-slate-500' : 'text-cyan-300/85'
                           }`}
                         >
-                          Log in
-                        </h1>
-                        <p
-                          className={`mt-1 text-xs sm:text-sm ${
-                            isLight ? 'text-slate-600' : 'text-zinc-400'
-                          }`}
-                        >
-                          Sign in to continue your journey with PRISM AI Studio.
-                        </p>
+                          PRISM AI
+                        </span>
                       </div>
+                      <h1
+                        className={`font-display text-xl sm:text-2xl font-semibold tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}
+                      >
+                        Welcome to Prism AI
+                      </h1>
+                      <p
+                        className={`mt-1 text-xs sm:text-sm ${
+                          isLight ? 'text-slate-600' : 'text-zinc-400'
+                        }`}
+                      >
+                        Sign in to continue your journey
+                      </p>
+                    </div>
 
                       {errorMessage && (
                         <ErrorBanner message={errorMessage} isLight={isLight}>
@@ -1866,11 +1994,10 @@ export const AuthPage: React.FC<AuthPageProps> = ({
               </div>
             </motion.section>
           </div>
-        </div>
       </div>
 
       {/* Minimal Bottom Footer */}
-      <footer className="relative z-10 w-full max-w-[1260px] mx-auto px-4 sm:px-6 lg:px-8 pb-3 pt-1 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11.5px]">
+      <footer className="relative z-10 w-full max-w-[1160px] mx-auto px-4 sm:px-6 lg:px-8 pb-3 pt-1 flex flex-col sm:flex-row items-center justify-between gap-2 text-[11.5px]">
         <div
           className={`flex items-center gap-2 ${
             isLight ? 'text-slate-600' : 'text-zinc-500'
@@ -1899,7 +2026,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                 isLight ? 'text-blue-600' : 'text-cyan-300'
               }`}
             >
-              Replay Intro
+              Replay introduction
             </button>
           )}
         </div>

@@ -86,6 +86,20 @@ function getProviderCredentials(provider: OAuthProviderId): {
   clientId: string;
   clientSecret: string;
 } {
+  if (provider === 'github') {
+    const clientId = (
+      process.env['GITHUB_LOGIN_CLIENT_ID'] ||
+      process.env['GITHUB_CLIENT_ID'] ||
+      ''
+    ).trim();
+    const clientSecret = (
+      process.env['GITHUB_LOGIN_CLIENT_SECRET'] ||
+      process.env['GITHUB_CLIENT_SECRET'] ||
+      ''
+    ).trim();
+    return { clientId, clientSecret };
+  }
+
   const meta = PROVIDERS[provider];
   return {
     clientId: (process.env[meta.clientIdEnv] || '').trim(),

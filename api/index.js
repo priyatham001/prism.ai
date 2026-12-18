@@ -728,25 +728,60 @@ function getExtraAllowedOrigins() {
   }
   return origins;
 }
+function isLocalhostHost(hostOrUrl) {
+  try {
+    const parsed = hostOrUrl.includes("://") ? new URL(hostOrUrl) : new URL(`https://${hostOrUrl}`);
+    return parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "::1";
+  } catch {
+    return true;
+  }
+}
+function isVercelPreviewOrigin(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    const host = parsed.hostname.toLowerCase();
+    const prodHost = (process.env["VERCEL_PROJECT_PRODUCTION_URL"] || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+    const currentPreviewHost = (process.env["VERCEL_URL"] || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "").toLowerCase();
+    if (prodHost && host === prodHost) return false;
+    if (currentPreviewHost && host === currentPreviewHost && currentPreviewHost !== prodHost) {
+      return true;
+    }
+    return /-git-[a-z0-9-]+\.vercel\.app$/i.test(host);
+  } catch {
+    return false;
+  }
+}
 function getAppUrl(req) {
   const configuredAppUrl = getConfiguredAppUrl();
+  const isVercelProd = process.env["VERCEL_ENV"] === "production";
+  if (isVercelProd) {
+    if (configuredAppUrl && !isLocalhostHost(configuredAppUrl) && !isVercelPreviewOrigin(configuredAppUrl)) {
+      return configuredAppUrl.replace(/^http:\/\//i, "https://").replace(/\/+$/, "");
+    }
+    const prodHost = (process.env["VERCEL_PROJECT_PRODUCTION_URL"] || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+    if (prodHost && !isLocalhostHost(prodHost)) {
+      return `https://${prodHost}`;
+    }
+  }
   if (!isVercel && configuredAppUrl) {
-    return configuredAppUrl;
+    return configuredAppUrl.replace(/\/+$/, "");
   }
   if (isVercel) {
-    const forwardedHost = normalizeHostHeader(req?.headers?.["x-forwarded-host"] || req?.headers?.["host"]);
-    if (forwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(forwardedHost)) {
-      return `https://${forwardedHost}`;
+    const forwardedHost = normalizeHostHeader(
+      req?.headers?.["x-forwarded-host"] || req?.headers?.["host"]
+    );
+    if (forwardedHost && /^[a-z0-9.-]+(?::\d+)?$/.test(forwardedHost) && (!isVercelProd || !isLocalhostHost(forwardedHost) && !isVercelPreviewOrigin(`https://${forwardedHost}`))) {
+      return `https://${forwardedHost}`.replace(/\/+$/, "");
     }
     if (configuredAppUrl) {
-      return configuredAppUrl;
+      return configuredAppUrl.replace(/\/+$/, "");
     }
     const vercelOrigins = getVercelKnownOrigins();
     if (vercelOrigins.length > 0) {
-      return vercelOrigins[0];
+      return vercelOrigins[0].replace(/\/+$/, "");
     }
   }
-  return configuredAppUrl || "http://localhost:3000";
+  return (configuredAppUrl || "http://localhost:3000").replace(/\/+$/, "");
 }
 function getPairedAiStudioOrigin(origin) {
   try {
@@ -826,7 +861,22 @@ function isAllowedRequestOrigin(originHeader, req) {
   return fetchSite === "same-origin";
 }
 function getRedirectUri(provider, req) {
-  return `${getAppUrl(req)}/auth/callback/${provider}`;
+  if (provider === "github") {
+    const explicit = (process.env["GITHUB_LOGIN_REDIRECT_URI"] || "").trim().replace(/\/+$/, "");
+    if (explicit) {
+      try {
+        const parsed = new URL(explicit);
+        const isProd = process.env["VERCEL_ENV"] === "production" || process.env["NODE_ENV"] === "production";
+        const validProd = !isProd || parsed.protocol === "https:" && !isLocalhostHost(explicit) && !isVercelPreviewOrigin(explicit);
+        if (validProd && !parsed.pathname.includes("/api/integrations/github/callback")) {
+          return parsed.toString().replace(/\/+$/, "");
+        }
+      } catch {
+      }
+    }
+  }
+  const baseUrl = getAppUrl(req).replace(/\/+$/, "");
+  return `${baseUrl}/auth/callback/${provider}`;
 }
 function renderOAuthCallbackHtml(success, provider, errorMessage) {
   const payload = success ? { type: "OAUTH_AUTH_SUCCESS", provider } : {
@@ -862,11 +912,19 @@ function renderOAuthCallbackHtml(success, provider, errorMessage) {
     <script>
       (function () {
         var msg = ${safeJson};
-        if (window.opener) {
-          window.opener.postMessage(msg, window.location.origin);
-          window.close();
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        if (msg.type === 'OAUTH_AUTH_SUCCESS') {
+          window.location.href = '/#/app';
         } else {
-          window.location.href = msg.type === 'OAUTH_AUTH_SUCCESS' ? '/#/app' : '/#/auth';
+          var q = '?oauth_error=' + encodeURIComponent(msg.error || 'Authentication failed') +
+            '&oauth_provider=' + encodeURIComponent(msg.provider || '');
+          window.location.href = '/' + q + '#/auth';
         }
       })();
     </script>
@@ -914,6 +972,11 @@ function getProviderMeta(provider) {
   return PROVIDERS[provider];
 }
 function getProviderCredentials(provider) {
+  if (provider === "github") {
+    const clientId = (process.env["GITHUB_LOGIN_CLIENT_ID"] || process.env["GITHUB_CLIENT_ID"] || "").trim();
+    const clientSecret = (process.env["GITHUB_LOGIN_CLIENT_SECRET"] || process.env["GITHUB_CLIENT_SECRET"] || "").trim();
+    return { clientId, clientSecret };
+  }
   const meta = PROVIDERS[provider];
   return {
     clientId: (process.env[meta.clientIdEnv] || "").trim(),
@@ -12989,18 +13052,27 @@ function resolveGitHubAppBaseUrl(req) {
   return resolved;
 }
 function resolveGitHubAppCallbackUrl(req) {
-  const explicit = (process.env["GITHUB_REDIRECT_URI"] || process.env["GITHUB_CALLBACK_URL"] || "").trim().replace(/\/+$/, "");
-  if (explicit) {
+  const candidates = [
+    process.env["GITHUB_APP_REDIRECT_URI"],
+    process.env["GITHUB_REDIRECT_URI"],
+    process.env["GITHUB_CALLBACK_URL"]
+  ];
+  for (const rawCandidate of candidates) {
+    const explicit = (rawCandidate || "").trim().replace(/\/+$/, "");
+    if (!explicit) continue;
     try {
       const parsed = new URL(explicit);
+      if (/\/auth\/callback\/github$/i.test(parsed.pathname.replace(/\/+$/, ""))) {
+        continue;
+      }
       const isProd = process.env["VERCEL_ENV"] === "production" || process.env["NODE_ENV"] === "production";
-      if (!isProd || !isLocalhostUrl(explicit) && !isVercelPreviewUrl(explicit)) {
+      if (!isProd || parsed.protocol === "https:" && !isLocalhostUrl(explicit) && !isVercelPreviewUrl(explicit)) {
         return parsed.toString().replace(/\/+$/, "");
       }
     } catch {
     }
   }
-  const baseUrl = resolveGitHubAppBaseUrl(req);
+  const baseUrl = resolveGitHubAppBaseUrl(req).replace(/\/+$/, "");
   return `${baseUrl}/api/integrations/github/callback`;
 }
 function getGitHubAppPrivateKey() {
@@ -13016,8 +13088,8 @@ function getGitHubAppPrivateKey() {
   return normalized;
 }
 function getGitHubConnectConfig(req) {
-  const clientId = (process.env["GITHUB_CLIENT_ID"] || "").trim();
-  const clientSecret = (process.env["GITHUB_CLIENT_SECRET"] || "").trim();
+  const clientId = (process.env["GITHUB_APP_CLIENT_ID"] || process.env["GITHUB_CLIENT_ID"] || "").trim();
+  const clientSecret = (process.env["GITHUB_APP_CLIENT_SECRET"] || process.env["GITHUB_CLIENT_SECRET"] || "").trim();
   const appId = (process.env["GITHUB_APP_ID"] || "").trim();
   const appSlug = (process.env["GITHUB_APP_SLUG"] || cachedResolvedAppSlug || "").trim();
   const privateKeyConfigured = Boolean(getGitHubAppPrivateKey());
@@ -13076,7 +13148,11 @@ function renderGitHubConnectCallbackHtml(success, loginOrError) {
             return;
           }
         } catch (e) {}
-        window.location.href = '/#/app';
+        if (msg.type === 'GITHUB_CONNECT_SUCCESS') {
+          window.location.href = '/?github_connect=success&github_login=' + encodeURIComponent(msg.login || '') + '#/app';
+        } else {
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + '#/app';
+        }
       })();
     </script>
     <p>${statusText}</p>
@@ -13716,10 +13792,14 @@ async function listUserGitHubInstallations(userToken, fetchImpl) {
     return null;
   }
 }
-async function mintInstallationAccessToken(installationId, fetchImpl) {
-  const cached = installationTokenCache.get(installationId);
-  if (cached && cached.expiresAtMs - Date.now() > 5 * 60 * 1e3) {
-    return cached.token;
+async function mintInstallationAccessToken(installationId, fetchImpl, forceRefresh = false) {
+  if (!forceRefresh) {
+    const cached = installationTokenCache.get(installationId);
+    if (cached && cached.expiresAtMs - Date.now() > 5 * 60 * 1e3) {
+      return cached.token;
+    }
+  } else {
+    installationTokenCache.delete(installationId);
   }
   const config = getGitHubConnectConfig();
   const privateKey = getGitHubAppPrivateKey();
@@ -13756,16 +13836,16 @@ async function mintInstallationAccessToken(installationId, fetchImpl) {
 async function resolveVerifiedInstallationTokenForOwner(userToken, owner, fetchImpl) {
   const installations = await listUserGitHubInstallations(userToken, fetchImpl);
   if (!installations || installations.length === 0) {
-    return { token: null, suspended: false };
+    return { token: null, installationId: null, suspended: false };
   }
   const lowerOwner = owner.toLowerCase();
   const match = installations.find((inst) => inst.login.toLowerCase() === lowerOwner) || installations[0];
-  if (!match) return { token: null, suspended: false };
+  if (!match) return { token: null, installationId: null, suspended: false };
   if (match.suspended) {
-    return { token: null, suspended: true };
+    return { token: null, installationId: match.id, suspended: true };
   }
   const instToken = await mintInstallationAccessToken(match.id, fetchImpl);
-  return { token: instToken, suspended: false };
+  return { token: instToken, installationId: match.id, suspended: false };
 }
 async function githubRequestWithInstallationFallback(params) {
   const { userToken, owner, apiPath, method, body, signal, fetchImpl, grantAccessUrl, context } = params;
@@ -13791,15 +13871,37 @@ async function githubRequestWithInstallationFallback(params) {
         );
       }
       if (inst.token) {
-        const retry = await githubRequest(inst.token, apiPath, {
-          method,
-          body,
-          signal,
-          fetchImpl,
-          grantAccessUrl,
-          context
-        });
-        return { ...retry, activeToken: inst.token };
+        try {
+          const retry = await githubRequest(inst.token, apiPath, {
+            method,
+            body,
+            signal,
+            fetchImpl,
+            grantAccessUrl,
+            context
+          });
+          return { ...retry, activeToken: inst.token };
+        } catch (instErr) {
+          if (instErr instanceof GitHubServiceError && instErr.code === "GITHUB_TOKEN_EXPIRED" && inst.installationId !== null) {
+            const refreshedToken = await mintInstallationAccessToken(
+              inst.installationId,
+              fetchImpl,
+              true
+            );
+            if (refreshedToken) {
+              const retryFresh = await githubRequest(refreshedToken, apiPath, {
+                method,
+                body,
+                signal,
+                fetchImpl,
+                grantAccessUrl,
+                context
+              });
+              return { ...retryFresh, activeToken: refreshedToken };
+            }
+          }
+          throw instErr;
+        }
       }
     }
     throw err;
@@ -13830,6 +13932,7 @@ async function getGitHubConnectionStatus(userId, reqForConfig, fetchImpl) {
     return {
       connected: false,
       tokenValid: false,
+      statusState: "not_connected",
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
       appId: config.appId || null,
@@ -13851,18 +13954,24 @@ async function getGitHubConnectionStatus(userId, reqForConfig, fetchImpl) {
     await touchUserGitHubVerification(userId, verified);
     const installations = await listUserGitHubInstallations(conn.accessToken, fetchImpl);
     const refreshedConfig = getGitHubConnectConfig(reqForConfig);
+    const resolvedScopes = verified.scopes.length > 0 ? verified.scopes : conn.scopes;
+    const hasInstallation = installations !== null ? installations.length > 0 : null;
+    const allSuspended = installations !== null && installations.length > 0 && installations.every((i) => i.suspended);
+    const missingClassicRepoScope = !refreshedConfig.appId && resolvedScopes.length > 0 && !resolvedScopes.includes("repo") && !resolvedScopes.includes("public_repo");
+    const statusState = allSuspended ? "suspended" : refreshedConfig.appConfigured && hasInstallation === false ? "app_not_installed" : missingClassicRepoScope ? "permissions_missing" : "connected";
     return {
       connected: true,
       tokenValid: true,
+      statusState,
       githubOAuthConfigured: refreshedConfig.oauthConfigured,
       githubAppConfigured: refreshedConfig.appConfigured,
       appId: refreshedConfig.appId || null,
       appSlug: refreshedConfig.appSlug || null,
-      hasInstallation: installations !== null ? installations.length > 0 : null,
+      hasInstallation,
       installationCount: installations?.length ?? 0,
       installationAccounts: installations ?? [],
       account: verified.account,
-      scopes: verified.scopes.length > 0 ? verified.scopes : conn.scopes,
+      scopes: resolvedScopes,
       connectedAt: conn.connectedAt,
       lastVerifiedAt: (/* @__PURE__ */ new Date()).toISOString(),
       callbackUrl: refreshedConfig.callbackUrl,
@@ -13875,6 +13984,7 @@ async function getGitHubConnectionStatus(userId, reqForConfig, fetchImpl) {
       return {
         connected: false,
         tokenValid: false,
+        statusState: "expired",
         githubOAuthConfigured: config.oauthConfigured,
         githubAppConfigured: config.appConfigured,
         appId: config.appId || null,
@@ -13896,6 +14006,7 @@ async function getGitHubConnectionStatus(userId, reqForConfig, fetchImpl) {
     return {
       connected: true,
       tokenValid: false,
+      statusState: err instanceof GitHubServiceError && err.code === "GITHUB_ORG_APPROVAL_REQUIRED" ? "awaiting_org_approval" : err instanceof GitHubServiceError && err.code === "GITHUB_REPO_ACCESS_REQUIRED" ? "permissions_missing" : "expired",
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
       appId: config.appId || null,
@@ -16112,8 +16223,8 @@ function createAuthApp() {
     if (!config.oauthConfigured) {
       res.status(422).json({
         code: "GITHUB_NOT_CONFIGURED",
-        error: "GitHub OAuth is not configured yet. Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to your server environment variables and register the callback URL below.",
-        requiredEnvVars: ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"],
+        error: "GitHub App OAuth is not configured yet. Add GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET (or GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET) to your server environment variables and register the callback URL below.",
+        requiredEnvVars: ["GITHUB_APP_CLIENT_ID", "GITHUB_APP_CLIENT_SECRET"],
         callbackUrl: config.callbackUrl
       });
       return;

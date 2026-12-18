@@ -568,27 +568,35 @@ export function resolveGitHubAppBaseUrl(req?: Parameters<typeof getAppUrl>[0]): 
 }
 
 export function resolveGitHubAppCallbackUrl(req?: Parameters<typeof getAppUrl>[0]): string {
-  const explicit = (
-    process.env['GITHUB_REDIRECT_URI'] ||
-    process.env['GITHUB_CALLBACK_URL'] ||
-    ''
-  )
-    .trim()
-    .replace(/\/+$/, '');
+  const candidates = [
+    process.env['GITHUB_APP_REDIRECT_URI'],
+    process.env['GITHUB_REDIRECT_URI'],
+    process.env['GITHUB_CALLBACK_URL'],
+  ];
 
-  if (explicit) {
+  for (const rawCandidate of candidates) {
+    const explicit = (rawCandidate || '').trim().replace(/\/+$/, '');
+    if (!explicit) continue;
     try {
       const parsed = new URL(explicit);
-      const isProd = process.env['VERCEL_ENV'] === 'production' || process.env['NODE_ENV'] === 'production';
-      if (!isProd || (!isLocalhostUrl(explicit) && !isVercelPreviewUrl(explicit))) {
+      // Never allow the PRISM AI account login callback (/auth/callback/github) to hijack GitHub App repo authorization
+      if (/\/auth\/callback\/github$/i.test(parsed.pathname.replace(/\/+$/, ''))) {
+        continue;
+      }
+      const isProd =
+        process.env['VERCEL_ENV'] === 'production' || process.env['NODE_ENV'] === 'production';
+      if (
+        !isProd ||
+        (parsed.protocol === 'https:' && !isLocalhostUrl(explicit) && !isVercelPreviewUrl(explicit))
+      ) {
         return parsed.toString().replace(/\/+$/, '');
       }
     } catch {
-      // Fall through to centralized resolver if explicit override is malformed
+      // Try next candidate or fall through to canonical resolver
     }
   }
 
-  const baseUrl = resolveGitHubAppBaseUrl(req);
+  const baseUrl = resolveGitHubAppBaseUrl(req).replace(/\/+$/, '');
   return `${baseUrl}/api/integrations/github/callback`;
 }
 
@@ -620,8 +628,16 @@ export function getGitHubConnectConfig(req?: Parameters<typeof getAppUrl>[0]): {
   installUrl: string | null;
   grantAccessUrl: string | null;
 } {
-  const clientId = (process.env['GITHUB_CLIENT_ID'] || '').trim();
-  const clientSecret = (process.env['GITHUB_CLIENT_SECRET'] || '').trim();
+  const clientId = (
+    process.env['GITHUB_APP_CLIENT_ID'] ||
+    process.env['GITHUB_CLIENT_ID'] ||
+    ''
+  ).trim();
+  const clientSecret = (
+    process.env['GITHUB_APP_CLIENT_SECRET'] ||
+    process.env['GITHUB_CLIENT_SECRET'] ||
+    ''
+  ).trim();
   const appId = (process.env['GITHUB_APP_ID'] || '').trim();
   const appSlug = (process.env['GITHUB_APP_SLUG'] || cachedResolvedAppSlug || '').trim();
   const privateKeyConfigured = Boolean(getGitHubAppPrivateKey());
@@ -701,7 +717,11 @@ export function renderGitHubConnectCallbackHtml(
             return;
           }
         } catch (e) {}
-        window.location.href = '/#/app';
+        if (msg.type === 'GITHUB_CONNECT_SUCCESS') {
+          window.location.href = '/?github_connect=success&github_login=' + encodeURIComponent(msg.login || '') + '#/app';
+        } else {
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + '#/app';
+        }
       })();
     </script>
     <p>${statusText}</p>

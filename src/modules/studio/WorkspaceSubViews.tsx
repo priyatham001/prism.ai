@@ -1,27 +1,42 @@
-import React from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  AlertCircle,
+  AlertTriangle,
   BookOpen,
+  CheckCircle2,
   Code2,
   ExternalLink,
   FileCode2,
   GitBranch,
   GitPullRequest,
+  Github,
   HelpCircle,
   Keyboard,
+  Loader2,
   Mic,
   Play,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
+  Unlink,
   X,
 } from 'lucide-react';
 import type {
   CodeProjectFile,
   CodeReviewHistoryEntry,
+  GitHubConnectionStatus,
   GitHubImportMetadata,
 } from '../../types/contracts';
+import { openPendingOAuthPopup } from '../../auth/authClient';
+import {
+  WorkspaceApiError,
+  disconnectGitHub,
+  fetchGitHubConnection,
+  getGitHubConnectUrl,
+} from '../../services/workspaceService';
 
 interface AnalysisHistoryViewProps {
   reviews: CodeReviewHistoryEntry[];
@@ -137,6 +152,8 @@ interface RepositoryHubViewProps {
   mode: 'repository' | 'pull_requests' | 'github_integration';
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
+  connectNotice?: { status: 'success' | 'error'; message: string } | null;
+  onClearConnectNotice?: () => void;
   onImportGitHub: (prMode?: boolean) => void;
   onOpenGitHubSync?: () => void;
   onImportDiff: () => void;
@@ -147,6 +164,8 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
   mode,
   githubMeta,
   files,
+  connectNotice = null,
+  onClearConnectNotice,
   onImportGitHub,
   onOpenGitHubSync,
   onImportDiff,
@@ -159,6 +178,206 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
         ? 'GitHub Integration'
         : 'Repository Overview';
 
+  const [connection, setConnection] = useState<GitHubConnectionStatus | null>(null);
+  const [connLoading, setConnLoading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
+  const [disconnecting, setDisconnecting] = useState(false);
+  const [connError, setConnError] = useState<string | null>(null);
+  const popupRef = useRef<Window | null>(null);
+  const pollTimerRef = useRef<number | null>(null);
+  const connectLockRef = useRef(false);
+
+  const loadGitHubStatus = useCallback(async () => {
+    setConnLoading(true);
+    try {
+      const status = await fetchGitHubConnection();
+      setConnection(status);
+      if (status.errorCode && status.errorMessage) {
+        setConnError(status.errorMessage);
+      } else {
+        setConnError(null);
+      }
+      return status;
+    } catch (err) {
+      setConnError(err instanceof Error ? err.message : 'Unable to load GitHub status.');
+      return null;
+    } finally {
+      setConnLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadGitHubStatus();
+    return () => {
+      if (pollTimerRef.current) {
+        window.clearInterval(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+    };
+  }, [loadGitHubStatus]);
+
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (event.origin !== window.location.origin) return;
+      if (popupRef.current && event.source !== popupRef.current) return;
+      const data = event.data as { type?: string; error?: string } | null;
+      if (data?.type === 'GITHUB_CONNECT_SUCCESS') {
+        if (pollTimerRef.current) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        popupRef.current = null;
+        connectLockRef.current = false;
+        setConnecting(false);
+        setConnError(null);
+        void loadGitHubStatus();
+      } else if (data?.type === 'GITHUB_CONNECT_ERROR') {
+        if (pollTimerRef.current) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        popupRef.current = null;
+        connectLockRef.current = false;
+        setConnecting(false);
+        setConnError(data.error || 'GitHub authorization did not complete.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [loadGitHubStatus]);
+
+  const handleConnect = async () => {
+    if (connectLockRef.current || connecting) return;
+    connectLockRef.current = true;
+    setConnecting(true);
+    setConnError(null);
+    onClearConnectNotice?.();
+
+    const popup = openPendingOAuthPopup(
+      'prism-github-connect',
+      'Connect GitHub to PRISM AI',
+      'Preparing GitHub repository authorization...',
+    );
+
+    try {
+      const { url } = await getGitHubConnectUrl();
+      if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        try {
+          window.sessionStorage.setItem('prism_github_connect_return', 'integration');
+        } catch {
+          // Non-fatal
+        }
+        window.location.assign(url);
+        return;
+      }
+
+      popupRef.current = popup;
+      try {
+        popup.location.replace(url);
+        popup.focus?.();
+      } catch {
+        try {
+          window.sessionStorage.setItem('prism_github_connect_return', 'integration');
+        } catch {
+          // Non-fatal
+        }
+        window.location.assign(url);
+        return;
+      }
+
+      if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = window.setInterval(async () => {
+        if (!popup.closed) return;
+        if (pollTimerRef.current) {
+          window.clearInterval(pollTimerRef.current);
+          pollTimerRef.current = null;
+        }
+        popupRef.current = null;
+        connectLockRef.current = false;
+        setConnecting(false);
+        const status = await loadGitHubStatus();
+        if (!status?.connected || !status.tokenValid) {
+          setConnError('GitHub authorization was cancelled before completing.');
+        }
+      }, 450);
+    } catch (err) {
+      if (popup && !popup.closed) {
+        try {
+          popup.close();
+        } catch {
+          // Ignore close error
+        }
+      }
+      connectLockRef.current = false;
+      setConnecting(false);
+      const apiErr = err instanceof WorkspaceApiError ? err : null;
+      setConnError(apiErr?.message || (err instanceof Error ? err.message : 'Unable to start GitHub connection.'));
+    }
+  };
+
+  const handleDisconnect = async () => {
+    setDisconnecting(true);
+    setConnError(null);
+    onClearConnectNotice?.();
+    try {
+      await disconnectGitHub();
+      await loadGitHubStatus();
+    } catch (err) {
+      setConnError(err instanceof Error ? err.message : 'Unable to disconnect GitHub.');
+    } finally {
+      setDisconnecting(false);
+    }
+  };
+
+  const statusMeta = (() => {
+    if (connecting) {
+      return {
+        label: 'Connecting',
+        tone: 'border-sky-500/30 bg-sky-500/10 text-sky-500 dark:text-sky-300',
+      };
+    }
+    if (!connection || !connection.connected) {
+      if (connection?.statusState === 'expired') {
+        return {
+          label: 'Connection expired',
+          tone: 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300',
+        };
+      }
+      return {
+        label: 'Not connected',
+        tone: 'border-zinc-300 dark:border-[#272D36] bg-zinc-100 dark:bg-white/[0.04] text-zinc-600 dark:text-zinc-300',
+      };
+    }
+    if (connection.statusState === 'awaiting_org_approval') {
+      return {
+        label: 'Awaiting organization approval',
+        tone: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+      };
+    }
+    if (connection.statusState === 'app_not_installed') {
+      return {
+        label: 'GitHub App not installed',
+        tone: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+      };
+    }
+    if (connection.statusState === 'permissions_missing') {
+      return {
+        label: 'Repository permissions missing',
+        tone: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+      };
+    }
+    if (connection.statusState === 'suspended' || !connection.tokenValid || connection.statusState === 'expired') {
+      return {
+        label: connection.statusState === 'suspended' ? 'Installation suspended' : 'Connection expired',
+        tone: 'border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300',
+      };
+    }
+    return {
+      label: 'Connected',
+      tone: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+    };
+  })();
+
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-transparent">
       <div className="max-w-4xl mx-auto space-y-5">
@@ -168,7 +387,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
               {title}
             </h1>
             <p className="text-xs text-zinc-500 dark:text-[#9BA4B0] mt-0.5">
-              Connect GitHub to browse public & private repositories, choose branches, sync commits, and review code with human approval.
+              Connect GitHub independently of your PRISM AI login to browse public &amp; private repositories, choose branches, sync commits, and review code.
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -193,6 +412,170 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
               <span>Paste Unified Diff</span>
             </button>
           </div>
+        </div>
+
+        {/* Independent GitHub Account & App Connection Card */}
+        <div className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-5 space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-10 h-10 rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center shrink-0">
+                {connection?.account?.avatarUrl ? (
+                  <img
+                    src={connection.account.avatarUrl}
+                    alt={connection.account.login}
+                    className="w-10 h-10 rounded-xl object-cover"
+                  />
+                ) : (
+                  <Github className="w-5 h-5 text-zinc-900 dark:text-white" />
+                )}
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8]">
+                    {connection?.connected && connection.account
+                      ? `@${connection.account.login}`
+                      : 'GitHub Repository Connection'}
+                  </h2>
+                  <span
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[11px] font-medium ${statusMeta.tone}`}
+                  >
+                    {connecting && <Loader2 className="w-3 h-3 animate-spin" />}
+                    <span>{statusMeta.label}</span>
+                  </span>
+                </div>
+                <p className="text-xs text-zinc-500 dark:text-[#9BA4B0] mt-0.5">
+                  {connection?.connected && connection.tokenValid
+                    ? `${connection.installationCount ? `${connection.installationCount} GitHub App installation(s) active` : 'OAuth repository access active'} — works regardless of whether you signed into PRISM AI with Google, Email, Apple, Microsoft, or GitHub.`
+                    : 'Authorize GitHub repository access separately from your PRISM AI sign-in session.'}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {(!connection?.connected || !connection.tokenValid) ? (
+                <button
+                  type="button"
+                  disabled={connecting || connLoading}
+                  onClick={() => void handleConnect()}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-semibold hover:opacity-90 cursor-pointer disabled:opacity-50"
+                >
+                  {connecting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Github className="w-3.5 h-3.5" />}
+                  <span>
+                    {connection?.statusState === 'expired' ? 'Reconnect GitHub' : 'Connect GitHub'}
+                  </span>
+                </button>
+              ) : (
+                <>
+                  {connection.installUrl && connection.hasInstallation === false && (
+                    <a
+                      href={connection.installUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-zinc-950 text-xs font-semibold"
+                    >
+                      <span>Install GitHub App</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {connection.grantAccessUrl && (
+                    <a
+                      href={connection.grantAccessUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#171B22]"
+                    >
+                      <span>Manage repository access</span>
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => void handleConnect()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-zinc-200 dark:border-[#272D36] text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer disabled:opacity-50"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${connecting ? 'animate-spin' : ''}`} />
+                    <span>Reconnect GitHub</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={disconnecting}
+                    onClick={() => void handleDisconnect()}
+                    className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-rose-500/25 text-xs font-medium text-rose-600 dark:text-rose-300 hover:bg-rose-500/10 cursor-pointer disabled:opacity-50"
+                  >
+                    <Unlink className="w-3.5 h-3.5" />
+                    <span>{disconnecting ? 'Disconnecting...' : 'Disconnect GitHub'}</span>
+                  </button>
+                </>
+              )}
+
+              <button
+                type="button"
+                disabled={connLoading}
+                onClick={() => void loadGitHubStatus()}
+                aria-label="Refresh GitHub connection status"
+                className="p-2 rounded-xl border border-zinc-200 dark:border-[#272D36] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${connLoading ? 'animate-spin' : ''}`} />
+              </button>
+            </div>
+          </div>
+
+          {connectNotice && (
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 text-xs flex items-start justify-between gap-2 ${
+                connectNotice.status === 'success'
+                  ? 'border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-200'
+                  : 'border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+              }`}
+            >
+              <div className="flex items-start gap-2">
+                {connectNotice.status === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{connectNotice.message}</span>
+              </div>
+              {onClearConnectNotice && (
+                <button
+                  type="button"
+                  onClick={onClearConnectNotice}
+                  className="text-current opacity-70 hover:opacity-100 cursor-pointer"
+                  aria-label="Dismiss notice"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
+            </div>
+          )}
+
+          {connError && (
+            <div className="rounded-xl border border-rose-500/25 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200 flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>{connError}</span>
+            </div>
+          )}
+
+          {connection?.connected && connection.statusState === 'app_not_installed' && connection.installUrl && (
+            <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
+                <span>
+                  GitHub App is not installed yet on your personal account or organization. Install {connection.appSlug ? `@${connection.appSlug}` : 'PRISMAI001'} to authorize private repositories, then click Refresh.
+                </span>
+              </div>
+              <a
+                href={connection.installUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 font-medium"
+              >
+                <span>Install GitHub App</span>
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            </div>
+          )}
         </div>
 
         {githubMeta ? (

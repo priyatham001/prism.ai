@@ -889,10 +889,15 @@ export async function listUserGitHubInstallations(
 export async function mintInstallationAccessToken(
   installationId: number,
   fetchImpl?: FetchLike,
+  forceRefresh = false,
 ): Promise<string | null> {
-  const cached = installationTokenCache.get(installationId);
-  if (cached && cached.expiresAtMs - Date.now() > 5 * 60 * 1000) {
-    return cached.token;
+  if (!forceRefresh) {
+    const cached = installationTokenCache.get(installationId);
+    if (cached && cached.expiresAtMs - Date.now() > 5 * 60 * 1000) {
+      return cached.token;
+    }
+  } else {
+    installationTokenCache.delete(installationId);
   }
 
   const config = getGitHubConnectConfig();
@@ -940,10 +945,10 @@ async function resolveVerifiedInstallationTokenForOwner(
   userToken: string,
   owner: string,
   fetchImpl?: FetchLike,
-): Promise<{ token: string | null; suspended: boolean }> {
+): Promise<{ token: string | null; installationId: number | null; suspended: boolean }> {
   const installations = await listUserGitHubInstallations(userToken, fetchImpl);
   if (!installations || installations.length === 0) {
-    return { token: null, suspended: false };
+    return { token: null, installationId: null, suspended: false };
   }
 
   const lowerOwner = owner.toLowerCase();
@@ -951,13 +956,13 @@ async function resolveVerifiedInstallationTokenForOwner(
     installations.find((inst) => inst.login.toLowerCase() === lowerOwner) ||
     installations[0];
 
-  if (!match) return { token: null, suspended: false };
+  if (!match) return { token: null, installationId: null, suspended: false };
   if (match.suspended) {
-    return { token: null, suspended: true };
+    return { token: null, installationId: match.id, suspended: true };
   }
 
   const instToken = await mintInstallationAccessToken(match.id, fetchImpl);
-  return { token: instToken, suspended: false };
+  return { token: instToken, installationId: match.id, suspended: false };
 }
 
 export function __clearInstallationTokenCacheForTests(): void {
@@ -1005,15 +1010,42 @@ async function githubRequestWithInstallationFallback<T>(params: {
         );
       }
       if (inst.token) {
-        const retry = await githubRequest<T>(inst.token, apiPath, {
-          method,
-          body,
-          signal,
-          fetchImpl,
-          grantAccessUrl,
-          context,
-        });
-        return { ...retry, activeToken: inst.token };
+        try {
+          const retry = await githubRequest<T>(inst.token, apiPath, {
+            method,
+            body,
+            signal,
+            fetchImpl,
+            grantAccessUrl,
+            context,
+          });
+          return { ...retry, activeToken: inst.token };
+        } catch (instErr) {
+          // If cached installation token expired early or was invalidated on GitHub, clear cache & re-mint once
+          if (
+            instErr instanceof GitHubServiceError &&
+            instErr.code === 'GITHUB_TOKEN_EXPIRED' &&
+            inst.installationId !== null
+          ) {
+            const refreshedToken = await mintInstallationAccessToken(
+              inst.installationId,
+              fetchImpl,
+              true,
+            );
+            if (refreshedToken) {
+              const retryFresh = await githubRequest<T>(refreshedToken, apiPath, {
+                method,
+                body,
+                signal,
+                fetchImpl,
+                grantAccessUrl,
+                context,
+              });
+              return { ...retryFresh, activeToken: refreshedToken };
+            }
+          }
+          throw instErr;
+        }
       }
     }
     throw err;
@@ -1053,6 +1085,7 @@ export async function getGitHubConnectionStatus(
     return {
       connected: false,
       tokenValid: false,
+      statusState: 'not_connected',
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
       appId: config.appId || null,
@@ -1075,19 +1108,37 @@ export async function getGitHubConnectionStatus(
     await touchUserGitHubVerification(userId, verified);
     const installations = await listUserGitHubInstallations(conn.accessToken, fetchImpl);
     const refreshedConfig = getGitHubConnectConfig(reqForConfig);
+    const resolvedScopes = verified.scopes.length > 0 ? verified.scopes : conn.scopes;
+    const hasInstallation = installations !== null ? installations.length > 0 : null;
+    const allSuspended =
+      installations !== null && installations.length > 0 && installations.every((i) => i.suspended);
+    const missingClassicRepoScope =
+      !refreshedConfig.appId &&
+      resolvedScopes.length > 0 &&
+      !resolvedScopes.includes('repo') &&
+      !resolvedScopes.includes('public_repo');
+
+    const statusState: GitHubConnectionStatus['statusState'] = allSuspended
+      ? 'suspended'
+      : refreshedConfig.appConfigured && hasInstallation === false
+        ? 'app_not_installed'
+        : missingClassicRepoScope
+          ? 'permissions_missing'
+          : 'connected';
 
     return {
       connected: true,
       tokenValid: true,
+      statusState,
       githubOAuthConfigured: refreshedConfig.oauthConfigured,
       githubAppConfigured: refreshedConfig.appConfigured,
       appId: refreshedConfig.appId || null,
       appSlug: refreshedConfig.appSlug || null,
-      hasInstallation: installations !== null ? installations.length > 0 : null,
+      hasInstallation,
       installationCount: installations?.length ?? 0,
       installationAccounts: installations ?? [],
       account: verified.account,
-      scopes: verified.scopes.length > 0 ? verified.scopes : conn.scopes,
+      scopes: resolvedScopes,
       connectedAt: conn.connectedAt,
       lastVerifiedAt: new Date().toISOString(),
       callbackUrl: refreshedConfig.callbackUrl,
@@ -1100,6 +1151,7 @@ export async function getGitHubConnectionStatus(
       return {
         connected: false,
         tokenValid: false,
+        statusState: 'expired',
         githubOAuthConfigured: config.oauthConfigured,
         githubAppConfigured: config.appConfigured,
         appId: config.appId || null,
@@ -1121,6 +1173,12 @@ export async function getGitHubConnectionStatus(
     return {
       connected: true,
       tokenValid: false,
+      statusState:
+        err instanceof GitHubServiceError && err.code === 'GITHUB_ORG_APPROVAL_REQUIRED'
+          ? 'awaiting_org_approval'
+          : err instanceof GitHubServiceError && err.code === 'GITHUB_REPO_ACCESS_REQUIRED'
+            ? 'permissions_missing'
+            : 'expired',
       githubOAuthConfigured: config.oauthConfigured,
       githubAppConfigured: config.appConfigured,
       appId: config.appId || null,

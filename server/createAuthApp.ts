@@ -535,8 +535,8 @@ export function createAuthApp(): Express {
       res.status(422).json({
         code: 'GITHUB_NOT_CONFIGURED',
         error:
-          'GitHub OAuth is not configured yet. Add GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET to your server environment variables and register the callback URL below.',
-        requiredEnvVars: ['GITHUB_CLIENT_ID', 'GITHUB_CLIENT_SECRET'],
+          'GitHub App OAuth is not configured yet. Add GITHUB_APP_CLIENT_ID and GITHUB_APP_CLIENT_SECRET (or GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET) to your server environment variables and register the callback URL below.',
+        requiredEnvVars: ['GITHUB_APP_CLIENT_ID', 'GITHUB_APP_CLIENT_SECRET'],
         callbackUrl: config.callbackUrl,
       });
       return;

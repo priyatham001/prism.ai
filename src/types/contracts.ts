@@ -520,6 +520,14 @@ export interface GitHubInstallationSummary {
 export interface GitHubConnectionStatus {
   connected: boolean;
   tokenValid: boolean;
+  statusState?:
+    | 'not_connected'
+    | 'connected'
+    | 'app_not_installed'
+    | 'awaiting_org_approval'
+    | 'permissions_missing'
+    | 'expired'
+    | 'suspended';
   githubOAuthConfigured: boolean;
   githubAppConfigured: boolean;
   appId?: string | null;

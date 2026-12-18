@@ -403,8 +403,8 @@ export const HeroRobot3D: React.FC<HeroRobot3DProps> = ({
       typeof window !== 'undefined' &&
       (window.matchMedia?.('(pointer: coarse)').matches ?? false);
 
-    const width = Math.max(220, container.clientWidth || 420);
-    const height = Math.max(240, container.clientHeight || 460);
+    const width = Math.max(64, container.clientWidth || 170);
+    const height = Math.max(64, container.clientHeight || 180);
     const pixelRatio = Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1.25 : 2);
 
     renderer.setPixelRatio(pixelRatio);
@@ -718,8 +718,8 @@ export const HeroRobot3D: React.FC<HeroRobot3DProps> = ({
 
     const handleResize = () => {
       if (!container || !renderer) return;
-      const nextW = Math.max(220, container.clientWidth);
-      const nextH = Math.max(240, container.clientHeight);
+      const nextW = Math.max(64, container.clientWidth);
+      const nextH = Math.max(64, container.clientHeight);
       camera.aspect = nextW / nextH;
       camera.updateProjectionMatrix();
       renderer.setSize(nextW, nextH, false);
@@ -1023,7 +1023,7 @@ export const HeroRobot3D: React.FC<HeroRobot3DProps> = ({
         className={`relative flex items-center justify-center select-none ${className}`}
         aria-hidden="true"
       >
-        <div className="relative flex items-center justify-center w-60 h-72 sm:w-72 sm:h-80">
+        <div className="relative flex items-center justify-center w-full h-full max-w-full max-h-full">
           <svg viewBox="0 0 280 330" className="w-full h-full drop-shadow-[0_24px_34px_rgba(0,0,0,0.55)]" fill="none">
             <defs>
               <radialGradient id="robotBodyGrad" cx="38%" cy="30%" r="72%">
