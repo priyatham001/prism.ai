@@ -155,11 +155,18 @@ export interface AdvisoryAffectedRange {
 export interface NormalizedAdvisory {
   advisoryId: string;
   aliases: string[];
+  cveIds?: string[];
+  cweIds?: string[];
+  cvssScore?: number;
+  cvssVersion?: string;
+  cvssVector?: string;
   packageName: string;
   ecosystem: 'npm' | 'PyPI';
   severity: DependencySeverity;
   summary: string;
+  details?: string;
   referenceUrl?: string;
+  referenceUrls?: string[];
   affectedRanges: AdvisoryAffectedRange[];
   affectedVersions: string[];
   fixedVersions: string[];
@@ -213,6 +220,12 @@ export interface DependencyFinding {
   advisoryId?: string;
   advisorySource?: string;
   advisoryUrl?: string;
+  advisoryUrls?: string[];
+  cveIds?: string[];
+  cweIds?: string[];
+  cvssScore?: number;
+  cvssVersion?: string;
+  cvssVector?: string;
   affectedRange?: string;
   fixedVersion?: string;
   evidence: string;

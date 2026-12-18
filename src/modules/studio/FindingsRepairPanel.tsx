@@ -5,6 +5,7 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Eye,
   FileCode2,
   History,
@@ -48,6 +49,7 @@ import {
   classifyFindingForRepair,
   formatRepairOutcomeLabel,
   getEffectiveRepairStatus,
+  validatePatchBeforeApply,
 } from './repairUtils';
 import type { EndgameVisualSession } from './uploadMetadata';
 import type { UploadProgressState } from './ImportModals';
@@ -425,7 +427,11 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               { label: 'Approved', val: metrics.approvedCount, tone: 'text-indigo-600 dark:text-indigo-300' },
               { label: 'Applied', val: metrics.appliedCount, tone: 'text-amber-700 dark:text-amber-300' },
               { label: 'Verified', val: metrics.verifiedFixedCount, tone: 'text-emerald-600 dark:text-emerald-400' },
-              { label: 'Failed', val: metrics.failedCount + metrics.conflictCount, tone: 'text-rose-600 dark:text-rose-400' },
+              {
+                label: metrics.validationFailedCount > 0 ? 'Val. Failed' : 'Failed',
+                val: Math.max(metrics.failedCount + metrics.conflictCount, metrics.validationFailedCount),
+                tone: 'text-rose-600 dark:text-rose-400',
+              },
               { label: 'Manual', val: metrics.manualReviewCount, tone: 'text-zinc-500 dark:text-[#9BA4B0]' },
             ].map((item) => (
               <div
@@ -614,22 +620,39 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               {/* Scrollable Issue Detail Body */}
               <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-xs">
                 {(() => {
-                  const structured = buildStructuredFindingExplanation(finding, files, readyFix);
+                  const structured = buildStructuredFindingExplanation(
+                    finding,
+                    files,
+                    readyFix,
+                    report?.dependencyAdvisories,
+                  );
                   const detailedStatus = formatDetailedRepairStatusLabel(
                     effectiveStatus,
                     classification.eligibility,
                     classification.reason,
                   );
                   const problemLines = structured.problematicCode.split(/\r?\n/);
+                  const readyFixValidation = readyFix
+                    ? validatePatchBeforeApply({
+                        fix: readyFix,
+                        finding,
+                        currentFiles: files,
+                        baseContentSha: entry?.baseContentSha,
+                      })
+                    : null;
+                  const canApplyReadyFix = Boolean(
+                    readyFix && entry?.status === 'ready' && readyFixValidation?.valid !== false,
+                  );
                   return (
                     <>
                       {/* 1, 10, 11: Title, Severity, Honest Status & Confidence */}
                       <div className="space-y-2">
                         <div className="flex flex-wrap items-center gap-1.5">
                           <span
-                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[finding.severity]}`}
+                            data-testid="finding-severity-badge"
+                            className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[structured.severity]}`}
                           >
-                            {finding.severity}
+                            {structured.severityLabel}
                           </span>
                           <span
                             title={formatRepairOutcomeLabel(effectiveStatus)}
@@ -668,7 +691,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                               Category &amp; Rule
                             </span>
                             <span className="text-zinc-900 dark:text-[#F4F6F8] font-medium truncate block">
-                              {finding.agent.toUpperCase()} ? {finding.category || finding.ruleId} ({finding.ruleId})
+                              {finding.agent.toUpperCase()} · {finding.category || finding.ruleId} ({finding.ruleId})
                             </span>
                           </div>
                         </div>
@@ -693,6 +716,153 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                           </p>
                         </div>
                       </div>
+
+                      {structured.isSecurityOrDependency && (
+                        <div
+                          data-testid="security-explanation-panel"
+                          className="space-y-2.5 rounded-xl border border-amber-500/25 bg-amber-500/[0.04] p-3"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-300">
+                              Security &amp; Advisory Intelligence
+                            </p>
+                            <span className="text-[10px] font-mono-dev text-zinc-500 dark:text-[#8E98A8]">
+                              Severity: {structured.severityLabel}
+                              {structured.cvssScore !== null
+                                ? ` · CVSS ${structured.cvssVersion || '3.1'}: ${structured.cvssScore.toFixed(1)}`
+                                : ''}
+                            </span>
+                          </div>
+
+                          {/* 1. Vulnerability Overview Identifiers */}
+                          <div className="flex flex-wrap items-center gap-1.5 text-[10.5px]">
+                            {structured.advisoryId && (
+                              <span className="px-2 py-0.5 rounded border border-zinc-300 dark:border-[#2E3644] bg-white dark:bg-[#0B0E14] font-mono-dev font-semibold text-zinc-900 dark:text-[#F4F6F8]">
+                                {structured.advisoryId}
+                              </span>
+                            )}
+                            {structured.cveIds.length > 0 ? (
+                              structured.cveIds.map((cve) => (
+                                <span
+                                  key={cve}
+                                  className="px-2 py-0.5 rounded border border-sky-500/30 bg-sky-500/10 font-mono-dev text-sky-800 dark:text-sky-300"
+                                >
+                                  {cve}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="px-2 py-0.5 rounded border border-zinc-200 dark:border-[#242A34] bg-zinc-100/70 dark:bg-[#0B0E14] text-zinc-500 dark:text-[#8E98A8]">
+                                CVE: Unavailable for this finding
+                              </span>
+                            )}
+                            {structured.cweIds.length > 0 ? (
+                              structured.cweIds.map((cwe) => (
+                                <span
+                                  key={cwe}
+                                  className="px-2 py-0.5 rounded border border-purple-500/30 bg-purple-500/10 font-mono-dev text-purple-800 dark:text-purple-300"
+                                >
+                                  {cwe}
+                                </span>
+                              ))
+                            ) : (
+                              <span className="px-2 py-0.5 rounded border border-zinc-200 dark:border-[#242A34] bg-zinc-100/70 dark:bg-[#0B0E14] text-zinc-500 dark:text-[#8E98A8]">
+                                CWE: Unavailable
+                              </span>
+                            )}
+                            {structured.packageName && (
+                              <span className="px-2 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 font-mono-dev text-amber-900 dark:text-amber-200">
+                                {structured.packageName}
+                                {structured.installedVersion ? `@${structured.installedVersion}` : ''}
+                              </span>
+                            )}
+                          </div>
+
+                          {(structured.affectedRange || structured.fixedVersion || structured.dependencyPath) && (
+                            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 text-[11px] rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-white/80 dark:bg-[#0B0E14] p-2">
+                              <div>
+                                <span className="text-zinc-500 dark:text-[#8E98A8] text-[10px] uppercase block">
+                                  Affected Versions
+                                </span>
+                                <span className="font-mono-dev text-zinc-900 dark:text-[#F4F6F8]">
+                                  {structured.affectedRange || 'Unavailable'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-zinc-500 dark:text-[#8E98A8] text-[10px] uppercase block">
+                                  Fixed Version
+                                </span>
+                                <span className="font-mono-dev text-emerald-700 dark:text-emerald-300 font-semibold">
+                                  {structured.fixedVersion || 'Unavailable (see advisory)'}
+                                </span>
+                              </div>
+                            </div>
+                          )}
+
+                          {/* 3. How can it be exploited? */}
+                          <div>
+                            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                              How can it be exploited?
+                            </p>
+                            <p className="mt-0.5 text-xs text-zinc-800 dark:text-[#E5E9F0] leading-relaxed">
+                              {structured.exploitScenario}
+                            </p>
+                          </div>
+
+                          {/* 4. Security Impact */}
+                          <div>
+                            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                              Security Impact
+                            </p>
+                            <div className="mt-1 flex flex-wrap gap-1.5">
+                              {structured.securityImpacts.map((imp) => (
+                                <span
+                                  key={imp}
+                                  className="px-2 py-0.5 rounded-md border border-rose-500/25 bg-rose-500/10 text-[10.5px] font-medium text-rose-800 dark:text-rose-200"
+                                >
+                                  {imp}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* 5. Why should developers care? */}
+                          <div>
+                            <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                              Why should developers care?
+                            </p>
+                            <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
+                              {structured.whyDevelopersCare}
+                            </p>
+                          </div>
+
+                          {/* 7 & 8. Compatibility, Automation Safety & Verification */}
+                          <div className="grid grid-cols-1 gap-1.5 pt-1 border-t border-zinc-200/70 dark:border-[#242A34] text-[11px]">
+                            <p className="text-zinc-700 dark:text-[#C8D0DC]">
+                              <strong className="text-zinc-900 dark:text-[#F4F6F8]">Compatibility &amp; Automation: </strong>
+                              {structured.compatibilityNotes} ({structured.repairEligibilityLabel})
+                            </p>
+                            <p className="text-zinc-700 dark:text-[#C8D0DC]">
+                              <strong className="text-zinc-900 dark:text-[#F4F6F8]">Verification Method: </strong>
+                              {structured.verificationMethod}
+                            </p>
+                            {structured.advisoryUrl ? (
+                              <a
+                                href={structured.advisoryUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="inline-flex items-center gap-1 text-sky-700 dark:text-sky-400 hover:underline font-medium w-fit"
+                              >
+                                <ExternalLink className="w-3 h-3" />
+                                <span>Official Advisory Reference ({structured.advisoryId || 'Link'})</span>
+                              </a>
+                            ) : (
+                              <span className="text-zinc-500 dark:text-[#8E98A8] text-[10.5px]">
+                                External Advisory Reference URL: Unavailable
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
 
                       {/* 5 & 6: Problematic Code + Why is this code problematic? */}
                       <div className="space-y-1.5 rounded-lg border border-rose-500/25 bg-rose-500/[0.04] p-2.5">
@@ -797,7 +967,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                           )}
                           {entry.verification.warnings.length > 0 && (
                             <p className="text-[10.5px] font-medium">
-                              Notes: {entry.verification.warnings.join(' ? ')}
+                              Notes: {entry.verification.warnings.join(' · ')}
                             </p>
                           )}
                         </div>
@@ -837,9 +1007,15 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                           <>
                             <button
                               type="button"
-                              disabled={readyFix.validation?.valid === false || isGenerating}
+                              data-testid="panel-apply-approved-fix-button"
+                              disabled={!canApplyReadyFix || isGenerating}
+                              title={
+                                !canApplyReadyFix
+                                  ? `Apply blocked: ${readyFixValidation?.errors.join('; ') || 'Validation failed.'}`
+                                  : 'Apply validated patch to Repaired Workspace'
+                              }
                               onClick={() => onConfirmApplyFix(readyFix)}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-45 cursor-pointer"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                             >
                               <Check className="w-3.5 h-3.5" />
                               <span>Apply Approved Fix</span>
@@ -987,9 +1163,13 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                             </div>
                           </div>
 
-                          {readyFix.validation && readyFix.validation.errors.length > 0 && (
-                            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
-                              Syntax check errors: {readyFix.validation.errors.join(' ? ')}
+                          {readyFixValidation && !readyFixValidation.valid && (
+                            <div
+                              data-testid="panel-patch-validation-error"
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200"
+                            >
+                              <strong>Apply blocked ? validation failed:</strong>{' '}
+                              {readyFixValidation.errors.join(' · ')}. Regenerate the patch before applying.
                             </div>
                           )}
 

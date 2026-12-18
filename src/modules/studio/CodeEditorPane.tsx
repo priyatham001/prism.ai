@@ -7,6 +7,7 @@ import {
   Code2,
   Download,
   FileCode2,
+  Files,
   FolderGit2,
   FolderKanban,
   FolderUp,
@@ -48,6 +49,8 @@ import { FindingsRepairPanel } from './FindingsRepairPanel';
 import { FixAllPreviewModal } from './FixAllPreviewModal';
 import { IndependentVerificationPanel } from './IndependentVerificationPanel';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
+import { FileExplorerTree } from './FileExplorerTree';
+import { formatByteCount } from './uploadConfig';
 import { FileConstellationPanel, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
 import {
@@ -114,6 +117,8 @@ interface CodeEditorPaneProps {
   onOpenGitHubSync?: () => void;
   onTriggerImport: (action: ImportMenuAction) => void;
   onUploadFiles?: (files: FileList | File[] | UploadedFileEntry[]) => void;
+  onCancelUpload?: () => void;
+  onRemoveFile?: (path: string) => void;
   uploadProgress?: UploadProgressState | null;
   uploadNotice?: UploadNoticeState | null;
   onDismissUploadNotice?: () => void;
@@ -305,6 +310,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   onOpenGitHubSync,
   onTriggerImport,
   onUploadFiles,
+  onCancelUpload,
+  onRemoveFile,
   uploadProgress = null,
   uploadNotice = null,
   onDismissUploadNotice,
@@ -345,7 +352,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [constellationOpen, setConstellationOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'editor' | 'findings'>('editor');
-  const [editorSplitPct, setEditorSplitPct] = useState(55);
+  const [editorSplitPct, setEditorSplitPct] = useState(54);
+  const [workspaceExplorerOpen, setWorkspaceExplorerOpen] = useState(true);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
 
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
@@ -501,36 +509,38 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     label: string;
     subtitle: string;
     Icon: React.FC<{ className?: string }>;
+    dividerBefore?: boolean;
   }> = [
     {
-      id: 'github',
-      label: 'Import from GitHub',
-      subtitle: 'Connect GitHub, browse repos & branches',
-      Icon: FolderGit2,
-    },
-    {
-      id: 'zip',
-      label: 'Upload project ZIP',
-      subtitle: 'Extract source archive locally in browser',
-      Icon: Archive,
+      id: 'files',
+      label: 'Upload Files',
+      subtitle: 'Select one or multiple source files',
+      Icon: Upload,
     },
     {
       id: 'folder',
-      label: 'Upload project folder',
-      subtitle: 'Select an entire directory tree',
+      label: 'Upload Folder',
+      subtitle: 'Select an entire directory & nested structure',
       Icon: FolderUp,
     },
     {
-      id: 'files',
-      label: 'Upload individual files',
-      subtitle: 'Select one or multiple source files',
-      Icon: Upload,
+      id: 'zip',
+      label: 'Upload ZIP',
+      subtitle: 'Stream-extract large ZIP archives incrementally',
+      Icon: Archive,
+    },
+    {
+      id: 'github',
+      label: 'Import GitHub Repository',
+      subtitle: 'Connect GitHub, browse repos & branches',
+      Icon: FolderGit2,
     },
     {
       id: 'paste',
       label: 'Paste code snippet',
       subtitle: 'Create an inspectable source file',
       Icon: ClipboardPaste,
+      dividerBefore: true,
     },
     {
       id: 'diff',
@@ -578,6 +588,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               else onTriggerImport('files');
             }}
             uploadProgress={uploadProgress}
+            onCancelUpload={onCancelUpload}
             uploadNotice={uploadNotice}
             onDismissUploadNotice={onDismissUploadNotice}
             onStartDemoReview={(focus) => onRunDemoReview?.(focus)}
@@ -601,6 +612,22 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         {/* A. COMPACT TOP PROJECT TOOLBAR */}
         <header className="px-3.5 py-2 border-b border-zinc-200/85 dark:border-[#242A34] bg-zinc-50/95 dark:bg-[#0F131A] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
+            <button
+              type="button"
+              data-testid="toggle-workspace-explorer-btn"
+              onClick={() => setWorkspaceExplorerOpen((v) => !v)}
+              aria-pressed={workspaceExplorerOpen}
+              title={workspaceExplorerOpen ? 'Hide Project Explorer panel' : 'Show Project Explorer panel'}
+              className={`hidden lg:inline-flex items-center gap-1 min-h-[32px] px-2 py-1 rounded-lg border text-xs font-medium transition-colors cursor-pointer ${
+                workspaceExplorerOpen
+                  ? 'border-cyan-500/35 bg-cyan-500/10 text-cyan-800 dark:text-cyan-200'
+                  : 'border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] text-zinc-700 dark:text-[#9BA4B0]'
+              }`}
+            >
+              <Files className="w-3.5 h-3.5" />
+              <span className="hidden xl:inline">Explorer</span>
+            </button>
+
             <div className="relative" ref={plusMenuRef}>
               <button
                 type="button"
@@ -619,25 +646,29 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   role="menu"
                   className="absolute left-0 top-9 z-50 w-72 rounded-xl border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] shadow-2xl p-1.5 space-y-0.5"
                 >
-                  {importActions.map(({ id, label, subtitle, Icon }) => (
-                    <button
-                      key={id}
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        setPlusMenuOpen(false);
-                        onTriggerImport(id);
-                      }}
-                      className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#1B212E] text-left transition-colors cursor-pointer"
-                    >
-                      <Icon className="w-4 h-4 text-sky-600 dark:text-sky-400 mt-0.5 shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8]">{label}</p>
-                        <p className="text-[11px] text-zinc-500 dark:text-[#8E98A8] truncate">
-                          {subtitle}
-                        </p>
-                      </div>
-                    </button>
+                  {importActions.map(({ id, label, subtitle, Icon, dividerBefore }) => (
+                    <React.Fragment key={id}>
+                      {dividerBefore && (
+                        <div className="my-1 border-t border-zinc-200/80 dark:border-[#242A34]" />
+                      )}
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          setPlusMenuOpen(false);
+                          onTriggerImport(id);
+                        }}
+                        className="w-full flex items-start gap-2.5 px-2.5 py-2 rounded-lg hover:bg-zinc-100 dark:hover:bg-[#1B212E] text-left transition-colors cursor-pointer"
+                      >
+                        <Icon className="w-4 h-4 text-sky-600 dark:text-sky-400 mt-0.5 shrink-0" />
+                        <div className="min-w-0">
+                          <p className="text-xs font-medium text-zinc-900 dark:text-[#F4F6F8]">{label}</p>
+                          <p className="text-[11px] text-zinc-500 dark:text-[#8E98A8] truncate">
+                            {subtitle}
+                          </p>
+                        </div>
+                      </button>
+                    </React.Fragment>
                   ))}
                 </div>
               )}
@@ -928,15 +959,49 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         {/* Upload / Import Progress & Notice Bars */}
         {uploadProgress?.active && (
           <div
+            data-testid="workspace-upload-progress"
             role="status"
             aria-live="polite"
-            className="px-3.5 py-1.5 border-b border-sky-500/25 bg-sky-500/[0.07] text-xs flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 shrink-0"
+            className="px-3.5 py-2 border-b border-sky-500/25 bg-sky-500/[0.07] text-xs space-y-1.5 text-sky-800 dark:text-sky-200 shrink-0"
           >
-            <span className="inline-flex items-center gap-2 truncate">
-              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-              <span className="truncate">{uploadProgress.label}</span>
-            </span>
-            <span className="tabular-nums text-[11px] font-mono-dev">{uploadProgress.percent}%</span>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-2 min-w-0 truncate">
+                <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span className="font-medium truncate">{uploadProgress.label}</span>
+              </span>
+              <div className="flex items-center gap-2.5 text-[11px] font-mono-dev tabular-nums shrink-0">
+                <span>
+                  {uploadProgress.processed}/{uploadProgress.total} files
+                </span>
+                {typeof uploadProgress.uploadedBytes === 'number' && uploadProgress.uploadedBytes > 0 && (
+                  <span>
+                    {formatByteCount(uploadProgress.uploadedBytes)}
+                    {typeof uploadProgress.totalBytes === 'number' && uploadProgress.totalBytes > 0
+                      ? ` / ${formatByteCount(uploadProgress.totalBytes)}`
+                      : ''}
+                  </span>
+                )}
+                {typeof uploadProgress.extractedBytes === 'number' && uploadProgress.extractedBytes > 0 && (
+                  <span>Extracted {formatByteCount(uploadProgress.extractedBytes)}</span>
+                )}
+                <span className="font-semibold">{uploadProgress.percent}%</span>
+                {onCancelUpload && (
+                  <button
+                    type="button"
+                    onClick={onCancelUpload}
+                    className="px-2 py-0.5 rounded border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-sans text-[10.5px] font-medium hover:bg-rose-500/20 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
+            <div className="h-1 w-full rounded-full bg-sky-500/20 overflow-hidden">
+              <div
+                className="h-full bg-gradient-to-r from-cyan-400 to-sky-500 transition-all duration-150"
+                style={{ width: `${Math.max(4, Math.min(100, uploadProgress.percent))}%` }}
+              />
+            </div>
           </div>
         )}
 
@@ -1139,12 +1204,40 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </button>
         </div>
 
-        {/* C. MAIN WORKSPACE — RESIZABLE TWO-PANEL SPLIT LAYOUT */}
-        <div
-          ref={splitContainerRef}
-          className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden"
-        >
-          {/* LEFT PANEL: SOURCE CODE EDITOR */}
+        {/* C. MAIN WORKSPACE — THREE-PANEL SPLIT LAYOUT (PROJECT EXPLORER | EDITOR | FINDINGS) */}
+        <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
+          {workspaceExplorerOpen && (
+            <aside
+              data-testid="workspace-project-explorer"
+              aria-label="Project File Explorer"
+              className="hidden lg:flex w-60 shrink-0 flex-col min-h-0 border-r border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/85 dark:bg-[#0B0E14]"
+            >
+              <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-[#242A34] flex items-center justify-between gap-2 shrink-0">
+                <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                  Project Explorer
+                </span>
+                <span className="text-[10.5px] font-mono-dev text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
+                  {files.length}
+                </span>
+              </div>
+              <div className="flex-1 min-h-0 p-2 flex flex-col overflow-hidden">
+                <FileExplorerTree
+                  files={files}
+                  activeFilePath={activeFilePath}
+                  findings={report?.findings || []}
+                  onSelectFile={(fp) => onSelectTab(fp)}
+                  onRemoveFile={onRemoveFile}
+                  maxHeightClass="flex-1 min-h-0"
+                />
+              </div>
+            </aside>
+          )}
+
+          <div
+            ref={splitContainerRef}
+            className="flex-1 min-w-0 min-h-0 flex flex-col lg:flex-row overflow-hidden"
+          >
+            {/* CENTER PANEL: SOURCE CODE EDITOR */}
           <div
             style={{ ['--split-w' as string]: `${editorSplitPct}%` }}
             className={`${
@@ -1330,6 +1423,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               {fixPreview && (
                 <FixDiffPreviewCard
                   fix={fixPreview}
+                  finding={report?.findings.find((f) => f.id === fixPreview.findingId) || null}
+                  currentFiles={files}
                   regenerating={generatingFixId === fixPreview.findingId}
                   onConfirmApply={onConfirmApplyFix}
                   onRegenerate={(curFix) => {
@@ -1413,6 +1508,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               onAskAiAboutFinding={onAskAiAboutFinding}
               onPublishPrReview={onPublishPrReview}
             />
+          </div>
           </div>
         </div>
 

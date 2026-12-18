@@ -41,6 +41,14 @@ import {
   isOAuthProviderId,
   isProviderConfigured,
 } from './oauthProviders.ts';
+import { getUploadImportConfig } from './uploadConfig.ts';
+import {
+  appendImportSessionChunk,
+  cleanupImportSession,
+  createChunkedImportSession,
+  extractChunkedImportSession,
+  readSessionExtractedFile,
+} from './chunkedImportManager.ts';
 import {
   escapeHtml,
   isEmailDeliveryConfigured,
@@ -222,11 +230,15 @@ export function createAuthApp(): Express {
   app.disable('x-powered-by');
   const smallJsonParser = express.json({ limit: '16kb' });
   const workspaceJsonParser = express.json({ limit: '512kb' });
-  const codeStudioJsonParser = express.json({ limit: '12mb' });
+  const uploadCfg = getUploadImportConfig();
+  const codeStudioJsonParser = express.json({ limit: uploadCfg.requestJsonBodyLimit });
+  const chunkRawParser = express.raw({ type: 'application/octet-stream', limit: '10mb' });
   const teamUploadJsonParser = express.json({ limit: '6mb' });
   const webhookRawParser = express.raw({ type: 'application/json', limit: '256kb' });
   app.use((req, res, next) => {
-    if (req.path === '/api/code/github/webhook') {
+    if (req.path.startsWith('/api/code/import/session/') && req.path.endsWith('/chunk')) {
+      chunkRawParser(req, res, next);
+    } else if (req.path === '/api/code/github/webhook') {
       webhookRawParser(req, res, next);
     } else if (req.path === '/api/team/docs/upload') {
       teamUploadJsonParser(req, res, next);
@@ -2178,7 +2190,18 @@ export function createAuthApp(): Express {
       });
 
       const coord = result.coordinator;
-      const legacyFindings = toLegacyCodeFindings(coord.findings);
+      const prePlanBatch = createDeterministicRepairPlan({ coordinatorReport: coord, files });
+      const preCandById = new Map(prePlanBatch.candidates.map((c) => [c.findingId, c]));
+      const legacyFindings = toLegacyCodeFindings(coord.findings).map((lf) => {
+        const cand = preCandById.get(lf.id);
+        if (!cand) return lf;
+        const isAuto = cand.eligibility === 'auto_repair_eligible';
+        return {
+          ...lf,
+          repairEligibility: isAuto ? ('auto_fixable' as const) : ('manual_review' as const),
+          repairEligibilityReason: cand.eligibilityExplanation,
+        };
+      });
       const mapAgentKey = (id: 'security' | 'performance' | 'quality' | 'dependency') =>
         id === 'dependency' ? ('dependencies' as const) : id;
 
@@ -2226,6 +2249,13 @@ export function createAuthApp(): Express {
           summary: f.title,
           severity: (f.severity === 'informational' ? 'low' : f.severity) as CodeFindingSeverity,
           ...(f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}),
+          ...(f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {}),
+          ...(f.cveIds ? { cveIds: f.cveIds } : {}),
+          ...(f.cweIds ? { cweIds: f.cweIds } : {}),
+          ...(typeof f.cvssScore === 'number' ? { cvssScore: f.cvssScore } : {}),
+          ...(f.cvssVersion ? { cvssVersion: f.cvssVersion } : {}),
+          ...(f.cvssVector ? { cvssVector: f.cvssVector } : {}),
+          ...(f.affectedRange ? { affectedRange: f.affectedRange } : {}),
         }));
 
       const depStatus: 'checked' | 'skipped' | 'unavailable' =
@@ -2791,6 +2821,132 @@ export function createAuthApp(): Express {
       return;
     }
     res.json({ ok: true, workspace });
+  });
+
+  app.get('/api/code/import/config', requireAuth, (_req, res) => {
+    res.json({ ok: true, config: getUploadImportConfig() });
+  });
+
+  app.post('/api/code/import/session', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const archiveName = typeof req.body?.archiveName === 'string' ? req.body.archiveName.trim() : 'repository.zip';
+    const totalCompressedBytes = Number(req.body?.totalCompressedBytes || 0);
+    if (!Number.isFinite(totalCompressedBytes) || totalCompressedBytes < 0) {
+      res.status(400).json({ error: 'Valid archive byte size is required.' });
+      return;
+    }
+    try {
+      const cfg = getUploadImportConfig();
+      const session = await createChunkedImportSession({
+        ownerUserId: user.id,
+        archiveName,
+        totalCompressedBytes,
+        config: cfg,
+      });
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        chunkSizeBytes: cfg.maxRequestChunkBytes,
+        config: cfg,
+      });
+    } catch (err) {
+      res.status(413).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to start upload session.',
+      });
+    }
+  });
+
+  app.post('/api/code/import/session/:sessionId/chunk', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const sessionId = typeof req.params?.sessionId === 'string' ? req.params.sessionId.trim() : '';
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!sessionId || buf.byteLength === 0) {
+      res.status(400).json({ error: 'Session ID and binary chunk payload are required.' });
+      return;
+    }
+    try {
+      const session = await appendImportSessionChunk({
+        sessionId,
+        ownerUserId: user.id,
+        chunk: buf,
+      });
+      res.json({
+        ok: true,
+        receivedBytes: session.receivedBytes,
+        chunksReceived: session.chunksReceived,
+      });
+    } catch (err) {
+      res.status(413).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to store upload chunk.',
+      });
+    }
+  });
+
+  app.post('/api/code/import/session/:sessionId/extract', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const sessionId = typeof req.params?.sessionId === 'string' ? req.params.sessionId.trim() : '';
+    if (!sessionId) {
+      res.status(400).json({ error: 'Session ID is required.' });
+      return;
+    }
+    const abortController = new AbortController();
+    req.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const session = await extractChunkedImportSession({
+        sessionId,
+        ownerUserId: user.id,
+        signal: abortController.signal,
+      });
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        extractedBytes: session.extractedBytes,
+        extractedFilesCount: session.extractedFilesCount,
+        files: session.indexedFiles,
+        skipped: session.skipped,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Archive extraction failed.',
+      });
+    }
+  });
+
+  app.get('/api/code/import/session/:sessionId/file', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const sessionId = typeof req.params?.sessionId === 'string' ? req.params.sessionId.trim() : '';
+    const relPath = typeof req.query?.path === 'string' ? req.query.path : '';
+    if (!sessionId || !relPath) {
+      res.status(400).json({ error: 'sessionId and path are required.' });
+      return;
+    }
+    try {
+      const content = await readSessionExtractedFile({
+        sessionId,
+        ownerUserId: user.id,
+        relativePath: relPath,
+      });
+      res.json({ ok: true, path: relPath, content });
+    } catch (err) {
+      res.status(404).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'File not found in import session.',
+      });
+    }
+  });
+
+  app.delete('/api/code/import/session/:sessionId', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const sessionId = typeof req.params?.sessionId === 'string' ? req.params.sessionId.trim() : '';
+    if (sessionId) {
+      await cleanupImportSession(sessionId, user.id);
+    }
+    res.json({ ok: true });
   });
 
   app.post('/api/code/verification/deterministic/run', requireSameOrigin, requireAuth, async (req, res) => {

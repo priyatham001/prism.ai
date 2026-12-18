@@ -230,6 +230,21 @@ export interface CodeFinding {
   repairStatus?: RepairVerificationOutcome;
   repairEligibility?: RepairEligibility;
   repairEligibilityReason?: string;
+  packageName?: string;
+  installedVersion?: string;
+  declaredConstraint?: string;
+  affectedRange?: string;
+  fixedVersion?: string;
+  advisoryId?: string;
+  advisorySource?: string;
+  advisoryUrl?: string;
+  cveIds?: string[];
+  cweIds?: string[];
+  cvssScore?: number;
+  cvssVersion?: string;
+  cvssVector?: string;
+  dependencyPath?: string[];
+  lockfilePath?: string;
 }
 
 export interface DependencyAdvisory {
@@ -240,6 +255,13 @@ export interface DependencyAdvisory {
   advisoryId: string;
   summary: string;
   fixedVersion?: string;
+  advisoryUrl?: string;
+  cveIds?: string[];
+  cweIds?: string[];
+  cvssScore?: number;
+  cvssVersion?: string;
+  cvssVector?: string;
+  affectedRange?: string;
 }
 
 export interface CodeReviewReport {

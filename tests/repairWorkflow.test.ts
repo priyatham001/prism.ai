@@ -19,6 +19,7 @@ import {
   matchPlannedFixesToCandidates,
   reconcileBatchVerificationOutcome,
   selectApprovedDeterministicPlans,
+  validatePatchBeforeApply,
 } from '../src/modules/studio/repairUtils';
 import {
   buildSplitDiffRows,
@@ -33,6 +34,7 @@ import {
   DEMO_VULNERABLE_FILES,
   analyzeCodeProject,
   generateCodeFixSuggestion,
+  validateCodeSyntaxAndStructure,
   verifyAppliedCodeRepair,
 } from '../server/codeAnalysisEngine';
 import { AiServiceError } from '../server/aiService';
@@ -947,5 +949,259 @@ describe('Phase 9/10 Regression ? Repair Consistency (3 Planned / 3 Applied), Di
       formatDetailedRepairStatusLabel('manual_review_required', 'manual_review', 'Unsupported language'),
       'Not eligible for automatic repair',
     );
+  });
+});
+
+describe('Security Explanation & Zero-Broken-Repair Workflow Overhaul (Phase 6 Regressions)', () => {
+  it('blocks Apply Fix on invalid syntax (unexpected closing brace / missing brace) without modifying original files, while accepting regex literals in AST validation', () => {
+    const unexpectedBraceCode = [
+      'export function handler(input: string) {',
+      '  return input.trim();',
+      '}',
+      '}',
+    ].join('\n');
+    const unexpectedRes = validateCodeSyntaxAndStructure('src/app.ts', unexpectedBraceCode);
+    assert.equal(unexpectedRes.valid, false);
+    assert.ok(unexpectedRes.errors.length > 0, 'Expected explicit syntax error on unexpected brace');
+
+    const missingBraceCode = 'export function broken() {\n  const x = 1;\n';
+    const missingRes = validateCodeSyntaxAndStructure('src/app.ts', missingBraceCode);
+    assert.equal(missingRes.valid, false);
+
+    const regexCode = 'export const pattern = /\\{[a-z]+\\}/g;\nexport function ok() { return true; }\n';
+    const regexRes = validateCodeSyntaxAndStructure('src/regex.ts', regexCode);
+    assert.equal(regexRes.valid, true, 'Valid JS/TS with brace regex must pass AST validation');
+
+    const file = makeSampleFile('src/service.ts', 'const a = 1;\nvar b = 2;\nexport const c = a + b;\n');
+    const baseSha = computeContentDigest(file.content);
+    const finding = makeFinding({
+      id: 'fnd_var_1',
+      agent: 'quality',
+      ruleId: 'QUAL-VAR-001',
+      filePath: 'src/service.ts',
+      startLine: 2,
+      endLine: 2,
+    });
+
+    const invalidSyntaxFix: CodeFixSuggestion = {
+      findingId: 'fnd_var_1',
+      filePath: 'src/service.ts',
+      startLine: 2,
+      endLine: 2,
+      explanation: 'Broken brace replacement',
+      originalSnippet: 'var b = 2;',
+      fixedSnippet: 'const b = 2;\n}',
+      fixedFileContent: 'const a = 1;\nconst b = 2;\n}\nexport const c = a + b;\n',
+      model: 'REP-QUAL-VAR',
+      durationMs: 2,
+      validation: validateCodeSyntaxAndStructure('src/service.ts', 'const a = 1;\nconst b = 2;\n}\nexport const c = a + b;\n'),
+    };
+    const syntaxGate = validatePatchBeforeApply({
+      fix: invalidSyntaxFix,
+      finding,
+      currentFiles: [file],
+      baseContentSha: baseSha,
+    });
+    assert.equal(syntaxGate.valid, false);
+    assert.ok(syntaxGate.errors.length >= 1);
+
+    const mismatchedIdGate = validatePatchBeforeApply({
+      fix: { ...invalidSyntaxFix, findingId: 'other_id', validation: { valid: true, language: 'ts', checks: [], errors: [], warnings: [] } },
+      finding,
+      currentFiles: [file],
+      baseContentSha: baseSha,
+    });
+    assert.equal(mismatchedIdGate.valid, false);
+    assert.ok(mismatchedIdGate.errors.some((e) => e.includes('identity mismatch')));
+
+    const staleFile = makeSampleFile('src/service.ts', 'const a = 1;\nlet b = 99;\nexport const c = a + b;\n');
+    const staleGate = validatePatchBeforeApply({
+      fix: { ...invalidSyntaxFix, fixedSnippet: 'const b = 2;', validation: { valid: true, language: 'ts', checks: [], errors: [], warnings: [] } },
+      finding,
+      currentFiles: [staleFile],
+      baseContentSha: baseSha,
+    });
+    assert.equal(staleGate.valid, false);
+    assert.equal(staleGate.stale, true);
+
+    const secondFile = makeSampleFile('src/clean.ts', 'var safeVar = 10;\nexport const out = safeVar;\n');
+    const validSecondFix: CodeFixSuggestion = {
+      findingId: 'fnd_var_2',
+      filePath: 'src/clean.ts',
+      startLine: 1,
+      endLine: 1,
+      explanation: 'Replace var with const',
+      originalSnippet: 'var safeVar = 10;',
+      fixedSnippet: 'const safeVar = 10;',
+      fixedFileContent: 'const safeVar = 10;\nexport const out = safeVar;\n',
+      model: 'REP-QUAL-VAR',
+      durationMs: 2,
+      validation: { valid: true, language: 'typescript', checks: ['AST parse OK'], errors: [], warnings: [] },
+    };
+
+    const batchApply = applyNonConflictingPatches({
+      fixes: [invalidSyntaxFix, validSecondFix],
+      currentFiles: [file, secondFile],
+      dirtyPaths: [],
+      fixLedger: {
+        fnd_var_1: {
+          findingId: 'fnd_var_1',
+          filePath: 'src/service.ts',
+          status: 'ready',
+          fix: invalidSyntaxFix,
+          error: null,
+          attempts: 1,
+          baseContentSha: baseSha,
+        },
+        fnd_var_2: {
+          findingId: 'fnd_var_2',
+          filePath: 'src/clean.ts',
+          status: 'ready',
+          fix: validSecondFix,
+          error: null,
+          attempts: 1,
+          baseContentSha: computeContentDigest(secondFile.content),
+        },
+      },
+    });
+    assert.deepEqual(batchApply.appliedIds, ['fnd_var_2']);
+    assert.ok(batchApply.conflictReasons.fnd_var_1);
+    assert.equal(
+      batchApply.nextFiles.find((f) => f.path === 'src/service.ts')?.content,
+      file.content,
+      'Original file for validation-failed patch must stay preserved byte-for-byte',
+    );
+  });
+
+  it('builds 8-section security & advisory explanation for multer@2.3.0 GHSA-3pph-fpjx-jg34 without inflating Moderate to High, and flags major dependency upgrades as manual_review', () => {
+    const pkgFile = makeSampleFile(
+      'package.json',
+      JSON.stringify(
+        {
+          name: 'upload-api',
+          dependencies: {
+            multer: '^2.3.0',
+            legacyPkg: '^1.0.0',
+          },
+        },
+        null,
+        2,
+      ),
+    );
+    const lockFile = makeSampleFile(
+      'package-lock.json',
+      JSON.stringify({ name: 'upload-api', lockfileVersion: 3, packages: { 'node_modules/multer': { version: '2.3.0' } } }),
+    );
+
+    const multerFinding: CodeFinding = {
+      id: 'dep_multer_230',
+      agent: 'dependencies',
+      tool: 'prism-dependency',
+      ruleId: 'DEP-ADVISORY-001',
+      category: 'vulnerability',
+      title: 'multer@2.3.0 vulnerable to GHSA-3pph-fpjx-jg34',
+      description: 'Incomplete cleanup of disk-storage files after aborted multipart uploads in multer.',
+      severity: 'medium',
+      confidence: 'high',
+      filePath: 'package.json',
+      startLine: 4,
+      endLine: 4,
+      snippet: '"multer": "^2.3.0",',
+      recommendation: 'Upgrade multer from 2.3.0 to 2.4.0 and regenerate lockfile.',
+      packageName: 'multer',
+      installedVersion: '2.3.0',
+      affectedRange: '>=2.2.0 <2.4.0',
+      fixedVersion: '2.4.0',
+      advisoryId: 'GHSA-3pph-fpjx-jg34',
+      advisoryUrl: 'https://github.com/advisories/GHSA-3pph-fpjx-jg34',
+      cveIds: ['CVE-2026-88932'],
+      cweIds: ['CWE-400', 'CWE-459'],
+      cvssScore: 5.3,
+      cvssVersion: '3.1',
+    };
+
+    const structuredMulter = buildStructuredFindingExplanation(multerFinding, [pkgFile, lockFile]);
+    assert.equal(structuredMulter.isSecurityOrDependency, true);
+    assert.equal(structuredMulter.severityLabel, 'Moderate');
+    assert.equal(structuredMulter.advisoryId, 'GHSA-3pph-fpjx-jg34');
+    assert.deepEqual(structuredMulter.cveIds, ['CVE-2026-88932']);
+    assert.deepEqual(structuredMulter.cweIds, ['CWE-400', 'CWE-459']);
+    assert.equal(structuredMulter.cvssScore, 5.3);
+    assert.equal(structuredMulter.cvssVersion, '3.1');
+    assert.equal(structuredMulter.advisoryUrl, 'https://github.com/advisories/GHSA-3pph-fpjx-jg34');
+    assert.ok(structuredMulter.securityImpacts.includes('Denial of Service'));
+    assert.ok(structuredMulter.exploitScenario.toLowerCase().includes('aborted'));
+    assert.ok(structuredMulter.compatibilityNotes.includes('lockfile'));
+
+    const majorDepFinding = makeFinding({
+      id: 'dep_major_upgrade',
+      agent: 'dependencies',
+      ruleId: 'DEP-ADVISORY-001',
+      filePath: 'package.json',
+      startLine: 5,
+      endLine: 5,
+      snippet: '"legacyPkg": "^1.0.0"',
+      recommendation: 'Upgrade legacyPkg to 2.0.0',
+      packageName: 'legacyPkg',
+      installedVersion: '1.0.0',
+      fixedVersion: '2.0.0',
+    });
+    const majorCls = classifyFindingForRepair(majorDepFinding, [pkgFile, lockFile], [
+      {
+        packageName: 'legacyPkg',
+        version: '1.0.0',
+        ecosystem: 'npm',
+        severity: 'high',
+        advisoryId: 'GHSA-major-001',
+        summary: 'Requires breaking 2.0.0 upgrade',
+        fixedVersion: '2.0.0',
+      },
+    ]);
+    assert.equal(majorCls.eligibility, 'manual_review');
+  });
+
+  it('aligns coordinator toLegacyCodeFindings auto_fixable classification strictly with registered deterministic repair rules so Eligible count matches planned fixes', async () => {
+    const repoFiles = [
+      {
+        path: 'src/mixed.ts',
+        content: [
+          'export function check() {',
+          '  var legacy = 1;',
+          '  try {',
+          '    doWork();',
+          '  } catch (e) {',
+          '  }',
+          '  return legacy;',
+          '}',
+          'function doWork() { return 1; }',
+        ].join('\n'),
+        language: 'typescript',
+      },
+    ];
+
+    const coordOut = await analyzeWithDeterministicCoordinator({
+      rootLabel: 'eligibility-alignment-test',
+      files: repoFiles,
+      dependencyOptions: { allowNetworkAdvisoryLookup: false },
+    });
+    const legacy = toLegacyCodeFindings(coordOut.coordinator.findings);
+    const planBatch = createDeterministicRepairPlan({
+      coordinatorReport: coordOut.coordinator,
+      files: repoFiles,
+      workspaceId: 'ws-eligibility-alignment',
+    });
+
+    const autoFixable = legacy.filter((f) => f.repairEligibility === 'auto_fixable');
+    const manualReview = legacy.filter((f) => f.repairEligibility === 'manual_review');
+
+    assert.ok(
+      manualReview.some((f) => f.ruleId === 'QUAL-ERR-001'),
+      'QUAL-ERR-001 without a deterministic strategy must classify as manual_review',
+    );
+    assert.ok(
+      autoFixable.some((f) => f.ruleId === 'QUAL-VAR-001'),
+      'QUAL-VAR-001 must classify as auto_fixable',
+    );
+    assert.ok(planBatch.plans.length >= 1 && planBatch.plans.length <= autoFixable.length);
   });
 });

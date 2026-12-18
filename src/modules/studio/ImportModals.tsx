@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { strToU8, unzipSync, zipSync } from 'fflate';
+import { Unzip, UnzipInflate, strToU8, zipSync } from 'fflate';
 import {
   FileCode2,
   FolderKanban,
@@ -9,24 +9,45 @@ import {
   X,
 } from 'lucide-react';
 import type { CodeProjectFile, PrismProject } from '../../types/contracts';
+import {
+  DEFAULT_CLIENT_UPLOAD_LIMITS,
+  formatByteCount,
+  registerLazyFileLoader,
+  type ClientUploadLimits,
+} from './uploadConfig';
 
 export const ALLOWED_TEXT_CODE_RE =
   /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i;
 const IGNORED_PATH_RE =
   /(^|\/)(node_modules|dist|build|\.git|\.next|__pycache__|__macosx|vendor|\.venv)(\/|$)/i;
 
-export const MAX_IMPORT_FILES = 60;
-export const MAX_SINGLE_FILE_BYTES = 90_000;
-export const MAX_TOTAL_IMPORT_BYTES = 1_500_000;
-export const MAX_ZIP_ARCHIVE_BYTES = 15_000_000;
+// Configurable limits replacing old hard-coded 15 MB / 60-file restriction
+export const MAX_IMPORT_FILES = DEFAULT_CLIENT_UPLOAD_LIMITS.maxImportFiles;
+export const MAX_SINGLE_FILE_BYTES = DEFAULT_CLIENT_UPLOAD_LIMITS.maxSingleFileBytes;
+export const MAX_TOTAL_IMPORT_BYTES = DEFAULT_CLIENT_UPLOAD_LIMITS.maxDecompressedBytes;
+export const MAX_ZIP_ARCHIVE_BYTES = DEFAULT_CLIENT_UPLOAD_LIMITS.maxZipArchiveBytes;
 
 export interface UploadProgressState {
   active: boolean;
-  phase: 'validating' | 'extracting' | 'importing' | 'analyzing';
+  phase:
+    | 'preparing'
+    | 'uploading'
+    | 'validating'
+    | 'extracting'
+    | 'indexing'
+    | 'detecting'
+    | 'building'
+    | 'ready'
+    | 'importing'
+    | 'analyzing';
   label: string;
   processed: number;
   total: number;
   percent: number;
+  uploadedBytes?: number;
+  totalBytes?: number;
+  extractedBytes?: number;
+  currentOperation?: string;
 }
 
 export interface UploadNoticeState {
@@ -40,17 +61,40 @@ export type UploadSkipReason =
   | 'unsupported'
   | 'oversized'
   | 'binary'
+  | 'symlink'
+  | 'traversal'
+  | 'depth_exceeded'
+  | 'duplicate'
+  | 'unreadable'
   | 'limit_reached';
 
 export interface UploadExtractionReport {
   files: CodeProjectFile[];
   skipped: Array<{ path: string; reason: UploadSkipReason }>;
   totalInputCount: number;
+  totalExtractedBytes?: number;
+  totalSourceBytes?: number;
+  detectedLanguages?: Record<string, number>;
 }
 
 export interface UploadedFileEntry {
   file: File;
   relativePath?: string;
+}
+
+export interface ZipExtractionProgressInfo {
+  processed: number;
+  total: number;
+  currentPath?: string;
+  uploadedBytes: number;
+  totalArchiveBytes: number;
+  extractedBytes: number;
+}
+
+export interface ZipExtractionOptions {
+  signal?: AbortSignal;
+  limits?: Partial<ClientUploadLimits>;
+  onProgress?: (info: ZipExtractionProgressInfo) => void;
 }
 
 export function inferClientLanguage(filePath: string): string {
@@ -89,12 +133,33 @@ function normalizeRelativePath(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/^(\.?\/)+/, '').trim();
 }
 
-function classifyPathRejection(cleanPath: string): UploadSkipReason | null {
-  if (!cleanPath || cleanPath.includes('..') || IGNORED_PATH_RE.test(cleanPath)) {
-    return 'ignored_folder';
+function classifyPathRejection(
+  rawPath: string,
+  maxFolderDepth = DEFAULT_CLIENT_UPLOAD_LIMITS.maxFolderDepth,
+): { cleanPath: string; reason: UploadSkipReason | null } {
+  if (!rawPath || rawPath.includes('\u0000')) {
+    return { cleanPath: rawPath || '(empty)', reason: 'traversal' };
   }
-  const base = cleanPath.split('/').pop()?.toLowerCase() || '';
-  if (!base || base === '.ds_store') return 'ignored_folder';
+  const slashNorm = rawPath.replace(/\\/g, '/').trim();
+  if (slashNorm.startsWith('/') || /^[A-Za-z]:/.test(slashNorm)) {
+    return { cleanPath: slashNorm, reason: 'traversal' };
+  }
+  const segments = slashNorm.split('/').filter((s) => s.length > 0 && s !== '.');
+  if (segments.length === 0) {
+    return { cleanPath: '', reason: 'ignored_folder' };
+  }
+  if (segments.some((s) => s === '..')) {
+    return { cleanPath: segments.join('/'), reason: 'traversal' };
+  }
+  const cleanPath = segments.join('/');
+  if (segments.length > maxFolderDepth) {
+    return { cleanPath, reason: 'depth_exceeded' };
+  }
+  if (IGNORED_PATH_RE.test(cleanPath)) {
+    return { cleanPath, reason: 'ignored_folder' };
+  }
+  const base = segments[segments.length - 1]?.toLowerCase() || '';
+  if (!base || base === '.ds_store') return { cleanPath, reason: 'ignored_folder' };
   if (
     base === 'package-lock.json' ||
     base === 'yarn.lock' ||
@@ -103,7 +168,7 @@ function classifyPathRejection(cleanPath: string): UploadSkipReason | null {
     base.endsWith('.min.css') ||
     base.endsWith('.map')
   ) {
-    return 'ignored_folder';
+    return { cleanPath, reason: 'ignored_folder' };
   }
   if (
     ALLOWED_TEXT_CODE_RE.test(base) ||
@@ -111,94 +176,316 @@ function classifyPathRejection(cleanPath: string): UploadSkipReason | null {
     base === 'makefile' ||
     base === 'requirements.txt'
   ) {
-    return null;
+    return { cleanPath, reason: null };
   }
-  return 'unsupported';
+  return { cleanPath, reason: 'unsupported' };
+}
+
+function createAbortError(message = 'Upload cancelled by user.'): DOMException {
+  return new DOMException(message, 'AbortError');
+}
+
+function concatUint8Chunks(chunks: Uint8Array[], totalLen: number): Uint8Array {
+  if (chunks.length === 1) return chunks[0];
+  const out = new Uint8Array(totalLen);
+  let offset = 0;
+  for (const ch of chunks) {
+    out.set(ch, offset);
+    offset += ch.byteLength;
+  }
+  return out;
 }
 
 export async function extractFilesFromZipDetailed(
   file: File,
-  onProgress?: (processed: number, total: number, currentPath?: string) => void,
+  onProgressOrOptions?:
+    | ((processed: number, total: number, currentPath?: string) => void)
+    | ZipExtractionOptions,
 ): Promise<UploadExtractionReport> {
-  if (file.size > MAX_ZIP_ARCHIVE_BYTES) {
+  const opts: ZipExtractionOptions =
+    typeof onProgressOrOptions === 'function'
+      ? {
+          onProgress: (info) =>
+            onProgressOrOptions(info.processed, info.total, info.currentPath),
+        }
+      : onProgressOrOptions || {};
+
+  const limits: ClientUploadLimits = {
+    ...DEFAULT_CLIENT_UPLOAD_LIMITS,
+    ...(opts.limits || {}),
+  };
+
+  if (opts.signal?.aborted) {
+    throw createAbortError();
+  }
+
+  if (file.size === 0) {
+    throw new Error(`ZIP archive "${file.name}" is empty (0 bytes).`);
+  }
+
+  if (file.size > limits.maxZipArchiveBytes) {
     throw new Error(
-      `ZIP archive "${file.name}" (${(file.size / 1_000_000).toFixed(1)} MB) exceeds the 15 MB limit. Exclude node_modules/ or build folders first.`,
+      `ZIP archive "${file.name}" (${formatByteCount(file.size)}) exceeds the configured compressed limit of ${formatByteCount(limits.maxZipArchiveBytes)}. Configure PRISM_MAX_UPLOAD_COMPRESSED_MB or exclude node_modules/build folders.`,
     );
   }
-  onProgress?.(0, 1, file.name);
-  const buffer = new Uint8Array(await file.arrayBuffer());
-  let unzipped: Record<string, Uint8Array>;
-  try {
-    unzipped = unzipSync(buffer);
-  } catch {
-    throw new Error(`"${file.name}" is not a valid or readable ZIP archive.`);
-  }
-  const entries = Object.entries(unzipped).filter(([rawPath]) => !rawPath.endsWith('/'));
+
+  const startedAt = Date.now();
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const extracted: CodeProjectFile[] = [];
   const skipped: Array<{ path: string; reason: UploadSkipReason }> = [];
-  let totalBytes = 0;
-  const totalEntries = Math.max(1, entries.length);
+  const seenPaths = new Set<string>();
+  const detectedLanguages: Record<string, number> = {};
 
-  for (let i = 0; i < entries.length; i += 1) {
-    const [rawPath, bytes] = entries[i];
-    const cleanPath = normalizeRelativePath(rawPath);
-    if (!cleanPath) continue;
-    if (i === 0 || (i + 1) % 20 === 0 || i === entries.length - 1) {
-      onProgress?.(i + 1, totalEntries, cleanPath);
-      if ((i + 1) % 40 === 0) {
-        await new Promise((r) => setTimeout(r, 0));
+  let totalEntriesSeen = 0;
+  let totalDecompressedBytes = 0;
+  let totalUploadedCompressedBytes = 0;
+  let inlineMemoryBytes = 0;
+  let fatalExtractionError: Error | null = null;
+  let currentPathName = file.name;
+
+  opts.onProgress?.({
+    processed: 0,
+    total: 1,
+    currentPath: file.name,
+    uploadedBytes: 0,
+    totalArchiveBytes: file.size,
+    extractedBytes: 0,
+  });
+
+  const unzip = new Unzip((fileStream) => {
+    if (fatalExtractionError) return;
+    if (opts.signal?.aborted) {
+      fatalExtractionError = createAbortError();
+      return;
+    }
+    if (Date.now() - startedAt > limits.extractionTimeoutMs) {
+      fatalExtractionError = new Error(
+        `ZIP extraction timed out after ${Math.round(limits.extractionTimeoutMs / 1000)}s.`,
+      );
+      return;
+    }
+
+    const rawPath = fileStream.name || '';
+    if (rawPath.endsWith('/')) return;
+
+    totalEntriesSeen += 1;
+    currentPathName = rawPath;
+
+    const extAttr = (fileStream as unknown as { externalFileAttributes?: number })
+      .externalFileAttributes;
+    if (typeof extAttr === 'number') {
+      const unixMode = (extAttr >>> 16) & 0o170000;
+      if (unixMode === 0o120000) {
+        skipped.push({ path: rawPath, reason: 'symlink' });
+        return;
       }
     }
 
-    const rejected = classifyPathRejection(cleanPath);
-    if (rejected) {
-      skipped.push({ path: cleanPath, reason: rejected });
-      continue;
-    }
-    if (bytes.byteLength > MAX_SINGLE_FILE_BYTES) {
-      skipped.push({ path: cleanPath, reason: 'oversized' });
-      continue;
+    const { cleanPath, reason } = classifyPathRejection(rawPath, limits.maxFolderDepth);
+    if (!cleanPath && reason === 'ignored_folder') return;
+    if (reason) {
+      skipped.push({ path: cleanPath || rawPath, reason });
+      return;
     }
 
-    let hasNull = false;
-    const checkLen = Math.min(bytes.byteLength, 512);
-    for (let j = 0; j < checkLen; j += 1) {
-      if (bytes[j] === 0) {
-        hasNull = true;
-        break;
-      }
+    const collisionKey = cleanPath.toLowerCase();
+    if (seenPaths.has(collisionKey)) {
+      skipped.push({ path: cleanPath, reason: 'duplicate' });
+      return;
     }
-    if (hasNull) {
-      skipped.push({ path: cleanPath, reason: 'binary' });
-      continue;
-    }
-
-    const text = decoder.decode(bytes);
-    if (extracted.length >= MAX_IMPORT_FILES || totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) {
+    if (extracted.length >= limits.maxImportFiles) {
       skipped.push({ path: cleanPath, reason: 'limit_reached' });
-      continue;
+      return;
     }
-    totalBytes += text.length;
 
-    extracted.push({
-      path: cleanPath,
-      name: cleanPath.split('/').pop() || cleanPath,
-      content: text,
-      language: inferClientLanguage(cleanPath),
-      size: text.length,
-      changed: true,
+    seenPaths.add(collisionKey);
+    const chunks: Uint8Array[] = [];
+    let fileBytes = 0;
+    let entrySkip: UploadSkipReason | null = null;
+
+    fileStream.ondata = (err, chunk, final) => {
+      if (fatalExtractionError) return;
+      if (opts.signal?.aborted) {
+        fatalExtractionError = createAbortError();
+        return;
+      }
+      if (Date.now() - startedAt > limits.extractionTimeoutMs) {
+        fatalExtractionError = new Error(
+          `ZIP extraction timed out after ${Math.round(limits.extractionTimeoutMs / 1000)}s.`,
+        );
+        return;
+      }
+      if (err) {
+        fatalExtractionError = new Error(
+          `"${file.name}" appears corrupted at "${cleanPath}": ${err.message}`,
+        );
+        return;
+      }
+
+      if (!entrySkip && chunk && chunk.byteLength > 0) {
+        fileBytes += chunk.byteLength;
+        totalDecompressedBytes += chunk.byteLength;
+
+        if (totalDecompressedBytes > limits.maxDecompressedBytes) {
+          fatalExtractionError = new Error(
+            `ZIP archive decompressed payload exceeded the ${Math.round(limits.maxDecompressedBytes / (1024 * 1024))} MB safety limit.`,
+          );
+          return;
+        }
+        const ratioDenominator = Math.max(65_536, totalUploadedCompressedBytes || file.size);
+        if (
+          totalDecompressedBytes > 25 * 1024 * 1024 &&
+          totalDecompressedBytes / ratioDenominator > limits.maxCompressionRatio
+        ) {
+          fatalExtractionError = new Error(
+            `ZIP bomb protection triggered on "${file.name}": compression ratio exceeded ${limits.maxCompressionRatio}:1 limit.`,
+          );
+          return;
+        }
+
+        if (fileBytes > limits.maxSingleFileBytes) {
+          entrySkip = 'oversized';
+          chunks.length = 0;
+        } else {
+          chunks.push(chunk);
+        }
+      }
+
+      if (final) {
+        if (entrySkip) {
+          skipped.push({ path: cleanPath, reason: entrySkip });
+          return;
+        }
+
+        const merged = concatUint8Chunks(chunks, fileBytes);
+        const checkLen = Math.min(merged.byteLength, 512);
+        let hasNull = false;
+        for (let j = 0; j < checkLen; j += 1) {
+          if (merged[j] === 0) {
+            hasNull = true;
+            break;
+          }
+        }
+        if (hasNull) {
+          skipped.push({ path: cleanPath, reason: 'binary' });
+          return;
+        }
+
+        const lang = inferClientLanguage(cleanPath);
+        detectedLanguages[lang] = (detectedLanguages[lang] || 0) + 1;
+
+        const text = decoder.decode(merged);
+        let storedContent = text;
+        if (inlineMemoryBytes + text.length > limits.eagerInlineBytes) {
+          const previewSnippet = text.slice(0, 8192);
+          registerLazyFileLoader(cleanPath, async () => text);
+          storedContent = previewSnippet;
+        } else {
+          inlineMemoryBytes += text.length;
+        }
+
+        extracted.push({
+          path: cleanPath,
+          name: cleanPath.split('/').pop() || cleanPath,
+          content: storedContent,
+          language: lang,
+          size: text.length,
+          changed: true,
+        });
+      }
+    };
+
+    fileStream.start();
+  });
+
+  unzip.register(UnzipInflate);
+
+  const SLICE_BYTES = 256 * 1024;
+  let offset = 0;
+  let sliceIdx = 0;
+
+  while (offset < file.size) {
+    if (opts.signal?.aborted) {
+      throw createAbortError();
+    }
+    if (fatalExtractionError) {
+      throw fatalExtractionError;
+    }
+    const end = Math.min(file.size, offset + SLICE_BYTES);
+    const ab = await file.slice(offset, end).arrayBuffer();
+    const u8 = new Uint8Array(ab);
+    if (offset === 0 && (u8.byteLength < 4 || u8[0] !== 0x50 || u8[1] !== 0x4b)) {
+      throw new Error(`"${file.name}" is not a valid or readable ZIP archive (missing ZIP PK signature).`);
+    }
+    offset = end;
+    totalUploadedCompressedBytes = offset;
+    const isFinalChunk = offset >= file.size;
+
+    try {
+      unzip.push(u8, isFinalChunk);
+    } catch (err) {
+      throw new Error(
+        `"${file.name}" is not a valid or readable ZIP archive (${err instanceof Error ? err.message : 'corrupted header'}).`,
+      );
+    }
+
+    if (fatalExtractionError) {
+      throw fatalExtractionError;
+    }
+
+    sliceIdx += 1;
+    opts.onProgress?.({
+      processed: extracted.length + skipped.length,
+      total: Math.max(totalEntriesSeen, extracted.length + skipped.length, 1),
+      currentPath: currentPathName,
+      uploadedBytes: totalUploadedCompressedBytes,
+      totalArchiveBytes: file.size,
+      extractedBytes: totalDecompressedBytes,
     });
+
+    if (sliceIdx % 4 === 0 && !isFinalChunk) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
+  }
+
+  if (fatalExtractionError) {
+    throw fatalExtractionError;
+  }
+
+  if (totalEntriesSeen === 0) {
+    throw new Error(`ZIP archive "${file.name}" contains no files (empty archive).`);
   }
 
   if (extracted.length === 0) {
+    if (skipped.some((s) => s.reason === 'traversal')) {
+      throw new Error(
+        `Security block: "${file.name}" contained path traversal entries and no valid source files.`,
+      );
+    }
     const hasOversized = skipped.some((s) => s.reason === 'oversized');
     const detail = hasOversized
-      ? 'All candidate source files exceeded the 90 KB per-file size limit.'
-      : `No supported source files found in "${file.name}". Supported: Java, Python, JS/TS, C/C++, Go, Rust, HTML, CSS, JSON, SQL, etc.`;
+      ? `All candidate source files exceeded the ${formatByteCount(limits.maxSingleFileBytes)} single-file limit.`
+      : `No supported non-binary source files found in "${file.name}". Supported: Java, Python, JS/TS, C/C++, Go, Rust, HTML, CSS, JSON, SQL, etc.`;
     throw new Error(detail);
   }
-  return { files: extracted, skipped, totalInputCount: entries.length };
+
+  opts.onProgress?.({
+    processed: totalEntriesSeen,
+    total: totalEntriesSeen,
+    currentPath: extracted[extracted.length - 1]?.path,
+    uploadedBytes: file.size,
+    totalArchiveBytes: file.size,
+    extractedBytes: totalDecompressedBytes,
+  });
+
+  return {
+    files: extracted,
+    skipped,
+    totalInputCount: totalEntriesSeen,
+    totalExtractedBytes: totalDecompressedBytes,
+    totalSourceBytes: inlineMemoryBytes,
+    detectedLanguages,
+  };
 }
 
 export async function extractFilesFromZip(file: File): Promise<CodeProjectFile[]> {
@@ -208,65 +495,128 @@ export async function extractFilesFromZip(file: File): Promise<CodeProjectFile[]
 
 export async function readUploadedSourceFilesDetailed(
   entries: Array<File | UploadedFileEntry>,
-  onProgress?: (processed: number, total: number, currentPath?: string) => void,
+  onProgress?: (
+    processed: number,
+    total: number,
+    currentPath?: string,
+    byteStats?: { uploadedBytes: number; totalBytes: number },
+  ) => void,
+  options?: { signal?: AbortSignal; limits?: Partial<ClientUploadLimits> },
 ): Promise<UploadExtractionReport> {
+  const limits: ClientUploadLimits = {
+    ...DEFAULT_CLIENT_UPLOAD_LIMITS,
+    ...(options?.limits || {}),
+  };
   const result: CodeProjectFile[] = [];
   const skipped: Array<{ path: string; reason: UploadSkipReason }> = [];
+  const seenPaths = new Set<string>();
+  const detectedLanguages: Record<string, number> = {};
   let totalBytes = 0;
+  let inlineMemoryBytes = 0;
+  const totalInputBytes = entries.reduce(
+    (sum, item) => sum + (item instanceof File ? item.size : item.file.size),
+    0,
+  );
+  let processedInputBytes = 0;
   const totalCount = Math.max(1, entries.length);
 
   for (let i = 0; i < entries.length; i += 1) {
+    if (options?.signal?.aborted) {
+      throw createAbortError();
+    }
     const item = entries[i];
     const file = item instanceof File ? item : item.file;
     const rawRel =
       (item instanceof File ? undefined : item.relativePath) ||
       (file as File & { webkitRelativePath?: string }).webkitRelativePath ||
       file.name;
-    const cleanPath = normalizeRelativePath(rawRel);
-    onProgress?.(i + 1, totalCount, cleanPath);
+    processedInputBytes += file.size;
+    onProgress?.(i + 1, totalCount, normalizeRelativePath(rawRel), {
+      uploadedBytes: processedInputBytes,
+      totalBytes: totalInputBytes,
+    });
 
-    const rejected = classifyPathRejection(cleanPath);
-    if (rejected) {
-      skipped.push({ path: cleanPath, reason: rejected });
+    const { cleanPath, reason } = classifyPathRejection(rawRel, limits.maxFolderDepth);
+    if (!cleanPath && reason === 'ignored_folder') continue;
+    if (reason) {
+      skipped.push({ path: cleanPath || rawRel, reason });
       continue;
     }
-    if (file.size > MAX_SINGLE_FILE_BYTES) {
+
+    const collisionKey = cleanPath.toLowerCase();
+    if (seenPaths.has(collisionKey)) {
+      skipped.push({ path: cleanPath, reason: 'duplicate' });
+      continue;
+    }
+    seenPaths.add(collisionKey);
+
+    if (file.size > limits.maxSingleFileBytes) {
       skipped.push({ path: cleanPath, reason: 'oversized' });
       continue;
     }
-    const text = await file.text();
-    if (text.includes('\u0000')) {
-      skipped.push({ path: cleanPath, reason: 'binary' });
-      continue;
-    }
-    if (result.length >= MAX_IMPORT_FILES || totalBytes + text.length > MAX_TOTAL_IMPORT_BYTES) {
+    if (result.length >= limits.maxImportFiles || totalBytes + file.size > limits.maxDecompressedBytes) {
       skipped.push({ path: cleanPath, reason: 'limit_reached' });
       continue;
     }
+
+    let text: string;
+    try {
+      text = await file.text();
+    } catch {
+      skipped.push({ path: cleanPath, reason: 'unreadable' });
+      continue;
+    }
+
+    if (text.slice(0, 512).includes('\u0000')) {
+      skipped.push({ path: cleanPath, reason: 'binary' });
+      continue;
+    }
+
     totalBytes += text.length;
+    const lang = inferClientLanguage(cleanPath);
+    detectedLanguages[lang] = (detectedLanguages[lang] || 0) + 1;
+
+    let storedContent = text;
+    if (inlineMemoryBytes + text.length > limits.eagerInlineBytes) {
+      registerLazyFileLoader(cleanPath, () => file.text());
+      storedContent = text.slice(0, 8192);
+    } else {
+      inlineMemoryBytes += text.length;
+    }
 
     result.push({
       path: cleanPath,
       name: cleanPath.split('/').pop() || cleanPath,
-      content: text,
-      language: inferClientLanguage(cleanPath),
+      content: storedContent,
+      language: lang,
       size: text.length,
       changed: true,
     });
+
+    if ((i + 1) % 35 === 0) {
+      await new Promise((r) => setTimeout(r, 0));
+    }
   }
 
   if (result.length === 0) {
     const oversized = skipped.filter((s) => s.reason === 'oversized').map((s) => s.path);
     if (oversized.length > 0 && skipped.length === oversized.length) {
       throw new Error(
-        `File${oversized.length > 1 ? 's' : ''} exceeded the 90 KB single-file limit: ${oversized.slice(0, 3).join(', ')}.`,
+        `File${oversized.length > 1 ? 's' : ''} exceeded the ${formatByteCount(limits.maxSingleFileBytes)} single-file limit: ${oversized.slice(0, 3).join(', ')}.`,
       );
     }
     throw new Error(
       'No supported non-binary source code files were found (supports Java, Python, JS/TS, C/C++, Go, Rust, HTML, CSS, JSON, SQL, and .zip archives).',
     );
   }
-  return { files: result, skipped, totalInputCount: entries.length };
+  return {
+    files: result,
+    skipped,
+    totalInputCount: entries.length,
+    totalExtractedBytes: totalBytes,
+    totalSourceBytes: inlineMemoryBytes,
+    detectedLanguages,
+  };
 }
 
 export async function readUploadedSourceFiles(files: File[]): Promise<CodeProjectFile[]> {

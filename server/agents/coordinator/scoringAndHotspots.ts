@@ -200,6 +200,12 @@ export function buildDeterministicSummary(params: {
   return `Consolidated ${params.findings.length} verified finding(s) (${critHigh} critical/high, ${params.deduplicatedCount} duplicate/overlapping merged) with overall health score ${params.scores.overallHealthScore}/100.${hotspotNote}${rejectedNote}${failureNote}`;
 }
 
+import { DETERMINISTIC_REPAIR_STRATEGIES } from '../repair/repairRules.ts';
+
+const REGISTERED_DETERMINISTIC_REPAIR_RULES = new Set<string>(
+  DETERMINISTIC_REPAIR_STRATEGIES.flatMap((s) => s.supportedRuleIds),
+);
+
 export function toLegacyCodeFindings(
   findings: UnifiedCoordinatorFinding[],
 ): CodeFinding[] {
@@ -216,35 +222,56 @@ export function toLegacyCodeFindings(
     return 'needs_human_verification';
   };
 
-  return findings.map((f) => ({
-    id: f.findingId,
-    agent: toAgent(f.primaryAgent),
-    tool: `PRISM Deterministic ${f.primaryAgent.charAt(0).toUpperCase() + f.primaryAgent.slice(1)} Engine`,
-    ruleId: f.ruleId,
-    category: f.category,
-    title: f.title,
-    description: f.explanation,
-    severity: toSeverity(f.severity),
-    confidence: f.confidence >= 0.85 ? 'high' : f.confidence >= 0.6 ? 'medium' : 'low',
-    confidenceScore: f.confidence,
-    filePath: f.filePath || 'workspace',
-    startLine: f.startLine ?? 1,
-    endLine: f.endLine ?? (f.startLine ?? 1),
-    ...(typeof f.startColumn === 'number' ? { startColumn: f.startColumn } : {}),
-    ...(typeof f.endColumn === 'number' ? { endColumn: f.endColumn } : {}),
-    isChangedLine: f.isChangedLine,
-    snippet: f.evidence,
-    evidence: f.evidence,
-    explanation: f.explanation,
-    impact: f.verificationNote,
-    recommendation: f.remediationGuidance,
-    source: f.contributingAgents.join(' + '),
-    verificationStatus: toVerification(f.verificationStatus),
-    contributingAgents: f.contributingAgents.map(toAgent),
-    mergedFindingIds: f.mergedFindingIds,
-    repairEligibility: f.repairEligible ? 'auto_fixable' : 'manual_review',
-    repairEligibilityReason: f.manualReviewRequired
-      ? 'Requires human review or manual refactoring/dependency alignment.'
-      : 'Bounded deterministic transformation candidate.',
-  }));
+  return findings.map((f) => {
+    const hasRegisteredRepair = REGISTERED_DETERMINISTIC_REPAIR_RULES.has(f.ruleId);
+    const isAutoFixable = f.repairEligible && !f.manualReviewRequired && hasRegisteredRepair;
+    return {
+      id: f.findingId,
+      agent: toAgent(f.primaryAgent),
+      tool: `PRISM Deterministic ${f.primaryAgent.charAt(0).toUpperCase() + f.primaryAgent.slice(1)} Engine`,
+      ruleId: f.ruleId,
+      category: f.category,
+      title: f.title,
+      description: f.explanation,
+      severity: toSeverity(f.severity),
+      confidence: f.confidence >= 0.85 ? 'high' : f.confidence >= 0.6 ? 'medium' : 'low',
+      confidenceScore: f.confidence,
+      filePath: f.filePath || 'workspace',
+      startLine: f.startLine ?? 1,
+      endLine: f.endLine ?? (f.startLine ?? 1),
+      ...(typeof f.startColumn === 'number' ? { startColumn: f.startColumn } : {}),
+      ...(typeof f.endColumn === 'number' ? { endColumn: f.endColumn } : {}),
+      isChangedLine: f.isChangedLine,
+      snippet: f.evidence,
+      evidence: f.evidence,
+      explanation: f.explanation,
+      impact: f.verificationNote,
+      recommendation: f.remediationGuidance,
+      source: f.contributingAgents.join(' + '),
+      verificationStatus: toVerification(f.verificationStatus),
+      contributingAgents: f.contributingAgents.map(toAgent),
+      mergedFindingIds: f.mergedFindingIds,
+      repairEligibility: isAutoFixable ? 'auto_fixable' : 'manual_review',
+      repairEligibilityReason: isAutoFixable
+        ? 'Bounded deterministic transformation candidate.'
+        : f.manualReviewRequired || !f.repairEligible
+          ? 'Requires human review or manual refactoring/dependency alignment.'
+          : `No safe automatic repair strategy is registered for ${f.ruleId}; manual intervention required.`,
+      ...(f.packageName ? { packageName: f.packageName } : {}),
+      ...(f.installedVersion ? { installedVersion: f.installedVersion } : {}),
+      ...(f.declaredConstraint ? { declaredConstraint: f.declaredConstraint } : {}),
+      ...(f.affectedRange ? { affectedRange: f.affectedRange } : {}),
+      ...(f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}),
+      ...(f.advisoryId ? { advisoryId: f.advisoryId } : {}),
+      ...(f.advisorySource ? { advisorySource: f.advisorySource } : {}),
+      ...(f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {}),
+      ...(f.cveIds ? { cveIds: f.cveIds } : {}),
+      ...(f.cweIds ? { cweIds: f.cweIds } : {}),
+      ...(typeof f.cvssScore === 'number' ? { cvssScore: f.cvssScore } : {}),
+      ...(f.cvssVersion ? { cvssVersion: f.cvssVersion } : {}),
+      ...(f.cvssVector ? { cvssVector: f.cvssVector } : {}),
+      ...(f.dependencyPath ? { dependencyPath: f.dependencyPath } : {}),
+      ...(f.lockfilePath ? { lockfilePath: f.lockfilePath } : {}),
+    };
+  });
 }

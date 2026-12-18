@@ -68,14 +68,82 @@ export function createSnapshotAdvisoryProvider(
   };
 }
 
-function mapOsvSeverity(vuln: Record<string, unknown>): DependencySeverity {
+export function computeCvssV3BaseScore(vector: string): { version: string; score: number } | null {
+  const match = vector.trim().match(/^CVSS:(3\.[01])\/(.+)$/i);
+  if (!match) return null;
+  const version = match[1];
+  const metrics: Record<string, string> = {};
+  for (const part of match[2].split('/')) {
+    const [k, v] = part.split(':');
+    if (k && v) metrics[k.toUpperCase()] = v.toUpperCase();
+  }
+
+  const avMap: Record<string, number> = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+  const acMap: Record<string, number> = { L: 0.77, H: 0.44 };
+  const uiMap: Record<string, number> = { N: 0.85, R: 0.62 };
+  const ciaMap: Record<string, number> = { H: 0.56, L: 0.22, N: 0 };
+  const scopeChanged = metrics['S'] === 'C';
+  const prMap: Record<string, number> = scopeChanged
+    ? { N: 0.85, L: 0.68, H: 0.5 }
+    : { N: 0.85, L: 0.62, H: 0.27 };
+
+  const av = avMap[metrics['AV']];
+  const ac = acMap[metrics['AC']];
+  const pr = prMap[metrics['PR']];
+  const ui = uiMap[metrics['UI']];
+  const c = ciaMap[metrics['C']];
+  const i = ciaMap[metrics['I']];
+  const a = ciaMap[metrics['A']];
+  if (
+    av === undefined ||
+    ac === undefined ||
+    pr === undefined ||
+    ui === undefined ||
+    !metrics['S'] ||
+    c === undefined ||
+    i === undefined ||
+    a === undefined
+  ) {
+    return null;
+  }
+
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  if (iss <= 0) return { version, score: 0 };
+  const impact = scopeChanged
+    ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15)
+    : 6.42 * iss;
+  const exploitability = 8.22 * av * ac * pr * ui;
+  if (impact <= 0) return { version, score: 0 };
+  const raw = scopeChanged
+    ? Math.min(1.08 * (impact + exploitability), 10)
+    : Math.min(impact + exploitability, 10);
+  // FIRST CVSS v3.x roundup to 1 decimal place
+  const rounded = Math.ceil(raw * 10 - 1e-9) / 10;
+  return { version, score: Math.max(0, Math.min(10, rounded)) };
+}
+
+export function severityFromCvssScore(score: number): DependencySeverity {
+  if (score >= 9.0) return 'critical';
+  if (score >= 7.0) return 'high';
+  if (score >= 4.0) return 'medium';
+  if (score > 0) return 'low';
+  return 'informational';
+}
+
+function mapOsvSeverity(
+  vuln: Record<string, unknown>,
+  cvssScore?: number,
+): DependencySeverity {
   const dbSpec = vuln['database_specific'] as Record<string, unknown> | undefined;
-  const rawSev = typeof dbSpec?.['severity'] === 'string' ? dbSpec['severity'].toUpperCase() : '';
+  const rawSev = typeof dbSpec?.['severity'] === 'string' ? dbSpec['severity'].trim().toUpperCase() : '';
   if (rawSev === 'CRITICAL') return 'critical';
   if (rawSev === 'HIGH') return 'high';
   if (rawSev === 'MODERATE' || rawSev === 'MEDIUM') return 'medium';
   if (rawSev === 'LOW') return 'low';
-  return 'high';
+  if (typeof cvssScore === 'number' && Number.isFinite(cvssScore)) {
+    return severityFromCvssScore(cvssScore);
+  }
+  return 'medium';
 }
 
 function normalizeOsvVulnRecord(
@@ -85,24 +153,72 @@ function normalizeOsvVulnRecord(
   const advisoryId = typeof vuln['id'] === 'string' ? vuln['id'] : '';
   if (!advisoryId) return null;
 
+  const detailsStr =
+    typeof vuln['details'] === 'string' ? vuln['details'].replace(/\s+/g, ' ').trim().slice(0, 600) : undefined;
   const summary =
     (typeof vuln['summary'] === 'string' && vuln['summary']) ||
-    (typeof vuln['details'] === 'string' ? vuln['details'].slice(0, 220) : `Security advisory ${advisoryId}`);
+    (detailsStr ? detailsStr.slice(0, 240) : `Security advisory ${advisoryId}`);
 
   const aliases = Array.isArray(vuln['aliases'])
     ? (vuln['aliases'] as unknown[]).filter((a): a is string => typeof a === 'string')
     : [];
+  const cveIds = Array.from(
+    new Set([advisoryId, ...aliases].filter((id) => /^CVE-\d{4}-\d+/i.test(id)).map((id) => id.toUpperCase())),
+  );
 
-  let referenceUrl: string | undefined;
-  if (Array.isArray(vuln['references'])) {
-    const advisoryRef = (vuln['references'] as Array<Record<string, unknown>>).find(
-      (r) => typeof r?.['url'] === 'string' && (r['type'] === 'ADVISORY' || r['type'] === 'WEB'),
-    );
-    if (advisoryRef && typeof advisoryRef['url'] === 'string') {
-      referenceUrl = advisoryRef['url'];
+  const dbSpec = vuln['database_specific'] as Record<string, unknown> | undefined;
+  const cweIds = Array.isArray(dbSpec?.['cwe_ids'])
+    ? Array.from(
+        new Set(
+          (dbSpec['cwe_ids'] as unknown[])
+            .filter((c): c is string => typeof c === 'string' && /^CWE-\d+$/i.test(c.trim()))
+            .map((c) => c.trim().toUpperCase()),
+        ),
+      )
+    : undefined;
+
+  let cvssScore: number | undefined;
+  let cvssVersion: string | undefined;
+  let cvssVector: string | undefined;
+  if (Array.isArray(vuln['severity'])) {
+    for (const sEntry of vuln['severity'] as Array<Record<string, unknown>>) {
+      const scoreRaw = typeof sEntry?.['score'] === 'string' ? sEntry['score'].trim() : '';
+      if (!scoreRaw) continue;
+      if (/^CVSS:3\.[01]\//i.test(scoreRaw)) {
+        cvssVector = scoreRaw;
+        const parsedCvss = computeCvssV3BaseScore(scoreRaw);
+        if (parsedCvss) {
+          cvssVersion = parsedCvss.version;
+          cvssScore = parsedCvss.score;
+          break;
+        }
+      }
     }
   }
-  if (!referenceUrl) referenceUrl = `https://osv.dev/vulnerability/${encodeURIComponent(advisoryId)}`;
+  const dbCvss = dbSpec?.['cvss'] as Record<string, unknown> | undefined;
+  if (cvssScore === undefined && typeof dbCvss?.['score'] === 'number' && Number.isFinite(dbCvss['score'])) {
+    cvssScore = dbCvss['score'];
+    cvssVersion = typeof dbCvss['version'] === 'string' ? dbCvss['version'] : '3.1';
+  }
+
+  const allRefs: string[] = [];
+  let referenceUrl: string | undefined;
+  if (Array.isArray(vuln['references'])) {
+    const refs = (vuln['references'] as Array<Record<string, unknown>>).filter(
+      (r) => typeof r?.['url'] === 'string' && /^https?:\/\//i.test(String(r['url'])),
+    );
+    for (const r of refs) allRefs.push(String(r['url']));
+    const ghsaRef = refs.find((r) => String(r['url']).includes('github.com/advisories/'));
+    const advisoryRef = refs.find((r) => r['type'] === 'ADVISORY');
+    const webRef = refs.find((r) => r['type'] === 'WEB');
+    referenceUrl = String((ghsaRef || advisoryRef || webRef || refs[0])?.['url'] || '');
+    if (!referenceUrl) referenceUrl = undefined;
+  }
+  if (!referenceUrl) {
+    referenceUrl = /^GHSA-/i.test(advisoryId)
+      ? `https://github.com/advisories/${encodeURIComponent(advisoryId)}`
+      : `https://osv.dev/vulnerability/${encodeURIComponent(advisoryId)}`;
+  }
 
   const affectedRanges: AdvisoryAffectedRange[] = [];
   const affectedVersions: string[] = [];
@@ -151,11 +267,18 @@ function normalizeOsvVulnRecord(
   return {
     advisoryId,
     aliases,
+    ...(cveIds.length > 0 ? { cveIds } : {}),
+    ...(cweIds && cweIds.length > 0 ? { cweIds } : {}),
+    ...(typeof cvssScore === 'number' ? { cvssScore } : {}),
+    ...(cvssVersion ? { cvssVersion } : {}),
+    ...(cvssVector ? { cvssVector } : {}),
     packageName: pkg.packageName,
     ecosystem: pkg.ecosystem,
-    severity: mapOsvSeverity(vuln),
+    severity: mapOsvSeverity(vuln, cvssScore),
     summary,
+    ...(detailsStr ? { details: detailsStr } : {}),
     referenceUrl,
+    ...(allRefs.length > 0 ? { referenceUrls: Array.from(new Set([referenceUrl, ...allRefs])) } : {}),
     affectedRanges,
     affectedVersions,
     fixedVersions,
@@ -432,6 +555,12 @@ export function matchAdvisoriesAgainstInventory(params: {
       const adjustedSeverity: DependencySeverity =
         item.isDev && adv.severity === 'critical' ? 'high' : adv.severity;
 
+      const advCves = adv.cveIds?.length
+        ? adv.cveIds
+        : Array.from(
+            new Set([adv.advisoryId, ...adv.aliases].filter((id) => /^CVE-\d{4}-\d+/i.test(id))),
+          );
+
       findings.push({
         findingId: makeDependencyFindingId(
           ruleId,
@@ -460,10 +589,16 @@ export function matchAdvisoriesAgainstInventory(params: {
         advisoryId: adv.advisoryId,
         advisorySource: params.advisoryResult.source,
         advisoryUrl: adv.referenceUrl,
+        ...(adv.referenceUrls ? { advisoryUrls: adv.referenceUrls } : {}),
+        ...(advCves.length > 0 ? { cveIds: advCves } : {}),
+        ...(adv.cweIds && adv.cweIds.length > 0 ? { cweIds: adv.cweIds } : {}),
+        ...(typeof adv.cvssScore === 'number' ? { cvssScore: adv.cvssScore } : {}),
+        ...(adv.cvssVersion ? { cvssVersion: adv.cvssVersion } : {}),
+        ...(adv.cvssVector ? { cvssVector: adv.cvssVector } : {}),
         affectedRange: rangeStr,
         fixedVersion,
         evidence: `Resolved ${item.packageName}@${item.resolvedVersion} matches ${adv.advisoryId} affected range (${rangeStr})${item.dependencyPath.length > 1 ? ` via path ${item.dependencyPath.join(' -> ')}` : ''}.`,
-        explanation: `${adv.summary}${item.isDev ? ' (Note: classified as devDependency — evaluate whether shipped in runtime bundles or CI only.)' : ''} ${repairCompat.rationale}`,
+        explanation: `${adv.details || adv.summary}${item.isDev ? ' (Note: classified as devDependency — evaluate whether shipped in runtime bundles or CI only.)' : ''} ${repairCompat.rationale}`,
         remediationGuidance: fixedVersion
           ? `Upgrade ${item.packageName} to ${fixedVersion} or newer (${repairCompat.rationale}).`
           : rule.remediationGuidance,

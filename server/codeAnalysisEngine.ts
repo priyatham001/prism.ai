@@ -26,6 +26,8 @@ import {
 import { buildCodeQualityGroqFallbackOrder } from './config/groq.ts';
 import { askGroq, resolveEffectiveGroqConfig } from './groqService.ts';
 import { redactSecretsInText } from './teamUtils.ts';
+import { parseRawAstProgram } from './intelligence/astParser.ts';
+import { computeCvssV3BaseScore, severityFromCvssScore } from './agents/dependency/advisoryAnalyzer.ts';
 import { extractJsonObjectFromText } from './review/agentSchemas.ts';
 import { type ReviewAgentHooks, runSpecialistAiAgents } from './review/specialistAgents.ts';
 import { coordinateMultiAgentFindings } from './review/coordinator.ts';
@@ -155,9 +157,9 @@ export interface GitHubImportResult {
 }
 
 const RULE_ENGINE_VERSION = '2026-12-v1';
-const MAX_ANALYZE_FILES = 75;
-const MAX_FILE_CHARS = 90_000;
-const MAX_TOTAL_CHARS = 1_800_000;
+const MAX_ANALYZE_FILES = Math.max(100, Number.parseInt(process.env.PRISM_MAX_ANALYZE_FILES || '400', 10) || 400);
+const MAX_FILE_CHARS = Math.max(90_000, Number.parseInt(process.env.PRISM_MAX_FILE_CHARS || '500000', 10) || 500_000);
+const MAX_TOTAL_CHARS = Math.max(1_800_000, Number.parseInt(process.env.PRISM_MAX_ANALYSIS_CHARS || '8000000', 10) || 8_000_000);
 const MAX_CACHE_ENTRIES = 600;
 const MAX_GITHUB_FILES = 60;
 const MAX_GITHUB_TOTAL_BYTES = 1_500_000;
@@ -999,15 +1001,30 @@ function findLineForString(content: string, needle: string): number {
 }
 
 function mapCvssOrTextSeverity(vuln: {
-  database_specific?: { severity?: string };
-  severity?: Array<{ score?: string }>;
+  database_specific?: { severity?: string; cvss?: { score?: number } };
+  severity?: Array<{ type?: string; score?: string }>;
 }): CodeFindingSeverity {
-  const dbSev = (vuln.database_specific?.severity || '').toUpperCase();
+  const dbSev = (vuln.database_specific?.severity || '').trim().toUpperCase();
   if (dbSev === 'CRITICAL') return 'critical';
   if (dbSev === 'HIGH') return 'high';
   if (dbSev === 'MODERATE' || dbSev === 'MEDIUM') return 'medium';
   if (dbSev === 'LOW') return 'low';
-  return 'high';
+  if (Array.isArray(vuln.severity)) {
+    for (const s of vuln.severity) {
+      if (typeof s?.score === 'string') {
+        const parsed = computeCvssV3BaseScore(s.score);
+        if (parsed) {
+          const mapped = severityFromCvssScore(parsed.score);
+          return mapped === 'informational' ? 'low' : mapped;
+        }
+      }
+    }
+  }
+  if (typeof vuln.database_specific?.cvss?.score === 'number') {
+    const mapped = severityFromCvssScore(vuln.database_specific.cvss.score);
+    return mapped === 'informational' ? 'low' : mapped;
+  }
+  return 'medium';
 }
 
 async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
@@ -1103,11 +1120,14 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
       results?: Array<{
         vulns?: Array<{
           id: string;
+          aliases?: string[];
           summary?: string;
           details?: string;
-          database_specific?: { severity?: string };
+          database_specific?: { severity?: string; cwe_ids?: string[]; cvss?: { score?: number; version?: string } };
+          severity?: Array<{ type?: string; score?: string }>;
+          references?: Array<{ type?: string; url?: string }>;
           affected?: Array<{
-            ranges?: Array<{ events?: Array<{ fixed?: string }> }>;
+            ranges?: Array<{ events?: Array<{ introduced?: string; fixed?: string; last_affected?: string }> }>;
           }>;
         }>;
       }>;
@@ -1142,6 +1162,27 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
             .trim()
             .slice(0, 200);
 
+        const cveIds = Array.from(new Set([vuln.id, ...(vuln.aliases || [])].filter((x) => /^CVE-/i.test(x))));
+        const cweIds = Array.isArray(vuln.database_specific?.cwe_ids) ? vuln.database_specific.cwe_ids : undefined;
+        let cvssScore: number | undefined = vuln.database_specific?.cvss?.score;
+        let cvssVersion: string | undefined = vuln.database_specific?.cvss?.version;
+        let cvssVector: string | undefined;
+        for (const s of vuln.severity || []) {
+          if (typeof s?.score === 'string') {
+            const parsed = computeCvssV3BaseScore(s.score);
+            if (parsed) {
+              cvssVector = s.score;
+              cvssScore = cvssScore ?? parsed.score;
+              cvssVersion = cvssVersion ?? parsed.version;
+              break;
+            }
+          }
+        }
+        const refUrl =
+          vuln.references?.find((r) => typeof r.url === 'string' && r.url.includes('github.com/advisories/'))?.url ||
+          vuln.references?.find((r) => r.type === 'ADVISORY' && typeof r.url === 'string')?.url ||
+          (/^GHSA-/i.test(vuln.id) ? `https://github.com/advisories/${encodeURIComponent(vuln.id)}` : `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`);
+
         advisories.push({
           packageName: spec.name,
           version: spec.version,
@@ -1150,26 +1191,44 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
           advisoryId: vuln.id,
           summary,
           ...(fixedVersion ? { fixedVersion } : {}),
+          advisoryUrl: refUrl,
+          ...(cveIds.length > 0 ? { cveIds } : {}),
+          ...(cweIds && cweIds.length > 0 ? { cweIds } : {}),
+          ...(typeof cvssScore === 'number' ? { cvssScore } : {}),
+          ...(cvssVersion ? { cvssVersion } : {}),
+          ...(cvssVector ? { cvssVector } : {}),
         });
 
-        findings.push(
-          makeFinding({
-            agent: 'dependencies',
-            tool: 'OSV.dev Dependency Check',
-            ruleId: vuln.id,
-            title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
-            description: summary,
-            severity,
-            confidence: 'high',
-            filePath: spec.filePath,
-            startLine: spec.line,
-            endLine: spec.line,
-            snippet: `"${spec.name}": "${spec.version}"`,
-            recommendation: fixedVersion
-              ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.`
-              : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`,
-          }),
-        );
+        const baseDepFinding = makeFinding({
+          agent: 'dependencies',
+          tool: 'OSV.dev Dependency Check',
+          ruleId: vuln.id,
+          title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
+          description: summary,
+          severity,
+          confidence: 'high',
+          filePath: spec.filePath,
+          startLine: spec.line,
+          endLine: spec.line,
+          snippet: `"${spec.name}": "${spec.version}"`,
+          recommendation: fixedVersion
+            ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.`
+            : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`,
+        });
+        findings.push({
+          ...baseDepFinding,
+          packageName: spec.name,
+          installedVersion: spec.version,
+          advisoryId: vuln.id,
+          advisorySource: 'osv.dev/v1',
+          advisoryUrl: refUrl,
+          ...(fixedVersion ? { fixedVersion } : {}),
+          ...(cveIds.length > 0 ? { cveIds } : {}),
+          ...(cweIds && cweIds.length > 0 ? { cweIds } : {}),
+          ...(typeof cvssScore === 'number' ? { cvssScore } : {}),
+          ...(cvssVersion ? { cvssVersion } : {}),
+          ...(cvssVector ? { cvssVector } : {}),
+        });
       }
     });
 
@@ -1684,8 +1743,22 @@ export function validateCodeSyntaxAndStructure(
     } catch (err) {
       errors.push(`Invalid JSON syntax: ${err instanceof Error ? err.message : 'parse error'}`);
     }
+  } else if (['ts', 'tsx', 'mts', 'cts', 'js', 'jsx', 'mjs', 'cjs'].includes(ext)) {
+    const astLang =
+      ext === 'tsx' ? 'tsx' : ext === 'jsx' ? 'jsx' : ext === 'ts' || ext === 'mts' || ext === 'cts' ? 'typescript' : 'javascript';
+    const parsed = parseRawAstProgram(astLang, fixedContent, filePath);
+    if (!parsed.program || parsed.syntaxErrors.length > 0) {
+      for (const se of parsed.syntaxErrors.slice(0, 3)) {
+        errors.push(`Syntax error at line ${se.line}:${se.column}: ${se.message}`);
+      }
+      if (errors.length === 0) {
+        errors.push('Modified JS/TS file failed AST syntax validation.');
+      }
+    } else {
+      checks.push(`Babel AST parse validation passed (${astLang})`);
+    }
   } else if (
-    ['ts', 'tsx', 'js', 'jsx', 'mjs', 'cjs', 'java', 'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'go', 'rs', 'cs', 'kt', 'kts', 'swift', 'dart', 'php', 'css', 'scss', 'less'].includes(ext)
+    ['java', 'c', 'h', 'cpp', 'cc', 'cxx', 'hpp', 'go', 'rs', 'cs', 'kt', 'kts', 'swift', 'dart', 'php', 'css', 'scss', 'less'].includes(ext)
   ) {
     const delimErrors = checkBalancedDelimiters(fixedContent, {
       cStyleComments: true,

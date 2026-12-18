@@ -1,3 +1,4 @@
+import { formatByteCount } from './uploadConfig';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
@@ -73,6 +74,7 @@ interface InitialWorkspaceHeroProps {
   onImportGitHub: () => void;
   onUploadFiles: (files: FileList | File[] | UploadedFileEntry[]) => void;
   uploadProgress?: UploadProgressState | null;
+  onCancelUpload?: () => void;
   uploadNotice?: UploadNoticeState | null;
   onDismissUploadNotice?: () => void;
   onStartDemoReview: (focus?: 'all' | 'security') => void;
@@ -129,6 +131,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
   onImportGitHub,
   onUploadFiles,
   uploadProgress = null,
+  onCancelUpload,
   uploadNotice = null,
   onDismissUploadNotice,
   onStartDemoReview,
@@ -528,12 +531,30 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                 aria-live="polite"
                 className="rounded-xl border border-sky-500/30 bg-sky-500/[0.08] backdrop-blur-md px-3.5 py-2.5 text-xs space-y-1.5"
               >
-                <div className="flex items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sky-700 dark:text-sky-300 font-medium">
                   <span className="inline-flex items-center gap-2 min-w-0 truncate">
                     <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" strokeWidth={1.75} />
                     <span className="truncate">{uploadProgress.label}</span>
                   </span>
-                  <span className="tabular-nums shrink-0">{uploadProgress.percent}%</span>
+                  <div className="flex items-center gap-2 font-mono-dev text-[11px] tabular-nums shrink-0">
+                    <span>{uploadProgress.processed}/{uploadProgress.total} files</span>
+                    {typeof uploadProgress.uploadedBytes === 'number' && uploadProgress.uploadedBytes > 0 && (
+                      <span>{formatByteCount(uploadProgress.uploadedBytes)}</span>
+                    )}
+                    {typeof uploadProgress.extractedBytes === 'number' && uploadProgress.extractedBytes > 0 && (
+                      <span>(Decompressed {formatByteCount(uploadProgress.extractedBytes)})</span>
+                    )}
+                    <span>{uploadProgress.percent}%</span>
+                    {onCancelUpload && (
+                      <button
+                        type="button"
+                        onClick={onCancelUpload}
+                        className="px-2 py-0.5 rounded border border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-sans text-[10.5px] font-medium cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="h-1.5 w-full rounded-full bg-sky-500/20 overflow-hidden">
                   <div
@@ -621,15 +642,27 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                 : 'border-zinc-200/85 dark:border-white/[0.11] bg-white/82 dark:bg-[#0c101b]/72 hover:border-zinc-300 dark:hover:border-white/[0.18] focus-within:bg-white/95 dark:focus-within:bg-[#0e1322]/84 shadow-[0_24px_64px_-24px_rgba(15,23,42,0.16)] dark:shadow-[0_28px_84px_-24px_rgba(0,0,0,0.88),0_0_42px_-20px_rgba(99,102,241,0.22)] focus-within:shadow-[0_24px_72px_-20px_rgba(79,70,229,0.22)] dark:focus-within:shadow-[0_32px_92px_-20px_rgba(0,0,0,0.92),0_0_50px_-16px_rgba(99,102,241,0.34)]'
             }`}
           >
-            {/* Clear Inline Drop Indicator Overlay */}
-            {isDropActive && (
-              <div className="mb-3 rounded-xl border border-dashed border-indigo-400/60 bg-indigo-500/[0.09] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-indigo-700 dark:text-indigo-200 transition-all">
-                <span className="inline-flex items-center gap-2 font-medium">
-                  <Upload className="w-4 h-4 text-sky-500 dark:text-sky-300 shrink-0" strokeWidth={1.75} />
-                  <span>Drop source files, folders, or .zip archives to open in PRISM AI Studio</span>
+            {/* Prominent Drop Zone Header */}
+            <div
+              data-testid="drop-project-zone"
+              className={`mb-3 rounded-xl border border-dashed px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs transition-all ${
+                isDropActive
+                  ? 'border-cyan-400/80 bg-cyan-500/12 text-cyan-800 dark:text-cyan-100'
+                  : 'border-zinc-300/85 dark:border-white/[0.12] bg-zinc-50/75 dark:bg-white/[0.02] text-zinc-600 dark:text-[#9BA4B0]'
+              }`}
+            >
+              <span className="inline-flex items-center gap-2 min-w-0">
+                <Upload className="w-4 h-4 text-cyan-500 dark:text-cyan-400 shrink-0" strokeWidth={1.75} />
+                <span className="min-w-0">
+                  <strong className="font-semibold tracking-wide text-zinc-900 dark:text-[#F4F6F8]">
+                    DROP YOUR PROJECT HERE
+                  </strong>{' '}
+                  <span className="hidden sm:inline">
+                    — Upload a ZIP archive or drag an entire project folder.
+                  </span>
                 </span>
-              </div>
-            )}
+              </span>
+            </div>
 
             <VoiceRecordingBar
               active={isListening}
@@ -766,7 +799,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                   className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <FolderUp className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.75} />
-                  <span>Folder</span>
+                  <span>Upload Folder</span>
                 </button>
 
                 <button
@@ -777,7 +810,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                   className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Archive className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />
-                  <span>ZIP</span>
+                  <span>Upload ZIP</span>
                 </button>
 
                 <button
@@ -788,7 +821,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                   className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <GitBranch className="w-3.5 h-3.5 text-cyan-500 dark:text-cyan-400" strokeWidth={1.75} />
-                  <span>GitHub</span>
+                  <span>Import GitHub Repository</span>
                 </button>
 
                 <button

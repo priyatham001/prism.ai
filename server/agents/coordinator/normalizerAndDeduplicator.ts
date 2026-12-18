@@ -303,9 +303,20 @@ function normalizeDependencyFinding(
     manualReviewRequired: f.manualReviewRequired,
     detectionMethod: f.detectionMethod,
     packageName: f.packageName,
+    ...(f.resolvedVersion ? { installedVersion: f.resolvedVersion } : {}),
+    ...(f.declaredVersion ? { declaredConstraint: f.declaredVersion } : {}),
+    ...(f.affectedRange ? { affectedRange: f.affectedRange } : {}),
     ...(f.advisoryId ? { advisoryId: f.advisoryId } : {}),
+    ...(f.advisorySource ? { advisorySource: f.advisorySource } : {}),
+    ...(f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {}),
+    ...(f.cveIds && f.cveIds.length > 0 ? { cveIds: f.cveIds } : {}),
+    ...(f.cweIds && f.cweIds.length > 0 ? { cweIds: f.cweIds } : {}),
+    ...(typeof f.cvssScore === 'number' ? { cvssScore: f.cvssScore } : {}),
+    ...(f.cvssVersion ? { cvssVersion: f.cvssVersion } : {}),
+    ...(f.cvssVector ? { cvssVector: f.cvssVector } : {}),
     ...(f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}),
     ...(f.dependencyPath.length > 0 ? { dependencyPath: f.dependencyPath } : {}),
+    ...(f.lockfilePath ? { lockfilePath: f.lockfilePath } : {}),
   };
 }
 

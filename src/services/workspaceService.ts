@@ -2141,3 +2141,30 @@ export async function checkGitHubSyncStatus(params: {
   return data.sync;
 }
 
+export interface ServerUploadImportConfigDto {
+  deploymentMode: 'vercel_serverless' | 'local_node';
+  maxCompressedZipBytes: number;
+  maxDecompressedBytes: number;
+  maxUploadFiles: number;
+  maxSingleFileBytes: number;
+  maxFolderDepth: number;
+  extractionTimeoutMs: number;
+  maxCompressionRatio: number;
+  maxRequestChunkBytes: number;
+  requestJsonBodyLimit: string;
+  analysisPayloadMaxChars: number;
+  directObjectStorageConfigured: boolean;
+  directObjectStorageNote: string;
+}
+
+export async function fetchUploadImportConfig(): Promise<ServerUploadImportConfigDto | null> {
+  try {
+    const data = await requestWorkspaceApi<{ ok: boolean; config: ServerUploadImportConfigDto }>(
+      '/api/code/import/config',
+      { timeoutMs: 8_000 },
+    );
+    return data.ok ? data.config : null;
+  } catch {
+    return null;
+  }
+}

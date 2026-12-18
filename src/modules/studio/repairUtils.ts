@@ -55,6 +55,14 @@ export function classifyFindingForRepair(
       reason: 'Dismissed or marked false positive; excluded from automatic code modification.',
     };
   }
+  if (finding.repairEligibility === 'manual_review') {
+    return {
+      eligibility: 'manual_review',
+      reason:
+        finding.repairEligibilityReason ||
+        'Flagged by deterministic analyzer as requiring manual review or refactoring.',
+    };
+  }
 
   const targetFile = findWorkspaceFile(files, finding.filePath);
   if (!targetFile) {
@@ -264,16 +272,23 @@ export function applyNonConflictingPatches(params: {
     params.fixLedger,
   );
 
-  const nonConflicting = params.fixes.filter(
-    (f) => !conflictingIds.has(f.findingId) && f.validation?.valid !== false,
-  );
   const conflictReasons: Record<string, string> = { ...byFindingId };
-  for (const f of params.fixes) {
-    if (f.validation?.valid === false && !conflictReasons[f.findingId]) {
-      conflictReasons[f.findingId] =
-        f.validation.errors.join('; ') || 'Patch failed syntax validation.';
+  const nonConflicting = params.fixes.filter((f) => {
+    if (conflictingIds.has(f.findingId)) return false;
+    const preCheck = validatePatchBeforeApply({
+      fix: f,
+      currentFiles: params.currentFiles,
+      dirtyPaths: params.dirtyPaths,
+      baseContentSha: params.fixLedger[f.findingId]?.baseContentSha,
+    });
+    if (!preCheck.valid) {
+      if (!conflictReasons[f.findingId]) {
+        conflictReasons[f.findingId] = preCheck.errors.join('; ') || 'Patch failed validation.';
+      }
+      return false;
     }
-  }
+    return true;
+  });
 
   const byFile = new Map<string, CodeFixSuggestion[]>();
   for (const f of nonConflicting) {
@@ -325,6 +340,107 @@ export function applyNonConflictingPatches(params: {
   return { nextFiles, appliedIds, conflictReasons, modifiedFilePaths };
 }
 
+export interface PreApplyValidationResult {
+  valid: boolean;
+  errors: string[];
+  stale: boolean;
+}
+
+/**
+ * Mandatory pre-apply gate validating finding-to-patch identity, workspace path safety,
+ * source range bounds, exact original-snippet matching, staleness digest, and syntax checks.
+ */
+export function validatePatchBeforeApply(params: {
+  fix: CodeFixSuggestion;
+  finding?: CodeFinding | null;
+  currentFiles: CodeProjectFile[];
+  dirtyPaths?: string[];
+  baseContentSha?: string | null;
+}): PreApplyValidationResult {
+  const errors: string[] = [];
+  let stale = false;
+  const { fix, finding, currentFiles } = params;
+
+  if (finding && finding.id && fix.findingId && finding.id !== fix.findingId) {
+    errors.push(
+      `Finding-to-patch identity mismatch: patch references "${fix.findingId}" instead of "${finding.id}".`,
+    );
+  }
+
+  const normalizedFixPath = normalizeWorkspacePath(fix.filePath || '');
+  if (!normalizedFixPath || normalizedFixPath.includes('..') || (fix.filePath || '').startsWith('/')) {
+    errors.push(`Invalid or unsafe workspace file path "${fix.filePath || '(empty)'}".`);
+  } else if (finding && finding.filePath) {
+    const normalizedFindingPath = normalizeWorkspacePath(finding.filePath);
+    if (normalizedFindingPath !== normalizedFixPath) {
+      errors.push(
+        `File path mismatch: finding targets "${normalizedFindingPath}" but patch modifies "${normalizedFixPath}".`,
+      );
+    }
+  }
+
+  const targetFile = normalizedFixPath ? findWorkspaceFile(currentFiles, fix.filePath) : undefined;
+  if (!targetFile) {
+    errors.push(`Target file "${fix.filePath}" does not exist in the active workspace.`);
+  } else {
+    const lines = targetFile.content.replace(/\r\n/g, '\n').split('\n');
+    const startLine = Number(fix.startLine);
+    const endLine = Number(fix.endLine);
+    if (
+      !Number.isInteger(startLine) ||
+      !Number.isInteger(endLine) ||
+      startLine < 1 ||
+      endLine < startLine ||
+      endLine > lines.length
+    ) {
+      errors.push(
+        `Patch source range ${fix.startLine}-${fix.endLine} is out of bounds for "${fix.filePath}" (1-${lines.length}).`,
+      );
+    } else if (typeof fix.originalSnippet === 'string' && fix.originalSnippet.length > 0) {
+      const currentSlice = lines.slice(startLine - 1, endLine).join('\n');
+      const expectedSlice = fix.originalSnippet.replace(/\r\n/g, '\n');
+      if (currentSlice !== expectedSlice) {
+        stale = true;
+        errors.push(
+          `Stale source detected at lines ${startLine}-${endLine} of "${fix.filePath}": original snippet no longer matches active workspace content.`,
+        );
+      }
+    }
+
+    if (params.baseContentSha) {
+      const liveSha = computeContentDigest(targetFile.content);
+      if (liveSha !== params.baseContentSha) {
+        stale = true;
+        if (!errors.some((e) => e.includes('Stale source'))) {
+          errors.push(
+            `Source file "${fix.filePath}" changed since this patch was generated. Regenerate the fix before applying.`,
+          );
+        }
+      }
+    }
+  }
+
+  if (typeof fix.fixedSnippet !== 'string') {
+    errors.push('Replacement code snippet is missing.');
+  }
+
+  if (fix.validation && fix.validation.valid === false) {
+    if (fix.validation.errors.length > 0) {
+      for (const err of fix.validation.errors) {
+        if (!errors.includes(err)) errors.push(err);
+      }
+    } else {
+      errors.push('Generated patch failed syntax and structural validation.');
+    }
+  }
+
+  return {
+    valid: errors.length === 0,
+    errors,
+    stale,
+  };
+}
+
 export interface RepairDashboardMetrics {
   totalFindings: number;
   resolvedCount: number;
@@ -333,6 +449,7 @@ export interface RepairDashboardMetrics {
   eligibleCount: number;
   manualReviewCount: number;
   generatedCount: number;
+  validationFailedCount: number;
   approvedCount: number;
   appliedCount: number;
   verifiedFixedCount: number;
@@ -340,6 +457,7 @@ export interface RepairDashboardMetrics {
   failedCount: number;
   conflictCount: number;
   rejectedCount: number;
+  skippedCount: number;
   modifiedFilesCount: number;
 }
 
@@ -361,6 +479,7 @@ export function computeRepairDashboardMetrics(
   let eligibleCount = 0;
   let manualReviewCount = 0;
   let generatedCount = 0;
+  let validationFailedCount = 0;
   let approvedCount = 0;
   let appliedCount = 0;
   let verifiedFixedCount = 0;
@@ -368,6 +487,7 @@ export function computeRepairDashboardMetrics(
   let failedCount = 0;
   let conflictCount = 0;
   let rejectedCount = 0;
+  let skippedCount = 0;
 
   for (const finding of findings) {
     const entry = fixLedger[finding.id];
@@ -382,12 +502,17 @@ export function computeRepairDashboardMetrics(
     }
 
     const outcome = entry?.verificationOutcome || finding.repairStatus;
+    const isValidationInvalid = Boolean(entry?.fix?.validation && entry.fix.validation.valid === false);
 
     if (entry?.fix) {
       generatedCount += 1;
-      if (entry.approved !== false && entry.status === 'ready') {
+      if (isValidationInvalid) {
+        validationFailedCount += 1;
+      } else if (entry.approved !== false && entry.status === 'ready') {
         approvedCount += 1;
       }
+    } else if (entry?.status === 'error' && /syntax|brace|delimiter|validation|stale/i.test(entry.error || '')) {
+      validationFailedCount += 1;
     }
 
     if (outcome === 'verified_fixed' || entry?.status === 'verified_fixed') {
@@ -401,10 +526,12 @@ export function computeRepairDashboardMetrics(
         appliedNotVerifiedCount += 1;
       } else if (outcome === 'conflict' || entry?.status === 'conflict') {
         conflictCount += 1;
-      } else if (outcome === 'failed' || entry?.status === 'error') {
+      } else if (outcome === 'failed' || entry?.status === 'error' || isValidationInvalid) {
         failedCount += 1;
       } else if (entry?.status === 'rejected') {
         rejectedCount += 1;
+      } else if (classification.eligibility === 'manual_review') {
+        skippedCount += 1;
       }
     }
   }
@@ -423,6 +550,7 @@ export function computeRepairDashboardMetrics(
     eligibleCount,
     manualReviewCount,
     generatedCount,
+    validationFailedCount,
     approvedCount,
     appliedCount,
     verifiedFixedCount,
@@ -430,6 +558,7 @@ export function computeRepairDashboardMetrics(
     failedCount,
     conflictCount,
     rejectedCount,
+    skippedCount,
     modifiedFilesCount: repairedFilePaths.size,
   };
 }

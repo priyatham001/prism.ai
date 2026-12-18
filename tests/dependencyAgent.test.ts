@@ -591,4 +591,131 @@ describe('Phase 5 — Self-Developed Deterministic Dependency Intelligence Agent
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  it('31. Accurately normalizes multer@2.3.0 GHSA-3pph-fpjx-jg34 (Moderate / CVSS 3.1 5.3 / CWE-400 & CWE-459 / CVE-2026-88932)', async () => {
+    const multerAdvisories: NormalizedAdvisory[] = [
+      {
+        advisoryId: 'GHSA-3pph-fpjx-jg34',
+        aliases: ['CVE-2026-88932'],
+        cveIds: ['CVE-2026-88932'],
+        cweIds: ['CWE-400', 'CWE-459'],
+        cvssScore: 5.3,
+        cvssVersion: '3.1',
+        cvssVector: 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:L',
+        packageName: 'multer',
+        ecosystem: 'npm',
+        severity: 'medium',
+        summary: 'Incomplete cleanup of disk-storage files after aborted multipart uploads in multer.',
+        details: 'Repeated aborted multipart uploads can leave orphaned temporary files on disk and exhaust available disk space, causing Denial of Service.',
+        referenceUrl: 'https://github.com/advisories/GHSA-3pph-fpjx-jg34',
+        affectedRanges: [
+          {
+            type: 'SEMVER',
+            events: [{ introduced: '2.2.0' }, { fixed: '2.4.0' }],
+          },
+        ],
+        affectedVersions: [],
+        fixedVersions: ['2.4.0'],
+      },
+      {
+        advisoryId: 'GHSA-9999-high-mltr',
+        aliases: ['CVE-2025-99999'],
+        cveIds: ['CVE-2025-99999'],
+        cweIds: ['CWE-20'],
+        cvssScore: 7.5,
+        cvssVersion: '3.1',
+        packageName: 'multer',
+        ecosystem: 'npm',
+        severity: 'high',
+        summary: 'Separate high-severity Multer legacy branch advisory (only affects 1.x).',
+        referenceUrl: 'https://github.com/advisories/GHSA-9999-high-mltr',
+        affectedRanges: [
+          {
+            type: 'SEMVER',
+            events: [{ introduced: '1.0.0' }, { fixed: '2.0.0' }],
+          },
+        ],
+        affectedVersions: [],
+        fixedVersions: ['2.0.0'],
+      },
+    ];
+
+    const pkgJson = JSON.stringify(
+      {
+        name: 'upload-service',
+        dependencies: {
+          multer: '^2.3.0',
+        },
+      },
+      null,
+      2,
+    );
+    const lockV3 = JSON.stringify(
+      {
+        name: 'upload-service',
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/multer': { version: '2.3.0' },
+        },
+      },
+      null,
+      2,
+    );
+
+    const { dependency } = await analyzeDependencies({
+      rootLabel: 'multer-regression-repo',
+      nowMs: FRESH_NOW,
+      advisorySnapshot: {
+        source: 'verified-snapshot',
+        retrievedAt: FRESH_TS,
+        advisories: multerAdvisories,
+      },
+      files: [
+        { path: 'package.json', content: pkgJson },
+        { path: 'package-lock.json', content: lockV3 },
+      ],
+    });
+
+    const multerFindings = dependency.findings.filter((f) => f.packageName === 'multer');
+    assert.equal(multerFindings.length, 1, 'Only the matching 2.2.0-<2.4.0 advisory should match multer@2.3.0');
+    const finding = multerFindings[0];
+    assert.equal(finding.advisoryId, 'GHSA-3pph-fpjx-jg34');
+    assert.equal(finding.severity, 'medium', 'Moderate advisory must map to medium (Moderate), NOT high');
+    assert.deepEqual(finding.cveIds, ['CVE-2026-88932']);
+    assert.deepEqual(finding.cweIds, ['CWE-400', 'CWE-459']);
+    assert.equal(finding.cvssScore, 5.3);
+    assert.equal(finding.cvssVersion, '3.1');
+    assert.equal(finding.fixedVersion, '2.4.0');
+    assert.equal(finding.advisoryUrl, 'https://github.com/advisories/GHSA-3pph-fpjx-jg34');
+
+    const safeLock = JSON.stringify(
+      {
+        name: 'upload-service',
+        lockfileVersion: 3,
+        packages: {
+          'node_modules/multer': { version: '2.4.0' },
+        },
+      },
+      null,
+      2,
+    );
+    const fixedScan = await analyzeDependencies({
+      rootLabel: 'multer-fixed-repo',
+      nowMs: FRESH_NOW,
+      advisorySnapshot: {
+        source: 'verified-snapshot',
+        retrievedAt: FRESH_TS,
+        advisories: multerAdvisories,
+      },
+      files: [
+        { path: 'package.json', content: JSON.stringify({ name: 'upload-service', dependencies: { multer: '^2.4.0' } }) },
+        { path: 'package-lock.json', content: safeLock },
+      ],
+    });
+    assert.equal(
+      fixedScan.dependency.findings.some((f) => f.advisoryId === 'GHSA-3pph-fpjx-jg34'),
+      false,
+      'Fixed multer@2.4.0 must not trigger GHSA-3pph-fpjx-jg34',
+    );
+  });
 });

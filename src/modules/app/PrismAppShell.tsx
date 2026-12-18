@@ -94,6 +94,7 @@ import {
   fetchTeamAuditLogs,
   fetchTeamMe,
   fetchTeamTasks,
+  fetchUploadImportConfig,
   parseCodeDiff,
   applyDeterministicRepairs,
   planDeterministicRepairs,
@@ -123,6 +124,7 @@ import {
   matchPlannedFixesToCandidates,
   reconcileBatchVerificationOutcome,
   selectApprovedDeterministicPlans,
+  validatePatchBeforeApply,
   type BatchRepairSummaryCounts,
 } from '../studio/repairUtils';
 import {
@@ -139,6 +141,14 @@ import {
   HelpModal,
   RepositoryHubView,
 } from '../studio/WorkspaceSubViews';
+import { AnalysisDashboardPopup } from '../studio/AnalysisDashboardPopup';
+import {
+  DEFAULT_CLIENT_UPLOAD_LIMITS,
+  clearLazyFileLoaders,
+  hydrateLazyFileContent,
+  prepareAnalysisPayloadFiles,
+  type ClientUploadLimits,
+} from '../studio/uploadConfig';
 import {
   ImportDiffModal,
   MAX_IMPORT_FILES,
@@ -269,6 +279,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 }) => {
   const { theme, setTheme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>('workspace');
+  const [workspaceNavSelection, setWorkspaceNavSelection] = useState<'code_workspace' | 'ai_code_review'>('code_workspace');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState(272);
   const [sidebarManualLock, setSidebarManualLock] = useState(false);
@@ -276,6 +287,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [sidebarFocused, setSidebarFocused] = useState(false);
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
   const [sidebarAutoHintVisible, setSidebarAutoHintVisible] = useState(false);
+  const sidebarAutoHideDoneRef = useRef(false);
+  const sidebarManualInteractedRef = useRef(false);
+  const [analysisPopupOpen, setAnalysisPopupOpen] = useState(false);
+  const [analysisPopupMinimized, setAnalysisPopupMinimized] = useState(false);
+  const [analysisPopupRunKey, setAnalysisPopupRunKey] = useState(0);
+  const analysisPopupManualReopenedRef = useRef(false);
+  const analysisPopupTimerRef = useRef<number | null>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadLimitsRef = useRef<ClientUploadLimits>(DEFAULT_CLIENT_UPLOAD_LIMITS);
   const [railTooltip, setRailTooltip] = useState<{ label: string; top: number; left: number } | null>(
     null,
   );
@@ -602,6 +622,26 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       });
   }, []);
 
+  useEffect(() => {
+    void fetchUploadImportConfig().then((cfg) => {
+      if (!cfg) return;
+      uploadLimitsRef.current = {
+        ...DEFAULT_CLIENT_UPLOAD_LIMITS,
+        deploymentMode: cfg.deploymentMode,
+        maxZipArchiveBytes: cfg.maxCompressedZipBytes,
+        maxDecompressedBytes: cfg.maxDecompressedBytes,
+        maxImportFiles: cfg.maxUploadFiles,
+        maxSingleFileBytes: cfg.maxSingleFileBytes,
+        maxFolderDepth: cfg.maxFolderDepth,
+        extractionTimeoutMs: cfg.extractionTimeoutMs,
+        maxCompressionRatio: cfg.maxCompressionRatio,
+        maxRequestChunkBytes: cfg.maxRequestChunkBytes,
+        directObjectStorageConfigured: cfg.directObjectStorageConfigured,
+        directObjectStorageNote: cfg.directObjectStorageNote,
+      };
+    });
+  }, []);
+
   const handleToggleTheme = () => {
     const next = theme === 'dark' ? 'light' : 'dark';
     toggleTheme();
@@ -614,6 +654,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setActiveFilePath(path);
     setHighlightLine(typeof line === 'number' ? line : null);
     setActiveTab('workspace');
+    void hydrateLazyFileContent(path).then((fullText) => {
+      if (fullText === null) return;
+      setCodeFiles((prev) =>
+        prev.map((f) =>
+          f.path === path && f.content !== fullText
+            ? { ...f, content: fullText, size: fullText.length }
+            : f,
+        ),
+      );
+      setOriginalCodeFiles((prev) =>
+        prev.map((f) =>
+          f.path === path && f.content !== fullText
+            ? { ...f, content: fullText, size: fullText.length }
+            : f,
+        ),
+      );
+    });
   }, []);
 
   const closeFileTab = useCallback(
@@ -644,20 +701,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
       setAnalyzingCode(true);
       setAnalysisError(null);
+      analysisPopupManualReopenedRef.current = false;
+      setAnalysisPopupOpen(true);
+      setAnalysisPopupMinimized(false);
+      setAnalysisPopupRunKey((k) => k + 1);
       beginBackgroundTask('Running multi-agent analysis...');
 
       try {
         setVerificationReport(null);
       setBatchSummaryCounts(null);
       findingToDetPlanIdRef.current = {};
+        const analysisFiles = prepareAnalysisPayloadFiles(files, {
+          maxTotalChars: uploadLimitsRef.current.deploymentMode === 'vercel_serverless' ? 2_200_000 : 3_200_000,
+          maxFiles: 150,
+        });
         const rep = await streamDeterministicCoordinatorAnalysis(
           {
-            files: files.map((f) => ({
-              path: f.path,
-              content: f.content,
-              changed: f.changed,
-              ...(f.changedLines ? { changedLines: f.changedLines } : {}),
-            })),
+            files: analysisFiles,
             sourceLabel: label,
             importSource: githubMeta ? 'github' : 'workspace',
             allowNetworkAdvisoryLookup: true,
@@ -1054,12 +1114,31 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [activeFilePath, codeFiles, codeReport, fixPreview?.filePath, selectedFinding?.filePath],
   );
 
+  const handleCancelUpload = useCallback(() => {
+    uploadAbortRef.current?.abort();
+    uploadAbortRef.current = null;
+    activeOperationIdRef.current = null;
+    setUploadProgress(null);
+    setProcessingStatusLabel(null);
+    setUploadNotice({
+      tone: 'warning',
+      title: 'Upload cancelled',
+      detail: 'Archive extraction or folder indexing was stopped cleanly.',
+    });
+  }, []);
+
   const handleUploadFileList = useCallback(
     async (inputFiles: FileList | File[] | UploadedFileEntry[]) => {
       const rawEntries: UploadedFileEntry[] = Array.from(
         inputFiles as ArrayLike<File | UploadedFileEntry>,
       ).map((item) => (item instanceof File ? { file: item } : item));
       if (rawEntries.length === 0) return;
+
+      uploadAbortRef.current?.abort();
+      const uploadCtrl = new AbortController();
+      uploadAbortRef.current = uploadCtrl;
+      clearLazyFileLoaders();
+      const activeLimits = uploadLimitsRef.current;
 
       const opId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const rawClassified = classifyRawUploadEntries(rawEntries);
@@ -1106,21 +1185,43 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       const aggregatedSkipped: Array<{ path: string; reason: UploadSkipReason }> = [];
       let totalInputFiles = 0;
 
+      setUploadProgress({
+        active: true,
+        phase: 'preparing',
+        label: 'Preparing files for streaming import...',
+        processed: 0,
+        total: rawEntries.length,
+        percent: 2,
+        currentOperation: 'Preparing files',
+      });
+
       try {
         for (let z = 0; z < zipEntries.length; z += 1) {
-          if (activeOperationIdRef.current !== opId) return;
+          if (activeOperationIdRef.current !== opId || uploadCtrl.signal.aborted) return;
           const zFile = zipEntries[z].file;
-          const report = await extractFilesFromZipDetailed(zFile, (processed, total, curPath) => {
-            if (activeOperationIdRef.current !== opId) return;
-            const pct = Math.round((processed / Math.max(1, total)) * 85);
-            setUploadProgress({
-              active: true,
-              phase: 'extracting',
-              label: `Extracting ${zFile.name}${curPath ? ` (${curPath.split('/').pop()})` : ''}...`,
-              processed,
-              total,
-              percent: pct,
-            });
+          const report = await extractFilesFromZipDetailed(zFile, {
+            signal: uploadCtrl.signal,
+            limits: activeLimits,
+            onProgress: ({ processed, total, currentPath, uploadedBytes, totalArchiveBytes, extractedBytes }) => {
+              if (activeOperationIdRef.current !== opId) return;
+              const byteRatio = totalArchiveBytes > 0 ? uploadedBytes / totalArchiveBytes : processed / Math.max(1, total);
+              const pct = Math.min(82, Math.max(5, Math.round(byteRatio * 80)));
+              setUploadProgress({
+                active: true,
+                phase: byteRatio > 0.72 ? 'indexing' : 'extracting',
+                label:
+                  byteRatio > 0.72
+                    ? `Indexing extracted files (${processed}/${total})...`
+                    : `Extracting ${zFile.name}${currentPath ? ` (${currentPath.split('/').pop()})` : ''}...`,
+                processed,
+                total,
+                percent: pct,
+                uploadedBytes,
+                totalBytes: totalArchiveBytes,
+                extractedBytes,
+                currentOperation: currentPath || zFile.name,
+              });
+            },
           });
           totalInputFiles += report.totalInputCount;
           aggregatedSkipped.push(...report.skipped);
@@ -1132,19 +1233,26 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         }
 
         if (sourceEntries.length > 0) {
-          if (activeOperationIdRef.current !== opId) return;
-          const report = await readUploadedSourceFilesDetailed(sourceEntries, (processed, total, curPath) => {
-            if (activeOperationIdRef.current !== opId) return;
-            const pct = Math.round((processed / Math.max(1, total)) * 85);
-            setUploadProgress({
-              active: true,
-              phase: 'validating',
-              label: `Validating ${curPath ? curPath.split('/').pop() : `file ${processed}`} (${processed}/${total})...`,
-              processed,
-              total,
-              percent: pct,
-            });
-          });
+          if (activeOperationIdRef.current !== opId || uploadCtrl.signal.aborted) return;
+          const report = await readUploadedSourceFilesDetailed(
+            sourceEntries,
+            (processed, total, curPath, byteStats) => {
+              if (activeOperationIdRef.current !== opId) return;
+              const pct = Math.min(84, Math.max(5, Math.round((processed / Math.max(1, total)) * 82)));
+              setUploadProgress({
+                active: true,
+                phase: processed > total * 0.7 ? 'detecting' : 'uploading',
+                label: `${processed > total * 0.7 ? 'Detecting languages' : 'Uploading & reading'}: ${curPath ? curPath.split('/').pop() : `file ${processed}`} (${processed}/${total})...`,
+                processed,
+                total,
+                percent: pct,
+                uploadedBytes: byteStats?.uploadedBytes,
+                totalBytes: byteStats?.totalBytes,
+                currentOperation: curPath,
+              });
+            },
+            { signal: uploadCtrl.signal, limits: activeLimits },
+          );
           totalInputFiles += report.totalInputCount;
           aggregatedSkipped.push(...report.skipped);
           for (const f of report.files) {
@@ -1154,7 +1262,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           }
         }
 
-        if (activeOperationIdRef.current !== opId) return;
+        if (activeOperationIdRef.current !== opId || uploadCtrl.signal.aborted) return;
+
+        setUploadProgress({
+          active: true,
+          phase: 'building',
+          label: `Building repository context (${aggregatedFiles.length} files)...`,
+          processed: aggregatedFiles.length,
+          total: aggregatedFiles.length,
+          percent: 88,
+          currentOperation: 'Building repository context',
+        });
 
         // Replace workspace on clean ZIP-only import into empty or new archive; merge when adding individual files
         const baseList = zipEntries.length > 0 && sourceEntries.length === 0 ? [] : [...codeFiles];
@@ -1166,7 +1284,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           if (idx >= 0) {
             baseList[idx] = f;
             addedCount += 1;
-          } else if (baseList.length < MAX_IMPORT_FILES && totalMergedBytes + f.size <= MAX_TOTAL_IMPORT_BYTES) {
+          } else if (
+            baseList.length < activeLimits.maxImportFiles &&
+            totalMergedBytes + f.size <= activeLimits.maxDecompressedBytes
+          ) {
             baseList.push(f);
             totalMergedBytes += f.size;
             addedCount += 1;
@@ -1849,10 +1970,36 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   };
 
   const handleConfirmApplyFix = async (fix: CodeFixSuggestion) => {
-    if (fix.validation && !fix.validation.valid) {
-      setFixError(
-        `Cannot apply invalid syntax patch (${fix.validation.errors.join('; ')}). Please regenerate the fix first.`,
-      );
+    const preCheckFinding = codeReport?.findings.find((f) => f.id === fix.findingId) || null;
+    const preCheck = validatePatchBeforeApply({
+      fix,
+      finding: preCheckFinding,
+      currentFiles: codeFiles,
+      dirtyPaths,
+      baseContentSha: fixLedger[fix.findingId]?.baseContentSha,
+    });
+    if (!preCheck.valid) {
+      const msg = `Apply blocked: ${preCheck.errors.join('; ')}. Original file preserved unchanged.`;
+      setFixError(msg);
+      const hist = makeHistoryEntry({
+        findingId: fix.findingId,
+        filePath: fix.filePath,
+        action: 'failed',
+        status: 'failed',
+        summary: msg,
+      });
+      setFixLedger((prev) => ({
+        ...prev,
+        [fix.findingId]: {
+          ...(prev[fix.findingId] || { findingId: fix.findingId, filePath: fix.filePath, attempts: 1 }),
+          fix,
+          status: 'error',
+          verificationOutcome: 'failed',
+          approved: false,
+          error: preCheck.errors.join('; '),
+          history: [hist, ...(prev[fix.findingId]?.history || [])].slice(0, 20),
+        },
+      }));
       return;
     }
 
@@ -2117,19 +2264,32 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             const cPath = normPathStr(candidate.filePath);
             const srcFile = codeFiles.find((cf) => normPathStr(cf.path) === cPath);
             const baseSha = srcFile ? computeContentDigest(srcFile.content) : null;
+            const boundPreCheck = validatePatchBeforeApply({
+              fix: boundFix,
+              finding: candidate,
+              currentFiles: codeFiles,
+              dirtyPaths,
+              baseContentSha: baseSha,
+            });
             deterministicHandledIds.add(candidate.id);
             completed += 1;
-            succeeded += 1;
+            if (boundPreCheck.valid) {
+              succeeded += 1;
+            } else {
+              failed += 1;
+            }
             detLedgerUpdates[candidate.id] = {
               findingId: candidate.id,
               filePath: candidate.filePath,
-              status: 'ready',
+              status: boundPreCheck.valid ? 'ready' : 'error',
               eligibility: 'auto_fixable',
-              verificationOutcome: fixLedger[candidate.id]?.verificationOutcome || 'unverified',
+              verificationOutcome: boundPreCheck.valid
+                ? fixLedger[candidate.id]?.verificationOutcome || 'unverified'
+                : 'failed',
               fix: boundFix,
-              error: null,
+              error: boundPreCheck.valid ? null : boundPreCheck.errors.join('; '),
               attempts: 1,
-              approved: boundFix.validation?.valid !== false,
+              approved: boundPreCheck.valid,
               baseContentSha: baseSha,
               history: [
                 makeHistoryEntry({
@@ -2363,6 +2523,46 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const handleApplyBatchFixes = async (fixesToApply: CodeFixSuggestion[]) => {
     if (fixesToApply.length === 0) return;
 
+    const validatedBatch: CodeFixSuggestion[] = [];
+    const batchValidationFailures: Record<string, string> = {};
+    for (const fixItem of fixesToApply) {
+      const fMatch = codeReport?.findings.find((f) => f.id === fixItem.findingId) || null;
+      const check = validatePatchBeforeApply({
+        fix: fixItem,
+        finding: fMatch,
+        currentFiles: codeFiles,
+        dirtyPaths,
+        baseContentSha: fixLedger[fixItem.findingId]?.baseContentSha,
+      });
+      if (check.valid) {
+        validatedBatch.push(fixItem);
+      } else {
+        batchValidationFailures[fixItem.findingId] = check.errors.join('; ');
+      }
+    }
+
+    if (Object.keys(batchValidationFailures).length > 0) {
+      setFixLedger((prev) => {
+        const next = { ...prev };
+        for (const [fId, reason] of Object.entries(batchValidationFailures)) {
+          const prior = next[fId];
+          next[fId] = {
+            ...(prior || { findingId: fId, filePath: '', fix: null, attempts: 1 }),
+            status: 'error',
+            verificationOutcome: 'failed',
+            approved: false,
+            error: `Blocked by mandatory validation: ${reason}`,
+          };
+        }
+        return next;
+      });
+    }
+
+    if (validatedBatch.length === 0) {
+      setFixError('All selected patches failed mandatory pre-apply validation. Regenerate or fix validation errors first.');
+      return;
+    }
+
     const controller = new AbortController();
     repairBatchAbortRef.current = controller;
 
@@ -2380,7 +2580,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     const originalByPath = new Map(codeFiles.map((f) => [f.path, f.content]));
     const { nextFiles, appliedIds, conflictReasons, modifiedFilePaths } =
       applyNonConflictingPatches({
-        fixes: fixesToApply,
+        fixes: validatedBatch,
         currentFiles: codeFiles,
         dirtyPaths,
         fixLedger,
@@ -2969,6 +3169,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   );
 
   const handleManualToggleSidebar = useCallback(() => {
+    sidebarManualInteractedRef.current = true;
     setSidebarManualLock(true);
     setSidebarAutoHintVisible(false);
     setRailTooltip(null);
@@ -3123,55 +3324,50 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
-  // Smart 7-second desktop auto-collapse when workspace is ready and sidebar is untouched
+  // 1. MAIN APPLICATION SIDEBAR: One 5500ms lifecycle auto-hide timer once workspace is ready.
+  // Never restarted on React re-renders, hover, or analysis popup transitions.
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
+    if (typeof window === 'undefined' || loading) return undefined;
+    if (sidebarAutoHideDoneRef.current) return undefined;
     const isDesktop = window.matchMedia('(min-width: 1024px)').matches;
-    if (
-      !isDesktop ||
-      loading ||
-      !sidebarOpen ||
-      sidebarManualLock ||
-      sidebarHovered ||
-      sidebarFocused ||
-      isResizingSidebar ||
-      modelMenuOpen ||
-      chatSearchOpen ||
-      adminDrawerOpen ||
-      helpModalOpen ||
-      githubModalOpen ||
-      githubSyncModalOpen
-    ) {
+    if (!isDesktop) {
+      sidebarAutoHideDoneRef.current = true;
       return undefined;
     }
+    sidebarAutoHideDoneRef.current = true;
 
     const timer = window.setTimeout(() => {
-      setSidebarOpen(false);
-      try {
-        if (window.localStorage.getItem('prism_sidebar_autohint_seen') !== '1') {
-          window.localStorage.setItem('prism_sidebar_autohint_seen', '1');
-          setSidebarAutoHintVisible(true);
-        }
-      } catch {
-        setSidebarAutoHintVisible(true);
+      if (!sidebarManualInteractedRef.current) {
+        setSidebarOpen(false);
       }
-    }, 7000);
+    }, 5500);
 
     return () => window.clearTimeout(timer);
-  }, [
-    loading,
-    sidebarOpen,
-    sidebarManualLock,
-    sidebarHovered,
-    sidebarFocused,
-    isResizingSidebar,
-    modelMenuOpen,
-    chatSearchOpen,
-    adminDrawerOpen,
-    helpModalOpen,
-    githubModalOpen,
-    githubSyncModalOpen,
-  ]);
+  }, [loading]);
+
+  // 2. ANALYSIS POPUP: Independent 4500ms presentation auto-hide timer per analysis run.
+  // Slides popup upwards after 4500ms while background analysis continues uninterrupted.
+  // Never auto-collapses again if the user manually reopens via the analysis handle.
+  useEffect(() => {
+    if (analysisPopupRunKey === 0) return undefined;
+    if (analysisPopupTimerRef.current) {
+      window.clearTimeout(analysisPopupTimerRef.current);
+      analysisPopupTimerRef.current = null;
+    }
+    const timer = window.setTimeout(() => {
+      analysisPopupTimerRef.current = null;
+      if (!analysisPopupManualReopenedRef.current) {
+        setAnalysisPopupMinimized(true);
+      }
+    }, 4500);
+    analysisPopupTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (analysisPopupTimerRef.current === timer) {
+        analysisPopupTimerRef.current = null;
+      }
+    };
+  }, [analysisPopupRunKey]);
 
   useEffect(() => {
     if (!sidebarAutoHintVisible) return undefined;
@@ -3185,17 +3381,31 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   }, [sidebarOpen]);
 
+  const activeNavKey = adminDrawerOpen
+    ? 'admin_controls'
+    : helpModalOpen
+      ? 'help'
+      : activeTab === 'workspace'
+        ? preferredAgentFilter === 'security'
+          ? 'security'
+          : preferredAgentFilter === 'performance'
+            ? 'performance'
+            : preferredAgentFilter === 'quality'
+              ? 'quality'
+              : workspaceNavSelection
+        : activeTab;
+
   const navButtonClass = (active: boolean, compact: boolean) =>
     compact
-      ? `relative group w-10 h-9 mx-auto flex items-center justify-center rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+      ? `relative group w-10 h-9 mx-auto flex items-center justify-center rounded-xl text-[12.5px] font-medium transition-colors duration-200 cursor-pointer ${
           active
-            ? 'bg-sky-500/[0.12] dark:bg-white/[0.09] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/25 dark:border-white/[0.12] shadow-xs'
+            ? 'bg-cyan-500/[0.15] dark:bg-cyan-500/[0.18] text-cyan-950 dark:text-cyan-50 border border-cyan-500/35 shadow-xs'
             : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
         }`
-      : `relative group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+      : `relative group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors duration-200 cursor-pointer ${
           active
-            ? 'bg-sky-500/[0.09] dark:bg-white/[0.07] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/20 dark:border-white/[0.1] shadow-xs'
-            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-white/[0.05] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:translate-x-0.5 border border-transparent'
+            ? 'bg-cyan-500/[0.14] dark:bg-cyan-500/[0.16] text-cyan-950 dark:text-cyan-50 font-semibold border border-cyan-500/35 shadow-xs'
+            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-white/[0.05] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
         }`;
 
   const renderNavItem = (opts: {
@@ -3207,8 +3417,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   }) => (
     <button
       type="button"
+      data-active={opts.active ? 'true' : 'false'}
+      aria-current={opts.active ? 'page' : undefined}
       onClick={() => {
         if (!opts.compact) {
+          sidebarManualInteractedRef.current = true;
           setSidebarManualLock(true);
         }
         opts.onClick();
@@ -3223,10 +3436,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       {opts.active && (
         <span
           aria-hidden="true"
-          className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-4 rounded-r-full bg-gradient-to-b from-sky-400 via-indigo-400 to-violet-400"
+          className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-5 rounded-r-full bg-gradient-to-b from-cyan-400 to-blue-500"
         />
       )}
-      {opts.icon}
+      <span className={opts.active ? 'text-cyan-600 dark:text-cyan-300 shrink-0 flex items-center' : 'shrink-0 flex items-center'}>
+        {opts.icon}
+      </span>
       {!opts.compact && <span className="truncate">{opts.label}</span>}
     </button>
   );
@@ -3386,28 +3601,29 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Overview',
-            active: activeTab === 'home',
+            active: activeNavKey === 'home',
             onClick: () => {
               setActiveTab('home');
               setMobileNavOpen(false);
             },
-            icon: <LayoutDashboard className="w-4 h-4 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />,
+            icon: <LayoutDashboard className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Code Workspace',
-            active: activeTab === 'workspace',
+            active: activeNavKey === 'code_workspace',
             onClick: () => {
+              setWorkspaceNavSelection('code_workspace');
               setPreferredAgentFilter('all');
               setActiveTab('workspace');
               setMobileNavOpen(false);
             },
-            icon: <Code2 className="w-4 h-4 shrink-0 text-blue-500 dark:text-blue-400" strokeWidth={1.75} />,
+            icon: <Code2 className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Projects',
-            active: activeTab === 'projects',
+            active: activeNavKey === 'projects',
             onClick: () => {
               setActiveTab('projects');
               setMobileNavOpen(false);
@@ -3417,7 +3633,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Repository',
-            active: activeTab === 'repository',
+            active: activeNavKey === 'repository',
             onClick: () => {
               setActiveTab('repository');
               setMobileNavOpen(false);
@@ -3449,36 +3665,38 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'AI Code Review',
-            active:
-              activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport),
-            onClick: () => handleSelectAgentFocus('all'),
-            icon: <Sparkles className="w-4 h-4 shrink-0 text-cyan-500 dark:text-cyan-400" strokeWidth={1.75} />,
+            active: activeNavKey === 'ai_code_review',
+            onClick: () => {
+              setWorkspaceNavSelection('ai_code_review');
+              handleSelectAgentFocus('all');
+            },
+            icon: <Sparkles className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Security Analysis',
-            active: activeTab === 'workspace' && preferredAgentFilter === 'security',
+            active: activeNavKey === 'security',
             onClick: () => handleSelectAgentFocus('security'),
-            icon: <ShieldCheck className="w-4 h-4 shrink-0 text-rose-500 dark:text-rose-400" strokeWidth={1.75} />,
+            icon: <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Performance Analysis',
-            active: activeTab === 'workspace' && preferredAgentFilter === 'performance',
+            active: activeNavKey === 'performance',
             onClick: () => handleSelectAgentFocus('performance'),
-            icon: <Gauge className="w-4 h-4 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.75} />,
+            icon: <Gauge className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Code Quality',
-            active: activeTab === 'workspace' && preferredAgentFilter === 'quality',
+            active: activeNavKey === 'quality',
             onClick: () => handleSelectAgentFocus('quality'),
-            icon: <Bug className="w-4 h-4 shrink-0 text-emerald-500 dark:text-emerald-400" strokeWidth={1.75} />,
+            icon: <Bug className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Analysis History',
-            active: activeTab === 'analysis_history',
+            active: activeNavKey === 'analysis_history',
             onClick: () => {
               setActiveTab('analysis_history');
               setMobileNavOpen(false);
@@ -3497,7 +3715,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Pull Requests',
-            active: activeTab === 'pull_requests',
+            active: activeNavKey === 'pull_requests',
             onClick: () => {
               setActiveTab('pull_requests');
               setMobileNavOpen(false);
@@ -3507,7 +3725,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'GitHub Integration',
-            active: activeTab === 'github_integration',
+            active: activeNavKey === 'github_integration',
             onClick: () => {
               setActiveTab('github_integration');
               setMobileNavOpen(false);
@@ -3517,7 +3735,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Tasks',
-            active: activeTab === 'team_tasks',
+            active: activeNavKey === 'team_tasks',
             onClick: () => {
               setActiveTab(teamIdentity?.isTeamMember ? 'team_tasks' : 'projects');
               setMobileNavOpen(false);
@@ -3527,7 +3745,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Team Activity',
-            active: activeTab === 'team_reports' || activeTab === 'admin_prompt_archive',
+            active: activeNavKey === 'team_reports',
             onClick: () => {
               if (teamIdentity?.isSuperAdmin) {
                 setAdminTab('audit');
@@ -3554,7 +3772,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Saved Reports',
-            active: activeTab === 'saved',
+            active: activeNavKey === 'saved',
             onClick: () => {
               setActiveTab('saved');
               setMobileNavOpen(false);
@@ -3564,7 +3782,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Documentation',
-            active: activeTab === 'team_docs' || activeTab === 'admin_team_docs',
+            active: activeNavKey === 'team_docs',
             onClick: () => {
               if (teamIdentity?.isTeamMember) {
                 setActiveTab('team_docs');
@@ -3578,7 +3796,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Prompt History',
-            active: activeTab === 'history' || activeTab === 'team_prompts',
+            active: activeNavKey === 'history' || activeNavKey === 'team_prompts',
             onClick: () => {
               setActiveTab(teamIdentity?.isTeamMember ? 'team_prompts' : 'history');
               setMobileNavOpen(false);
@@ -3588,7 +3806,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Settings',
-            active: activeTab === 'settings',
+            active: activeNavKey === 'settings',
             onClick: () => {
               setActiveTab('settings');
               setMobileNavOpen(false);
@@ -3598,7 +3816,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Admin Controls',
-            active: adminDrawerOpen,
+            active: activeNavKey === 'admin_controls',
             onClick: () => {
               setAdminDrawerOpen(true);
               setMobileNavOpen(false);
@@ -3609,7 +3827,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           {renderNavItem({
             compact,
             label: 'Help',
-            active: helpModalOpen,
+            active: activeNavKey === 'help',
             onClick: () => {
               setHelpModalOpen(true);
               setMobileNavOpen(false);
@@ -3629,7 +3847,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             {renderNavItem({
               compact,
               label: 'Team Documentation',
-              active: activeTab === 'admin_team_docs',
+              active: activeNavKey === 'admin_team_docs',
               onClick: () => {
                 setActiveTab('admin_team_docs');
                 setMobileNavOpen(false);
@@ -3639,7 +3857,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             {renderNavItem({
               compact,
               label: 'Complete Prompt Archive',
-              active: activeTab === 'admin_prompt_archive',
+              active: activeNavKey === 'admin_prompt_archive',
               onClick: () => {
                 setActiveTab('admin_prompt_archive');
                 setMobileNavOpen(false);
@@ -3948,10 +4166,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         className="hidden"
       />
 
-      {/* Unified Desktop Sidebar (Smoothly auto-collapses to 68px icon rail after 7s unless locked/hovered) */}
+      {/* Main Application Navigation Sidebar (auto-hides left to 0px after 5500ms; workspace expands cleanly) */}
       <aside
-        aria-label={sidebarOpen ? 'Primary Navigation Sidebar' : 'Compact Navigation Rail'}
-        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '68px' }}
+        data-testid="main-nav-sidebar"
+        aria-label="Primary Navigation Sidebar"
+        aria-hidden={!sidebarOpen}
+        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '0px' }}
         onMouseEnter={() => setSidebarHovered(true)}
         onMouseLeave={() => {
           setSidebarHovered(false);
@@ -3964,34 +4184,38 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             hideRailTooltip();
           }
         }}
-        className={`hidden lg:block shrink-0 h-full relative z-20 ${
+        className={`hidden lg:block shrink-0 h-full relative z-20 overflow-hidden motion-reduce:transition-none ${
+          sidebarOpen
+            ? 'translate-x-0 opacity-100 pointer-events-auto'
+            : '-translate-x-full opacity-0 pointer-events-none border-0'
+        } ${
           isResizingSidebar
             ? 'transition-none'
-            : 'transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
+            : 'transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
         }`}
       >
-        {renderSidebar(!sidebarOpen, false)}
+        <div style={{ width: `${sidebarWidth}px` }} className="h-full">
+          {renderSidebar(false, false)}
+        </div>
       </aside>
 
-      {/* Permanently Visible Desktop Sidebar Expansion & Drag-Resize Handle */}
-      <div
-        onPointerDown={startSidebarResize}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label={sidebarOpen ? 'Collapse or drag to resize sidebar' : 'Expand or drag to resize sidebar'}
-        title={sidebarOpen ? 'Click to collapse · Drag to resize' : 'Click to expand · Drag to resize'}
-        className="hidden lg:flex relative z-30 w-0 shrink-0 items-center justify-center cursor-col-resize group select-none"
-      >
-        <div className="w-2.5 -ml-[5px] h-full flex items-center justify-center bg-transparent hover:bg-sky-500/20 transition-colors">
-          <span className="flex items-center justify-center w-4 h-10 rounded-full border border-zinc-300/90 dark:border-white/[0.15] bg-white/95 dark:bg-[#131722]/95 text-zinc-500 dark:text-zinc-300 shadow-md group-hover:border-sky-400/70 group-hover:text-sky-500 dark:group-hover:text-sky-300 group-hover:scale-105 transition-all">
-            {sidebarOpen ? (
+      {/* Drag-resize handle visible only when sidebar is expanded so hidden sidebar leaves 0px blank column */}
+      {sidebarOpen && (
+        <div
+          onPointerDown={startSidebarResize}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Collapse or drag to resize sidebar"
+          title="Click to collapse · Drag to resize"
+          className="hidden lg:flex relative z-30 w-0 shrink-0 items-center justify-center cursor-col-resize group select-none"
+        >
+          <div className="w-2.5 -ml-[5px] h-full flex items-center justify-center bg-transparent hover:bg-sky-500/20 transition-colors">
+            <span className="flex items-center justify-center w-4 h-10 rounded-full border border-zinc-300/90 dark:border-white/[0.15] bg-white/95 dark:bg-[#131722]/95 text-zinc-500 dark:text-zinc-300 shadow-md group-hover:border-sky-400/70 group-hover:text-sky-500 dark:group-hover:text-sky-300 group-hover:scale-105 transition-all">
               <ChevronLeft className="w-3 h-3" strokeWidth={2} />
-            ) : (
-              <ChevronRight className="w-3 h-3" strokeWidth={2} />
-            )}
-          </span>
+            </span>
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Unclipped Floating Tooltip for Compact Rail */}
       {!sidebarOpen && railTooltip && (
@@ -4047,15 +4271,55 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           </div>
         )}
 
+        {/* Independent Multi-Agent Analysis Dashboard Popup (4500ms presentation timer) */}
+        <AnalysisDashboardPopup
+          open={analysisPopupOpen}
+          minimized={analysisPopupMinimized}
+          analyzing={analyzingCode}
+          fileCount={codeFiles.length}
+          sourceLabel={sourceLabel}
+          report={codeReport}
+          analysisError={analysisError}
+          liveStream={
+            visualSession
+              ? {
+                  activeAgents: visualSession.activeAgents,
+                  completedAgents: visualSession.completedAgents,
+                  liveFindings: visualSession.liveFindings,
+                }
+              : null
+          }
+          onMinimize={() => setAnalysisPopupMinimized(true)}
+          onReopen={() => {
+            analysisPopupManualReopenedRef.current = true;
+            if (analysisPopupTimerRef.current) {
+              window.clearTimeout(analysisPopupTimerRef.current);
+              analysisPopupTimerRef.current = null;
+            }
+            setAnalysisPopupMinimized(false);
+          }}
+          onClose={() => {
+            analysisPopupManualReopenedRef.current = false;
+            setAnalysisPopupOpen(false);
+          }}
+        />
+
         {/* Compact AI Studio Top Bar */}
         <header className="relative z-10 h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#0B0D10]/75 backdrop-blur-md flex items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileNavOpen(true)}
-              aria-label="Open navigation"
-              title="Open navigation"
-              className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
+              data-testid="main-sidebar-toggle"
+              onClick={() => {
+                if (typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches) {
+                  handleManualToggleSidebar();
+                } else {
+                  setMobileNavOpen((prev) => !prev);
+                }
+              }}
+              aria-label={sidebarOpen ? 'Hide navigation sidebar' : 'Open navigation sidebar'}
+              title={sidebarOpen ? 'Hide navigation sidebar' : 'Open navigation sidebar'}
+              className="p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -4273,6 +4537,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onOpenGitHubSync={() => setGithubSyncModalOpen(true)}
                   onTriggerImport={handleTriggerImport}
                   onUploadFiles={(fl) => void handleUploadFileList(fl)}
+                  onCancelUpload={handleCancelUpload}
+                  onRemoveFile={handleRemoveCodeFile}
                   uploadProgress={uploadProgress}
                   uploadNotice={uploadNotice}
                   onDismissUploadNotice={() => setUploadNotice(null)}

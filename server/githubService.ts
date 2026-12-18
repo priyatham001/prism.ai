@@ -26,9 +26,18 @@ import {
 } from './githubConnectionStore';
 
 const GITHUB_API_BASE = 'https://api.github.com';
-const MAX_SINGLE_FILE_BYTES = 512 * 1024;
-const MAX_IMPORT_FILES = 250;
-const MAX_IMPORT_TOTAL_BYTES = 5 * 1024 * 1024;
+const MAX_SINGLE_FILE_BYTES = Math.max(
+  128 * 1024,
+  (Number.parseInt(process.env.PRISM_GITHUB_MAX_FILE_KB || '1024', 10) || 1024) * 1024,
+);
+const MAX_IMPORT_FILES = Math.max(
+  100,
+  Number.parseInt(process.env.PRISM_GITHUB_MAX_FILES || '250', 10) || 250,
+);
+const MAX_IMPORT_TOTAL_BYTES = Math.max(
+  5 * 1024 * 1024,
+  (Number.parseInt(process.env.PRISM_GITHUB_MAX_TOTAL_MB || '24', 10) || 24) * 1024 * 1024,
+);
 const MAX_TREE_SUBTREE_CALLS = 35;
 const MAX_SYNC_DIFF_CONTENT_FILES = 30;
 const BLOB_DOWNLOAD_CONCURRENCY = 6;

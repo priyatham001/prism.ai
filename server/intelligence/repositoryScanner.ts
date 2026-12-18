@@ -45,9 +45,12 @@ const IGNORED_FILENAMES = new Set([
   'thumbs.db',
 ]);
 
-const DEFAULT_MAX_FILES = 500;
-const DEFAULT_MAX_FILE_BYTES = 512 * 1024;
-const DEFAULT_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+const DEFAULT_MAX_FILES = Math.max(100, Number.parseInt(process.env.PRISM_MAX_UPLOAD_FILES || '2500', 10) || 2500);
+const DEFAULT_MAX_FILE_BYTES = Math.max(64 * 1024, (Number.parseInt(process.env.PRISM_MAX_SINGLE_FILE_KB || '1024', 10) || 1024) * 1024);
+const DEFAULT_MAX_TOTAL_BYTES = Math.max(
+  16 * 1024 * 1024,
+  (Number.parseInt(process.env.PRISM_MAX_UPLOAD_DECOMPRESSED_MB || '64', 10) || 64) * 1024 * 1024,
+);
 
 export interface RepositoryScanOutput {
   rootLabel: string;

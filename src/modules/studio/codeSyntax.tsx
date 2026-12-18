@@ -30,6 +30,7 @@ import {
   buildSplitDiffRows,
   computeLineDiff,
 } from './findingExplanations';
+import { validatePatchBeforeApply } from './repairUtils';
 import {
   collectDroppedFilesFromDataTransfer,
   type UploadedFileEntry,
@@ -744,6 +745,9 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
 
 interface FixDiffPreviewCardProps {
   fix: CodeFixSuggestion;
+  finding?: CodeFinding | null;
+  currentFiles?: CodeProjectFile[];
+  baseContentSha?: string | null;
   regenerating?: boolean;
   onConfirmApply: (fix: CodeFixSuggestion) => void;
   onRegenerate?: (fix: CodeFixSuggestion) => void;
@@ -753,6 +757,9 @@ interface FixDiffPreviewCardProps {
 
 export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
   fix,
+  finding = null,
+  currentFiles,
+  baseContentSha = null,
   regenerating = false,
   onConfirmApply,
   onRegenerate,
@@ -760,7 +767,18 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
   onDiscard,
 }) => {
   const validation = fix.validation;
-  const syntaxInvalid = validation ? !validation.valid : false;
+  const preCheck = useMemo(() => {
+    if (currentFiles && currentFiles.length > 0) {
+      return validatePatchBeforeApply({ fix, finding, currentFiles, baseContentSha });
+    }
+    return {
+      valid: validation ? validation.valid : true,
+      errors: validation ? validation.errors : [],
+      stale: false,
+    };
+  }, [baseContentSha, currentFiles, finding, fix, validation]);
+  const syntaxInvalid = !preCheck.valid;
+  const combinedErrors = preCheck.errors;
 
   return (
     <div
@@ -858,11 +876,12 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
           </button>
           <button
             type="button"
+            data-testid="apply-fix-preview-button"
             disabled={regenerating || syntaxInvalid}
             onClick={() => onConfirmApply(fix)}
             title={
               syntaxInvalid
-                ? 'Cannot apply fix with syntax errors. Regenerate first.'
+                ? 'Apply blocked: patch failed mandatory syntax or workspace validation. Regenerate first.'
                 : 'Apply patch to Repaired Workspace (original file stays preserved)'
             }
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"

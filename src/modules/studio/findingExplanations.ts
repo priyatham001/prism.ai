@@ -2,9 +2,10 @@ import type {
   CodeFinding,
   CodeFixSuggestion,
   CodeProjectFile,
+  DependencyAdvisory,
   RepairVerificationOutcome,
 } from '../../types/contracts';
-import { findWorkspaceFile } from './repairUtils';
+import { classifyFindingForRepair, findWorkspaceFile } from './repairUtils';
 
 export interface StructuredFindingExplanation {
   title: string;
@@ -21,9 +22,34 @@ export interface StructuredFindingExplanation {
   whyFixWorks: string;
   whatChanged: string[];
   severity: CodeFinding['severity'];
+  severityLabel: 'Critical' | 'High' | 'Moderate' | 'Medium' | 'Low';
   confidencePct: number | null;
   contextBefore: Array<{ lineNumber: number; text: string }>;
   contextAfter: Array<{ lineNumber: number; text: string }>;
+  // 8-Section Security & Dependency Advisory Metadata
+  isSecurityOrDependency: boolean;
+  advisoryId: string | null;
+  advisorySource: string | null;
+  advisoryUrl: string | null;
+  cveIds: string[];
+  cweIds: string[];
+  cvssScore: number | null;
+  cvssVersion: string | null;
+  cvssVector: string | null;
+  packageName: string | null;
+  installedVersion: string | null;
+  declaredConstraint: string | null;
+  affectedRange: string | null;
+  fixedVersion: string | null;
+  dependencyPath: string | null;
+  lockfilePath: string | null;
+  exploitScenario: string;
+  securityImpacts: string[];
+  whyDevelopersCare: string;
+  compatibilityNotes: string;
+  verificationMethod: string;
+  isAutomationSafe: boolean;
+  repairEligibilityLabel: string;
 }
 
 export interface UnifiedDiffRow {
@@ -56,15 +82,47 @@ function cleanPlainEnglishText(text: string | undefined): string {
     .trim();
 }
 
-function deriveRuleKnowledge(finding: CodeFinding): {
+const RULE_CWE_DEFAULTS: Array<[RegExp, string[]]> = [
+  [/SEC-SECRET/i, ['CWE-798']],
+  [/SEC-SQLI/i, ['CWE-89']],
+  [/SEC-XSS/i, ['CWE-79']],
+  [/SEC-CMD/i, ['CWE-78']],
+  [/SEC-PATH/i, ['CWE-22']],
+  [/SEC-DESER/i, ['CWE-502']],
+  [/SEC-CRYPTO/i, ['CWE-327', 'CWE-328']],
+  [/SEC-TLS/i, ['CWE-295']],
+  [/SEC-EXEC/i, ['CWE-95']],
+  [/SEC-UPLOAD/i, ['CWE-434']],
+  [/SEC-AUTH/i, ['CWE-287']],
+];
+
+function extractMatches(text: string, regex: RegExp): string[] {
+  const out: string[] = [];
+  const matches = text.match(regex) || [];
+  for (const m of matches) {
+    const upper = m.toUpperCase();
+    if (!out.includes(upper)) out.push(upper);
+  }
+  return out;
+}
+
+function deriveRuleKnowledge(
+  finding: CodeFinding,
+  matchedAdvisory?: DependencyAdvisory,
+): {
   whatIsWrong: string;
   whyItMatters: string;
   whyCodeProblematic: string;
   whyFixWorks: string;
+  exploitScenario: string;
+  securityImpacts: string[];
+  whyDevelopersCare: string;
+  verificationMethod: string;
 } {
   const rule = (finding.ruleId || '').toUpperCase();
   const rawDesc = cleanPlainEnglishText(finding.explanation || finding.description);
   const rawImpact = cleanPlainEnglishText(finding.impact);
+  const combinedText = `${finding.title} ${finding.description} ${finding.explanation || ''} ${matchedAdvisory?.summary || ''}`.toLowerCase();
 
   if (rule.includes('SECRET')) {
     return {
@@ -72,51 +130,273 @@ function deriveRuleKnowledge(finding: CodeFinding): {
       whyItMatters:
         rawImpact && !rawImpact.startsWith('Verified ')
           ? rawImpact
-          : 'Anyone with read access to the repository, build artifacts, or browser bundle can extract and misuse this secret.',
+          : 'Anyone with read access to the repository, build artifacts, or client bundle can extract and misuse this secret.',
       whyCodeProblematic:
-        'Embedding secret literals in code binds sensitive credentials to version control history instead of runtime configuration.',
+        'Embedding secret literals in code binds sensitive credentials to version control history instead of runtime environment configuration.',
       whyFixWorks:
-        'Reading the credential from `process.env` removes the literal secret from source code while allowing secure rotation per environment.',
+        'Reading the credential from process.env removes the literal secret from source code while enabling secure rotation per deployment.',
+      exploitScenario:
+        'An attacker cloning the repository, inspecting commit history, or reading bundled client assets extracts the plaintext secret and authenticates directly against the target API or datastore.',
+      securityImpacts: ['Information Disclosure', 'Unauthorized Access'],
+      whyDevelopersCare:
+        'Exposed credentials stay in Git history even after deletion, risking service compromise, quota abuse, and customer data breaches.',
+      verificationMethod:
+        'PRISM AI re-scans the repaired file with Phase 2 Secret Detection rules and checks that no hardcoded secret literal remains and environment variable lookup is used.',
     };
   }
 
   if (rule.includes('SQLI')) {
     return {
-      whatIsWrong: rawDesc || 'Dynamic user input is concatenated or interpolated directly into a SQL query string.',
+      whatIsWrong: rawDesc || 'Dynamic input is concatenated or interpolated directly into a SQL query string.',
       whyItMatters:
         rawImpact && !rawImpact.startsWith('Verified ')
           ? rawImpact
-          : 'An attacker can manipulate query structure via input strings to read unauthorized rows, bypass auth, or mutate database state.',
+          : 'An attacker can alter query structure via crafted input to read unauthorized records, bypass login checks, or corrupt tables.',
       whyCodeProblematic:
-        'SQL engines parse the concatenated string as executable SQL syntax rather than treating user input strictly as data.',
+        'Database engines parse concatenated strings as executable SQL grammar instead of keeping user data strictly isolated from SQL keywords.',
       whyFixWorks:
-        'Parameterized placeholders bind user values out-of-band so the database query planner treats input strictly as literal data, blocking injection.',
+        'Parameterized query placeholders bind user values out-of-band so the SQL engine compiles the statement structure separately from literal arguments.',
+      exploitScenario:
+        'Supplying crafted SQL syntax (for example boolean tautologies or UNION clauses) in request parameters changes the executed SQL query semantics and returns or modifies unintended rows.',
+      securityImpacts: ['Unauthorized Access', 'Information Disclosure', 'Data Manipulation'],
+      whyDevelopersCare:
+        'A single unparameterized endpoint can expose entire relational tables, credentials, or audit logs to unauthenticated users.',
+      verificationMethod:
+        'PRISM AI re-parses the repaired AST in the isolated workspace to confirm string concatenation is eliminated from the SQL sink and parameter bindings are passed safely.',
     };
   }
 
-  if (rule.includes('TLS') || rule.includes('CRYPTO')) {
+  if (rule.includes('TLS')) {
     return {
-      whatIsWrong: rawDesc || 'Weak cryptographic primitive or disabled TLS certificate verification was detected.',
+      whatIsWrong: rawDesc || 'TLS certificate validation is explicitly disabled (e.g. rejectUnauthorized: false).',
       whyItMatters:
         rawImpact && !rawImpact.startsWith('Verified ')
           ? rawImpact
-          : 'Disabled certificate validation permits man-in-the-middle interception; weak hashes make collisions or brute-force cracking easier.',
+          : 'Accepting untrusted or self-signed certificates defeats HTTPS authenticity checks and exposes traffic to interception.',
       whyCodeProblematic:
-        'Bypassing strict TLS verification or using outdated algorithms breaks transport confidentiality and integrity guarantees.',
+        'Setting rejectUnauthorized: false instructs the TLS client to accept arbitrary attacker-presented certificates without verifying trust chains or hostnames.',
       whyFixWorks:
-        'Enforcing `rejectUnauthorized: true` (or modern cryptographic primitives) restores certificate chain verification and security guarantees.',
+        'Setting rejectUnauthorized: true enforces full X.509 certificate chain and hostname verification against trusted root authorities.',
+      exploitScenario:
+        'A network adversary performing a machine-in-the-middle (MitM) attack presents a forged certificate for the target host; because validation is disabled, the client completes the handshake and leaks credentials or tokens.',
+      securityImpacts: ['Information Disclosure', 'Data Manipulation'],
+      whyDevelopersCare:
+        'Disabling TLS verification silently turns encrypted HTTPS requests into interceptable connections in staging and production environments.',
+      verificationMethod:
+        'PRISM AI re-runs TLS configuration analysis on the repaired AST to verify insecure verification overrides are removed.',
     };
   }
 
-  if (rule.includes('XSS') || rule.includes('CMDI') || rule.includes('TRAV') || rule.includes('EVAL')) {
+  if (rule.includes('CRYPTO')) {
     return {
-      whatIsWrong: rawDesc || 'Untrusted input flows into an unsafe execution, HTML injection, or filesystem sink.',
+      whatIsWrong: rawDesc || 'A weak or broken cryptographic primitive (such as MD5, SHA-1, or insecure randomness) is in use.',
       whyItMatters:
-        'Attackers can trigger arbitrary code execution, client-side script execution (XSS), or unauthorized file reads/writes outside the base directory.',
+        rawImpact && !rawImpact.startsWith('Verified ')
+          ? rawImpact
+          : 'Broken hash functions allow practical collision generation and fast offline cracking of digests or tokens.',
       whyCodeProblematic:
-        'Input reaches a privileged sink without verified neutralization, safe DOM text APIs, or canonical root-path containment checks.',
+        'Legacy algorithms like MD5/SHA-1 lack modern collision resistance and preimage strength for integrity or token generation workflows.',
       whyFixWorks:
-        'Replacing unsafe sinks with bounded safe APIs (`textContent`, validated commands, or canonical path containment) blocks attacker payload escape.',
+        'Upgrading to SHA-256 (or SHA-512) raises collision work complexity to modern cryptographic security levels.',
+      exploitScenario:
+        'An attacker computes colliding inputs or brute-forces weak digests offline at massive GPU throughput to forge signatures or recover sensitive inputs.',
+      securityImpacts: ['Information Disclosure', 'Data Manipulation'],
+      whyDevelopersCare:
+        'Compliance standards and modern security audits reject MD5/SHA-1 in integrity checks, signatures, and token derivations.',
+      verificationMethod:
+        'PRISM AI re-scans the repaired file to confirm weak cryptographic algorithm identifiers are replaced with strong equivalents without syntax regressions.',
+    };
+  }
+
+  if (rule.includes('XSS')) {
+    return {
+      whatIsWrong: rawDesc || 'Untrusted content is rendered into an HTML or DOM execution sink without escaping.',
+      whyItMatters:
+        'Attackers can execute arbitrary JavaScript inside victim browser sessions, hijack cookies/tokens, or perform actions as the user.',
+      whyCodeProblematic:
+        'Direct assignment to innerHTML / dangerouslySetInnerHTML / document.write parses dynamic values as active HTML and script markup.',
+      whyFixWorks:
+        'Using textContent or sanitized template rendering treats dynamic values strictly as inert text nodes rather than executable markup.',
+      exploitScenario:
+        'An attacker supplies HTML event handlers or script tags inside input data (such as a profile field or URL query); when rendered via innerHTML, the script runs inside another user’s origin.',
+      securityImpacts: ['Unauthorized Access', 'Information Disclosure', 'Data Manipulation'],
+      whyDevelopersCare:
+        'Cross-site scripting undermines every same-origin control and enables silent session hijacking even over HTTPS.',
+      verificationMethod:
+        'PRISM AI re-runs XSS sink detection on the repaired AST to confirm the unsafe HTML sink is removed or replaced with a text-safe API.',
+    };
+  }
+
+  if (rule.includes('CMD') || rule.includes('EXEC')) {
+    return {
+      whatIsWrong: rawDesc || 'Dynamic or untrusted data reaches a shell command execution or dynamic evaluation API.',
+      whyItMatters:
+        'Command or code injection allows attackers to run arbitrary OS commands or JavaScript inside the server runtime.',
+      whyCodeProblematic:
+        'Invoking shell interpolation or eval-family APIs evaluates metacharacters and dynamic code paths under the application process privileges.',
+      whyFixWorks:
+        'Using argument-array APIs (execFile without shell: true) and allowlists prevents shell metacharacter interpretation.',
+      exploitScenario:
+        'An attacker embeds shell separators (such as `;`, `|`, or subshells) or valid JavaScript expressions into controlled fields, executing unauthorized OS processes or server code.',
+      securityImpacts: ['Remote Code Execution', 'Privilege Escalation', 'Unauthorized Access'],
+      whyDevelopersCare:
+        'Command and eval injection frequently lead directly to full host compromise and secret exfiltration.',
+      verificationMethod:
+        'PRISM AI re-scans execution sinks in the repaired workspace to confirm dynamic shell/eval patterns are eliminated.',
+    };
+  }
+
+  if (rule.includes('PATH') || rule.includes('TRAV')) {
+    return {
+      whatIsWrong: rawDesc || 'A file path parameter is resolved without canonical root-directory containment checks.',
+      whyItMatters:
+        'Attackers can traverse parent directories (`../`) to read or overwrite sensitive configuration and system files.',
+      whyCodeProblematic:
+        'Joining or normalizing relative segments without confirming `path.relative(root, resolved)` stays inside `root` permits escaping the intended folder.',
+      whyFixWorks:
+        'Resolving canonical paths against an explicit base directory and rejecting any target outside that directory prefix prevents directory escape.',
+      exploitScenario:
+        'A user supplies `../../.env` or URL-encoded parent segments as a file identifier; the filesystem API resolves outside the public directory and returns or mutates unintended files.',
+      securityImpacts: ['Information Disclosure', 'Unauthorized Access', 'Data Manipulation'],
+      whyDevelopersCare:
+        'Path traversal breaks filesystem isolation and can leak credentials or corrupt persistent application data.',
+      verificationMethod:
+        'PRISM AI checks whether canonical path resolution and root containment guards exist before filesystem access without introducing new security findings.',
+    };
+  }
+
+  if (rule.includes('DESER')) {
+    return {
+      whatIsWrong: rawDesc || 'Untrusted serialized payloads are decoded using an unsafe deserializer or unvalidated parser.',
+      whyItMatters:
+        'Unsafe deserialization can trigger prototype pollution, logic bypasses, or gadget-chain code execution.',
+      whyCodeProblematic:
+        'Evaluating or loading untrusted payloads with permissive deserializers executes embedded constructors or mutates internal object prototypes.',
+      whyFixWorks:
+        'Switching to strict schema-validated JSON parsing prevents arbitrary object instantiation and unexpected property injection.',
+      exploitScenario:
+        'An attacker sends a crafted serialized payload containing special object keys or executable tags that trigger side effects during decoding.',
+      securityImpacts: ['Remote Code Execution', 'Data Manipulation', 'Denial of Service'],
+      whyDevelopersCare:
+        'Insecure deserializers execute before application validation runs, making manual review and safe parsing critical.',
+      verificationMethod:
+        'PRISM AI re-analyzes deserialization patterns in the repaired workspace to verify unsafe loaders are eliminated.',
+    };
+  }
+
+  if (rule.includes('UPLOAD')) {
+    return {
+      whatIsWrong: rawDesc || 'File upload handling lacks strict size bounds, destination validation, or MIME/extension checks.',
+      whyItMatters:
+        'Unbounded or unvalidated uploads can fill server disk capacity or upload executable content into served directories.',
+      whyCodeProblematic:
+        'Accepting multipart streams without enforced size limits, cleanup guarantees, or safe filenames leaves disk and parser resources exposed.',
+      whyFixWorks:
+        'Adding explicit file size limits, MIME/extension allowlists, and non-public storage destinations prevents abuse.',
+      exploitScenario:
+        'Attackers upload oversized streams, incomplete multipart requests, or disguised script files to exhaust storage or serve active payloads.',
+      securityImpacts: ['Denial of Service', 'Resource Exhaustion', 'Unauthorized Access'],
+      whyDevelopersCare:
+        'Upload endpoints face unauthenticated internet traffic and can quickly take down availability or expose the host.',
+      verificationMethod:
+        'PRISM AI inspects multipart/upload configuration after remediation to ensure bounds and safe storage checks are enforced.',
+    };
+  }
+
+  if (rule.includes('AUTH')) {
+    return {
+      whatIsWrong: rawDesc || 'Authentication or authorization checks contain permissive fallback logic or weak verification.',
+      whyItMatters:
+        'Missing or bypassable auth gates allow unauthenticated or low-privilege callers to access protected routes or user data.',
+      whyCodeProblematic:
+        'Returning true on fallback conditions or skipping signature/role validation undermines access control enforcement.',
+      whyFixWorks:
+        'Enforcing explicit fail-closed session/role checks on every protected code path blocks unauthorized access.',
+      exploitScenario:
+        'An unauthenticated user or another tenant replays missing/malformed tokens or guesses identifiers to invoke privileged endpoints.',
+      securityImpacts: ['Unauthorized Access', 'Privilege Escalation'],
+      whyDevelopersCare:
+        'Broken access control consistently ranks among the highest-impact web vulnerabilities.',
+      verificationMethod:
+        'PRISM AI re-runs authorization rule checks on the repaired workspace and flags changes requiring manual security review.',
+    };
+  }
+
+  if (
+    rule.startsWith('DEP-') ||
+    rule.startsWith('GHSA-') ||
+    rule.startsWith('CVE-') ||
+    finding.agent === 'dependencies'
+  ) {
+    const isMulterCleanup =
+      combinedText.includes('multer') &&
+      (combinedText.includes('cleanup') ||
+        combinedText.includes('aborted') ||
+        combinedText.includes('disk') ||
+        combinedText.includes('orphaned') ||
+        rule.includes('3PPH'));
+    const isLockfileMismatch = rule.includes('LOCKFILE') || combinedText.includes('lockfile');
+    const isConflict = rule.includes('CONFLICT') || combinedText.includes('conflict');
+
+    const impacts: string[] = [];
+    if (combinedText.includes('denial of service') || combinedText.includes('dos') || isMulterCleanup || combinedText.includes('exhaust')) {
+      impacts.push('Denial of Service', 'Resource Exhaustion');
+    }
+    if (combinedText.includes('remote code') || combinedText.includes('rce') || combinedText.includes('arbitrary code')) {
+      impacts.push('Remote Code Execution');
+    }
+    if (combinedText.includes('unauthorized') || combinedText.includes('bypass') || combinedText.includes('auth')) {
+      impacts.push('Unauthorized Access');
+    }
+    if (combinedText.includes('disclosure') || combinedText.includes('leak') || combinedText.includes('exposure')) {
+      impacts.push('Information Disclosure');
+    }
+    if (combinedText.includes('prototype pollution') || combinedText.includes('manipulat') || combinedText.includes('tamper')) {
+      impacts.push('Data Manipulation');
+    }
+    if (isLockfileMismatch || isConflict) {
+      impacts.push('Supply Chain & Build Integrity Risk');
+    }
+    if (impacts.length === 0) {
+      impacts.push('Known Advisory Exposure in Dependency Graph');
+    }
+
+    const exploitScenario = isMulterCleanup
+      ? 'An unauthenticated or malicious client initiates multipart/form-data file uploads using disk storage and triggers repeated aborted HTTP uploads mid-stream. Because incomplete cleanup fails to remove temporary files, orphaned upload artifacts accumulate on disk until storage is exhausted, triggering Denial of Service.'
+      : isLockfileMismatch
+        ? 'Dependency manifests and lockfiles resolve to different versions across developer machines or CI pipelines, risking silent installation of unpatched transitive versions.'
+        : isConflict
+          ? 'Conflicting version constraints prevent deterministic resolution across workspaces, risking runtime API mismatches or unsafe version downgrades.'
+          : rawImpact ||
+            'Attackers exploit the documented vulnerability in the installed dependency version through application entry points (HTTP requests, file parsers, or transitive calls) that pass untrusted input into the affected package.';
+
+    return {
+      whatIsWrong:
+        rawDesc ||
+        (isMulterCleanup
+          ? 'The installed version of multer does not reliably clean up temporary disk-storage files when multipart HTTP uploads are aborted mid-transfer.'
+          : 'A project dependency version or constraint matches a known security advisory or dependency integrity risk.'),
+      whyItMatters:
+        rawImpact ||
+        (isMulterCleanup
+          ? 'Repeated aborted multipart uploads leave orphaned files on disk, exhausting storage and causing Denial of Service.'
+          : 'Shipping vulnerable or mismatched dependency versions exposes runtime execution to known CVEs/GHSAs documented by maintainers.'),
+      whyCodeProblematic:
+        isLockfileMismatch || isConflict
+          ? 'The current manifest declaration does not align deterministically with the resolved lockfile or safe constraint.'
+          : `The dependency constraint allows installing vulnerable versions (${finding.affectedRange || 'affected range documented in advisory'}) instead of enforcing the patched release${finding.fixedVersion ? ` (${finding.fixedVersion})` : ''}.`,
+      whyFixWorks:
+        finding.fixedVersion
+          ? `Upgrading the manifest constraint to ${finding.fixedVersion} (followed by regenerating the lockfile) pulls in the upstream fix and exits the vulnerable version range.`
+          : 'Aligning dependency version ranges and refreshing the lockfile restores deterministic, patched resolution.',
+      exploitScenario,
+      securityImpacts: impacts,
+      whyDevelopersCare:
+        isMulterCleanup
+          ? 'File upload endpoints exposed to the network can exhaust ephemeral container or host disk quotas quickly without requiring authentication or large payloads per request.'
+          : 'Automated scanners routinely target publicly disclosed advisories; keeping transitive and direct dependencies on patched versions protects uptime and data integrity.',
+      verificationMethod:
+        'PRISM AI updates only compatible manifest constraints deterministically, then re-runs Phase 5 Dependency & Advisory analysis (and lockfile/range checks) to confirm the installed/declared version satisfies the fixed range without breaking compatibility.',
     };
   }
 
@@ -125,11 +405,19 @@ function deriveRuleKnowledge(finding: CodeFinding): {
       whatIsWrong:
         rawDesc || 'Operations perform redundant work, block sequentially, or nest loops tightly in hot execution paths.',
       whyItMatters:
-        'Latency grows rapidly with input size or network calls wait one after another instead of running concurrently, degrading throughput.',
+        rawImpact && !rawImpact.startsWith('Verified ')
+          ? rawImpact
+          : 'Latency grows rapidly with input size or independent I/O waits sequentially instead of running concurrently, degrading throughput.',
       whyCodeProblematic:
-        'Independent awaited promises run in series or inner work repeats O(n^2) times / allocates unnecessary work inside each iteration.',
+        'Independent awaited promises run one after another or nested iteration repeats invariant allocations inside loops.',
       whyFixWorks:
-        'Running independent async operations concurrently with `Promise.all(...)` or hoisting invariant work outside the loop reduces total execution time.',
+        'Running independent async calls concurrently with Promise.all(...) or removing redundant work inside loops reduces total runtime overhead.',
+      exploitScenario: 'Performance bottleneck degrading response latency under concurrent or large-input workloads.',
+      securityImpacts: [],
+      whyDevelopersCare:
+        'Avoidable algorithmic or sequential I/O latency increases infrastructure cost and degrades end-user responsiveness.',
+      verificationMethod:
+        'PRISM AI re-runs Performance Agent checks on the repaired AST to verify the inefficient pattern is removed and syntax stays valid.',
     };
   }
 
@@ -142,6 +430,11 @@ function deriveRuleKnowledge(finding: CodeFinding): {
         'Function-scoped declaration makes variable lifetime wider than the block where it is introduced, creating subtle closure and shadowing bugs.',
       whyFixWorks:
         'Switching to `const` (when never reassigned) or `let` (when reassigned) enforces lexical block scoping without changing valid behavior.',
+      exploitScenario: 'Code quality and scoping defect — not directly a remote security exploit.',
+      securityImpacts: [],
+      whyDevelopersCare: 'Lexical block scoping eliminates accidental shadowing bugs and clarifies whether bindings mutate.',
+      verificationMethod:
+        'PRISM AI re-analyzes assignment scopes and verifies the `var` finding disappears without new errors.',
     };
   }
 
@@ -153,7 +446,12 @@ function deriveRuleKnowledge(finding: CodeFinding): {
       whyCodeProblematic:
         'An empty catch body (or unreferenced error binding) consumes failures without logging, reporting, or propagating context.',
       whyFixWorks:
-        'Logging or explicitly propagating the caught error ensures failures remain visible to developers and monitoring tools.',
+        'Logging or explicitly handling/re-throwing the caught error keeps operational failures visible.',
+      exploitScenario: 'Reliability defect causing silent error masking.',
+      securityImpacts: [],
+      whyDevelopersCare: 'Swallowed exceptions hide root causes during incidents and lead to inconsistent state.',
+      verificationMethod:
+        'PRISM AI re-runs Code Quality exception-handling analysis on the updated file.',
     };
   }
 
@@ -166,18 +464,11 @@ function deriveRuleKnowledge(finding: CodeFinding): {
         'The flagged statement either interrupts normal execution flow or executes after an unconditional terminating statement.',
       whyFixWorks:
         'Removing the dead/debug statement eliminates dead weight and unintended runtime pauses while preserving all reachable logic.',
-    };
-  }
-
-  if (rule.startsWith('DEP-') || rule.startsWith('GHSA-') || rule.startsWith('CVE-') || finding.agent === 'dependencies') {
-    return {
-      whatIsWrong: rawDesc || 'A project dependency constraint or resolved package version has a known advisory or configuration risk.',
-      whyItMatters:
-        'Vulnerable or mismatched packages expose the application build and runtime to documented third-party exploits or non-reproducible installs.',
-      whyCodeProblematic:
-        'The manifest pin/constraint permits installing an affected version range instead of a verified patched release.',
-      whyFixWorks:
-        'Updating the manifest constraint to the verified patched minimum version resolves the advisory while preserving SemVer compatibility.',
+      exploitScenario: 'Code hygiene and runtime stability defect.',
+      securityImpacts: [],
+      whyDevelopersCare: 'Clean control flow and removal of leftover debug artifacts keep builds clean and predictable.',
+      verificationMethod:
+        'PRISM AI re-scans dead/debug statements in the repaired file to confirm removal.',
     };
   }
 
@@ -188,16 +479,55 @@ function deriveRuleKnowledge(finding: CodeFinding): {
         ? rawImpact
         : 'Left unresolved, this defect increases reliability risk, maintenance cost, or unexpected runtime behavior.',
     whyCodeProblematic:
-      'The highlighted expression violates the rule preconditions checked across your scanned source tree.',
+      'The highlighted code violates the static analysis preconditions verified across your scanned source tree.',
     whyFixWorks:
-      'Applying the targeted minimal correction satisfies the rule postcondition while preserving surrounding module behavior.',
+      'Applying the targeted minimal correction satisfies rule postconditions while preserving surrounding module behavior.',
+    exploitScenario:
+      'Impact depends on how callers reach the flagged module; inspect affected inputs and error handling.',
+    securityImpacts: [],
+    whyDevelopersCare: 'Addressing verified static analysis findings keeps behavior predictable and maintainable.',
+    verificationMethod: 'PRISM AI re-runs the responsible deterministic analyzer after repair.',
   };
+}
+
+function buildCompatibilityNotes(
+  finding: CodeFinding,
+  files: CodeProjectFile[],
+  matchedAdvisory?: DependencyAdvisory,
+): string {
+  const isDep =
+    finding.agent === 'dependencies' ||
+    /^(DEP-|GHSA-|CVE-)/i.test(finding.ruleId || '') ||
+    Boolean(finding.packageName || matchedAdvisory?.packageName);
+  if (!isDep) {
+    return 'Targeted AST/source patch preserves existing imports, exports, and function signatures.';
+  }
+
+  const installed = finding.installedVersion || matchedAdvisory?.version;
+  const fixed = finding.fixedVersion || matchedAdvisory?.fixedVersion;
+  const hasLockfile = files.some((f) =>
+    /(package-lock\.json|pnpm-lock\.yaml|yarn\.lock|poetry\.lock|requirements\.txt)$/i.test(f.path),
+  );
+  const lockfileNote = hasLockfile
+    ? 'A lockfile is present in the workspace: regenerate/refresh the lockfile after updating package.json so transitive resolution stays consistent.'
+    : 'No lockfile was detected in the imported snapshot; verify transitive compatibility with `npm install --package-lock-only` or full test runs after updating.';
+
+  if (installed && fixed) {
+    const curMajor = Number.parseInt(installed.replace(/^[^0-9]*/, '').split('.')[0] || '', 10);
+    const fixMajor = Number.parseInt(fixed.replace(/^[^0-9]*/, '').split('.')[0] || '', 10);
+    if (Number.isFinite(curMajor) && Number.isFinite(fixMajor) && fixMajor > curMajor) {
+      return `Major version upgrade (${installed} -> ${fixed}) crosses a breaking SemVer boundary (${curMajor}.x -> ${fixMajor}.x) and requires manual review + test verification. ${lockfileNote}`;
+    }
+    return `Minor/patch upgrade within the ${curMajor}.x SemVer line (${installed} -> ${fixed}) avoids breaking major API changes. ${lockfileNote}`;
+  }
+  return `Review downstream peer dependencies before upgrading. ${lockfileNote}`;
 }
 
 export function buildStructuredFindingExplanation(
   finding: CodeFinding,
   files: CodeProjectFile[],
   readyFix?: CodeFixSuggestion | null,
+  advisories?: DependencyAdvisory[],
 ): StructuredFindingExplanation {
   const file = findWorkspaceFile(files, finding.filePath);
   const language = file?.language || inferLanguageFromPath(finding.filePath);
@@ -227,10 +557,19 @@ export function buildStructuredFindingExplanation(
     typeof finding.startColumn === 'number' && finding.startColumn > 0
       ? ` (col ${finding.startColumn})`
       : '';
-  const lineRange = endLine > startLine ? `${startLine}–${endLine}` : `${startLine}`;
+  const lineRange = endLine > startLine ? `${startLine}-${endLine}` : `${startLine}`;
   const locationLabel = `${finding.filePath}:${lineRange}${colSuffix}`;
 
-  const ruleKnowledge = deriveRuleKnowledge(finding);
+  const matchedAdvisory = advisories?.find(
+    (adv) =>
+      (finding.advisoryId && adv.advisoryId === finding.advisoryId) ||
+      (finding.packageName &&
+        adv.packageName === finding.packageName &&
+        (!finding.installedVersion || adv.version === finding.installedVersion)) ||
+      (adv.advisoryId && finding.title.includes(adv.advisoryId)),
+  );
+
+  const ruleKnowledge = deriveRuleKnowledge(finding, matchedAdvisory);
   const whatChanged: string[] =
     readyFix?.whatChanged && readyFix.whatChanged.length > 0
       ? readyFix.whatChanged
@@ -253,6 +592,88 @@ export function buildStructuredFindingExplanation(
             ? 45
             : null;
 
+  const isSecurityOrDependency =
+    finding.agent === 'security' ||
+    finding.agent === 'dependencies' ||
+    /^(SEC-|DEP-|GHSA-|CVE-)/i.test(finding.ruleId || '') ||
+    Boolean(finding.advisoryId || matchedAdvisory);
+
+  const rawTextBlob = `${finding.ruleId} ${finding.title} ${finding.description} ${finding.explanation || ''} ${matchedAdvisory?.summary || ''}`;
+  const advisoryId =
+    finding.advisoryId ||
+    matchedAdvisory?.advisoryId ||
+    (extractMatches(rawTextBlob, /GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}/gi)[0] ?? null);
+
+  const cveIds =
+    finding.cveIds && finding.cveIds.length > 0
+      ? finding.cveIds
+      : matchedAdvisory?.cveIds && matchedAdvisory.cveIds.length > 0
+        ? matchedAdvisory.cveIds
+        : extractMatches(rawTextBlob, /CVE-\d{4}-\d{4,}/gi);
+
+  let cweIds =
+    finding.cweIds && finding.cweIds.length > 0
+      ? finding.cweIds
+      : matchedAdvisory?.cweIds && matchedAdvisory.cweIds.length > 0
+        ? matchedAdvisory.cweIds
+        : extractMatches(rawTextBlob, /CWE-\d+/gi);
+  if (cweIds.length === 0) {
+    for (const [pattern, mappedCwes] of RULE_CWE_DEFAULTS) {
+      if (pattern.test(finding.ruleId || '')) {
+        cweIds = mappedCwes;
+        break;
+      }
+    }
+  }
+
+  const cvssScore =
+    typeof finding.cvssScore === 'number'
+      ? finding.cvssScore
+      : typeof matchedAdvisory?.cvssScore === 'number'
+        ? matchedAdvisory.cvssScore
+        : null;
+  const cvssVersion = finding.cvssVersion || matchedAdvisory?.cvssVersion || (cvssScore !== null ? '3.1' : null);
+  const cvssVector = finding.cvssVector || matchedAdvisory?.cvssVector || null;
+
+  const advisoryUrl =
+    finding.advisoryUrl ||
+    matchedAdvisory?.advisoryUrl ||
+    (advisoryId && advisoryId.startsWith('GHSA-')
+      ? `https://github.com/advisories/${advisoryId}`
+      : advisoryId && /^CVE-/i.test(advisoryId)
+        ? `https://osv.dev/vulnerability/${advisoryId}`
+        : null);
+  const advisorySource = finding.advisorySource || (matchedAdvisory ? matchedAdvisory.ecosystem : null);
+
+  const packageName = finding.packageName || matchedAdvisory?.packageName || null;
+  const installedVersion = finding.installedVersion || matchedAdvisory?.version || null;
+  const declaredConstraint = finding.declaredConstraint || null;
+  const affectedRange = finding.affectedRange || matchedAdvisory?.affectedRange || null;
+  const fixedVersion = finding.fixedVersion || matchedAdvisory?.fixedVersion || null;
+  const dependencyPath =
+    Array.isArray(finding.dependencyPath) && finding.dependencyPath.length > 0
+      ? finding.dependencyPath.join(' -> ')
+      : null;
+  const lockfilePath = finding.lockfilePath || null;
+
+  const effectiveSeverity = matchedAdvisory?.severity || finding.severity;
+  const severityLabel: StructuredFindingExplanation['severityLabel'] =
+    effectiveSeverity === 'critical'
+      ? 'Critical'
+      : effectiveSeverity === 'high'
+        ? 'High'
+        : effectiveSeverity === 'medium'
+          ? isSecurityOrDependency && (advisoryId || cvssScore !== null)
+            ? 'Moderate'
+            : 'Medium'
+          : 'Low';
+
+  const repairClass = classifyFindingForRepair(finding, files, advisories);
+  const isAutomationSafe = repairClass.eligibility === 'auto_fixable';
+  const repairEligibilityLabel = isAutomationSafe
+    ? 'Safe for deterministic automated repair (human approval still required)'
+    : `Manual review required — ${repairClass.reason}`;
+
   return {
     title: finding.title,
     whatIsWrong: ruleKnowledge.whatIsWrong,
@@ -267,10 +688,34 @@ export function buildStructuredFindingExplanation(
     hasGeneratedPatch: Boolean(readyFix),
     whyFixWorks: readyFix?.whyFixWorks || ruleKnowledge.whyFixWorks,
     whatChanged,
-    severity: finding.severity,
+    severity: effectiveSeverity,
+    severityLabel,
     confidencePct,
     contextBefore,
     contextAfter,
+    isSecurityOrDependency,
+    advisoryId,
+    advisorySource,
+    advisoryUrl,
+    cveIds,
+    cweIds,
+    cvssScore,
+    cvssVersion,
+    cvssVector,
+    packageName,
+    installedVersion,
+    declaredConstraint,
+    affectedRange,
+    fixedVersion,
+    dependencyPath,
+    lockfilePath,
+    exploitScenario: ruleKnowledge.exploitScenario,
+    securityImpacts: ruleKnowledge.securityImpacts,
+    whyDevelopersCare: ruleKnowledge.whyDevelopersCare,
+    compatibilityNotes: buildCompatibilityNotes(finding, files, matchedAdvisory),
+    verificationMethod: ruleKnowledge.verificationMethod,
+    isAutomationSafe,
+    repairEligibilityLabel,
   };
 }
 

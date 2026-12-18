@@ -1225,6 +1225,378 @@ var init_oauthProviders = __esm({
   }
 });
 
+// server/uploadConfig.ts
+function readPositiveIntEnv(name, fallback, min = 1) {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
+function getUploadImportConfig() {
+  const isVercel7 = Boolean(process.env.VERCEL);
+  const directBucket = (process.env.PRISM_UPLOAD_STORAGE_BUCKET || "").trim();
+  const defaultCompressedMb = isVercel7 ? 50 : 200;
+  const defaultDecompressedMb = isVercel7 ? 100 : 250;
+  const defaultMaxFiles = isVercel7 ? 1500 : 2500;
+  const defaultSingleFileKb = 1024;
+  const defaultChunkBytes = isVercel7 ? 25e5 : 8e6;
+  const defaultJsonLimit = process.env.PRISM_REQUEST_BODY_LIMIT?.trim() || (isVercel7 ? "4mb" : "50mb");
+  return {
+    deploymentMode: isVercel7 ? "vercel_serverless" : "local_node",
+    maxCompressedZipBytes: readPositiveIntEnv("PRISM_MAX_UPLOAD_COMPRESSED_MB", defaultCompressedMb, 1) * 1024 * 1024,
+    maxDecompressedBytes: readPositiveIntEnv("PRISM_MAX_UPLOAD_DECOMPRESSED_MB", defaultDecompressedMb, 1) * 1024 * 1024,
+    maxUploadFiles: readPositiveIntEnv("PRISM_MAX_UPLOAD_FILES", defaultMaxFiles, 10),
+    maxSingleFileBytes: readPositiveIntEnv("PRISM_MAX_SINGLE_FILE_KB", defaultSingleFileKb, 16) * 1024,
+    maxFolderDepth: readPositiveIntEnv("PRISM_MAX_FOLDER_DEPTH", 24, 4),
+    extractionTimeoutMs: readPositiveIntEnv("PRISM_EXTRACTION_TIMEOUT_MS", isVercel7 ? 4e4 : 9e4, 1e3),
+    maxCompressionRatio: readPositiveIntEnv("PRISM_MAX_ZIP_COMPRESSION_RATIO", 500, 10),
+    maxRequestChunkBytes: readPositiveIntEnv("PRISM_MAX_UPLOAD_CHUNK_BYTES", defaultChunkBytes, 65536),
+    requestJsonBodyLimit: defaultJsonLimit,
+    analysisPayloadMaxChars: readPositiveIntEnv("PRISM_MAX_ANALYSIS_CHARS", isVercel7 ? 25e5 : 8e6, 1e5),
+    directObjectStorageConfigured: Boolean(directBucket),
+    directObjectStorageNote: directBucket ? `Configured bucket "${directBucket}" for direct object-storage upload workflow.` : isVercel7 ? "Vercel serverless enforces a 4.5 MB single HTTP body limit and 60s execution limit. Large archives use browser streaming extraction or <=2.5 MB chunked sessions; configure PRISM_UPLOAD_STORAGE_BUCKET + worker credentials for multi-hundred-MB cloud ingestion." : "Local Node.js runtime active: browser streaming ZIP extraction and chunked temp-disk session worker enabled without external storage credentials."
+  };
+}
+var init_uploadConfig = __esm({
+  "server/uploadConfig.ts"() {
+  }
+});
+
+// server/chunkedImportManager.ts
+import fs2 from "node:fs/promises";
+import os from "node:os";
+import path2 from "node:path";
+import { randomUUID } from "node:crypto";
+import { Unzip, UnzipInflate } from "fflate";
+function inferLanguage(filePath) {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".tsx")) return "tsx";
+  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".cts")) return "typescript";
+  if (lower.endsWith(".jsx")) return "jsx";
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) return "javascript";
+  if (lower.endsWith(".py")) return "python";
+  if (lower.endsWith(".go")) return "go";
+  if (lower.endsWith(".rs")) return "rust";
+  if (lower.endsWith(".java")) return "java";
+  if (lower.endsWith(".json") || lower.endsWith(".jsonc")) return "json";
+  if (lower.endsWith(".md")) return "markdown";
+  if (lower.endsWith(".sql")) return "sql";
+  if (lower.endsWith(".yml") || lower.endsWith(".yaml")) return "yaml";
+  if (lower.endsWith(".css") || lower.endsWith(".scss")) return "css";
+  if (lower.endsWith(".html") || lower.endsWith(".htm")) return "html";
+  return "text";
+}
+function sanitizeArchiveEntryPath(rawPath, maxDepth) {
+  if (!rawPath || rawPath.includes("\0")) {
+    return { ok: false, reason: "traversal" };
+  }
+  const slashNorm = rawPath.replace(/\\/g, "/").trim();
+  if (slashNorm.startsWith("/") || /^[A-Za-z]:/.test(slashNorm)) {
+    return { ok: false, reason: "traversal" };
+  }
+  const segments = slashNorm.split("/").filter((s) => s.length > 0 && s !== ".");
+  if (segments.length === 0) {
+    return { ok: false, reason: "ignored_folder" };
+  }
+  if (segments.some((s) => s === "..")) {
+    return { ok: false, reason: "traversal" };
+  }
+  if (segments.length > maxDepth) {
+    return { ok: false, reason: "depth_exceeded" };
+  }
+  const cleanPath = segments.join("/");
+  if (IGNORED_PATH_RE.test(cleanPath)) {
+    return { ok: false, reason: "ignored_folder" };
+  }
+  const base = segments[segments.length - 1].toLowerCase();
+  if (!base || base === ".ds_store" || base.endsWith(".min.js") || base.endsWith(".min.css") || base.endsWith(".map")) {
+    return { ok: false, reason: "ignored_folder" };
+  }
+  if (ALLOWED_TEXT_CODE_RE.test(base) || base === "dockerfile" || base === "makefile" || base === "requirements.txt") {
+    return { ok: true, cleanPath };
+  }
+  return { ok: false, reason: "unsupported" };
+}
+async function createChunkedImportSession(params) {
+  const cfg = params.config || getUploadImportConfig();
+  if (params.totalCompressedBytes > cfg.maxCompressedZipBytes) {
+    const limitMb = Math.round(cfg.maxCompressedZipBytes / (1024 * 1024));
+    throw new Error(
+      `Compressed archive "${params.archiveName}" (${(params.totalCompressedBytes / (1024 * 1024)).toFixed(1)} MB) exceeds configured server compressed limit (${limitMb} MB).`
+    );
+  }
+  const sessionId = `imp_${Date.now().toString(36)}_${randomUUID().slice(0, 8)}`;
+  const tempDir = await fs2.mkdtemp(path2.join(os.tmpdir(), `prism-${sessionId}-`));
+  const archiveFilePath = path2.join(tempDir, "upload.zip");
+  const extractedDir = path2.join(tempDir, "extracted");
+  await fs2.mkdir(extractedDir, { recursive: true });
+  await fs2.writeFile(archiveFilePath, Buffer.alloc(0));
+  const session = {
+    sessionId,
+    ownerUserId: params.ownerUserId,
+    archiveName: path2.basename(params.archiveName || "repository.zip"),
+    totalCompressedBytes: Math.max(0, Math.round(params.totalCompressedBytes)),
+    receivedBytes: 0,
+    chunksReceived: 0,
+    tempDir,
+    archiveFilePath,
+    extractedDir,
+    status: "uploading",
+    createdAt: Date.now(),
+    updatedAt: Date.now(),
+    extractedBytes: 0,
+    extractedFilesCount: 0,
+    indexedFiles: [],
+    skipped: []
+  };
+  sessions.set(sessionId, session);
+  return session;
+}
+function getChunkedImportSession(sessionId, ownerUserId) {
+  const s = sessions.get(sessionId);
+  if (!s || s.ownerUserId !== ownerUserId) return null;
+  return s;
+}
+async function appendImportSessionChunk(params) {
+  const session = getChunkedImportSession(params.sessionId, params.ownerUserId);
+  if (!session) throw new Error("Upload session not found or unauthorized.");
+  if (session.status === "cancelled") throw new Error("Upload session was cancelled.");
+  const cfg = params.config || getUploadImportConfig();
+  if (session.receivedBytes + params.chunk.byteLength > cfg.maxCompressedZipBytes) {
+    const limitMb = Math.round(cfg.maxCompressedZipBytes / (1024 * 1024));
+    await cleanupImportSession(session.sessionId, session.ownerUserId);
+    throw new Error(`Upload exceeded maximum compressed archive limit (${limitMb} MB).`);
+  }
+  await fs2.appendFile(session.archiveFilePath, params.chunk);
+  session.receivedBytes += params.chunk.byteLength;
+  session.chunksReceived += 1;
+  session.updatedAt = Date.now();
+  return session;
+}
+async function extractChunkedImportSession(params) {
+  const session = getChunkedImportSession(params.sessionId, params.ownerUserId);
+  if (!session) throw new Error("Upload session not found or unauthorized.");
+  if (session.status === "cancelled") throw new Error("Upload session was cancelled.");
+  const cfg = params.config || getUploadImportConfig();
+  session.status = "extracting";
+  session.updatedAt = Date.now();
+  const startedAt = Date.now();
+  const seenPaths = /* @__PURE__ */ new Set();
+  const indexedFiles = [];
+  const skipped = [];
+  let totalDecompressedBytes = 0;
+  let totalCompressedInputSeen = 0;
+  let abortedReason = null;
+  let eagerInlineBudget = Math.min(4e6, cfg.analysisPayloadMaxChars);
+  const writePromises = [];
+  const fh = await fs2.open(session.archiveFilePath, "r");
+  try {
+    const stat = await fh.stat();
+    if (stat.size === 0) {
+      throw new Error(`"${session.archiveName}" is empty (0 bytes).`);
+    }
+    await new Promise((resolve, reject) => {
+      const unzip = new Unzip((fileStream) => {
+        if (abortedReason) return;
+        const rawName = fileStream.name || "";
+        if (rawName.endsWith("/")) return;
+        if (params.signal?.aborted) {
+          abortedReason = "Archive extraction cancelled by user.";
+          return;
+        }
+        if (Date.now() - startedAt > cfg.extractionTimeoutMs) {
+          abortedReason = `ZIP extraction timed out after ${Math.round(cfg.extractionTimeoutMs / 1e3)}s.`;
+          return;
+        }
+        const extAttr = fileStream.externalFileAttributes;
+        if (typeof extAttr === "number") {
+          const unixMode = extAttr >>> 16 & 61440;
+          if (unixMode === 40960) {
+            skipped.push({ path: rawName, reason: "symlink" });
+            return;
+          }
+        }
+        const sanitized = sanitizeArchiveEntryPath(rawName, cfg.maxFolderDepth);
+        if (!sanitized.ok) {
+          skipped.push({ path: rawName, reason: sanitized.reason });
+          return;
+        }
+        const cleanPath = sanitized.cleanPath;
+        if (seenPaths.has(cleanPath)) {
+          skipped.push({ path: cleanPath, reason: "duplicate" });
+          return;
+        }
+        if (indexedFiles.length >= cfg.maxUploadFiles) {
+          skipped.push({ path: cleanPath, reason: "limit_reached" });
+          return;
+        }
+        seenPaths.add(cleanPath);
+        const chunks = [];
+        let fileBytes = 0;
+        let skipEntry = null;
+        fileStream.ondata = (err, chunk, final) => {
+          if (abortedReason) return;
+          if (err) {
+            abortedReason = `Corrupted ZIP entry "${cleanPath}": ${err.message}`;
+            reject(new Error(abortedReason));
+            return;
+          }
+          if (params.signal?.aborted) {
+            abortedReason = "Archive extraction cancelled by user.";
+            reject(new Error(abortedReason));
+            return;
+          }
+          if (Date.now() - startedAt > cfg.extractionTimeoutMs) {
+            abortedReason = `ZIP extraction timed out after ${Math.round(cfg.extractionTimeoutMs / 1e3)}s.`;
+            reject(new Error(abortedReason));
+            return;
+          }
+          if (!skipEntry && chunk && chunk.byteLength > 0) {
+            fileBytes += chunk.byteLength;
+            totalDecompressedBytes += chunk.byteLength;
+            if (totalDecompressedBytes > cfg.maxDecompressedBytes) {
+              abortedReason = `ZIP archive decompressed payload exceeded the ${Math.round(cfg.maxDecompressedBytes / (1024 * 1024))} MB limit.`;
+              reject(new Error(abortedReason));
+              return;
+            }
+            const compressedBase = Math.max(65536, totalCompressedInputSeen || stat.size);
+            if (totalDecompressedBytes > 25 * 1024 * 1024 && totalDecompressedBytes / compressedBase > cfg.maxCompressionRatio) {
+              abortedReason = `ZIP bomb protection triggered: decompression ratio exceeded ${cfg.maxCompressionRatio}:1 safety limit.`;
+              reject(new Error(abortedReason));
+              return;
+            }
+            if (fileBytes > cfg.maxSingleFileBytes) {
+              skipEntry = "oversized";
+              chunks.length = 0;
+            } else {
+              chunks.push(chunk);
+            }
+          }
+          if (final) {
+            if (skipEntry) {
+              skipped.push({ path: cleanPath, reason: skipEntry });
+              return;
+            }
+            const merged = Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength)));
+            const probe = merged.subarray(0, 512);
+            if (probe.includes(0)) {
+              skipped.push({ path: cleanPath, reason: "binary" });
+              return;
+            }
+            const targetFsPath = path2.resolve(session.extractedDir, ...cleanPath.split("/"));
+            const rootWithSep = session.extractedDir.endsWith(path2.sep) ? session.extractedDir : session.extractedDir + path2.sep;
+            if (!targetFsPath.startsWith(rootWithSep)) {
+              skipped.push({ path: cleanPath, reason: "traversal" });
+              return;
+            }
+            const text2 = merged.toString("utf8");
+            let inlineContent;
+            if (eagerInlineBudget - text2.length >= 0) {
+              inlineContent = text2;
+              eagerInlineBudget -= text2.length;
+            }
+            writePromises.push(
+              fs2.mkdir(path2.dirname(targetFsPath), { recursive: true }).then(() => fs2.writeFile(targetFsPath, merged)).catch(() => {
+              })
+            );
+            indexedFiles.push({
+              path: cleanPath,
+              name: path2.posix.basename(cleanPath),
+              size: text2.length,
+              language: inferLanguage(cleanPath),
+              changed: true,
+              ...inlineContent !== void 0 ? { inlineContent } : {}
+            });
+          }
+        };
+        fileStream.start();
+      });
+      unzip.register(UnzipInflate);
+      const SLICE_SIZE = 256 * 1024;
+      const buf = Buffer.allocUnsafe(SLICE_SIZE);
+      (async () => {
+        try {
+          let pos = 0;
+          while (pos < stat.size) {
+            if (abortedReason) break;
+            if (params.signal?.aborted) {
+              abortedReason = "Archive extraction cancelled by user.";
+              break;
+            }
+            const { bytesRead } = await fh.read(buf, 0, Math.min(SLICE_SIZE, stat.size - pos), pos);
+            if (bytesRead <= 0) break;
+            if (pos === 0 && (bytesRead < 4 || buf[0] !== 80 || buf[1] !== 75)) {
+              abortedReason = `"${session.archiveName}" is not a valid or readable ZIP archive (missing ZIP PK signature).`;
+              break;
+            }
+            pos += bytesRead;
+            totalCompressedInputSeen = pos;
+            const isLast = pos >= stat.size;
+            unzip.push(new Uint8Array(buf.buffer, buf.byteOffset, bytesRead), isLast);
+          }
+          if (abortedReason) reject(new Error(abortedReason));
+          else resolve();
+        } catch (err) {
+          reject(err);
+        }
+      })();
+    });
+  } catch (err) {
+    session.status = "error";
+    session.errorMessage = err instanceof Error ? err.message : "ZIP extraction failed.";
+    session.updatedAt = Date.now();
+    throw err;
+  } finally {
+    await fh.close().catch(() => {
+    });
+  }
+  await Promise.all(writePromises);
+  if (indexedFiles.length === 0) {
+    session.status = "error";
+    session.errorMessage = skipped.some((s) => s.reason === "traversal") ? "ZIP extraction blocked unsafe path traversal entries and contained no valid source files." : `No supported non-binary source files found in "${session.archiveName}".`;
+    throw new Error(session.errorMessage);
+  }
+  session.status = "ready";
+  session.extractedBytes = totalDecompressedBytes;
+  session.extractedFilesCount = indexedFiles.length;
+  session.indexedFiles = indexedFiles;
+  session.skipped = skipped;
+  session.updatedAt = Date.now();
+  return session;
+}
+async function readSessionExtractedFile(params) {
+  const session = getChunkedImportSession(params.sessionId, params.ownerUserId);
+  if (!session) throw new Error("Import session not found or unauthorized.");
+  const cleanRel = params.relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!cleanRel || cleanRel.includes("..") || cleanRel.includes("\0")) {
+    throw new Error("Invalid file path outside workspace.");
+  }
+  const target = path2.resolve(session.extractedDir, ...cleanRel.split("/"));
+  const rootWithSep = session.extractedDir.endsWith(path2.sep) ? session.extractedDir : session.extractedDir + path2.sep;
+  if (!target.startsWith(rootWithSep)) {
+    throw new Error("Path traversal blocked.");
+  }
+  return fs2.readFile(target, "utf8");
+}
+async function cleanupImportSession(sessionId, ownerUserId) {
+  const s = getChunkedImportSession(sessionId, ownerUserId);
+  if (!s) return;
+  s.status = "cancelled";
+  sessions.delete(sessionId);
+  await fs2.rm(s.tempDir, { recursive: true, force: true }).catch(() => {
+  });
+}
+var ALLOWED_TEXT_CODE_RE, IGNORED_PATH_RE, sessions;
+var init_chunkedImportManager = __esm({
+  "server/chunkedImportManager.ts"() {
+    init_uploadConfig();
+    ALLOWED_TEXT_CODE_RE = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i;
+    IGNORED_PATH_RE = /(^|\/)(node_modules|dist|build|\.git|\.next|__pycache__|__macosx|vendor|\.venv)(\/|$)/i;
+    sessions = /* @__PURE__ */ new Map();
+  }
+});
+
 // server/emailDelivery.ts
 function isEmailDeliveryConfigured() {
   return Boolean(process.env["RESEND_API_KEY"]?.trim() && process.env["EMAIL_FROM"]?.trim());
@@ -2978,8 +3350,8 @@ var init_groq = __esm({
 
 // server/groqService.ts
 import crypto3 from "node:crypto";
-import fs2 from "node:fs";
-import path2 from "node:path";
+import fs3 from "node:fs";
+import path3 from "node:path";
 import { eq } from "drizzle-orm";
 function defaultStoredSettings() {
   return {
@@ -3010,18 +3382,18 @@ function getCipherSecretKey(requireForWrite = false) {
     return null;
   }
   try {
-    if (!fs2.existsSync(DATA_DIR2)) {
-      fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
+    if (!fs3.existsSync(DATA_DIR2)) {
+      fs3.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
-    if (fs2.existsSync(CIPHER_SEED_FILE)) {
-      const existing = fs2.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
+    if (fs3.existsSync(CIPHER_SEED_FILE)) {
+      const existing = fs3.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
       if (existing.length >= 32) {
         return crypto3.createHash("sha256").update(existing).digest();
       }
     }
     if (!requireForWrite) return null;
     const seed = crypto3.randomBytes(32).toString("hex");
-    fs2.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
+    fs3.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
     return crypto3.createHash("sha256").update(seed).digest();
   } catch {
     if (requireForWrite) {
@@ -3076,8 +3448,8 @@ function getKvConfig2() {
 function loadSettingsFromDisk() {
   if (globalRef2.__prismGroqSettingsCache) return globalRef2.__prismGroqSettingsCache;
   try {
-    if (fs2.existsSync(SETTINGS_FILE)) {
-      const parsed = JSON.parse(fs2.readFileSync(SETTINGS_FILE, "utf8"));
+    if (fs3.existsSync(SETTINGS_FILE)) {
+      const parsed = JSON.parse(fs3.readFileSync(SETTINGS_FILE, "utf8"));
       const merged = {
         ...defaultStoredSettings(),
         ...parsed,
@@ -3097,12 +3469,12 @@ function loadSettingsFromDisk() {
 function persistSettingsToDisk(next) {
   globalRef2.__prismGroqSettingsCache = next;
   try {
-    if (!fs2.existsSync(DATA_DIR2)) {
-      fs2.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
+    if (!fs3.existsSync(DATA_DIR2)) {
+      fs3.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
     const tmp = `${SETTINGS_FILE}.${crypto3.randomBytes(4).toString("hex")}.tmp`;
-    fs2.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
-    fs2.renameSync(tmp, SETTINGS_FILE);
+    fs3.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
+    fs3.renameSync(tmp, SETTINGS_FILE);
   } catch {
   }
 }
@@ -3610,9 +3982,9 @@ var init_groqService = __esm({
       }
     };
     isVercel2 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path2.resolve(process.cwd(), ".data");
-    SETTINGS_FILE = path2.join(DATA_DIR2, "prism-groq-settings.json");
-    CIPHER_SEED_FILE = path2.join(DATA_DIR2, "prism-groq-cipher.key");
+    DATA_DIR2 = isVercel2 ? "/tmp/prism-ai-data" : path3.resolve(process.cwd(), ".data");
+    SETTINGS_FILE = path3.join(DATA_DIR2, "prism-groq-settings.json");
+    CIPHER_SEED_FILE = path3.join(DATA_DIR2, "prism-groq-cipher.key");
     KV_GROQ_KEY = "prism_ai:groq_settings:v1";
     globalRef2 = globalThis;
   }
@@ -3620,8 +3992,8 @@ var init_groqService = __esm({
 
 // server/aiProviderRegistry.ts
 import crypto4 from "node:crypto";
-import fs3 from "node:fs";
-import path3 from "node:path";
+import fs4 from "node:fs";
+import path4 from "node:path";
 function defaultProviderMap() {
   return {
     gemini: { enabled: true, model: PRISM_AI_MODEL },
@@ -3639,17 +4011,17 @@ function getCipherKey() {
     return crypto4.createHash("sha256").update(`prism-prov:${envSecret}`).digest();
   }
   try {
-    if (!fs3.existsSync(DATA_DIR3)) {
-      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    if (!fs4.existsSync(DATA_DIR3)) {
+      fs4.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
     }
-    if (fs3.existsSync(CIPHER_SEED_FILE2)) {
-      const existing = fs3.readFileSync(CIPHER_SEED_FILE2, "utf8").trim();
+    if (fs4.existsSync(CIPHER_SEED_FILE2)) {
+      const existing = fs4.readFileSync(CIPHER_SEED_FILE2, "utf8").trim();
       if (existing.length >= 32) {
         return crypto4.createHash("sha256").update(existing).digest();
       }
     }
     const seed = crypto4.randomBytes(32).toString("hex");
-    fs3.writeFileSync(CIPHER_SEED_FILE2, seed, { mode: 384 });
+    fs4.writeFileSync(CIPHER_SEED_FILE2, seed, { mode: 384 });
     return crypto4.createHash("sha256").update(seed).digest();
   } catch {
     return crypto4.createHash("sha256").update("prism-prov-ephemeral").digest();
@@ -3696,8 +4068,8 @@ function loadProviderMap() {
   if (globalRef3.__prismManagedProviderMap) return globalRef3.__prismManagedProviderMap;
   const base = defaultProviderMap();
   try {
-    if (fs3.existsSync(PROVIDERS_FILE)) {
-      const parsed = JSON.parse(fs3.readFileSync(PROVIDERS_FILE, "utf8"));
+    if (fs4.existsSync(PROVIDERS_FILE)) {
+      const parsed = JSON.parse(fs4.readFileSync(PROVIDERS_FILE, "utf8"));
       for (const cfg of MANAGED_PROVIDERS) {
         const entry = parsed[cfg.id];
         if (entry) {
@@ -3714,10 +4086,10 @@ function loadProviderMap() {
 function persistProviderMap(map) {
   globalRef3.__prismManagedProviderMap = map;
   try {
-    if (!fs3.existsSync(DATA_DIR3)) {
-      fs3.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
+    if (!fs4.existsSync(DATA_DIR3)) {
+      fs4.mkdirSync(DATA_DIR3, { recursive: true, mode: 448 });
     }
-    fs3.writeFileSync(PROVIDERS_FILE, JSON.stringify(map, null, 2), { mode: 384 });
+    fs4.writeFileSync(PROVIDERS_FILE, JSON.stringify(map, null, 2), { mode: 384 });
   } catch {
   }
 }
@@ -4063,9 +4435,9 @@ var init_aiProviderRegistry = __esm({
       }
     ];
     isVercel3 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR3 = isVercel3 ? "/tmp/prism-ai-data" : path3.resolve(process.cwd(), ".data");
-    PROVIDERS_FILE = path3.join(DATA_DIR3, "prism-provider-settings.json");
-    CIPHER_SEED_FILE2 = path3.join(DATA_DIR3, "prism-provider-cipher.key");
+    DATA_DIR3 = isVercel3 ? "/tmp/prism-ai-data" : path4.resolve(process.cwd(), ".data");
+    PROVIDERS_FILE = path4.join(DATA_DIR3, "prism-provider-settings.json");
+    CIPHER_SEED_FILE2 = path4.join(DATA_DIR3, "prism-provider-cipher.key");
     globalRef3 = globalThis;
   }
 });
@@ -4417,8 +4789,8 @@ var init_aiProviderChain = __esm({
 
 // server/workspaceStore.ts
 import crypto5 from "node:crypto";
-import fs4 from "node:fs";
-import path4 from "node:path";
+import fs5 from "node:fs";
+import path5 from "node:path";
 function getStore2() {
   if (!globalRef4.__prismWorkspaceStore) {
     globalRef4.__prismWorkspaceStore = {
@@ -4498,8 +4870,8 @@ function hydrateStore2(store, parsed) {
 }
 function loadFromDisk2(store) {
   try {
-    if (!fs4.existsSync(DB_FILE2)) return;
-    const raw = fs4.readFileSync(DB_FILE2, "utf8");
+    if (!fs5.existsSync(DB_FILE2)) return;
+    const raw = fs5.readFileSync(DB_FILE2, "utf8");
     const parsed = JSON.parse(raw);
     hydrateStore2(store, parsed);
   } catch {
@@ -4507,15 +4879,15 @@ function loadFromDisk2(store) {
 }
 function persistToDisk2(store) {
   try {
-    const resolvedDb = path4.resolve(DB_FILE2);
-    if (!resolvedDb.startsWith(DATA_DIR4 + path4.sep)) return;
-    if (!fs4.existsSync(DATA_DIR4)) {
-      fs4.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    const resolvedDb = path5.resolve(DB_FILE2);
+    if (!resolvedDb.startsWith(DATA_DIR4 + path5.sep)) return;
+    if (!fs5.existsSync(DATA_DIR4)) {
+      fs5.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
     }
     const payload = serializeStore2(store);
     const tmpFile = `${resolvedDb}.${crypto5.randomBytes(6).toString("hex")}.tmp`;
-    fs4.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs4.renameSync(tmpFile, resolvedDb);
+    fs5.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs5.renameSync(tmpFile, resolvedDb);
   } catch {
   }
 }
@@ -4883,8 +5255,8 @@ var init_workspaceStore = __esm({
   "server/workspaceStore.ts"() {
     KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
     isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path4.resolve(process.cwd(), ".data");
-    DB_FILE2 = path4.join(DATA_DIR4, "prism-workspace-db.json");
+    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path5.resolve(process.cwd(), ".data");
+    DB_FILE2 = path5.join(DATA_DIR4, "prism-workspace-db.json");
     MAX_PROJECTS_PER_USER = 60;
     MAX_CONVERSATIONS_PER_USER = 100;
     MAX_MESSAGES_PER_CONVERSATION = 100;
@@ -5513,7 +5885,7 @@ var init_aiProviders = __esm({
 
 // server/intelligence/astParser.ts
 import { parse as babelParse } from "@babel/parser";
-import path5 from "node:path";
+import path6 from "node:path";
 function getBabelPluginProfilesForLanguage(language) {
   const baseLegacy = [
     "decorators-legacy",
@@ -5714,7 +6086,7 @@ function extractParameters(rawParams, code) {
   return out;
 }
 function parseJsonManifest(filePath, content) {
-  const baseName = path5.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const baseName = path6.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   const syntaxErrors = [];
   const dependencies = [];
   const variables = [];
@@ -5855,7 +6227,7 @@ function parseSourceFileAst(entry) {
   if (entry.language === "json") {
     return parseJsonManifest(entry.path, content);
   }
-  if (path5.posix.basename(entry.path).toLowerCase().startsWith("requirements") && entry.path.endsWith(".txt")) {
+  if (path6.posix.basename(entry.path).toLowerCase().startsWith("requirements") && entry.path.endsWith(".txt")) {
     return parseRequirementsTxt(entry.path, content);
   }
   if (entry.language !== "typescript" && entry.language !== "tsx" && entry.language !== "javascript" && entry.language !== "jsx") {
@@ -6245,7 +6617,7 @@ var init_astParser = __esm({
 });
 
 // server/intelligence/importGraph.ts
-import path6 from "node:path";
+import path7 from "node:path";
 function extractExternalPackageName(specifier) {
   const clean = specifier.trim();
   if (clean.startsWith("node:")) return clean;
@@ -6263,8 +6635,8 @@ function resolveInternalModulePath(sourceFile, importedModule, scannedPaths) {
   if (!isRelative && !isRootSlash) {
     return null;
   }
-  const baseDir = path6.posix.dirname(sourceFile);
-  const joined = isRootSlash ? path6.posix.normalize(raw).replace(/^\/+/, "") : path6.posix.normalize(path6.posix.join(baseDir === "." ? "" : baseDir, raw));
+  const baseDir = path7.posix.dirname(sourceFile);
+  const joined = isRootSlash ? path7.posix.normalize(raw).replace(/^\/+/, "") : path7.posix.normalize(path7.posix.join(baseDir === "." ? "" : baseDir, raw));
   if (!joined || joined.startsWith("..")) {
     return null;
   }
@@ -6288,7 +6660,7 @@ function resolveInternalModulePath(sourceFile, importedModule, scannedPaths) {
     }
   }
   for (const ext of RESOLVABLE_EXTENSIONS) {
-    const indexCandidate = path6.posix.join(joined, `index${ext}`);
+    const indexCandidate = path7.posix.join(joined, `index${ext}`);
     if (scannedPaths.has(indexCandidate)) {
       return indexCandidate;
     }
@@ -6369,9 +6741,9 @@ var init_importGraph = __esm({
 });
 
 // server/intelligence/languageDetector.ts
-import path7 from "node:path";
+import path8 from "node:path";
 function hasBinarySignature(filePath, sample) {
-  const ext = path7.posix.extname(filePath.toLowerCase());
+  const ext = path8.posix.extname(filePath.toLowerCase());
   if (BINARY_EXTENSIONS.has(ext)) {
     return true;
   }
@@ -6414,8 +6786,8 @@ function getLanguageSupportStatus(language, hasParseError = false) {
 }
 function detectLanguage(filePath, contentSample) {
   const normalized = filePath.replace(/\\/g, "/");
-  const baseName = path7.posix.basename(normalized).toLowerCase();
-  const ext = path7.posix.extname(baseName);
+  const baseName = path8.posix.basename(normalized).toLowerCase();
+  const ext = path8.posix.extname(baseName);
   if (hasBinarySignature(normalized, contentSample)) {
     return {
       language: "binary",
@@ -6634,8 +7006,8 @@ var init_languageDetector = __esm({
 
 // server/intelligence/repositoryScanner.ts
 import crypto6 from "node:crypto";
-import fs5 from "node:fs/promises";
-import path8 from "node:path";
+import fs6 from "node:fs/promises";
+import path9 from "node:path";
 function normalizePosixPath(rawPath) {
   if (!rawPath || rawPath.includes("\0")) return null;
   if (/^[a-zA-Z]:/.test(rawPath)) return null;
@@ -6688,11 +7060,11 @@ async function scanDirectoryRepository(rootDir, options = {}) {
   let totalLoadedBytes = 0;
   let realRoot;
   try {
-    realRoot = await fs5.realpath(rootDir);
-    const rootStat = await fs5.stat(realRoot);
+    realRoot = await fs6.realpath(rootDir);
+    const rootStat = await fs6.stat(realRoot);
     if (!rootStat.isDirectory()) {
       return {
-        rootLabel: options.rootLabel || path8.basename(rootDir) || "repository",
+        rootLabel: options.rootLabel || path9.basename(rootDir) || "repository",
         mode: "directory",
         entries: [],
         truncated: false,
@@ -6705,7 +7077,7 @@ async function scanDirectoryRepository(rootDir, options = {}) {
     }
   } catch (err) {
     return {
-      rootLabel: options.rootLabel || path8.basename(rootDir) || "repository",
+      rootLabel: options.rootLabel || path9.basename(rootDir) || "repository",
       mode: "directory",
       entries: [],
       truncated: false,
@@ -6718,9 +7090,9 @@ async function scanDirectoryRepository(rootDir, options = {}) {
       unreadableFiles: 1
     };
   }
-  const rootLabel = options.rootLabel || path8.basename(realRoot) || "repository";
+  const rootLabel = options.rootLabel || path9.basename(realRoot) || "repository";
   const isInsideRoot = (candidateRealPath) => {
-    const normRoot = realRoot.endsWith(path8.sep) ? realRoot : `${realRoot}${path8.sep}`;
+    const normRoot = realRoot.endsWith(path9.sep) ? realRoot : `${realRoot}${path9.sep}`;
     return candidateRealPath === realRoot || candidateRealPath.startsWith(normRoot);
   };
   async function walk(currentDir, relPrefix) {
@@ -6730,7 +7102,7 @@ async function scanDirectoryRepository(rootDir, options = {}) {
     }
     let dirents;
     try {
-      dirents = await fs5.readdir(currentDir, { withFileTypes: true });
+      dirents = await fs6.readdir(currentDir, { withFileTypes: true });
     } catch (err) {
       unreadableFiles += 1;
       warnings.push(
@@ -6745,11 +7117,11 @@ async function scanDirectoryRepository(rootDir, options = {}) {
         break;
       }
       const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
-      const absPath = path8.join(currentDir, dirent.name);
+      const absPath = path9.join(currentDir, dirent.name);
       const nameLower = dirent.name.toLowerCase();
       if (dirent.isSymbolicLink()) {
         try {
-          const resolvedLink = await fs5.realpath(absPath);
+          const resolvedLink = await fs6.realpath(absPath);
           if (!isInsideRoot(resolvedLink)) {
             ignoredFiles += 1;
             warnings.push(`Skipped symlink escaping repository boundary: "${relPath}"`);
@@ -6784,8 +7156,8 @@ async function scanDirectoryRepository(rootDir, options = {}) {
       }
       let stat;
       try {
-        stat = await fs5.stat(absPath);
-        const resolvedFile = await fs5.realpath(absPath);
+        stat = await fs6.stat(absPath);
+        const resolvedFile = await fs6.realpath(absPath);
         if (!isInsideRoot(resolvedFile)) {
           ignoredFiles += 1;
           warnings.push(`Blocked path traversal outside root for "${normRel}"`);
@@ -6795,9 +7167,9 @@ async function scanDirectoryRepository(rootDir, options = {}) {
         unreadableFiles += 1;
         entries.push({
           path: normRel,
-          name: path8.posix.basename(normRel),
-          extension: path8.posix.extname(normRel).toLowerCase(),
-          directory: path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel),
+          name: path9.posix.basename(normRel),
+          extension: path9.posix.extname(normRel).toLowerCase(),
+          directory: path9.posix.dirname(normRel) === "." ? "" : path9.posix.dirname(normRel),
           sizeBytes: 0,
           lineCount: 0,
           sha256: "",
@@ -6811,9 +7183,9 @@ async function scanDirectoryRepository(rootDir, options = {}) {
         });
         continue;
       }
-      const base = path8.posix.basename(normRel);
-      const dir = path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel);
-      const ext = path8.posix.extname(normRel).toLowerCase();
+      const base = path9.posix.basename(normRel);
+      const dir = path9.posix.dirname(normRel) === "." ? "" : path9.posix.dirname(normRel);
+      const ext = path9.posix.extname(normRel).toLowerCase();
       if (hasBinarySignature(normRel)) {
         binaryFilesSkipped += 1;
         entries.push({
@@ -6860,7 +7232,7 @@ async function scanDirectoryRepository(rootDir, options = {}) {
       }
       let rawBuffer;
       try {
-        rawBuffer = await fs5.readFile(absPath);
+        rawBuffer = await fs6.readFile(absPath);
       } catch (err) {
         unreadableFiles += 1;
         const langProbe = detectLanguage(normRel);
@@ -6978,9 +7350,9 @@ function scanMemoryFiles(files, options = {}) {
       truncated = true;
       break;
     }
-    const base = path8.posix.basename(normRel);
-    const dir = path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel);
-    const ext = path8.posix.extname(normRel).toLowerCase();
+    const base = path9.posix.basename(normRel);
+    const dir = path9.posix.dirname(normRel) === "." ? "" : path9.posix.dirname(normRel);
+    const ext = path9.posix.extname(normRel).toLowerCase();
     if (typeof raw.content !== "string" && !Buffer.isBuffer(raw.content)) {
       unreadableFiles += 1;
       entries.push({
@@ -7117,9 +7489,12 @@ var init_repositoryScanner = __esm({
       ".ds_store",
       "thumbs.db"
     ]);
-    DEFAULT_MAX_FILES = 500;
-    DEFAULT_MAX_FILE_BYTES = 512 * 1024;
-    DEFAULT_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+    DEFAULT_MAX_FILES = Math.max(100, Number.parseInt(process.env.PRISM_MAX_UPLOAD_FILES || "2500", 10) || 2500);
+    DEFAULT_MAX_FILE_BYTES = Math.max(64 * 1024, (Number.parseInt(process.env.PRISM_MAX_SINGLE_FILE_KB || "1024", 10) || 1024) * 1024);
+    DEFAULT_MAX_TOTAL_BYTES = Math.max(
+      16 * 1024 * 1024,
+      (Number.parseInt(process.env.PRISM_MAX_UPLOAD_DECOMPRESSED_MB || "64", 10) || 64) * 1024 * 1024
+    );
   }
 });
 
@@ -7574,8 +7949,8 @@ var init_intelligence = __esm({
 
 // server/teamUtils.ts
 import crypto8 from "node:crypto";
-import fs6 from "node:fs";
-import path9 from "node:path";
+import fs7 from "node:fs";
+import path10 from "node:path";
 import { unzipSync } from "fflate";
 function isValidTeamMemberKey(value) {
   return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
@@ -7594,7 +7969,7 @@ function makeTeamId(prefix) {
   return `${prefix}_${Date.now().toString(36)}_${crypto8.randomBytes(6).toString("hex")}`;
 }
 function sanitizeFileName(rawName, fallback = "document.md") {
-  const base = path9.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const base = path10.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
   const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
   return trimmed || fallback;
 }
@@ -7647,29 +8022,29 @@ function redactSecretsInText(input) {
 }
 function getTeamFilesystemBaseDir() {
   const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel7 ? path9.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path9.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+  return isVercel7 ? path10.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path10.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
 }
 function getTeamBlobDir() {
   const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel7 ? "/tmp/prism-ai-data/team-blobs" : path9.resolve(process.cwd(), ".data", "prism-team-blobs");
+  return isVercel7 ? "/tmp/prism-ai-data/team-blobs" : path10.resolve(process.cwd(), ".data", "prism-team-blobs");
 }
 function ensureTeamDirectoryStructure() {
   const rootDir = getTeamFilesystemBaseDir();
   try {
-    if (!fs6.existsSync(rootDir)) {
-      fs6.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    if (!fs7.existsSync(rootDir)) {
+      fs7.mkdirSync(rootDir, { recursive: true, mode: 488 });
     }
     for (const member of TEAM_MEMBERS) {
-      const memberDir = path9.resolve(rootDir, member.folderName);
-      if (!memberDir.startsWith(rootDir + path9.sep)) continue;
-      if (!fs6.existsSync(memberDir)) {
-        fs6.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      const memberDir = path10.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path10.sep)) continue;
+      if (!fs7.existsSync(memberDir)) {
+        fs7.mkdirSync(memberDir, { recursive: true, mode: 488 });
       }
       for (const sub of TEAM_SUBFOLDERS) {
-        const subDir = path9.resolve(memberDir, sub);
-        if (!subDir.startsWith(memberDir + path9.sep)) continue;
-        if (!fs6.existsSync(subDir)) {
-          fs6.mkdirSync(subDir, { recursive: true, mode: 488 });
+        const subDir = path10.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path10.sep)) continue;
+        if (!fs7.existsSync(subDir)) {
+          fs7.mkdirSync(subDir, { recursive: true, mode: 488 });
         }
       }
     }
@@ -7681,12 +8056,12 @@ function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
   try {
     const rootDir = ensureTeamDirectoryStructure();
     const meta = getMemberMeta(memberKey);
-    const targetDir = path9.resolve(rootDir, meta.folderName, subfolder);
-    if (!targetDir.startsWith(rootDir + path9.sep)) return;
+    const targetDir = path10.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path10.sep)) return;
     const safeFile = sanitizeFileName(fileName);
-    const targetPath = path9.resolve(targetDir, safeFile);
-    if (!targetPath.startsWith(targetDir + path9.sep)) return;
-    fs6.writeFileSync(targetPath, data, { mode: 416 });
+    const targetPath = path10.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path10.sep)) return;
+    fs7.writeFileSync(targetPath, data, { mode: 416 });
   } catch {
   }
 }
@@ -7717,7 +8092,7 @@ function mirrorPromptArchiveToDisk(record) {
   mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
 }
 function detectAllowedDocType(fileName, buffer) {
-  const ext = path9.extname(fileName).toLowerCase();
+  const ext = path10.extname(fileName).toLowerCase();
   if (ext === ".pdf") {
     if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
       return null;
@@ -14428,13 +14803,13 @@ var init_versionAnalyzer = __esm({
 
 // server/agents/dependency/dependencyGraphAnalyzer.ts
 import { createHash as createHash3 } from "node:crypto";
-import path10 from "node:path";
+import path11 from "node:path";
 function makeDependencyFindingId(ruleId, pkgName, manifestOrLockPath, tag) {
   const hash = createHash3("sha256").update(`${ruleId}::${pkgName}::${manifestOrLockPath}::${tag}`).digest("hex").slice(0, 12);
   return `${ruleId}-${hash}`;
 }
 function getDirPosix(filePath) {
-  const d = path10.posix.dirname(filePath.replace(/\\/g, "/"));
+  const d = path11.posix.dirname(filePath.replace(/\\/g, "/"));
   return d === "." ? "" : d;
 }
 function findMatchingLockfile(manifest, lockfiles) {
@@ -15155,7 +15530,7 @@ var init_dependencyGraphAnalyzer = __esm({
 });
 
 // server/agents/dependency/manifestParser.ts
-import path11 from "node:path";
+import path12 from "node:path";
 function findJsonKeyLine(lines, keyName, startSearch = 0) {
   const escaped = keyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(`"${escaped}"\\s*:`);
@@ -15323,7 +15698,7 @@ function parseRequirementsTxtManifest(filePath, content) {
         ecosystem: "pypi",
         declaredConstraint: urlSpec,
         dependencyType: "requirements",
-        isDev: /dev/i.test(path11.posix.basename(filePath)),
+        isDev: /dev/i.test(path12.posix.basename(filePath)),
         isOptional: false,
         manifestPath: filePath,
         line: lineNo
@@ -15352,7 +15727,7 @@ function parseRequirementsTxtManifest(filePath, content) {
       ecosystem: "pypi",
       declaredConstraint: spec,
       dependencyType: "requirements",
-      isDev: /dev|test/i.test(path11.posix.basename(filePath)),
+      isDev: /dev|test/i.test(path12.posix.basename(filePath)),
       isOptional: false,
       manifestPath: filePath,
       line: lineNo
@@ -15516,11 +15891,11 @@ function parsePyprojectTomlManifest(filePath, content) {
   return result;
 }
 function isManifestFilename(filePath) {
-  const base = path11.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   return base === "package.json" || base === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(base) || base === "pyproject.toml";
 }
 function parseDependencyManifest(filePath, content) {
-  const base = path11.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   if (base === "package.json") return parsePackageJsonManifest(filePath, content);
   if (base === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(base)) {
     return parseRequirementsTxtManifest(filePath, content);
@@ -15573,30 +15948,113 @@ function createSnapshotAdvisoryProvider(snapshot, nowMs = Date.now()) {
     }
   };
 }
-function mapOsvSeverity(vuln) {
+function computeCvssV3BaseScore(vector) {
+  const match = vector.trim().match(/^CVSS:(3\.[01])\/(.+)$/i);
+  if (!match) return null;
+  const version = match[1];
+  const metrics = {};
+  for (const part of match[2].split("/")) {
+    const [k, v] = part.split(":");
+    if (k && v) metrics[k.toUpperCase()] = v.toUpperCase();
+  }
+  const avMap = { N: 0.85, A: 0.62, L: 0.55, P: 0.2 };
+  const acMap = { L: 0.77, H: 0.44 };
+  const uiMap = { N: 0.85, R: 0.62 };
+  const ciaMap = { H: 0.56, L: 0.22, N: 0 };
+  const scopeChanged = metrics["S"] === "C";
+  const prMap = scopeChanged ? { N: 0.85, L: 0.68, H: 0.5 } : { N: 0.85, L: 0.62, H: 0.27 };
+  const av = avMap[metrics["AV"]];
+  const ac = acMap[metrics["AC"]];
+  const pr = prMap[metrics["PR"]];
+  const ui = uiMap[metrics["UI"]];
+  const c = ciaMap[metrics["C"]];
+  const i = ciaMap[metrics["I"]];
+  const a = ciaMap[metrics["A"]];
+  if (av === void 0 || ac === void 0 || pr === void 0 || ui === void 0 || !metrics["S"] || c === void 0 || i === void 0 || a === void 0) {
+    return null;
+  }
+  const iss = 1 - (1 - c) * (1 - i) * (1 - a);
+  if (iss <= 0) return { version, score: 0 };
+  const impact = scopeChanged ? 7.52 * (iss - 0.029) - 3.25 * Math.pow(iss - 0.02, 15) : 6.42 * iss;
+  const exploitability = 8.22 * av * ac * pr * ui;
+  if (impact <= 0) return { version, score: 0 };
+  const raw = scopeChanged ? Math.min(1.08 * (impact + exploitability), 10) : Math.min(impact + exploitability, 10);
+  const rounded = Math.ceil(raw * 10 - 1e-9) / 10;
+  return { version, score: Math.max(0, Math.min(10, rounded)) };
+}
+function severityFromCvssScore(score) {
+  if (score >= 9) return "critical";
+  if (score >= 7) return "high";
+  if (score >= 4) return "medium";
+  if (score > 0) return "low";
+  return "informational";
+}
+function mapOsvSeverity(vuln, cvssScore) {
   const dbSpec = vuln["database_specific"];
-  const rawSev = typeof dbSpec?.["severity"] === "string" ? dbSpec["severity"].toUpperCase() : "";
+  const rawSev = typeof dbSpec?.["severity"] === "string" ? dbSpec["severity"].trim().toUpperCase() : "";
   if (rawSev === "CRITICAL") return "critical";
   if (rawSev === "HIGH") return "high";
   if (rawSev === "MODERATE" || rawSev === "MEDIUM") return "medium";
   if (rawSev === "LOW") return "low";
-  return "high";
+  if (typeof cvssScore === "number" && Number.isFinite(cvssScore)) {
+    return severityFromCvssScore(cvssScore);
+  }
+  return "medium";
 }
 function normalizeOsvVulnRecord(pkg, vuln) {
   const advisoryId = typeof vuln["id"] === "string" ? vuln["id"] : "";
   if (!advisoryId) return null;
-  const summary = typeof vuln["summary"] === "string" && vuln["summary"] || (typeof vuln["details"] === "string" ? vuln["details"].slice(0, 220) : `Security advisory ${advisoryId}`);
+  const detailsStr = typeof vuln["details"] === "string" ? vuln["details"].replace(/\s+/g, " ").trim().slice(0, 600) : void 0;
+  const summary = typeof vuln["summary"] === "string" && vuln["summary"] || (detailsStr ? detailsStr.slice(0, 240) : `Security advisory ${advisoryId}`);
   const aliases = Array.isArray(vuln["aliases"]) ? vuln["aliases"].filter((a) => typeof a === "string") : [];
-  let referenceUrl;
-  if (Array.isArray(vuln["references"])) {
-    const advisoryRef = vuln["references"].find(
-      (r) => typeof r?.["url"] === "string" && (r["type"] === "ADVISORY" || r["type"] === "WEB")
-    );
-    if (advisoryRef && typeof advisoryRef["url"] === "string") {
-      referenceUrl = advisoryRef["url"];
+  const cveIds = Array.from(
+    new Set([advisoryId, ...aliases].filter((id) => /^CVE-\d{4}-\d+/i.test(id)).map((id) => id.toUpperCase()))
+  );
+  const dbSpec = vuln["database_specific"];
+  const cweIds = Array.isArray(dbSpec?.["cwe_ids"]) ? Array.from(
+    new Set(
+      dbSpec["cwe_ids"].filter((c) => typeof c === "string" && /^CWE-\d+$/i.test(c.trim())).map((c) => c.trim().toUpperCase())
+    )
+  ) : void 0;
+  let cvssScore;
+  let cvssVersion;
+  let cvssVector;
+  if (Array.isArray(vuln["severity"])) {
+    for (const sEntry of vuln["severity"]) {
+      const scoreRaw = typeof sEntry?.["score"] === "string" ? sEntry["score"].trim() : "";
+      if (!scoreRaw) continue;
+      if (/^CVSS:3\.[01]\//i.test(scoreRaw)) {
+        cvssVector = scoreRaw;
+        const parsedCvss = computeCvssV3BaseScore(scoreRaw);
+        if (parsedCvss) {
+          cvssVersion = parsedCvss.version;
+          cvssScore = parsedCvss.score;
+          break;
+        }
+      }
     }
   }
-  if (!referenceUrl) referenceUrl = `https://osv.dev/vulnerability/${encodeURIComponent(advisoryId)}`;
+  const dbCvss = dbSpec?.["cvss"];
+  if (cvssScore === void 0 && typeof dbCvss?.["score"] === "number" && Number.isFinite(dbCvss["score"])) {
+    cvssScore = dbCvss["score"];
+    cvssVersion = typeof dbCvss["version"] === "string" ? dbCvss["version"] : "3.1";
+  }
+  const allRefs = [];
+  let referenceUrl;
+  if (Array.isArray(vuln["references"])) {
+    const refs = vuln["references"].filter(
+      (r) => typeof r?.["url"] === "string" && /^https?:\/\//i.test(String(r["url"]))
+    );
+    for (const r of refs) allRefs.push(String(r["url"]));
+    const ghsaRef = refs.find((r) => String(r["url"]).includes("github.com/advisories/"));
+    const advisoryRef = refs.find((r) => r["type"] === "ADVISORY");
+    const webRef = refs.find((r) => r["type"] === "WEB");
+    referenceUrl = String((ghsaRef || advisoryRef || webRef || refs[0])?.["url"] || "");
+    if (!referenceUrl) referenceUrl = void 0;
+  }
+  if (!referenceUrl) {
+    referenceUrl = /^GHSA-/i.test(advisoryId) ? `https://github.com/advisories/${encodeURIComponent(advisoryId)}` : `https://osv.dev/vulnerability/${encodeURIComponent(advisoryId)}`;
+  }
   const affectedRanges = [];
   const affectedVersions = [];
   const fixedVersions = [];
@@ -15636,11 +16094,18 @@ function normalizeOsvVulnRecord(pkg, vuln) {
   return {
     advisoryId,
     aliases,
+    ...cveIds.length > 0 ? { cveIds } : {},
+    ...cweIds && cweIds.length > 0 ? { cweIds } : {},
+    ...typeof cvssScore === "number" ? { cvssScore } : {},
+    ...cvssVersion ? { cvssVersion } : {},
+    ...cvssVector ? { cvssVector } : {},
     packageName: pkg.packageName,
     ecosystem: pkg.ecosystem,
-    severity: mapOsvSeverity(vuln),
+    severity: mapOsvSeverity(vuln, cvssScore),
     summary,
+    ...detailsStr ? { details: detailsStr } : {},
     referenceUrl,
+    ...allRefs.length > 0 ? { referenceUrls: Array.from(/* @__PURE__ */ new Set([referenceUrl, ...allRefs])) } : {},
     affectedRanges,
     affectedVersions,
     fixedVersions,
@@ -15862,6 +16327,9 @@ function matchAdvisoriesAgainstInventory(params) {
       });
       const contextPrefix = item.isDev ? "[devDependency] " : item.isOptional ? "[optionalDependency] " : "";
       const adjustedSeverity = item.isDev && adv.severity === "critical" ? "high" : adv.severity;
+      const advCves = adv.cveIds?.length ? adv.cveIds : Array.from(
+        new Set([adv.advisoryId, ...adv.aliases].filter((id) => /^CVE-\d{4}-\d+/i.test(id)))
+      );
       findings.push({
         findingId: makeDependencyFindingId(
           ruleId,
@@ -15890,10 +16358,16 @@ function matchAdvisoriesAgainstInventory(params) {
         advisoryId: adv.advisoryId,
         advisorySource: params.advisoryResult.source,
         advisoryUrl: adv.referenceUrl,
+        ...adv.referenceUrls ? { advisoryUrls: adv.referenceUrls } : {},
+        ...advCves.length > 0 ? { cveIds: advCves } : {},
+        ...adv.cweIds && adv.cweIds.length > 0 ? { cweIds: adv.cweIds } : {},
+        ...typeof adv.cvssScore === "number" ? { cvssScore: adv.cvssScore } : {},
+        ...adv.cvssVersion ? { cvssVersion: adv.cvssVersion } : {},
+        ...adv.cvssVector ? { cvssVector: adv.cvssVector } : {},
         affectedRange: rangeStr,
         fixedVersion,
         evidence: `Resolved ${item.packageName}@${item.resolvedVersion} matches ${adv.advisoryId} affected range (${rangeStr})${item.dependencyPath.length > 1 ? ` via path ${item.dependencyPath.join(" -> ")}` : ""}.`,
-        explanation: `${adv.summary}${item.isDev ? " (Note: classified as devDependency \u2014 evaluate whether shipped in runtime bundles or CI only.)" : ""} ${repairCompat.rationale}`,
+        explanation: `${adv.details || adv.summary}${item.isDev ? " (Note: classified as devDependency \u2014 evaluate whether shipped in runtime bundles or CI only.)" : ""} ${repairCompat.rationale}`,
         remediationGuidance: fixedVersion ? `Upgrade ${item.packageName} to ${fixedVersion} or newer (${repairCompat.rationale}).` : rule.remediationGuidance,
         repairEligible: repairCompat.repairEligible,
         repairRisk: repairCompat.repairRisk,
@@ -15923,7 +16397,7 @@ var init_advisoryAnalyzer = __esm({
 });
 
 // server/agents/dependency/lockfileAnalyzer.ts
-import path12 from "node:path";
+import path13 from "node:path";
 function extractPackageNameFromNodeModulesKey(pkgKey) {
   if (!pkgKey) return null;
   const idx = pkgKey.lastIndexOf("node_modules/");
@@ -15932,12 +16406,12 @@ function extractPackageNameFromNodeModulesKey(pkgKey) {
   return sub || null;
 }
 function isLockfileFilename(filePath) {
-  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const base = path13.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   return base === "package-lock.json" || base === "npm-shrinkwrap.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || base === "bun.lockb" || base === "poetry.lock" || base === "pipfile.lock";
 }
 function parseNpmJsonLockfile(filePath, content) {
-  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
-  const dir = path12.posix.dirname(filePath.replace(/\\/g, "/"));
+  const base = path13.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const dir = path13.posix.dirname(filePath.replace(/\\/g, "/"));
   const normDir = dir === "." ? "" : dir;
   const packagesByName = /* @__PURE__ */ new Map();
   const directEdges = {};
@@ -16107,7 +16581,7 @@ function parseNpmJsonLockfile(filePath, content) {
   };
 }
 function parseClassicYarnLockfile(filePath, content) {
-  const dir = path12.posix.dirname(filePath.replace(/\\/g, "/"));
+  const dir = path13.posix.dirname(filePath.replace(/\\/g, "/"));
   const normDir = dir === "." ? "" : dir;
   const packagesByName = /* @__PURE__ */ new Map();
   if (content.includes("__metadata:")) {
@@ -16239,8 +16713,8 @@ function parseClassicYarnLockfile(filePath, content) {
 }
 function parseDependencyLockfile(filePath, content) {
   const normPath = filePath.replace(/\\/g, "/");
-  const base = path12.posix.basename(normPath).toLowerCase();
-  const dir = path12.posix.dirname(normPath);
+  const base = path13.posix.basename(normPath).toLowerCase();
+  const dir = path13.posix.dirname(normPath);
   const normDir = dir === "." ? "" : dir;
   if (base === "package-lock.json" || base === "npm-shrinkwrap.json") {
     return parseNpmJsonLockfile(filePath, content);
@@ -16857,9 +17331,20 @@ function normalizeDependencyFinding(f, filesByPath) {
     manualReviewRequired: f.manualReviewRequired,
     detectionMethod: f.detectionMethod,
     packageName: f.packageName,
+    ...f.resolvedVersion ? { installedVersion: f.resolvedVersion } : {},
+    ...f.declaredVersion ? { declaredConstraint: f.declaredVersion } : {},
+    ...f.affectedRange ? { affectedRange: f.affectedRange } : {},
     ...f.advisoryId ? { advisoryId: f.advisoryId } : {},
+    ...f.advisorySource ? { advisorySource: f.advisorySource } : {},
+    ...f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {},
+    ...f.cveIds && f.cveIds.length > 0 ? { cveIds: f.cveIds } : {},
+    ...f.cweIds && f.cweIds.length > 0 ? { cweIds: f.cweIds } : {},
+    ...typeof f.cvssScore === "number" ? { cvssScore: f.cvssScore } : {},
+    ...f.cvssVersion ? { cvssVersion: f.cvssVersion } : {},
+    ...f.cvssVector ? { cvssVector: f.cvssVector } : {},
     ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {},
-    ...f.dependencyPath.length > 0 ? { dependencyPath: f.dependencyPath } : {}
+    ...f.dependencyPath.length > 0 ? { dependencyPath: f.dependencyPath } : {},
+    ...f.lockfilePath ? { lockfilePath: f.lockfilePath } : {}
   };
 }
 function getSemanticConcept(f) {
@@ -17008,6 +17493,243 @@ var init_normalizerAndDeduplicator = __esm({
   }
 });
 
+// server/agents/repair/repairRules.ts
+var REPAIR_ENGINE_VERSION, DETERMINISTIC_REPAIR_STRATEGIES, REPAIR_STRATEGY_BY_ID;
+var init_repairRules = __esm({
+  "server/agents/repair/repairRules.ts"() {
+    REPAIR_ENGINE_VERSION = "2026.12-repair-v7";
+    DETERMINISTIC_REPAIR_STRATEGIES = [
+      {
+        strategyId: "REP-SEC-TLS",
+        version: "7.0.0",
+        name: "Enforce strict TLS certificate verification",
+        supportedRuleIds: ["SEC-TLS-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is an ObjectProperty with key `rejectUnauthorized` and literal boolean `false`.",
+          "Original source slice matches exact AST node range."
+        ],
+        postconditions: [
+          "Target ObjectProperty value becomes boolean literal `true`.",
+          "Modified file re-parses cleanly without syntax errors."
+        ],
+        validationSteps: ["AST pre-match", "Hash match", "Babel re-parse", "Postcondition literal check"],
+        limitations: ["Self-signed local test servers must supply a CA bundle cleanly after enabling verification."]
+      },
+      {
+        strategyId: "REP-SEC-CRYPTO",
+        version: "7.0.0",
+        name: "Upgrade weak hash primitive literal to SHA-256",
+        supportedRuleIds: ["SEC-CRYPTO-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          'Call expression targets crypto.createHash(...) with literal argument `"md5"` or `"sha1"`.',
+          "Finding does not involve legacy interoperability digest contract requiring manual flag."
+        ],
+        postconditions: [
+          'Hash algorithm literal replaced with `"sha256"`.',
+          "Modified file re-parses without syntax errors."
+        ],
+        validationSteps: ["AST CallExpression verification", "StringLiteral check", "Babel re-parse"],
+        limitations: ["Does not rewrite password hashing (bcrypt/argon2) or downstream persisted digest comparisons."]
+      },
+      {
+        strategyId: "REP-SEC-SQLI",
+        version: "7.0.0",
+        name: "Convert interpolated SQL template literal to parameterized `.query(sql, params)`",
+        supportedRuleIds: ["SEC-SQLI-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Sink is a direct `CallExpression` calling `.query(...)` or `.execute(...)` with a single `TemplateLiteral` argument.",
+          "All template expressions are pure non-spreading expressions inside SQL value context."
+        ],
+        postconditions: [
+          'Call becomes parameterized `.query("... ? ...", [args])`.',
+          "Modified file parses cleanly with Babel."
+        ],
+        validationSteps: ["AST CallExpression `.query`/`.execute` guard", "Single TemplateLiteral check", "Babel re-parse"],
+        limitations: ["Custom database wrappers, string `+` builders across lines, or dynamic table/column identifiers require manual review."]
+      },
+      {
+        strategyId: "REP-SEC-SECRET",
+        version: "7.0.0",
+        name: 'Replace hardcoded literal secret with `process.env.<NAME> ?? ""` lookup',
+        supportedRuleIds: ["SEC-SECRET-001", "SEC-SECRET-002"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is a `VariableDeclarator` with an `Identifier` name and `StringLiteral` hardcoded credential initializer."
+        ],
+        postconditions: [
+          'Literal replaced by `process.env.<UPPER_NAME> ?? ""` expression.',
+          "Original credential literal is removed and code re-parses cleanly."
+        ],
+        validationSteps: ["VariableDeclarator + StringLiteral AST check", "Credential absence check", "Babel re-parse"],
+        limitations: ["Operator must configure the corresponding environment variable at runtime; object-property secrets are left for manual review."]
+      },
+      {
+        strategyId: "REP-QUAL-VAR",
+        version: "7.0.0",
+        name: "Modernize `var` or invariant `let` declaration to `const`",
+        supportedRuleIds: ["QUAL-VAR-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Declaration is an initialized `var` or `let` with Identifier binding and zero reassignments/updates in enclosing scope.",
+          "Not declared inside a `for(init; ...)` header with loop-var mutation."
+        ],
+        postconditions: [
+          "Declaration keyword rewritten cleanly to `const` (or `let` for reassigned `var` within block scope).",
+          "Modified file parses cleanly without syntax errors."
+        ],
+        validationSteps: ["VariableDeclaration AST kind check", "Scope reassignment proof", "Babel re-parse"],
+        limitations: ["Variables hoisted across nested blocks before declaration are kept conservative."]
+      },
+      {
+        strategyId: "REP-QUAL-DEAD",
+        version: "7.0.0",
+        name: "Remove provably unreachable trailing statements after terminator",
+        supportedRuleIds: ["QUAL-DEAD-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Finding specifies unreachable trailing statement(s) inside a `BlockStatement` after `return`/`throw`/`break`/`continue`.",
+          "None of the removed AST nodes are hoisted `FunctionDeclaration`s or TS type declarations."
+        ],
+        postconditions: [
+          "Unreachable trailing statement slice is removed cleanly.",
+          "Modified file re-parses with valid syntax."
+        ],
+        validationSteps: ["Terminating statement precedence check", "Hoisting exclusion verify", "Babel re-parse"],
+        limitations: ["Unused top-level internal functions require manual confirmation in case of dynamic reflection."]
+      },
+      {
+        strategyId: "REP-QUAL-DEBUG",
+        version: "7.0.0",
+        name: "Remove stray `debugger` or standalone `console.log`/`console.debug` statement",
+        supportedRuleIds: ["QUAL-DEBUG-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target node is an isolated `DebuggerStatement` or standalone `ExpressionStatement` wrapping `console.log(...)` / `console.debug(...)`.",
+          "Not a comment-only TODO/FIXME marker and not a CLI script."
+        ],
+        postconditions: [
+          "Debug statement is deleted without leaving broken control flow.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["AST statement isolation check", "Babel re-parse"],
+        limitations: ["Does not strip multi-line commented TODO/FIXME markers or return-value uses."]
+      },
+      {
+        strategyId: "REP-QUAL-TYPE",
+        version: "7.0.0",
+        name: "Replace explicit TypeScript `any` with safer `unknown`",
+        supportedRuleIds: ["QUAL-TYPE-001"],
+        supportedLanguages: ["typescript", "tsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Exact AST node is a single `TSAnyKeyword` within a `: any` type annotation or `as any` cast.",
+          "Not a comment directive (`@ts-ignore`) or double cast."
+        ],
+        postconditions: [
+          "Exact `any` token replaced by `unknown`.",
+          "Modified TypeScript source re-parses cleanly."
+        ],
+        validationSteps: ["TSAnyKeyword exact offset check", "Babel TS re-parse"],
+        limitations: ["Downstream call sites accessing untyped properties may require explicit type-guard narrowing afterward."]
+      },
+      {
+        strategyId: "REP-PERF-STRING-CLONE",
+        version: "7.0.0",
+        name: "Replace `JSON.parse(JSON.stringify(x))` with `structuredClone(x)`",
+        supportedRuleIds: ["PERF-STRING-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is `JSON.parse(JSON.stringify(arg))` with 1 argument each."
+        ],
+        postconditions: [
+          "Call rewritten to `structuredClone(arg)`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["Nested CallExpression AST structure check", "Babel re-parse"],
+        limitations: ["`structuredClone` throws on non-cloneable function properties instead of silently stripping them like `JSON.stringify`."]
+      },
+      {
+        strategyId: "REP-PERF-ARRAY-SPREAD",
+        version: "7.0.0",
+        name: "Replace loop `arr = [...arr, item]` copy with in-place `arr.push(item)`",
+        supportedRuleIds: ["PERF-ARRAY-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Enclosing `ExpressionStatement` assigns `ident = [...ident, singleExpr]` where LHS matches spread target."
+        ],
+        postconditions: [
+          "Statement rewritten to `ident.push(singleExpr)`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["ExpressionStatement + ArrayExpression SpreadElement AST check", "Babel re-parse"],
+        limitations: ["Assumes external aliases do not rely on array identity change inside the loop iteration."]
+      },
+      {
+        strategyId: "REP-PERF-ASYNC-ALL",
+        version: "7.0.0",
+        name: "Parallelize consecutive independent `await` declarations via `Promise.all`",
+        supportedRuleIds: ["PERF-ASYNC-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "2+ consecutive `const x = await expr;` declarations in the same `BlockStatement` with zero cross-binding dependencies."
+        ],
+        postconditions: [
+          "Statements consolidated into `const [x, y] = await Promise.all([expr1, expr2]);`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["Consecutive Await VariableDeclaration independence proof", "Babel re-parse"],
+        limitations: ["Assumes independent calls do not depend on strict ordering of hidden external side effects."]
+      },
+      {
+        strategyId: "REP-DEP-MANIFEST",
+        version: "7.0.0",
+        name: "Upgrade compatible direct dependency constraint to advisory fixed version",
+        supportedRuleIds: ["DEP-VULN-001"],
+        supportedLanguages: ["json", "python"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Direct dependency inside supported manifest (`package.json` or `requirements*.txt`).",
+          "Verified `fixedVersion` present in finding metadata and upgrade passes `assessUpgradeCompatibility()` (non-major)."
+        ],
+        postconditions: [
+          "Manifest dependency pin/range updated to `^fixedVersion` (npm) or `==fixedVersion` (PyPI).",
+          "Manifest re-parses cleanly without syntax corruption."
+        ],
+        validationSteps: ["Major-version safety guard", "Exact manifest key match", "JSON/manifest re-parse"],
+        limitations: ["Does not update lockfiles (`package-lock.json`) automatically; run package manager install cleanly afterward."]
+      }
+    ];
+    REPAIR_STRATEGY_BY_ID = new Map(
+      DETERMINISTIC_REPAIR_STRATEGIES.map((s) => [s.strategyId, s])
+    );
+  }
+});
+
 // server/agents/coordinator/scoringAndHotspots.ts
 function computeDimensionHealthScores(findings, agentStatuses) {
   const computeForAgent = (agent) => {
@@ -17137,39 +17859,59 @@ function toLegacyCodeFindings(findings) {
     if (v === "rejected") return "false_positive";
     return "needs_human_verification";
   };
-  return findings.map((f) => ({
-    id: f.findingId,
-    agent: toAgent(f.primaryAgent),
-    tool: `PRISM Deterministic ${f.primaryAgent.charAt(0).toUpperCase() + f.primaryAgent.slice(1)} Engine`,
-    ruleId: f.ruleId,
-    category: f.category,
-    title: f.title,
-    description: f.explanation,
-    severity: toSeverity(f.severity),
-    confidence: f.confidence >= 0.85 ? "high" : f.confidence >= 0.6 ? "medium" : "low",
-    confidenceScore: f.confidence,
-    filePath: f.filePath || "workspace",
-    startLine: f.startLine ?? 1,
-    endLine: f.endLine ?? (f.startLine ?? 1),
-    ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
-    ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
-    isChangedLine: f.isChangedLine,
-    snippet: f.evidence,
-    evidence: f.evidence,
-    explanation: f.explanation,
-    impact: f.verificationNote,
-    recommendation: f.remediationGuidance,
-    source: f.contributingAgents.join(" + "),
-    verificationStatus: toVerification(f.verificationStatus),
-    contributingAgents: f.contributingAgents.map(toAgent),
-    mergedFindingIds: f.mergedFindingIds,
-    repairEligibility: f.repairEligible ? "auto_fixable" : "manual_review",
-    repairEligibilityReason: f.manualReviewRequired ? "Requires human review or manual refactoring/dependency alignment." : "Bounded deterministic transformation candidate."
-  }));
+  return findings.map((f) => {
+    const hasRegisteredRepair = REGISTERED_DETERMINISTIC_REPAIR_RULES.has(f.ruleId);
+    const isAutoFixable = f.repairEligible && !f.manualReviewRequired && hasRegisteredRepair;
+    return {
+      id: f.findingId,
+      agent: toAgent(f.primaryAgent),
+      tool: `PRISM Deterministic ${f.primaryAgent.charAt(0).toUpperCase() + f.primaryAgent.slice(1)} Engine`,
+      ruleId: f.ruleId,
+      category: f.category,
+      title: f.title,
+      description: f.explanation,
+      severity: toSeverity(f.severity),
+      confidence: f.confidence >= 0.85 ? "high" : f.confidence >= 0.6 ? "medium" : "low",
+      confidenceScore: f.confidence,
+      filePath: f.filePath || "workspace",
+      startLine: f.startLine ?? 1,
+      endLine: f.endLine ?? (f.startLine ?? 1),
+      ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
+      ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
+      isChangedLine: f.isChangedLine,
+      snippet: f.evidence,
+      evidence: f.evidence,
+      explanation: f.explanation,
+      impact: f.verificationNote,
+      recommendation: f.remediationGuidance,
+      source: f.contributingAgents.join(" + "),
+      verificationStatus: toVerification(f.verificationStatus),
+      contributingAgents: f.contributingAgents.map(toAgent),
+      mergedFindingIds: f.mergedFindingIds,
+      repairEligibility: isAutoFixable ? "auto_fixable" : "manual_review",
+      repairEligibilityReason: isAutoFixable ? "Bounded deterministic transformation candidate." : f.manualReviewRequired || !f.repairEligible ? "Requires human review or manual refactoring/dependency alignment." : `No safe automatic repair strategy is registered for ${f.ruleId}; manual intervention required.`,
+      ...f.packageName ? { packageName: f.packageName } : {},
+      ...f.installedVersion ? { installedVersion: f.installedVersion } : {},
+      ...f.declaredConstraint ? { declaredConstraint: f.declaredConstraint } : {},
+      ...f.affectedRange ? { affectedRange: f.affectedRange } : {},
+      ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {},
+      ...f.advisoryId ? { advisoryId: f.advisoryId } : {},
+      ...f.advisorySource ? { advisorySource: f.advisorySource } : {},
+      ...f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {},
+      ...f.cveIds ? { cveIds: f.cveIds } : {},
+      ...f.cweIds ? { cweIds: f.cweIds } : {},
+      ...typeof f.cvssScore === "number" ? { cvssScore: f.cvssScore } : {},
+      ...f.cvssVersion ? { cvssVersion: f.cvssVersion } : {},
+      ...f.cvssVector ? { cvssVector: f.cvssVector } : {},
+      ...f.dependencyPath ? { dependencyPath: f.dependencyPath } : {},
+      ...f.lockfilePath ? { lockfilePath: f.lockfilePath } : {}
+    };
+  });
 }
-var SEVERITY_WEIGHT, SEVERITY_RANK2;
+var SEVERITY_WEIGHT, SEVERITY_RANK2, REGISTERED_DETERMINISTIC_REPAIR_RULES;
 var init_scoringAndHotspots = __esm({
   "server/agents/coordinator/scoringAndHotspots.ts"() {
+    init_repairRules();
     SEVERITY_WEIGHT = {
       critical: 24,
       high: 14,
@@ -17184,6 +17926,9 @@ var init_scoringAndHotspots = __esm({
       low: 3,
       informational: 4
     };
+    REGISTERED_DETERMINISTIC_REPAIR_RULES = new Set(
+      DETERMINISTIC_REPAIR_STRATEGIES.flatMap((s) => s.supportedRuleIds)
+    );
   }
 });
 
@@ -18265,7 +19010,7 @@ var init_astRepairEngine = __esm({
 });
 
 // server/agents/repair/patchValidator.ts
-import path13 from "node:path";
+import path14 from "node:path";
 function applyOperationsToContent(originalContent, operations) {
   const descending = [...operations].sort((a, b) => b.startOffset - a.startOffset);
   let text2 = originalContent;
@@ -18371,7 +19116,7 @@ function validatePostApplication(params) {
     checks.push("Modified file hash differs cleanly from original baseline.");
   }
   let syntaxValid = false;
-  const baseName = path13.posix.basename(params.plan.targetFile.replace(/\\/g, "/")).toLowerCase();
+  const baseName = path14.posix.basename(params.plan.targetFile.replace(/\\/g, "/")).toLowerCase();
   if (params.language === "typescript" || params.language === "tsx" || params.language === "javascript" || params.language === "jsx") {
     const reparsed = parseRawAstProgram(params.language, params.modifiedContent, params.plan.targetFile);
     if (reparsed.program && reparsed.syntaxErrors.length === 0) {
@@ -18422,13 +19167,13 @@ var init_patchValidator = __esm({
 });
 
 // server/agents/repair/dependencyRepairEngine.ts
-import path14 from "node:path";
+import path15 from "node:path";
 function escapeRegExp(s) {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 function tryBuildDependencyRepair(params) {
   const { finding, filePath, content } = params;
-  const baseName = path14.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const baseName = path15.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
   const isPkgJson = baseName === "package.json";
   const isReqTxt = baseName === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(baseName);
   if (finding.ruleId === "DEP-TRANSITIVE-001") {
@@ -18579,243 +19324,6 @@ var init_dependencyRepairEngine = __esm({
   "server/agents/repair/dependencyRepairEngine.ts"() {
     init_dependency();
     init_astRepairEngine();
-  }
-});
-
-// server/agents/repair/repairRules.ts
-var REPAIR_ENGINE_VERSION, DETERMINISTIC_REPAIR_STRATEGIES, REPAIR_STRATEGY_BY_ID;
-var init_repairRules = __esm({
-  "server/agents/repair/repairRules.ts"() {
-    REPAIR_ENGINE_VERSION = "2026.12-repair-v7";
-    DETERMINISTIC_REPAIR_STRATEGIES = [
-      {
-        strategyId: "REP-SEC-TLS",
-        version: "7.0.0",
-        name: "Enforce strict TLS certificate verification",
-        supportedRuleIds: ["SEC-TLS-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Target AST node is an ObjectProperty with key `rejectUnauthorized` and literal boolean `false`.",
-          "Original source slice matches exact AST node range."
-        ],
-        postconditions: [
-          "Target ObjectProperty value becomes boolean literal `true`.",
-          "Modified file re-parses cleanly without syntax errors."
-        ],
-        validationSteps: ["AST pre-match", "Hash match", "Babel re-parse", "Postcondition literal check"],
-        limitations: ["Self-signed local test servers must supply a CA bundle cleanly after enabling verification."]
-      },
-      {
-        strategyId: "REP-SEC-CRYPTO",
-        version: "7.0.0",
-        name: "Upgrade weak hash primitive literal to SHA-256",
-        supportedRuleIds: ["SEC-CRYPTO-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          'Call expression targets crypto.createHash(...) with literal argument `"md5"` or `"sha1"`.',
-          "Finding does not involve legacy interoperability digest contract requiring manual flag."
-        ],
-        postconditions: [
-          'Hash algorithm literal replaced with `"sha256"`.',
-          "Modified file re-parses without syntax errors."
-        ],
-        validationSteps: ["AST CallExpression verification", "StringLiteral check", "Babel re-parse"],
-        limitations: ["Does not rewrite password hashing (bcrypt/argon2) or downstream persisted digest comparisons."]
-      },
-      {
-        strategyId: "REP-SEC-SQLI",
-        version: "7.0.0",
-        name: "Convert interpolated SQL template literal to parameterized `.query(sql, params)`",
-        supportedRuleIds: ["SEC-SQLI-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Sink is a direct `CallExpression` calling `.query(...)` or `.execute(...)` with a single `TemplateLiteral` argument.",
-          "All template expressions are pure non-spreading expressions inside SQL value context."
-        ],
-        postconditions: [
-          'Call becomes parameterized `.query("... ? ...", [args])`.',
-          "Modified file parses cleanly with Babel."
-        ],
-        validationSteps: ["AST CallExpression `.query`/`.execute` guard", "Single TemplateLiteral check", "Babel re-parse"],
-        limitations: ["Custom database wrappers, string `+` builders across lines, or dynamic table/column identifiers require manual review."]
-      },
-      {
-        strategyId: "REP-SEC-SECRET",
-        version: "7.0.0",
-        name: 'Replace hardcoded literal secret with `process.env.<NAME> ?? ""` lookup',
-        supportedRuleIds: ["SEC-SECRET-001", "SEC-SECRET-002"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Target AST node is a `VariableDeclarator` with an `Identifier` name and `StringLiteral` hardcoded credential initializer."
-        ],
-        postconditions: [
-          'Literal replaced by `process.env.<UPPER_NAME> ?? ""` expression.',
-          "Original credential literal is removed and code re-parses cleanly."
-        ],
-        validationSteps: ["VariableDeclarator + StringLiteral AST check", "Credential absence check", "Babel re-parse"],
-        limitations: ["Operator must configure the corresponding environment variable at runtime; object-property secrets are left for manual review."]
-      },
-      {
-        strategyId: "REP-QUAL-VAR",
-        version: "7.0.0",
-        name: "Modernize `var` or invariant `let` declaration to `const`",
-        supportedRuleIds: ["QUAL-VAR-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Declaration is an initialized `var` or `let` with Identifier binding and zero reassignments/updates in enclosing scope.",
-          "Not declared inside a `for(init; ...)` header with loop-var mutation."
-        ],
-        postconditions: [
-          "Declaration keyword rewritten cleanly to `const` (or `let` for reassigned `var` within block scope).",
-          "Modified file parses cleanly without syntax errors."
-        ],
-        validationSteps: ["VariableDeclaration AST kind check", "Scope reassignment proof", "Babel re-parse"],
-        limitations: ["Variables hoisted across nested blocks before declaration are kept conservative."]
-      },
-      {
-        strategyId: "REP-QUAL-DEAD",
-        version: "7.0.0",
-        name: "Remove provably unreachable trailing statements after terminator",
-        supportedRuleIds: ["QUAL-DEAD-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Finding specifies unreachable trailing statement(s) inside a `BlockStatement` after `return`/`throw`/`break`/`continue`.",
-          "None of the removed AST nodes are hoisted `FunctionDeclaration`s or TS type declarations."
-        ],
-        postconditions: [
-          "Unreachable trailing statement slice is removed cleanly.",
-          "Modified file re-parses with valid syntax."
-        ],
-        validationSteps: ["Terminating statement precedence check", "Hoisting exclusion verify", "Babel re-parse"],
-        limitations: ["Unused top-level internal functions require manual confirmation in case of dynamic reflection."]
-      },
-      {
-        strategyId: "REP-QUAL-DEBUG",
-        version: "7.0.0",
-        name: "Remove stray `debugger` or standalone `console.log`/`console.debug` statement",
-        supportedRuleIds: ["QUAL-DEBUG-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Target node is an isolated `DebuggerStatement` or standalone `ExpressionStatement` wrapping `console.log(...)` / `console.debug(...)`.",
-          "Not a comment-only TODO/FIXME marker and not a CLI script."
-        ],
-        postconditions: [
-          "Debug statement is deleted without leaving broken control flow.",
-          "Modified file re-parses cleanly."
-        ],
-        validationSteps: ["AST statement isolation check", "Babel re-parse"],
-        limitations: ["Does not strip multi-line commented TODO/FIXME markers or return-value uses."]
-      },
-      {
-        strategyId: "REP-QUAL-TYPE",
-        version: "7.0.0",
-        name: "Replace explicit TypeScript `any` with safer `unknown`",
-        supportedRuleIds: ["QUAL-TYPE-001"],
-        supportedLanguages: ["typescript", "tsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Exact AST node is a single `TSAnyKeyword` within a `: any` type annotation or `as any` cast.",
-          "Not a comment directive (`@ts-ignore`) or double cast."
-        ],
-        postconditions: [
-          "Exact `any` token replaced by `unknown`.",
-          "Modified TypeScript source re-parses cleanly."
-        ],
-        validationSteps: ["TSAnyKeyword exact offset check", "Babel TS re-parse"],
-        limitations: ["Downstream call sites accessing untyped properties may require explicit type-guard narrowing afterward."]
-      },
-      {
-        strategyId: "REP-PERF-STRING-CLONE",
-        version: "7.0.0",
-        name: "Replace `JSON.parse(JSON.stringify(x))` with `structuredClone(x)`",
-        supportedRuleIds: ["PERF-STRING-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "low",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Target AST node is `JSON.parse(JSON.stringify(arg))` with 1 argument each."
-        ],
-        postconditions: [
-          "Call rewritten to `structuredClone(arg)`.",
-          "Modified file re-parses cleanly."
-        ],
-        validationSteps: ["Nested CallExpression AST structure check", "Babel re-parse"],
-        limitations: ["`structuredClone` throws on non-cloneable function properties instead of silently stripping them like `JSON.stringify`."]
-      },
-      {
-        strategyId: "REP-PERF-ARRAY-SPREAD",
-        version: "7.0.0",
-        name: "Replace loop `arr = [...arr, item]` copy with in-place `arr.push(item)`",
-        supportedRuleIds: ["PERF-ARRAY-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Enclosing `ExpressionStatement` assigns `ident = [...ident, singleExpr]` where LHS matches spread target."
-        ],
-        postconditions: [
-          "Statement rewritten to `ident.push(singleExpr)`.",
-          "Modified file re-parses cleanly."
-        ],
-        validationSteps: ["ExpressionStatement + ArrayExpression SpreadElement AST check", "Babel re-parse"],
-        limitations: ["Assumes external aliases do not rely on array identity change inside the loop iteration."]
-      },
-      {
-        strategyId: "REP-PERF-ASYNC-ALL",
-        version: "7.0.0",
-        name: "Parallelize consecutive independent `await` declarations via `Promise.all`",
-        supportedRuleIds: ["PERF-ASYNC-001"],
-        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          "2+ consecutive `const x = await expr;` declarations in the same `BlockStatement` with zero cross-binding dependencies."
-        ],
-        postconditions: [
-          "Statements consolidated into `const [x, y] = await Promise.all([expr1, expr2]);`.",
-          "Modified file re-parses cleanly."
-        ],
-        validationSteps: ["Consecutive Await VariableDeclaration independence proof", "Babel re-parse"],
-        limitations: ["Assumes independent calls do not depend on strict ordering of hidden external side effects."]
-      },
-      {
-        strategyId: "REP-DEP-MANIFEST",
-        version: "7.0.0",
-        name: "Upgrade compatible direct dependency constraint to advisory fixed version",
-        supportedRuleIds: ["DEP-VULN-001"],
-        supportedLanguages: ["json", "python"],
-        riskLevel: "medium",
-        requiresHumanApproval: true,
-        preconditions: [
-          "Direct dependency inside supported manifest (`package.json` or `requirements*.txt`).",
-          "Verified `fixedVersion` present in finding metadata and upgrade passes `assessUpgradeCompatibility()` (non-major)."
-        ],
-        postconditions: [
-          "Manifest dependency pin/range updated to `^fixedVersion` (npm) or `==fixedVersion` (PyPI).",
-          "Manifest re-parses cleanly without syntax corruption."
-        ],
-        validationSteps: ["Major-version safety guard", "Exact manifest key match", "JSON/manifest re-parse"],
-        limitations: ["Does not update lockfiles (`package-lock.json`) automatically; run package manager install cleanly afterward."]
-      }
-    ];
-    REPAIR_STRATEGY_BY_ID = new Map(
-      DETERMINISTIC_REPAIR_STRATEGIES.map((s) => [s.strategyId, s])
-    );
   }
 });
 
@@ -20406,8 +20914,8 @@ var init_securityVerifier = __esm({
 });
 
 // server/agents/verification/snapshotComparator.ts
-import fs7 from "node:fs/promises";
-import path15 from "node:path";
+import fs8 from "node:fs/promises";
+import path16 from "node:path";
 function buildNormalizedWorkspaceMap(rawFiles, label) {
   const filesByPath = /* @__PURE__ */ new Map();
   const hashesByPath = /* @__PURE__ */ new Map();
@@ -20441,24 +20949,24 @@ async function verifyDirectorySymlinkSafety(rootDir, relPaths) {
   const errors = [];
   let realRoot;
   try {
-    realRoot = await fs7.realpath(rootDir);
+    realRoot = await fs8.realpath(rootDir);
   } catch (err) {
     errors.push(
       `Unable to resolve workspace root "${rootDir}": ${err instanceof Error ? err.message : "unknown error"}`
     );
     return errors;
   }
-  const prefix = realRoot.endsWith(path15.sep) ? realRoot : `${realRoot}${path15.sep}`;
+  const prefix = realRoot.endsWith(path16.sep) ? realRoot : `${realRoot}${path16.sep}`;
   for (const rel of relPaths) {
-    const abs = path15.resolve(realRoot, rel);
+    const abs = path16.resolve(realRoot, rel);
     if (!abs.startsWith(prefix) && abs !== realRoot) {
       errors.push(`Path "${rel}" resolves outside workspace root.`);
       continue;
     }
     try {
-      const st = await fs7.lstat(abs);
+      const st = await fs8.lstat(abs);
       if (st.isSymbolicLink()) {
-        const targetReal = await fs7.realpath(abs);
+        const targetReal = await fs8.realpath(abs);
         if (targetReal !== realRoot && !targetReal.startsWith(prefix)) {
           errors.push(`Symlink escape detected at "${rel}" pointing outside workspace root.`);
         }
@@ -20606,9 +21114,9 @@ var init_snapshotComparator = __esm({
 
 // server/agents/verification/testRunner.ts
 import { spawn } from "node:child_process";
-import fs8 from "node:fs/promises";
-import os from "node:os";
-import path16 from "node:path";
+import fs9 from "node:fs/promises";
+import os2 from "node:os";
+import path17 from "node:path";
 function buildSanitizedChildEnv() {
   const safeKeys = [
     "PATH",
@@ -20775,18 +21283,18 @@ async function runSingleIsolatedTestSnapshot(params) {
       blockedReason: "No isolated runnable test files supplied inside workspace snapshot."
     };
   }
-  const tmpRoot = await fs8.mkdtemp(path16.join(os.tmpdir(), "prism-verify-sandbox-"));
+  const tmpRoot = await fs9.mkdtemp(path17.join(os2.tmpdir(), "prism-verify-sandbox-"));
   const t0 = Date.now();
   try {
-    const realTmp = await fs8.realpath(tmpRoot);
-    const prefix = realTmp.endsWith(path16.sep) ? realTmp : `${realTmp}${path16.sep}`;
+    const realTmp = await fs9.realpath(tmpRoot);
+    const prefix = realTmp.endsWith(path17.sep) ? realTmp : `${realTmp}${path17.sep}`;
     for (const f of params.files) {
       const norm = normalizePosixPath(f.path);
       if (!norm) continue;
-      const dest = path16.resolve(realTmp, norm);
+      const dest = path17.resolve(realTmp, norm);
       if (!dest.startsWith(prefix)) continue;
-      await fs8.mkdir(path16.dirname(dest), { recursive: true });
-      await fs8.writeFile(dest, f.content, "utf8");
+      await fs9.mkdir(path17.dirname(dest), { recursive: true });
+      await fs9.writeFile(dest, f.content, "utf8");
     }
     const args = ["--test", ...validTestPaths];
     const cmdLabel = `node ${args.join(" ")}`;
@@ -20862,7 +21370,7 @@ async function runSingleIsolatedTestSnapshot(params) {
       });
     });
   } finally {
-    await fs8.rm(tmpRoot, { recursive: true, force: true }).catch(() => {
+    await fs9.rm(tmpRoot, { recursive: true, force: true }).catch(() => {
     });
   }
 }
@@ -23122,12 +23630,27 @@ function findLineForString(content, needle) {
   return idx >= 0 ? idx + 1 : 1;
 }
 function mapCvssOrTextSeverity(vuln) {
-  const dbSev = (vuln.database_specific?.severity || "").toUpperCase();
+  const dbSev = (vuln.database_specific?.severity || "").trim().toUpperCase();
   if (dbSev === "CRITICAL") return "critical";
   if (dbSev === "HIGH") return "high";
   if (dbSev === "MODERATE" || dbSev === "MEDIUM") return "medium";
   if (dbSev === "LOW") return "low";
-  return "high";
+  if (Array.isArray(vuln.severity)) {
+    for (const s of vuln.severity) {
+      if (typeof s?.score === "string") {
+        const parsed = computeCvssV3BaseScore(s.score);
+        if (parsed) {
+          const mapped = severityFromCvssScore(parsed.score);
+          return mapped === "informational" ? "low" : mapped;
+        }
+      }
+    }
+  }
+  if (typeof vuln.database_specific?.cvss?.score === "number") {
+    const mapped = severityFromCvssScore(vuln.database_specific.cvss.score);
+    return mapped === "informational" ? "low" : mapped;
+  }
+  return "medium";
 }
 async function scanDependenciesWithOsv(files) {
   const specs = [];
@@ -23219,6 +23742,23 @@ async function scanDependenciesWithOsv(files) {
           if (fixedVersion) break;
         }
         const summary = (vuln.summary || vuln.details || "Known security vulnerability advisory.").replace(/\s+/g, " ").trim().slice(0, 200);
+        const cveIds = Array.from(new Set([vuln.id, ...vuln.aliases || []].filter((x) => /^CVE-/i.test(x))));
+        const cweIds = Array.isArray(vuln.database_specific?.cwe_ids) ? vuln.database_specific.cwe_ids : void 0;
+        let cvssScore = vuln.database_specific?.cvss?.score;
+        let cvssVersion = vuln.database_specific?.cvss?.version;
+        let cvssVector;
+        for (const s of vuln.severity || []) {
+          if (typeof s?.score === "string") {
+            const parsed = computeCvssV3BaseScore(s.score);
+            if (parsed) {
+              cvssVector = s.score;
+              cvssScore = cvssScore ?? parsed.score;
+              cvssVersion = cvssVersion ?? parsed.version;
+              break;
+            }
+          }
+        }
+        const refUrl = vuln.references?.find((r) => typeof r.url === "string" && r.url.includes("github.com/advisories/"))?.url || vuln.references?.find((r) => r.type === "ADVISORY" && typeof r.url === "string")?.url || (/^GHSA-/i.test(vuln.id) ? `https://github.com/advisories/${encodeURIComponent(vuln.id)}` : `https://osv.dev/vulnerability/${encodeURIComponent(vuln.id)}`);
         advisories.push({
           packageName: spec.name,
           version: spec.version,
@@ -23226,24 +23766,42 @@ async function scanDependenciesWithOsv(files) {
           severity,
           advisoryId: vuln.id,
           summary,
-          ...fixedVersion ? { fixedVersion } : {}
+          ...fixedVersion ? { fixedVersion } : {},
+          advisoryUrl: refUrl,
+          ...cveIds.length > 0 ? { cveIds } : {},
+          ...cweIds && cweIds.length > 0 ? { cweIds } : {},
+          ...typeof cvssScore === "number" ? { cvssScore } : {},
+          ...cvssVersion ? { cvssVersion } : {},
+          ...cvssVector ? { cvssVector } : {}
         });
-        findings.push(
-          makeFinding({
-            agent: "dependencies",
-            tool: "OSV.dev Dependency Check",
-            ruleId: vuln.id,
-            title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
-            description: summary,
-            severity,
-            confidence: "high",
-            filePath: spec.filePath,
-            startLine: spec.line,
-            endLine: spec.line,
-            snippet: `"${spec.name}": "${spec.version}"`,
-            recommendation: fixedVersion ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.` : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`
-          })
-        );
+        const baseDepFinding = makeFinding({
+          agent: "dependencies",
+          tool: "OSV.dev Dependency Check",
+          ruleId: vuln.id,
+          title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
+          description: summary,
+          severity,
+          confidence: "high",
+          filePath: spec.filePath,
+          startLine: spec.line,
+          endLine: spec.line,
+          snippet: `"${spec.name}": "${spec.version}"`,
+          recommendation: fixedVersion ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.` : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`
+        });
+        findings.push({
+          ...baseDepFinding,
+          packageName: spec.name,
+          installedVersion: spec.version,
+          advisoryId: vuln.id,
+          advisorySource: "osv.dev/v1",
+          advisoryUrl: refUrl,
+          ...fixedVersion ? { fixedVersion } : {},
+          ...cveIds.length > 0 ? { cveIds } : {},
+          ...cweIds && cweIds.length > 0 ? { cweIds } : {},
+          ...typeof cvssScore === "number" ? { cvssScore } : {},
+          ...cvssVersion ? { cvssVersion } : {},
+          ...cvssVector ? { cvssVector } : {}
+        });
       }
     });
     return { status: "checked", findings, advisories };
@@ -23659,7 +24217,20 @@ function validateCodeSyntaxAndStructure(filePath, fixedContent, originalContent)
     } catch (err) {
       errors.push(`Invalid JSON syntax: ${err instanceof Error ? err.message : "parse error"}`);
     }
-  } else if (["ts", "tsx", "js", "jsx", "mjs", "cjs", "java", "c", "h", "cpp", "cc", "cxx", "hpp", "go", "rs", "cs", "kt", "kts", "swift", "dart", "php", "css", "scss", "less"].includes(ext)) {
+  } else if (["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"].includes(ext)) {
+    const astLang = ext === "tsx" ? "tsx" : ext === "jsx" ? "jsx" : ext === "ts" || ext === "mts" || ext === "cts" ? "typescript" : "javascript";
+    const parsed = parseRawAstProgram(astLang, fixedContent, filePath);
+    if (!parsed.program || parsed.syntaxErrors.length > 0) {
+      for (const se of parsed.syntaxErrors.slice(0, 3)) {
+        errors.push(`Syntax error at line ${se.line}:${se.column}: ${se.message}`);
+      }
+      if (errors.length === 0) {
+        errors.push("Modified JS/TS file failed AST syntax validation.");
+      }
+    } else {
+      checks.push(`Babel AST parse validation passed (${astLang})`);
+    }
+  } else if (["java", "c", "h", "cpp", "cc", "cxx", "hpp", "go", "rs", "cs", "kt", "kts", "swift", "dart", "php", "css", "scss", "less"].includes(ext)) {
     const delimErrors = checkBalancedDelimiters2(fixedContent, {
       cStyleComments: true,
       cStyleLineComments: ext !== "css",
@@ -24785,6 +25356,8 @@ var init_codeAnalysisEngine = __esm({
     init_groq();
     init_groqService();
     init_teamUtils();
+    init_astParser();
+    init_advisoryAnalyzer();
     init_agentSchemas();
     init_specialistAgents();
     init_coordinator2();
@@ -24857,9 +25430,9 @@ def normalize_audit_row(entry: dict):
       }
     ].map((f) => ({ ...f, size: f.content.length }));
     RULE_ENGINE_VERSION = "2026-12-v1";
-    MAX_ANALYZE_FILES = 75;
-    MAX_FILE_CHARS = 9e4;
-    MAX_TOTAL_CHARS = 18e5;
+    MAX_ANALYZE_FILES = Math.max(100, Number.parseInt(process.env.PRISM_MAX_ANALYZE_FILES || "400", 10) || 400);
+    MAX_FILE_CHARS = Math.max(9e4, Number.parseInt(process.env.PRISM_MAX_FILE_CHARS || "500000", 10) || 5e5);
+    MAX_TOTAL_CHARS = Math.max(18e5, Number.parseInt(process.env.PRISM_MAX_ANALYSIS_CHARS || "8000000", 10) || 8e6);
     MAX_CACHE_ENTRIES = 600;
     MAX_GITHUB_FILES = 60;
     MAX_GITHUB_TOTAL_BYTES = 15e5;
@@ -25325,8 +25898,8 @@ var init_auth = __esm({
 
 // server/teamDocsStore.ts
 import crypto15 from "node:crypto";
-import fs9 from "node:fs";
-import path17 from "node:path";
+import fs10 from "node:fs";
+import path18 from "node:path";
 function getEnvEmailsForMember(key) {
   const map = {
     priyatham: ["nani68629@gmail.com"],
@@ -25466,23 +26039,23 @@ function hydrateStore3(store, parsed) {
 }
 function loadFromDisk3(store) {
   try {
-    if (!fs9.existsSync(DB_FILE3)) return;
-    const raw = fs9.readFileSync(DB_FILE3, "utf8");
+    if (!fs10.existsSync(DB_FILE3)) return;
+    const raw = fs10.readFileSync(DB_FILE3, "utf8");
     hydrateStore3(store, JSON.parse(raw));
   } catch {
   }
 }
 function persistToDisk3(store) {
   try {
-    const resolvedDb = path17.resolve(DB_FILE3);
-    if (!resolvedDb.startsWith(DATA_DIR5 + path17.sep)) return;
-    if (!fs9.existsSync(DATA_DIR5)) {
-      fs9.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
+    const resolvedDb = path18.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR5 + path18.sep)) return;
+    if (!fs10.existsSync(DATA_DIR5)) {
+      fs10.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
     }
     const payload = serializeStore3(store);
     const tmpFile = `${resolvedDb}.${crypto15.randomBytes(6).toString("hex")}.tmp`;
-    fs9.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs9.renameSync(tmpFile, resolvedDb);
+    fs10.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs10.renameSync(tmpFile, resolvedDb);
   } catch {
   }
 }
@@ -25551,11 +26124,11 @@ async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
   store.blobsByKey.set(storageKey, { mimeType, dataBase64, size: buffer.length });
   try {
     const dir = getTeamBlobDir();
-    if (!fs9.existsSync(dir)) fs9.mkdirSync(dir, { recursive: true, mode: 448 });
+    if (!fs10.existsSync(dir)) fs10.mkdirSync(dir, { recursive: true, mode: 448 });
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path17.resolve(dir, safeKey);
-    if (target.startsWith(dir + path17.sep)) {
-      fs9.writeFileSync(target, buffer, { mode: 384 });
+    const target = path18.resolve(dir, safeKey);
+    if (target.startsWith(dir + path18.sep)) {
+      fs10.writeFileSync(target, buffer, { mode: 384 });
     }
   } catch {
   }
@@ -25569,9 +26142,9 @@ function fileGetDocumentBlob(storageKey) {
   try {
     const dir = getTeamBlobDir();
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path17.resolve(dir, safeKey);
-    if (target.startsWith(dir + path17.sep) && fs9.existsSync(target)) {
-      return { mimeType: "application/octet-stream", buffer: fs9.readFileSync(target) };
+    const target = path18.resolve(dir, safeKey);
+    if (target.startsWith(dir + path18.sep) && fs10.existsSync(target)) {
+      return { mimeType: "application/octet-stream", buffer: fs10.readFileSync(target) };
     }
   } catch {
   }
@@ -25866,8 +26439,8 @@ var init_teamDocsStore = __esm({
     init_teamUtils();
     KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
     isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path17.resolve(process.cwd(), ".data");
-    DB_FILE3 = path17.join(DATA_DIR5, "prism-team-db.json");
+    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path18.resolve(process.cwd(), ".data");
+    DB_FILE3 = path18.join(DATA_DIR5, "prism-team-db.json");
     globalRef5 = globalThis;
   }
 });
@@ -26476,8 +27049,8 @@ var init_teamRepository = __esm({
 });
 
 // server/teamService.ts
-import fs10 from "node:fs";
-import path18 from "node:path";
+import fs11 from "node:fs";
+import path19 from "node:path";
 function getTeamRepo() {
   if (!teamRepoPromise) {
     teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
@@ -26846,7 +27419,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
   if (repoDocsSyncedOnce) return;
   repoDocsSyncedOnce = true;
   ensureTeamDirectoryStructure();
-  const repoRoot = path18.resolve(process.cwd());
+  const repoRoot = path19.resolve(process.cwd());
   const candidates = [
     {
       id: "imp_repo_team_partition",
@@ -26917,16 +27490,16 @@ async function syncVerifiedRepoDocsIfNeeded() {
     const existingIds = new Set(existingDocs.map((d) => d.id));
     for (const item of candidates) {
       if (existingIds.has(item.id)) continue;
-      const absPath = path18.resolve(repoRoot, item.relPath);
-      if (!absPath.startsWith(repoRoot + path18.sep) || !fs10.existsSync(absPath)) continue;
-      const rawContent = fs10.readFileSync(absPath, "utf8");
+      const absPath = path19.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path19.sep) || !fs11.existsSync(absPath)) continue;
+      const rawContent = fs11.readFileSync(absPath, "utf8");
       if (!rawContent.trim()) continue;
       await createTeamDocument({
         id: item.id,
         memberKey: item.memberKey,
         subfolder: item.subfolder,
         title: item.title,
-        fileName: path18.basename(item.relPath),
+        fileName: path19.basename(item.relPath),
         docType: "markdown",
         mimeType: "text/markdown; charset=utf-8",
         content: rawContent,
@@ -28360,8 +28933,8 @@ var init_teamRoutes = __esm({
 
 // server/githubConnectionStore.ts
 import crypto16 from "node:crypto";
-import fs11 from "node:fs";
-import path19 from "node:path";
+import fs12 from "node:fs";
+import path20 from "node:path";
 function getStore4() {
   if (!globalRef6.__prismGitHubConnStore) {
     globalRef6.__prismGitHubConnStore = {
@@ -28381,14 +28954,14 @@ function getStore4() {
   return store;
 }
 function getDbFilePath(store) {
-  return path19.join(store.dataDir, "prism-github-connections.json");
+  return path20.join(store.dataDir, "prism-github-connections.json");
 }
 function getLocalKeyFilePath(store) {
-  return path19.join(store.dataDir, ".prism-github-enc.key");
+  return path20.join(store.dataDir, ".prism-github-enc.key");
 }
 function ensureDataDir(dir) {
-  if (!fs11.existsSync(dir)) {
-    fs11.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!fs12.existsSync(dir)) {
+    fs12.mkdirSync(dir, { recursive: true, mode: 448 });
   }
 }
 function getTokenEncryptionKey() {
@@ -28404,15 +28977,15 @@ function getTokenEncryptionKey() {
     try {
       ensureDataDir(store.dataDir);
       const keyFile = getLocalKeyFilePath(store);
-      if (fs11.existsSync(keyFile)) {
-        const hex = fs11.readFileSync(keyFile, "utf8").trim();
+      if (fs12.existsSync(keyFile)) {
+        const hex = fs12.readFileSync(keyFile, "utf8").trim();
         if (/^[a-f0-9]{64}$/i.test(hex)) {
           store.fallbackKey = Buffer.from(hex, "hex");
           return store.fallbackKey;
         }
       }
       const generated = crypto16.randomBytes(32);
-      fs11.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
+      fs12.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
       store.fallbackKey = generated;
       return generated;
     } catch {
@@ -28488,8 +29061,8 @@ function hydrateStore4(store, parsed) {
 function loadFromDisk4(store) {
   try {
     const dbFile = getDbFilePath(store);
-    if (!fs11.existsSync(dbFile)) return;
-    const raw = fs11.readFileSync(dbFile, "utf8");
+    if (!fs12.existsSync(dbFile)) return;
+    const raw = fs12.readFileSync(dbFile, "utf8");
     if (!raw.trim()) return;
     const parsed = JSON.parse(raw);
     hydrateStore4(store, parsed);
@@ -28499,7 +29072,7 @@ function loadFromDisk4(store) {
 function persistToDisk4(store) {
   try {
     ensureDataDir(store.dataDir);
-    fs11.writeFileSync(getDbFilePath(store), JSON.stringify(serializeStore4(store), null, 2), {
+    fs12.writeFileSync(getDbFilePath(store), JSON.stringify(serializeStore4(store), null, 2), {
       encoding: "utf8",
       mode: 384
     });
@@ -28845,7 +29418,7 @@ var init_githubConnectionStore = __esm({
   "server/githubConnectionStore.ts"() {
     init_authStore();
     isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DEFAULT_DATA_DIR = isVercel6 ? "/tmp/prism-ai-data" : path19.resolve(process.cwd(), ".data");
+    DEFAULT_DATA_DIR = isVercel6 ? "/tmp/prism-ai-data" : path20.resolve(process.cwd(), ".data");
     STATE_TTL_MS2 = 10 * 60 * 1e3;
     MAX_PENDING_STATES2 = 500;
     MAX_CONSUMED_JTIS = 2e3;
@@ -30221,9 +30794,18 @@ var init_githubService = __esm({
   "server/githubService.ts"() {
     init_githubConnectionStore();
     GITHUB_API_BASE = "https://api.github.com";
-    MAX_SINGLE_FILE_BYTES = 512 * 1024;
-    MAX_IMPORT_FILES = 250;
-    MAX_IMPORT_TOTAL_BYTES = 5 * 1024 * 1024;
+    MAX_SINGLE_FILE_BYTES = Math.max(
+      128 * 1024,
+      (Number.parseInt(process.env.PRISM_GITHUB_MAX_FILE_KB || "1024", 10) || 1024) * 1024
+    );
+    MAX_IMPORT_FILES = Math.max(
+      100,
+      Number.parseInt(process.env.PRISM_GITHUB_MAX_FILES || "250", 10) || 250
+    );
+    MAX_IMPORT_TOTAL_BYTES = Math.max(
+      5 * 1024 * 1024,
+      (Number.parseInt(process.env.PRISM_GITHUB_MAX_TOTAL_MB || "24", 10) || 24) * 1024 * 1024
+    );
     MAX_TREE_SUBTREE_CALLS = 35;
     MAX_SYNC_DIFF_CONTENT_FILES = 30;
     BLOB_DOWNLOAD_CONCURRENCY = 6;
@@ -30945,11 +31527,15 @@ function createAuthApp() {
   app.disable("x-powered-by");
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "512kb" });
-  const codeStudioJsonParser = express.json({ limit: "12mb" });
+  const uploadCfg = getUploadImportConfig();
+  const codeStudioJsonParser = express.json({ limit: uploadCfg.requestJsonBodyLimit });
+  const chunkRawParser = express.raw({ type: "application/octet-stream", limit: "10mb" });
   const teamUploadJsonParser = express.json({ limit: "6mb" });
   const webhookRawParser = express.raw({ type: "application/json", limit: "256kb" });
   app.use((req, res, next) => {
-    if (req.path === "/api/code/github/webhook") {
+    if (req.path.startsWith("/api/code/import/session/") && req.path.endsWith("/chunk")) {
+      chunkRawParser(req, res, next);
+    } else if (req.path === "/api/code/github/webhook") {
       webhookRawParser(req, res, next);
     } else if (req.path === "/api/team/docs/upload") {
       teamUploadJsonParser(req, res, next);
@@ -32456,7 +33042,18 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         signal: abortController.signal
       });
       const coord = result.coordinator;
-      const legacyFindings = toLegacyCodeFindings(coord.findings);
+      const prePlanBatch = createDeterministicRepairPlan({ coordinatorReport: coord, files });
+      const preCandById = new Map(prePlanBatch.candidates.map((c) => [c.findingId, c]));
+      const legacyFindings = toLegacyCodeFindings(coord.findings).map((lf) => {
+        const cand = preCandById.get(lf.id);
+        if (!cand) return lf;
+        const isAuto = cand.eligibility === "auto_repair_eligible";
+        return {
+          ...lf,
+          repairEligibility: isAuto ? "auto_fixable" : "manual_review",
+          repairEligibilityReason: cand.eligibilityExplanation
+        };
+      });
       const mapAgentKey = (id) => id === "dependency" ? "dependencies" : id;
       for (const st of coord.agentStatuses) {
         const uiAgent = mapAgentKey(st.agentId);
@@ -32496,7 +33093,14 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         vulnerabilityId: f.advisoryId || f.ruleId,
         summary: f.title,
         severity: f.severity === "informational" ? "low" : f.severity,
-        ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}
+        ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {},
+        ...f.advisoryUrl ? { advisoryUrl: f.advisoryUrl } : {},
+        ...f.cveIds ? { cveIds: f.cveIds } : {},
+        ...f.cweIds ? { cweIds: f.cweIds } : {},
+        ...typeof f.cvssScore === "number" ? { cvssScore: f.cvssScore } : {},
+        ...f.cvssVersion ? { cvssVersion: f.cvssVersion } : {},
+        ...f.cvssVector ? { cvssVector: f.cvssVector } : {},
+        ...f.affectedRange ? { affectedRange: f.affectedRange } : {}
       }));
       const depStatus = result.dependency?.advisoryStatus === "unavailable" ? "unavailable" : "checked";
       const report = {
@@ -32945,6 +33549,126 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       return;
     }
     res.json({ ok: true, workspace });
+  });
+  app.get("/api/code/import/config", requireAuth, (_req, res) => {
+    res.json({ ok: true, config: getUploadImportConfig() });
+  });
+  app.post("/api/code/import/session", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const archiveName = typeof req.body?.archiveName === "string" ? req.body.archiveName.trim() : "repository.zip";
+    const totalCompressedBytes = Number(req.body?.totalCompressedBytes || 0);
+    if (!Number.isFinite(totalCompressedBytes) || totalCompressedBytes < 0) {
+      res.status(400).json({ error: "Valid archive byte size is required." });
+      return;
+    }
+    try {
+      const cfg = getUploadImportConfig();
+      const session = await createChunkedImportSession({
+        ownerUserId: user.id,
+        archiveName,
+        totalCompressedBytes,
+        config: cfg
+      });
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        chunkSizeBytes: cfg.maxRequestChunkBytes,
+        config: cfg
+      });
+    } catch (err) {
+      res.status(413).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Unable to start upload session."
+      });
+    }
+  });
+  app.post("/api/code/import/session/:sessionId/chunk", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const sessionId = typeof req.params?.sessionId === "string" ? req.params.sessionId.trim() : "";
+    const buf = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!sessionId || buf.byteLength === 0) {
+      res.status(400).json({ error: "Session ID and binary chunk payload are required." });
+      return;
+    }
+    try {
+      const session = await appendImportSessionChunk({
+        sessionId,
+        ownerUserId: user.id,
+        chunk: buf
+      });
+      res.json({
+        ok: true,
+        receivedBytes: session.receivedBytes,
+        chunksReceived: session.chunksReceived
+      });
+    } catch (err) {
+      res.status(413).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Unable to store upload chunk."
+      });
+    }
+  });
+  app.post("/api/code/import/session/:sessionId/extract", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const sessionId = typeof req.params?.sessionId === "string" ? req.params.sessionId.trim() : "";
+    if (!sessionId) {
+      res.status(400).json({ error: "Session ID is required." });
+      return;
+    }
+    const abortController = new AbortController();
+    req.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const session = await extractChunkedImportSession({
+        sessionId,
+        ownerUserId: user.id,
+        signal: abortController.signal
+      });
+      res.json({
+        ok: true,
+        sessionId: session.sessionId,
+        extractedBytes: session.extractedBytes,
+        extractedFilesCount: session.extractedFilesCount,
+        files: session.indexedFiles,
+        skipped: session.skipped
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "Archive extraction failed."
+      });
+    }
+  });
+  app.get("/api/code/import/session/:sessionId/file", requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const sessionId = typeof req.params?.sessionId === "string" ? req.params.sessionId.trim() : "";
+    const relPath = typeof req.query?.path === "string" ? req.query.path : "";
+    if (!sessionId || !relPath) {
+      res.status(400).json({ error: "sessionId and path are required." });
+      return;
+    }
+    try {
+      const content = await readSessionExtractedFile({
+        sessionId,
+        ownerUserId: user.id,
+        relativePath: relPath
+      });
+      res.json({ ok: true, path: relPath, content });
+    } catch (err) {
+      res.status(404).json({
+        ok: false,
+        error: err instanceof Error ? err.message : "File not found in import session."
+      });
+    }
+  });
+  app.delete("/api/code/import/session/:sessionId", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    const sessionId = typeof req.params?.sessionId === "string" ? req.params.sessionId.trim() : "";
+    if (sessionId) {
+      await cleanupImportSession(sessionId, user.id);
+    }
+    res.json({ ok: true });
   });
   app.post("/api/code/verification/deterministic/run", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
@@ -34085,6 +34809,8 @@ var init_createAuthApp = __esm({
   "server/createAuthApp.ts"() {
     init_authStore();
     init_oauthProviders();
+    init_uploadConfig();
+    init_chunkedImportManager();
     init_emailDelivery();
     init_aiService();
     init_aiProviderChain();

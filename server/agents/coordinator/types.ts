@@ -49,9 +49,20 @@ export interface UnifiedCoordinatorFinding {
   detectionMethod: string;
   relatedFiles?: string[];
   packageName?: string;
+  installedVersion?: string;
+  declaredConstraint?: string;
+  affectedRange?: string;
   advisoryId?: string;
+  advisorySource?: string;
+  advisoryUrl?: string;
+  cveIds?: string[];
+  cweIds?: string[];
+  cvssScore?: number;
+  cvssVersion?: string;
+  cvssVector?: string;
   fixedVersion?: string;
   dependencyPath?: string[];
+  lockfilePath?: string;
 }
 
 export interface AgentRunStatus {

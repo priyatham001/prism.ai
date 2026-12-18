@@ -23,6 +23,7 @@ import {
   classifyFindingForRepair,
   detectPatchConflicts,
   formatRepairOutcomeLabel,
+  validatePatchBeforeApply,
 } from './repairUtils';
 
 interface FixAllPreviewModalProps {
@@ -124,12 +125,36 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
     [dirtyPaths, files, fixLedger, selectedFixes],
   );
 
+  const validationMap = useMemo(() => {
+    const map: Record<string, { valid: boolean; errors: string[] }> = {};
+    for (const item of readyItems) {
+      map[item.finding.id] = validatePatchBeforeApply({
+        fix: item.fix,
+        finding: item.finding,
+        currentFiles: files,
+        dirtyPaths,
+        baseContentSha: item.entry.baseContentSha,
+      });
+    }
+    return map;
+  }, [dirtyPaths, files, readyItems]);
+
+  const validationFailedCount = useMemo(
+    () =>
+      readyItems.filter((it) => validationMap[it.finding.id]?.valid === false).length +
+      failedItems.filter((it) => /syntax|brace|delimiter|validation|stale/i.test(it.error)).length,
+    [failedItems, readyItems, validationMap],
+  );
+
   const applicableFixes = useMemo(
     () =>
       selectedFixes.filter(
-        (f) => !conflictInfo.conflictingIds.has(f.findingId) && f.validation?.valid !== false,
+        (f) =>
+          !conflictInfo.conflictingIds.has(f.findingId) &&
+          validationMap[f.findingId]?.valid !== false &&
+          f.validation?.valid !== false,
       ),
-    [conflictInfo.conflictingIds, selectedFixes],
+    [conflictInfo.conflictingIds, selectedFixes, validationMap],
   );
 
   const filesToModify = useMemo(() => {
@@ -295,7 +320,8 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
                   const { finding, fix } = item;
                   const checked = isItemSelected(item);
                   const conflictReason = conflictInfo.byFindingId[finding.id];
-                  const syntaxInvalid = fix.validation?.valid === false;
+                  const itemPreCheck = validationMap[finding.id];
+                  const syntaxInvalid = fix.validation?.valid === false || itemPreCheck?.valid === false;
                   const isExpanded = Boolean(expandedIds[finding.id]);
 
                   return (
@@ -338,6 +364,11 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
                             <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
                               {fix.explanation}
                             </p>
+                            {syntaxInvalid && (
+                              <p className="text-[11px] text-rose-600 dark:text-rose-300 font-medium">
+                                Validation Failed: {(itemPreCheck?.errors?.length ? itemPreCheck.errors : fix.validation?.errors || ['Patch failed syntax/range validation.']).join(' · ')}
+                              </p>
+                            )}
                             {conflictReason && (
                               <p className="text-[11px] text-orange-600 dark:text-orange-300 font-medium">
                                 Conflict: {conflictReason}
