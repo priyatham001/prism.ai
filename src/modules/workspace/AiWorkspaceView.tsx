@@ -95,9 +95,11 @@ interface AiWorkspaceViewProps {
   voiceModalOpen: boolean;
   embedded?: boolean;
   floating?: boolean;
+  mainWorkspaceChat?: boolean;
   studioContext?: StudioSharedContext | null;
   onMinimize?: () => void;
   onClose?: () => void;
+  onStartNewChat?: () => void;
   onStreamingStateChange?: (streaming: boolean) => void;
   teamTasks?: TeamTaskRecord[];
   selectedTaskId?: string | null;
@@ -220,12 +222,14 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   voiceModalOpen,
   embedded = false,
   floating = false,
+  mainWorkspaceChat = false,
   studioContext = null,
   teamTasks = [],
   selectedTaskId = null,
   pendingQuickPrompt,
   onMinimize,
   onClose,
+  onStartNewChat,
   onStreamingStateChange,
   onModeChange,
   onSpeedChange,
@@ -281,7 +285,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const [floatingToolsOpen, setFloatingToolsOpen] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const shouldAutoScrollRef = useRef<boolean>(true);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
   const userAbortedRef = useRef<boolean>(false);
@@ -443,11 +449,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const hasMessages = Boolean(
     (activeConversation && activeConversation.messages.length > 0) ||
       visibleStreaming ||
-      visibleFailedTurn,
+      visibleFailedTurn ||
+      pendingQuickPrompt,
   );
 
-  // Sync mode when switching conversations
+  // Sync mode when switching conversations and reset auto-scroll to follow newly opened thread
   useEffect(() => {
+    shouldAutoScrollRef.current = true;
     if (activeConversation?.mode) {
       onModeChange(activeConversation.mode);
     }
@@ -461,8 +469,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
   }, [prompt, hasMessages]);
 
-  // Keep latest streaming tokens gently scrolled into view
+  // Auto-scroll only when the user is near the bottom (never force-scroll while reading older messages)
   useEffect(() => {
+    if (!shouldAutoScrollRef.current) return;
     messagesEndRef.current?.scrollIntoView({ behavior: visibleStreaming ? 'auto' : 'smooth' });
   }, [activeConversation?.messages.length, visibleStreaming?.text.length, visibleStreaming?.steps.length, visibleStreaming]);
 
@@ -638,6 +647,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 
       const convKey = convId ?? '__new__';
       inFlightRef.current = true;
+      shouldAutoScrollRef.current = true;
       stopDictation();
       setError(null);
       setFailedTurn((prev) => (prev && prev.conversationKey === convKey ? null : prev));
@@ -1407,7 +1417,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   ];
 
   const studioProviderBar = (
-    <div className="border-b border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/85 dark:bg-[#111419] px-3 py-2 shrink-0 space-y-2">
+    <div
+      className={`border-b px-3 py-2 shrink-0 space-y-2 ${
+        mainWorkspaceChat
+          ? 'border-zinc-200/75 dark:border-white/[0.08] bg-white/70 dark:bg-[#090d16]/55 backdrop-blur-md'
+          : 'border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/85 dark:bg-[#111419]'
+      }`}
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
           {providerModes.map((pm) => {
@@ -1437,7 +1453,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           {hasMessages && (
             <button
               type="button"
-              onClick={() => onSelectConversation(null)}
+              onClick={() => {
+                if (mainWorkspaceChat && onStartNewChat) {
+                  onStartNewChat();
+                } else {
+                  onSelectConversation(null);
+                }
+              }}
               title="Start a new AI thread"
               aria-label="Start a new AI thread"
               className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
@@ -1566,9 +1588,12 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
 
   return (
     <div
+      data-testid={mainWorkspaceChat ? 'main-chat-workspace' : undefined}
       className={`${
-floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
-      } flex flex-col bg-white dark:bg-[#0B0D10] min-h-0`}
+        floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
+      } flex flex-col min-h-0 overflow-hidden ${
+        mainWorkspaceChat ? 'bg-transparent' : 'bg-white dark:bg-[#0B0D10]'
+      }`}
     >
       {floating ? (
         <>
@@ -1723,15 +1748,30 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
       ) : (
         /* Active ChatGPT Conversation Thread + Sticky Bottom Composer */
         <>
-          <div className={`flex-1 overflow-y-auto ${floating ? 'px-3.5 pt-3.5 pb-4' : 'px-4 sm:px-6 pt-6 pb-8'}`}>
-            <div className={`max-w-[768px] mx-auto ${floating ? 'space-y-4' : 'space-y-7'}`}>
+          <div
+            ref={messagesScrollRef}
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              shouldAutoScrollRef.current =
+                el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+            }}
+            data-testid={mainWorkspaceChat ? 'main-chat-messages' : undefined}
+            className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden ${floating ? 'px-3.5 pt-3.5 pb-4' : 'px-4 sm:px-6 pt-6 pb-8'}`}
+          >
+            <div className={`max-w-[768px] mx-auto min-w-0 ${floating ? 'space-y-4' : 'space-y-6'}`}>
               {(activeConversation?.messages || []).map((msg, idx) => (
                 <div
                   key={msg.id}
-                  className={`prism-message-enter ${msg.role === 'user' ? 'flex justify-end' : 'flex justify-start'}`}
+                  className={`prism-message-enter min-w-0 ${msg.role === 'user' ? 'flex justify-end' : 'flex justify-start'}`}
                 >
                   {msg.role === 'user' ? (
-                    <div className="max-w-[78%] rounded-2xl bg-[#f4f4f4] dark:bg-[#171B22] dark:border dark:border-[#272D36] text-zinc-900 dark:text-[#F4F6F8] px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap">
+                    <div
+                      className={`max-w-[82%] sm:max-w-[78%] rounded-2xl text-zinc-900 dark:text-[#F4F6F8] px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
+                        mainWorkspaceChat
+                          ? 'bg-white/90 dark:bg-[#141926]/88 backdrop-blur-md border border-zinc-200/85 dark:border-white/[0.1] shadow-sm'
+                          : 'bg-[#f4f4f4] dark:bg-[#171B22] dark:border dark:border-[#272D36]'
+                      }`}
+                    >
                       {msg.content}
                       {msg.attachmentNames && msg.attachmentNames.length > 0 && (
                         <div className="mt-2 pt-2 border-t border-zinc-200/80 dark:border-white/[0.1] flex flex-wrap gap-2">
@@ -1748,8 +1788,14 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                       )}
                     </div>
                   ) : (
-                    <div className="w-full group">
-                      <div className="flex items-start gap-3.5">
+                    <div
+                      className={`w-full min-w-0 group ${
+                        mainWorkspaceChat
+                          ? 'rounded-2xl bg-white/75 dark:bg-[#090d17]/68 backdrop-blur-md border border-zinc-200/60 dark:border-white/[0.06] px-4 py-3.5'
+                          : ''
+                      }`}
+                    >
+                      <div className="flex items-start gap-3.5 min-w-0">
                         <div className="w-7 h-7 rounded-full border border-zinc-200/90 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] flex items-center justify-center shrink-0 mt-0.5">
                           <PrismLogoMark className="w-4 h-4" />
                         </div>
@@ -1895,8 +1941,14 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
               {/* Active Streaming Exchange */}
               {visibleStreaming && (
                 <>
-                  <div className="flex justify-end">
-                    <div className="max-w-[78%] rounded-2xl bg-[#f4f4f4] dark:bg-[#1A1D23] dark:border dark:border-[#2A2E37] text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap">
+                  <div className="flex justify-end min-w-0">
+                    <div
+                      className={`max-w-[82%] sm:max-w-[78%] rounded-2xl text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
+                        mainWorkspaceChat
+                          ? 'bg-white/90 dark:bg-[#141926]/88 backdrop-blur-md border border-zinc-200/85 dark:border-white/[0.1] shadow-sm'
+                          : 'bg-[#f4f4f4] dark:bg-[#1A1D23] dark:border dark:border-[#2A2E37]'
+                      }`}
+                    >
                       {visibleStreaming.userPrompt}
                       {visibleStreaming.attachmentNames.length > 0 && (
                         <div className="mt-2 pt-2 border-t border-zinc-200/80 dark:border-white/[0.1] flex flex-wrap gap-2">
@@ -1914,7 +1966,13 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                     </div>
                   </div>
 
-                  <div className="flex items-start gap-3.5">
+                  <div
+                    className={`flex items-start gap-3.5 min-w-0 ${
+                      mainWorkspaceChat
+                        ? 'rounded-2xl bg-white/75 dark:bg-[#090d17]/68 backdrop-blur-md border border-zinc-200/60 dark:border-white/[0.06] px-4 py-3.5'
+                        : ''
+                    }`}
+                  >
                     <div className="w-7 h-7 rounded-full border border-zinc-200/90 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] flex items-center justify-center shrink-0 mt-0.5">
                       <PrismLogoMark className="w-4 h-4" />
                     </div>
@@ -1957,8 +2015,14 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
               {/* Failed Turn with Clean Inline Error + Preserved Partial Output + Retry */}
               {visibleFailedTurn && !visibleStreaming && (
                 <>
-                  <div className="flex justify-end">
-                    <div className="max-w-[78%] rounded-2xl bg-[#f4f4f4] dark:bg-[#1A1D23] dark:border dark:border-[#2A2E37] text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap">
+                  <div className="flex justify-end min-w-0">
+                    <div
+                      className={`max-w-[82%] sm:max-w-[78%] rounded-2xl text-zinc-900 dark:text-zinc-100 px-4 py-2.5 text-[14.5px] leading-relaxed whitespace-pre-wrap break-words ${
+                        mainWorkspaceChat
+                          ? 'bg-white/90 dark:bg-[#141926]/88 backdrop-blur-md border border-zinc-200/85 dark:border-white/[0.1] shadow-sm'
+                          : 'bg-[#f4f4f4] dark:bg-[#1A1D23] dark:border dark:border-[#2A2E37]'
+                      }`}
+                    >
                       {visibleFailedTurn.userPrompt}
                       {visibleFailedTurn.attachmentNames.length > 0 && (
                         <div className="mt-2 pt-2 border-t border-zinc-200/80 dark:border-white/[0.1] flex flex-wrap gap-2">
@@ -1976,18 +2040,24 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                     </div>
                   </div>
 
-                  <div className="flex items-start gap-3.5">
+                  <div className="flex items-start gap-3.5 min-w-0">
                     <div className="w-7 h-7 rounded-full border border-rose-500/30 bg-rose-500/10 flex items-center justify-center shrink-0 mt-0.5">
                       <AlertCircle className="w-4 h-4 text-rose-500 dark:text-rose-300" />
                     </div>
                     <div className="flex-1 min-w-0 space-y-3">
                       {visibleFailedTurn.partialText && (
-                        <div className="rounded-2xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50/70 dark:bg-[#1A1D23] px-4 py-3">
+                        <div
+                          className={`rounded-2xl border px-4 py-3 ${
+                            mainWorkspaceChat
+                              ? 'border-zinc-200/75 dark:border-white/[0.08] bg-white/80 dark:bg-[#090d17]/75 backdrop-blur-md'
+                              : 'border-zinc-200 dark:border-[#2A2E37] bg-zinc-50/70 dark:bg-[#1A1D23]'
+                          }`}
+                        >
                           <MarkdownMessage content={visibleFailedTurn.partialText} />
                         </div>
                       )}
-                      <div className="rounded-2xl border border-rose-500/25 bg-rose-500/10 px-4 py-3 text-sm text-rose-800 dark:text-rose-200 space-y-2.5">
-                        <p className="leading-relaxed">{visibleFailedTurn.errorMessage}</p>
+                      <div className="rounded-2xl border border-rose-500/25 bg-rose-500/10 backdrop-blur-md px-4 py-3 text-sm text-rose-800 dark:text-rose-200 space-y-2.5">
+                        <p className="leading-relaxed break-words">{visibleFailedTurn.errorMessage}</p>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
@@ -2032,8 +2102,14 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
             </div>
           </div>
 
-          {/* Bottom Floating Composer */}
-          <div className={`shrink-0 ${floating ? 'px-3 pb-2.5 pt-1.5' : 'px-4 sm:px-6 pb-3 pt-2'} bg-gradient-to-t from-white via-white/95 to-transparent dark:from-[#0B0D10] dark:via-[#0B0D10]/95 dark:to-transparent`}>
+          {/* Bottom Stationary Composer */}
+          <div
+            className={`shrink-0 ${floating ? 'px-3 pb-2.5 pt-1.5' : 'px-4 sm:px-6 pb-3 pt-2'} ${
+              mainWorkspaceChat
+                ? 'bg-gradient-to-t from-[#f8fafc]/95 via-[#f8fafc]/80 to-transparent dark:from-[#05060a]/95 dark:via-[#05060a]/80 dark:to-transparent'
+                : 'bg-gradient-to-t from-white via-white/95 to-transparent dark:from-[#0B0D10] dark:via-[#0B0D10]/95 dark:to-transparent'
+            }`}
+          >
             {composerCard}
             <div className="mt-2 flex items-center justify-center gap-2 text-[11px] text-zinc-400 dark:text-zinc-500">
               <span>PRISM AI can make mistakes. Check important information.</span>

@@ -439,14 +439,106 @@
 .prism-spectrum-line {
   background: linear-gradient(
     90deg,
-    #38bdf8 0%,
-    #6366f1 24%,
-    #a855f7 48%,
-    #ec4899 72%,
-    #38bdf8 100%
+    #00cfff 0%,
+    #3b82f6 28%,
+    #8b35ff 56%,
+    #b44cff 78%,
+    #00e5ff 100%
   );
   background-size: 220% 100%;
   animation: prismBorderShift 8s ease-in-out infinite;
+}
+
+/* Split-Screen Hero Title Gradient (Purple -> Blue -> Cyan) */
+.prism-auth-gradient-text {
+  background-image: linear-gradient(105deg, #c084fc 0%, #60a5fa 48%, #00e5ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.prism-auth-gradient-text--light {
+  background-image: linear-gradient(105deg, #7c3aed 0%, #2563eb 52%, #0891b2 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+/* Light theme surface variant for Frosted Glass Login Card */
+.prism-auth-glass-card--light {
+  background: linear-gradient(
+    158deg,
+    rgba(255, 255, 255, 0.86) 0%,
+    rgba(248, 250, 255, 0.92) 55%,
+    rgba(241, 245, 254, 0.94) 100%
+  );
+  border-color: rgba(148, 163, 184, 0.34);
+  box-shadow:
+    0 24px 64px -18px rgba(15, 23, 42, 0.16),
+    0 0 36px -14px rgba(59, 130, 246, 0.18),
+    inset 0 1px 0 rgba(255, 255, 255, 0.95);
+}
+
+.prism-auth-glass-card--light:hover {
+  border-color: rgba(99, 102, 241, 0.36);
+  box-shadow:
+    0 28px 72px -18px rgba(15, 23, 42, 0.2),
+    0 0 42px -14px rgba(139, 53, 255, 0.22),
+    inset 0 1px 0 rgba(255, 255, 255, 1);
+}
+
+/* Feature Preview Glass Cards (Left Hero Column) */
+.prism-auth-feature-card {
+  position: relative;
+  overflow: hidden;
+  transition:
+    transform 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 240ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 220ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.prism-auth-feature-card:hover {
+  transform: translateY(-2px);
+}
+
+/* Neon primary Sign In button glow */
+.prism-auth-primary-btn {
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(100deg, #7c3aed 0%, #3b82f6 52%, #06b6d4 100%);
+  background-size: 180% 100%;
+  box-shadow:
+    0 10px 30px -8px rgba(59, 130, 246, 0.55),
+    0 0 22px -6px rgba(0, 207, 255, 0.35);
+  transition:
+    transform 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 220ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-position 320ms ease,
+    filter 180ms ease;
+}
+
+.prism-auth-primary-btn:hover:not(:disabled) {
+  background-position: 100% 50%;
+  transform: translateY(-1px);
+  box-shadow:
+    0 14px 34px -8px rgba(139, 53, 255, 0.62),
+    0 0 28px -4px rgba(0, 229, 255, 0.45);
+}
+
+.prism-auth-primary-btn:active:not(:disabled) {
+  transform: translateY(0) scale(0.985);
+}
+
+/* Explicit Reduce Motion class toggle inside AuthPage */
+.prism-reduce-motion *,
+.prism-reduce-motion *::before,
+.prism-reduce-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
 }
 
 /* Smooth AI streaming caret */

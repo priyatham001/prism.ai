@@ -271,6 +271,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     null,
   );
   const [assistantView, setAssistantView] = useState<FloatingAssistantView>('closed');
+  const [mainChatActive, setMainChatActive] = useState(false);
   const [assistantStreaming, setAssistantStreaming] = useState(false);
   const [preferredAgentFilter, setPreferredAgentFilter] = useState<'all' | CodeFindingAgent>('all');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -2380,6 +2381,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   // Workspace / Conversation Navigation
   const handleStartNewWorkspace = () => {
     setActiveConversationId(null);
+    setMainChatActive(false);
+    setPendingQuickPrompt(null);
     repairBatchAbortRef.current?.abort();
     repairBatchAbortRef.current = null;
     scanAbortRef.current?.abort();
@@ -2420,7 +2423,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const handleQuickPrompt = (prompt: string, nextMode: AiWorkspaceMode) => {
     setActiveConversationId(null);
     setPendingQuickPrompt({ prompt, mode: nextMode, id: Date.now() });
-    setAssistantView('open');
+    if (codeFiles.length === 0) {
+      setAssistantView('closed');
+      setMainChatActive(true);
+      setActiveTab('workspace');
+    } else {
+      setAssistantView('open');
+    }
   };
 
   const handleOpenConversation = (conversationId: string) => {
@@ -2429,7 +2438,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     if (target?.projectId) {
       setSelectedProjectId(target.projectId);
     }
-    setAssistantView('open');
+    if (codeFiles.length === 0) {
+      setAssistantView('closed');
+      setMainChatActive(true);
+      setActiveTab('workspace');
+    } else {
+      setAssistantView('open');
+    }
     setMobileNavOpen(false);
   };
 
@@ -2469,6 +2484,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setConversations((prev) => prev.filter((c) => c.id !== conversationId));
     if (activeConversationId === conversationId) {
       setActiveConversationId(null);
+      setMainChatActive(false);
     }
   };
 
@@ -2556,11 +2572,19 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         await loadCodeSetIntoWorkspace([file], 'Pasted Snippet', null, true);
         return;
       }
-      setPendingQuickPrompt({ id: Date.now(), mode: 'code', prompt: text });
-      setAssistantView('open');
+      setAssistantView('closed');
+      setActiveConversationId(null);
+      setMainChatActive(true);
+      setActiveTab('workspace');
+      setPendingQuickPrompt({ id: Date.now(), mode: 'general', prompt: text });
     },
     [loadCodeSetIntoWorkspace],
   );
+
+  const isMainCentralChat =
+    activeTab === 'workspace' &&
+    codeFiles.length === 0 &&
+    (mainChatActive || Boolean(activeConversationId));
 
   const handleSelectAgentFocus = useCallback(
     (focus: 'all' | CodeFindingAgent) => {
@@ -3823,10 +3847,45 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         {/* Active View Area */}
         <main className="relative z-10 flex-1 min-h-0 flex overflow-hidden">
           {activeTab === 'workspace' ? (
-            /* Full-Width Code Workspace (Assistant floats cleanly in bottom-right) */
-            <div className="flex-1 min-w-0 min-h-0 flex">
-              <div className="flex flex-1 min-w-0 min-h-0 flex-col">
-                <CodeEditorPane
+            isMainCentralChat ? (
+              <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+                <AiWorkspaceView
+                  user={user}
+                  conversations={conversations}
+                  projects={projects}
+                  activeConversationId={activeConversationId}
+                  selectedProjectId={selectedProjectId}
+                  speed={speed}
+                  mode={mode}
+                  providerMode={providerMode}
+                  voiceModalOpen={voiceModalOpen}
+                  embedded={true}
+                  floating={false}
+                  mainWorkspaceChat={true}
+                  studioContext={studioContext}
+                  teamTasks={teamTasks}
+                  selectedTaskId={selectedTaskId}
+                  pendingQuickPrompt={pendingQuickPrompt}
+                  onModeChange={setMode}
+                  onSpeedChange={setSpeed}
+                  onProviderModeChange={setProviderMode}
+                  onVoiceModalChange={setVoiceModalOpen}
+                  onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
+                  onSelectConversation={setActiveConversationId}
+                  onSelectProject={setSelectedProjectId}
+                  onSelectTask={setSelectedTaskId}
+                  onOpenVoiceSettings={() => setActiveTab('settings')}
+                  onStartNewChat={handleStartNewWorkspace}
+                  onStreamingStateChange={setAssistantStreaming}
+                  onWorkspaceMutated={refreshSummaryAndLists}
+                  onConversationUpdated={handleConversationUpdated}
+                />
+              </div>
+            ) : (
+              /* Full-Width Code Workspace & Welcome Hero */
+              <div className="flex-1 min-w-0 min-h-0 flex">
+                <div className="flex flex-1 min-w-0 min-h-0 flex-col">
+                  <CodeEditorPane
                   user={user}
                   isProcessingUpload={
                     activeTaskCount > 0 || Boolean(uploadProgress?.active) || demoLoading
@@ -3912,9 +3971,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onSubmitInitialPrompt={(txt, pm) => void handleSubmitInitialPrompt(txt, pm)}
                   onPublishPrReview={publishGitHubPrReview}
                 />
+                </div>
               </div>
-
-            </div>
+            )
           ) : (
             <div className="flex-1 min-w-0 overflow-y-auto">
               {activeTab === 'home' && (
@@ -4088,11 +4147,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           </button>
           <button
             type="button"
-            onClick={() =>
-              setAssistantView((prev) => (prev === 'open' ? 'minimized' : 'open'))
-            }
+            onClick={() => {
+              if (codeFiles.length === 0) {
+                setAssistantView('closed');
+                setMainChatActive(true);
+                setActiveTab('workspace');
+              } else {
+                setAssistantView((prev) => (prev === 'open' ? 'minimized' : 'open'));
+              }
+            }}
             className={`min-h-[46px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer ${
-              assistantView === 'open'
+              isMainCentralChat || assistantView === 'open'
                 ? 'text-sky-500'
                 : 'text-zinc-500 dark:text-[#9BA4B0]'
             }`}
@@ -4111,78 +4176,84 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </nav>
       </div>
 
-      {/* Persistent Floating PRISM AI Chat Window & Circular Trigger (Available Across All Pages) */}
-      <div
-        data-testid="floating-assistant-window"
-        aria-hidden={assistantView !== 'open'}
-        className={
-          assistantView === 'open'
-            ? 'fixed z-40 bottom-[60px] left-3 right-3 sm:left-auto sm:right-5 lg:bottom-5 h-[min(520px,calc(100dvh-7.5rem))] sm:w-[384px] rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] shadow-[0_20px_50px_rgba(0,0,0,0.2)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-all duration-150'
-            : 'hidden pointer-events-none'
-        }
-      >
-        <AiWorkspaceView
-          user={user}
-          conversations={conversations}
-          projects={projects}
-          activeConversationId={activeConversationId}
-          selectedProjectId={selectedProjectId}
-          speed={speed}
-          mode={mode}
-          providerMode={providerMode}
-          voiceModalOpen={voiceModalOpen}
-          embedded={true}
-          floating={true}
-          studioContext={studioContext}
-          teamTasks={teamTasks}
-          selectedTaskId={selectedTaskId}
-          pendingQuickPrompt={pendingQuickPrompt}
-          onModeChange={setMode}
-          onSpeedChange={setSpeed}
-          onProviderModeChange={setProviderMode}
-          onVoiceModalChange={setVoiceModalOpen}
-          onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
-          onSelectConversation={setActiveConversationId}
-          onSelectProject={setSelectedProjectId}
-          onSelectTask={setSelectedTaskId}
-          onOpenVoiceSettings={() => {
-            setAssistantView('minimized');
-            setActiveTab('settings');
-          }}
-          onMinimize={() => setAssistantView('minimized')}
-          onClose={() => setAssistantView('closed')}
-          onStreamingStateChange={setAssistantStreaming}
-          onWorkspaceMutated={refreshSummaryAndLists}
-          onConversationUpdated={handleConversationUpdated}
-        />
-      </div>
-
-      {assistantView !== 'open' && (
-        <div className="fixed z-40 bottom-[60px] right-4 lg:bottom-5 lg:right-5 group">
-          <button
-            type="button"
-            data-testid="floating-assistant-trigger"
-            onClick={() => setAssistantView('open')}
-            title={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
-            aria-label={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
-            className="relative w-12 h-12 rounded-full border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-[0_8px_24px_rgba(0,0,0,0.16)] dark:shadow-[0_10px_28px_rgba(0,0,0,0.55)] hover:scale-105 hover:border-sky-500/50 active:scale-95 transition-all flex items-center justify-center cursor-pointer"
-          >
-            <PrismLogoMark className="w-6 h-6" />
-            {(assistantView === 'minimized' || assistantStreaming) && (
-              <span
-                className={`absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-[#171B22] ${
-                  assistantStreaming ? 'bg-sky-500 animate-pulse' : 'bg-emerald-500'
-                }`}
+      {/* Persistent Floating PRISM AI Chat Window & Circular Trigger (Available in Code Studio & Non-Chat Tabs) */}
+      {!isMainCentralChat && !(activeTab === 'workspace' && codeFiles.length === 0) && (
+        <>
+          {assistantView !== 'closed' && (
+            <div
+              data-testid="floating-assistant-window"
+              aria-hidden={assistantView !== 'open'}
+              className={
+                assistantView === 'open'
+                  ? 'fixed z-40 bottom-[60px] left-3 right-3 sm:left-auto sm:right-5 lg:bottom-5 h-[min(520px,calc(100dvh-7.5rem))] sm:w-[384px] rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] shadow-[0_20px_50px_rgba(0,0,0,0.2)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-all duration-150'
+                  : 'hidden pointer-events-none'
+              }
+            >
+              <AiWorkspaceView
+                user={user}
+                conversations={conversations}
+                projects={projects}
+                activeConversationId={activeConversationId}
+                selectedProjectId={selectedProjectId}
+                speed={speed}
+                mode={mode}
+                providerMode={providerMode}
+                voiceModalOpen={voiceModalOpen}
+                embedded={true}
+                floating={true}
+                studioContext={studioContext}
+                teamTasks={teamTasks}
+                selectedTaskId={selectedTaskId}
+                pendingQuickPrompt={pendingQuickPrompt}
+                onModeChange={setMode}
+                onSpeedChange={setSpeed}
+                onProviderModeChange={setProviderMode}
+                onVoiceModalChange={setVoiceModalOpen}
+                onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
+                onSelectConversation={setActiveConversationId}
+                onSelectProject={setSelectedProjectId}
+                onSelectTask={setSelectedTaskId}
+                onOpenVoiceSettings={() => {
+                  setAssistantView('minimized');
+                  setActiveTab('settings');
+                }}
+                onMinimize={() => setAssistantView('minimized')}
+                onClose={() => setAssistantView('closed')}
+                onStreamingStateChange={setAssistantStreaming}
+                onWorkspaceMutated={refreshSummaryAndLists}
+                onConversationUpdated={handleConversationUpdated}
               />
-            )}
-          </button>
-          <span
-            role="tooltip"
-            className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 hidden sm:block absolute right-14 top-1/2 -translate-y-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium shadow-lg"
-          >
-            {assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
-          </span>
-        </div>
+            </div>
+          )}
+
+          {assistantView !== 'open' && (
+            <div className="fixed z-40 bottom-[60px] right-4 lg:bottom-5 lg:right-5 group">
+              <button
+                type="button"
+                data-testid="floating-assistant-trigger"
+                onClick={() => setAssistantView('open')}
+                title={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+                aria-label={assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+                className="relative w-12 h-12 rounded-full border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-[0_8px_24px_rgba(0,0,0,0.16)] dark:shadow-[0_10px_28px_rgba(0,0,0,0.55)] hover:scale-105 hover:border-sky-500/50 active:scale-95 transition-all flex items-center justify-center cursor-pointer"
+              >
+                <PrismLogoMark className="w-6 h-6" />
+                {(assistantView === 'minimized' || assistantStreaming) && (
+                  <span
+                    className={`absolute -top-0.5 -right-0.5 w-3 h-3 rounded-full border-2 border-white dark:border-[#171B22] ${
+                      assistantStreaming ? 'bg-sky-500 animate-pulse' : 'bg-emerald-500'
+                    }`}
+                  />
+                )}
+              </button>
+              <span
+                role="tooltip"
+                className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 hidden sm:block absolute right-14 top-1/2 -translate-y-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium shadow-lg"
+              >
+                {assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
+              </span>
+            </div>
+          )}
+        </>
       )}
 
       <HelpModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />

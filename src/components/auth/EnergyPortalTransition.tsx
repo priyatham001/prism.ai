@@ -71,9 +71,17 @@ export const EnergyPortalTransition: React.FC<EnergyPortalTransitionProps> = ({
       return;
     }
 
+    let storedReduceMotion = false;
+    try {
+      storedReduceMotion = window.localStorage.getItem('prism_reduce_motion') === 'true';
+    } catch {
+      // Ignore storage access restrictions
+    }
+
     const reducedMotion =
-      typeof window !== 'undefined' &&
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+      storedReduceMotion ||
+      (typeof window !== 'undefined' &&
+        (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false));
     const isCoarseOrSmall =
       typeof window !== 'undefined' &&
       (window.innerWidth < 768 || window.matchMedia?.('(pointer: coarse)').matches);
@@ -179,14 +187,14 @@ export const EnergyPortalTransition: React.FC<EnergyPortalTransitionProps> = ({
       width: 1 + Math.random() * 1.6,
     }));
 
-    // Timeline constants (seconds): total ~2.78s
-    const T_SINGULARITY_END = 0.44;
-    const T_RINGS_FORMED = 1.28;
-    const T_CAMERA_PLUNGE_START = 1.22;
-    const T_EVENT_HORIZON = 2.18;
-    const T_FLASH_PEAK = 2.30;
-    const T_REVEAL_WORKSPACE = 2.44;
-    const T_COMPLETE = 2.82;
+    // Timeline constants (seconds): total ~2.25s
+    const T_SINGULARITY_END = 0.36;
+    const T_RINGS_FORMED = 1.02;
+    const T_CAMERA_PLUNGE_START = 0.96;
+    const T_EVENT_HORIZON = 1.72;
+    const T_FLASH_PEAK = 1.84;
+    const T_REVEAL_WORKSPACE = 1.95;
+    const T_COMPLETE = 2.25;
 
     const ringSpecs = [
       { radiusScale: 1.0, tiltX: 0.24, tiltY: -0.18, speed: 0.95, hueA: 196, hueB: 256, segments: 3 },
