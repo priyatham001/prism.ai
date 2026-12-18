@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  Copy,
+  GitCompare,
   ChevronDown,
   ChevronRight,
   ChevronUp,
@@ -24,6 +26,10 @@ import type {
   CodeFixSuggestion,
   CodeProjectFile,
 } from '../../types/contracts';
+import {
+  buildSplitDiffRows,
+  computeLineDiff,
+} from './findingExplanations';
 import {
   collectDroppedFilesFromDataTransfer,
   type UploadedFileEntry,
@@ -753,8 +759,6 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
   onReject,
   onDiscard,
 }) => {
-  const beforeLines = fix.originalSnippet.split(/\r?\n/);
-  const afterLines = fix.fixedSnippet.split(/\r?\n/);
   const validation = fix.validation;
   const syntaxInvalid = validation ? !validation.valid : false;
 
@@ -799,6 +803,11 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
           <p className="text-xs text-zinc-600 dark:text-[#9BA4B0] mt-1 leading-relaxed">
             {fix.explanation}
           </p>
+          {fix.whyFixWorks && (
+            <p className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5 leading-relaxed">
+              Why this fix works: {fix.whyFixWorks}
+            </p>
+          )}
           {validation && validation.errors.length > 0 && (
             <div className="mt-1.5 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
               {validation.errors.join(' · ')} Please regenerate the fix before applying.
@@ -864,37 +873,14 @@ export const FixDiffPreviewCard: React.FC<FixDiffPreviewCardProps> = ({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 font-mono-dev text-[11.5px] leading-5">
-        <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] overflow-x-auto p-2.5">
-          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 mb-1">
-            Original (Lines {fix.startLine}–{fix.endLine})
-          </p>
-          {beforeLines.map((ln, idx) => (
-            <div key={idx} className="flex items-start whitespace-pre text-rose-800 dark:text-rose-200">
-              <span className="select-none opacity-55 w-8 shrink-0 text-right pr-2 tabular-nums">
-                {fix.startLine + idx}
-              </span>
-              <span className="select-none opacity-65 mr-1.5">-</span>
-              <span>{ln}</span>
-            </div>
-          ))}
-        </div>
-
-        <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] overflow-x-auto p-2.5">
-          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1">
-            Corrected Code (Repair Workspace)
-          </p>
-          {afterLines.map((ln, idx) => (
-            <div key={idx} className="flex items-start whitespace-pre text-emerald-900 dark:text-emerald-200">
-              <span className="select-none opacity-55 w-8 shrink-0 text-right pr-2 tabular-nums">
-                {fix.startLine + idx}
-              </span>
-              <span className="select-none opacity-65 mr-1.5">+</span>
-              <span>{ln}</span>
-            </div>
-          ))}
-        </div>
-      </div>
+      <LineDiffViewer
+        originalSnippet={fix.originalSnippet}
+        fixedSnippet={fix.fixedSnippet}
+        startLine={fix.startLine}
+        endLine={fix.endLine}
+        language={fix.validation?.language || 'typescript'}
+        mode="split"
+      />
     </div>
   );
 };
@@ -1026,7 +1012,20 @@ interface LineDiffViewerProps {
   fixedSnippet: string;
   startLine: number;
   endLine: number;
+  language?: string;
   mode?: 'split' | 'unified';
+  contextBefore?: Array<{ lineNumber: number; text: string }>;
+  contextAfter?: Array<{ lineNumber: number; text: string }>;
+  onViewFullDiff?: () => void;
+}
+
+function renderHighlightedCode(text: string, language: string) {
+  const tokens = tokenizeCodeLine(text, language);
+  return tokens.map((tok, idx) => (
+    <span key={idx} className={tok.className}>
+      {tok.text}
+    </span>
+  ));
 }
 
 export const LineDiffViewer: React.FC<LineDiffViewerProps> = ({
@@ -1034,78 +1033,218 @@ export const LineDiffViewer: React.FC<LineDiffViewerProps> = ({
   fixedSnippet,
   startLine,
   endLine,
+  language = 'typescript',
   mode = 'unified',
+  contextBefore = [],
+  contextAfter = [],
+  onViewFullDiff,
 }) => {
-  const beforeLines = originalSnippet.replace(/\r\n/g, '\n').split('\n');
-  const afterLines = fixedSnippet.replace(/\r\n/g, '\n').split('\n');
+  const [copiedFixed, setCopiedFixed] = useState(false);
+  const unifiedRows = useMemo(
+    () => computeLineDiff(originalSnippet, fixedSnippet, startLine),
+    [originalSnippet, fixedSnippet, startLine],
+  );
+  const splitRows = useMemo(() => buildSplitDiffRows(unifiedRows), [unifiedRows]);
+  const removedCount = unifiedRows.filter((r) => r.kind === 'removed').length;
+  const addedCount = unifiedRows.filter((r) => r.kind === 'added').length;
+
+  const handleCopyFixed = async () => {
+    try {
+      await navigator.clipboard.writeText(fixedSnippet);
+      setCopiedFixed(true);
+      window.setTimeout(() => setCopiedFixed(false), 1800);
+    } catch {
+      // Ignore clipboard denial in restricted environments
+    }
+  };
+
+  const toolbar = (
+    <div className="px-2.5 py-1.5 border-b border-zinc-200/80 dark:border-[#272D36] text-[10.5px] font-sans text-zinc-500 dark:text-[#9BA4B0] flex flex-wrap items-center justify-between gap-2 bg-zinc-100/70 dark:bg-[#0F131A]">
+      <div className="flex items-center gap-2">
+        <span className="font-medium text-zinc-700 dark:text-[#D5DCE6]">
+          {mode === 'split' ? 'Side-by-Side Diff' : 'Unified Diff'} ? Lines {startLine}–{endLine}
+        </span>
+        <span className="tabular-nums font-mono-dev">
+          <span className="text-rose-600 dark:text-rose-400">-{removedCount}</span>{' '}
+          <span className="text-emerald-600 dark:text-emerald-400">+{addedCount}</span>
+        </span>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => void handleCopyFixed()}
+          aria-label="Copy fixed code"
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] bg-white dark:bg-[#141923] text-zinc-700 dark:text-[#E6EBF2] hover:bg-zinc-100 dark:hover:bg-[#1C222D] text-[10px] font-medium cursor-pointer"
+        >
+          {copiedFixed ? <Check className="w-3 h-3 text-emerald-500" /> : <Copy className="w-3 h-3" />}
+          <span>{copiedFixed ? 'Copied' : 'Copy Fixed Code'}</span>
+        </button>
+        {onViewFullDiff && (
+          <button
+            type="button"
+            onClick={onViewFullDiff}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] bg-white dark:bg-[#141923] text-zinc-700 dark:text-[#E6EBF2] hover:bg-zinc-100 dark:hover:bg-[#1C222D] text-[10px] font-medium cursor-pointer"
+          >
+            <GitCompare className="w-3 h-3" />
+            <span>View Full Diff</span>
+          </button>
+        )}
+      </div>
+    </div>
+  );
 
   if (mode === 'split') {
     return (
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 font-mono-dev text-[11px] leading-5">
-        <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.06] overflow-x-auto p-2">
-          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 mb-1">
-            Removed (Lines {startLine}–{endLine})
-          </p>
-          {beforeLines.map((ln, idx) => (
-            <div key={idx} className="flex items-start whitespace-pre text-rose-800 dark:text-rose-200">
-              <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
-                {startLine + idx}
-              </span>
-              <span className="select-none opacity-70 mr-1.5">-</span>
-              <span>{ln}</span>
+      <div
+        data-testid="code-diff-viewer"
+        className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] overflow-hidden"
+      >
+        {toolbar}
+        <div className="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-zinc-200/80 dark:divide-[#272D36] font-mono-dev text-[11px] leading-5">
+          <div className="overflow-x-auto bg-zinc-50/40 dark:bg-[#0B0D10]">
+            <p className="px-2.5 py-1 border-b border-zinc-200/60 dark:border-[#1E242E] text-[9.5px] font-sans font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 bg-rose-500/[0.04]">
+              BEFORE FIX (Original)
+            </p>
+            <div className="py-1">
+              {contextBefore.map((ctx) => (
+                <div key={`ctxb-l-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2 text-zinc-500 dark:text-[#8E98A8]">
+                  <span className="select-none opacity-60 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+                  <span className="select-none opacity-40 mr-1.5"> </span>
+                  <span>{renderHighlightedCode(ctx.text, language)}</span>
+                </div>
+              ))}
+              {splitRows.map((row, idx) => {
+                const isRemoved = row.left.kind === 'removed';
+                const isEmpty = row.left.kind === 'empty';
+                return (
+                  <div
+                    key={`l-${idx}`}
+                    className={`flex items-start whitespace-pre px-2 ${
+                      isRemoved
+                        ? 'bg-rose-500/12 text-rose-900 dark:text-rose-200'
+                        : isEmpty
+                          ? 'bg-zinc-100/50 dark:bg-[#0E1117]/60 text-transparent'
+                          : 'text-zinc-700 dark:text-[#C8D0DC]'
+                    }`}
+                  >
+                    <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
+                      {row.left.line ?? ''}
+                    </span>
+                    <span className="select-none opacity-75 mr-1.5 text-rose-600 dark:text-rose-400">
+                      {isRemoved ? '-' : ' '}
+                    </span>
+                    <span>{isEmpty ? ' ' : renderHighlightedCode(row.left.text, language)}</span>
+                  </div>
+                );
+              })}
+              {contextAfter.map((ctx) => (
+                <div key={`ctxa-l-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2 text-zinc-500 dark:text-[#8E98A8]">
+                  <span className="select-none opacity-60 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+                  <span className="select-none opacity-40 mr-1.5"> </span>
+                  <span>{renderHighlightedCode(ctx.text, language)}</span>
+                </div>
+              ))}
             </div>
-          ))}
-        </div>
-        <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] overflow-x-auto p-2">
-          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1">
-            Added Replacement
-          </p>
-          {afterLines.map((ln, idx) => (
-            <div key={idx} className="flex items-start whitespace-pre text-emerald-900 dark:text-emerald-200">
-              <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
-                {startLine + idx}
-              </span>
-              <span className="select-none opacity-70 mr-1.5">+</span>
-              <span>{ln}</span>
+          </div>
+
+          <div className="overflow-x-auto bg-zinc-50/40 dark:bg-[#0B0D10]">
+            <p className="px-2.5 py-1 border-b border-zinc-200/60 dark:border-[#1E242E] text-[9.5px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 bg-emerald-500/[0.04]">
+              AFTER FIX (Proposed Corrected Code)
+            </p>
+            <div className="py-1">
+              {contextBefore.map((ctx) => (
+                <div key={`ctxb-r-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2 text-zinc-500 dark:text-[#8E98A8]">
+                  <span className="select-none opacity-60 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+                  <span className="select-none opacity-40 mr-1.5"> </span>
+                  <span>{renderHighlightedCode(ctx.text, language)}</span>
+                </div>
+              ))}
+              {splitRows.map((row, idx) => {
+                const isAdded = row.right.kind === 'added';
+                const isEmpty = row.right.kind === 'empty';
+                return (
+                  <div
+                    key={`r-${idx}`}
+                    className={`flex items-start whitespace-pre px-2 ${
+                      isAdded
+                        ? 'bg-emerald-500/12 text-emerald-900 dark:text-emerald-200'
+                        : isEmpty
+                          ? 'bg-zinc-100/50 dark:bg-[#0E1117]/60 text-transparent'
+                          : 'text-zinc-700 dark:text-[#C8D0DC]'
+                    }`}
+                  >
+                    <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
+                      {row.right.line ?? ''}
+                    </span>
+                    <span className="select-none opacity-75 mr-1.5 text-emerald-600 dark:text-emerald-400">
+                      {isAdded ? '+' : ' '}
+                    </span>
+                    <span>{isEmpty ? ' ' : renderHighlightedCode(row.right.text, language)}</span>
+                  </div>
+                );
+              })}
+              {contextAfter.map((ctx) => (
+                <div key={`ctxa-r-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2 text-zinc-500 dark:text-[#8E98A8]">
+                  <span className="select-none opacity-60 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+                  <span className="select-none opacity-40 mr-1.5"> </span>
+                  <span>{renderHighlightedCode(ctx.text, language)}</span>
+                </div>
+              ))}
             </div>
-          ))}
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] overflow-x-auto font-mono-dev text-[11px] leading-5">
-      <div className="px-2.5 py-1 border-b border-zinc-200/80 dark:border-[#272D36] text-[10px] font-sans text-zinc-500 dark:text-[#9BA4B0] flex items-center justify-between">
-        <span>Unified Diff · Lines {startLine}–{endLine}</span>
-        <span className="tabular-nums">
-          <span className="text-rose-500">-{beforeLines.length}</span>{' '}
-          <span className="text-emerald-500">+{afterLines.length}</span>
-        </span>
-      </div>
-      <div className="py-1">
-        {beforeLines.map((ln, idx) => (
-          <div
-            key={`del-${idx}`}
-            className="flex items-start whitespace-pre px-2.5 bg-rose-500/10 text-rose-800 dark:text-rose-200"
-          >
-            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">
-              {startLine + idx}
-            </span>
-            <span className="select-none opacity-75 mr-1.5">-</span>
-            <span>{ln}</span>
+    <div
+      data-testid="code-diff-viewer"
+      className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] overflow-hidden font-mono-dev text-[11px] leading-5"
+    >
+      {toolbar}
+      <div className="py-1 overflow-x-auto">
+        {contextBefore.map((ctx) => (
+          <div key={`ucb-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2.5 text-zinc-500 dark:text-[#8E98A8]">
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-1 tabular-nums">{ctx.lineNumber}</span>
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+            <span className="select-none opacity-40 mr-1.5"> </span>
+            <span>{renderHighlightedCode(ctx.text, language)}</span>
           </div>
         ))}
-        {afterLines.map((ln, idx) => (
-          <div
-            key={`add-${idx}`}
-            className="flex items-start whitespace-pre px-2.5 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200"
-          >
-            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">
-              {startLine + idx}
-            </span>
-            <span className="select-none opacity-75 mr-1.5">+</span>
-            <span>{ln}</span>
+        {unifiedRows.map((row, idx) => {
+          const rowClass =
+            row.kind === 'removed'
+              ? 'bg-rose-500/12 text-rose-900 dark:text-rose-200'
+              : row.kind === 'added'
+                ? 'bg-emerald-500/12 text-emerald-900 dark:text-emerald-200'
+                : 'text-zinc-700 dark:text-[#C8D0DC]';
+          const marker = row.kind === 'removed' ? '-' : row.kind === 'added' ? '+' : ' ';
+          const markerClass =
+            row.kind === 'removed'
+              ? 'text-rose-600 dark:text-rose-400'
+              : row.kind === 'added'
+                ? 'text-emerald-600 dark:text-emerald-400'
+                : 'opacity-40';
+          return (
+            <div key={`u-${idx}`} className={`flex items-start whitespace-pre px-2.5 ${rowClass}`}>
+              <span className="select-none opacity-50 w-7 shrink-0 text-right pr-1 tabular-nums">
+                {row.oldLine ?? ''}
+              </span>
+              <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">
+                {row.newLine ?? ''}
+              </span>
+              <span className={`select-none opacity-85 mr-1.5 ${markerClass}`}>{marker}</span>
+              <span>{renderHighlightedCode(row.text, language)}</span>
+            </div>
+          );
+        })}
+        {contextAfter.map((ctx) => (
+          <div key={`uca-${ctx.lineNumber}`} className="flex items-start whitespace-pre px-2.5 text-zinc-500 dark:text-[#8E98A8]">
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-1 tabular-nums">{ctx.lineNumber}</span>
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">{ctx.lineNumber}</span>
+            <span className="select-none opacity-40 mr-1.5"> </span>
+            <span>{renderHighlightedCode(ctx.text, language)}</span>
           </div>
         ))}
       </div>

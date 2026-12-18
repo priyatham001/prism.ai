@@ -222,7 +222,7 @@ export function createAuthApp(): Express {
   app.disable('x-powered-by');
   const smallJsonParser = express.json({ limit: '16kb' });
   const workspaceJsonParser = express.json({ limit: '512kb' });
-  const codeStudioJsonParser = express.json({ limit: '4mb' });
+  const codeStudioJsonParser = express.json({ limit: '12mb' });
   const teamUploadJsonParser = express.json({ limit: '6mb' });
   const webhookRawParser = express.raw({ type: 'application/json', limit: '256kb' });
   app.use((req, res, next) => {
@@ -2074,6 +2074,10 @@ export function createAuthApp(): Express {
       typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
         ? req.body.rootLabel.trim().slice(0, 120)
         : 'workspace';
+    const importSource =
+      req.body?.importSource === 'github' || req.body?.importSource === 'local'
+        ? req.body.importSource
+        : 'workspace';
     const allowNetworkAdvisoryLookup =
       typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
         ? req.body.allowNetworkAdvisoryLookup
@@ -2087,6 +2091,7 @@ export function createAuthApp(): Express {
     const result = await analyzeWithDeterministicCoordinator({
       files,
       rootLabel,
+      importSource,
       dependencyOptions: { allowNetworkAdvisoryLookup },
       signal: abortController.signal,
     });
@@ -2129,6 +2134,10 @@ export function createAuthApp(): Express {
       typeof req.body?.sourceLabel === 'string' && req.body.sourceLabel.trim()
         ? req.body.sourceLabel.trim().slice(0, 120)
         : 'Active Workspace';
+    const importSource =
+      req.body?.importSource === 'github' || req.body?.importSource === 'local'
+        ? req.body.importSource
+        : 'workspace';
     const allowNetworkAdvisoryLookup =
       typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
         ? req.body.allowNetworkAdvisoryLookup
@@ -2163,6 +2172,7 @@ export function createAuthApp(): Express {
       const result = await analyzeWithDeterministicCoordinator({
         files,
         rootLabel: sourceLabel,
+        importSource,
         dependencyOptions: { allowNetworkAdvisoryLookup },
         signal: abortController.signal,
       });
@@ -2244,12 +2254,14 @@ export function createAuthApp(): Express {
         dependencyCheckStatus: depStatus,
         agentStatuses: coord.agentStatuses.map((s) => ({
           agent: mapAgentKey(s.agentId),
-          status: s.status === 'failed' ? 'failed' : s.status === 'partial' ? 'partial' : 'completed',
+          status: s.status === 'failed' ? 'failed' : s.status === 'partial' ? 'partial' : s.status === 'skipped' ? 'skipped' : 'completed',
           durationMs: s.durationMs,
           findingsCount: s.findingsCount,
           provider: 'prism-deterministic',
           model: s.engineVersion,
+          ...(s.error ? { error: s.error } : {}),
         })),
+        ...(coord.qualityDiagnostics ? { qualityDiagnostics: coord.qualityDiagnostics } : {}),
         coordinatorStatus: {
           agent: 'coordinator' as const,
           status: 'completed' as const,

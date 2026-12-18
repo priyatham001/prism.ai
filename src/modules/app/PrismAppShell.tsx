@@ -348,7 +348,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [repairBatchProgress, setRepairBatchProgress] = useState<RepairBatchProgress | null>(null);
   const lastDetPlanBatchRef = useRef<{
     workspaceId: string;
-    plans: Array<{ repairId: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
+    plans: Array<{ repairId: string; repairStrategyId?: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
     candidates?: Array<{
       findingId: string;
       filePath: string | null;
@@ -659,6 +659,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               ...(f.changedLines ? { changedLines: f.changedLines } : {}),
             })),
             sourceLabel: label,
+            importSource: githubMeta ? 'github' : 'workspace',
             allowNetworkAdvisoryLookup: true,
           },
           {
@@ -1356,7 +1357,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 typeof metadata.foldersCreated === 'number'
                   ? ` · ${metadata.foldersCreated} folders preserved.`
                   : ' loaded.'
-              }`,
+              }`
       });
       await loadCodeSetIntoWorkspace(
         files,
@@ -1425,10 +1426,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         for (const [newPath, content] of acceptedFiles.entries()) {
           if (seen.has(newPath)) continue;
           const name = newPath.split('/').pop() || newPath;
+          const lower = newPath.toLowerCase();
+          const inferredLang =
+            lower.endsWith('.tsx') ? 'tsx' :
+            (lower.endsWith('.ts') || lower.endsWith('.mts') || lower.endsWith('.cts')) ? 'typescript' :
+            lower.endsWith('.jsx') ? 'jsx' :
+            (lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs')) ? 'javascript' :
+            (lower.endsWith('.py') || lower.endsWith('.pyw')) ? 'python' :
+            (lower.endsWith('.json') || lower.endsWith('.jsonc')) ? 'json' : 'text';
           nextList.push({
             path: newPath,
             name,
-            language: 'text',
+            language: inferredLang,
             size: content.length,
             content,
             changed: false,
@@ -1598,16 +1607,65 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }));
 
     try {
-      const fix = await requestCodeFix({
-        filePath: file.path,
-        fileContent: file.content,
-        finding,
-        regenerate: Boolean(options?.regenerate),
-        previousFixedSnippet: options?.regenerate ? priorEntry?.fix?.fixedSnippet : undefined,
-        previousExplanation: options?.regenerate ? priorEntry?.fix?.explanation : undefined,
-        instruction: options?.instruction,
-        attempt: nextAttempt,
-      });
+      let fix: CodeFixSuggestion | null = null;
+
+      if (!options?.regenerate) {
+        try {
+          const detRes = await planDeterministicRepairs({
+            workspaceId: sourceLabel || 'active-workspace',
+            files: codeFiles.map((cf) => ({ path: cf.path, content: cf.content, language: cf.language })),
+            allowNetworkAdvisoryLookup: false,
+          });
+          if (detRes.ok && Array.isArray(detRes.fixSuggestions) && detRes.fixSuggestions.length > 0) {
+            const { matchedByCandidateId } = matchPlannedFixesToCandidates({
+              candidates: [finding],
+              fixSuggestions: detRes.fixSuggestions,
+            });
+            const matched = matchedByCandidateId[finding.id];
+            if (matched) {
+              fix = matched.fix;
+              if (detRes.planBatch) {
+                lastDetPlanBatchRef.current = detRes.planBatch;
+                const normP = (p: string) => p.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+                const matchedPlan =
+                  detRes.planBatch.plans.find((p) => p.sourceFindingIds.includes(finding.id)) ||
+                  detRes.planBatch.plans.find(
+                    (p) => normP(p.targetFile) === normP(fix!.filePath) && fix!.model === p.repairStrategyId,
+                  );
+                if (matchedPlan) {
+                  findingToDetPlanIdRef.current[finding.id] = matchedPlan.repairId;
+                }
+              }
+            } else if (detRes.planBatch?.candidates?.length) {
+              const normP = (p: string) => p.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+              const cand = detRes.planBatch.candidates.find(
+                (ca) => ca.findingId === finding.id || (ca.filePath && normP(ca.filePath) === normP(finding.filePath) && ca.startLine === finding.startLine),
+              );
+              if (cand && (cand.eligibility === 'manual_review_required' || cand.eligibility === 'blocked_by_conflict')) {
+                throw new Error(`Manual intervention required: ${cand.eligibilityExplanation}`);
+              }
+            }
+          }
+        } catch (detErr) {
+          if (detErr instanceof Error && detErr.message.startsWith('Manual intervention required:')) {
+            throw detErr;
+          }
+          // Fall back to requestCodeFix below when no deterministic candidate applies
+        }
+      }
+
+      if (!fix) {
+        fix = await requestCodeFix({
+          filePath: file.path,
+          fileContent: file.content,
+          finding,
+          regenerate: Boolean(options?.regenerate),
+          previousFixedSnippet: options?.regenerate ? priorEntry?.fix?.fixedSnippet : undefined,
+          previousExplanation: options?.regenerate ? priorEntry?.fix?.explanation : undefined,
+          instruction: options?.instruction,
+          attempt: nextAttempt,
+        });
+      }
       const hist = makeHistoryEntry({
         findingId: finding.id,
         filePath: finding.filePath,
@@ -1866,14 +1924,56 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
     const matchedFinding = codeReport?.findings.find((f) => f.id === fix.findingId);
     if (matchedFinding) {
+      let independentOutcome: IndependentVerificationReportUi | null = null;
+      if (fix.provider === 'prism-deterministic' && lastDetPlanBatchRef.current) {
+        const detPlanId = findingToDetPlanIdRef.current[fix.findingId];
+        const scopedPlans = selectApprovedDeterministicPlans({
+          plans: lastDetPlanBatchRef.current.plans,
+          appliedFindingIds: [fix.findingId],
+          findingToPlanIdMap: detPlanId ? { [fix.findingId]: detPlanId } : findingToDetPlanIdRef.current,
+        });
+        if (scopedPlans.length > 0) {
+          try {
+            const scopedBatch = { ...lastDetPlanBatchRef.current, plans: scopedPlans };
+            const approvedIds = scopedPlans.map((p) => p.repairId);
+            const applyRes = await applyDeterministicRepairs({
+              workspaceId: lastDetPlanBatchRef.current.workspaceId,
+              planBatch: scopedBatch,
+              approvedRepairIds: approvedIds,
+              explicitApproval: true,
+              originalFiles: originalCodeFiles.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+            });
+            const detVerify = await runDeterministicVerification({
+              originalWorkspaceId: lastDetPlanBatchRef.current.workspaceId,
+              repairedWorkspaceId: `${lastDetPlanBatchRef.current.workspaceId}:repaired`,
+              repairPlanBatch: scopedBatch,
+              repairResults: applyRes.results || [],
+              approvedRepairIds: approvedIds,
+              originalFiles: originalCodeFiles.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+              repairedFiles: nextFiles.map((f) => ({ path: f.path, content: f.content, language: f.language })),
+              executeTests: false,
+            });
+            if (detVerify.ok && detVerify.report) {
+              independentOutcome = detVerify.report;
+              setVerificationReport(detVerify.report);
+            }
+          } catch {
+            // Legacy single-file verification still executes cleanly below
+          }
+        }
+      }
       const verification = await handleVerifyFix(matchedFinding, nextFiles, beforeFileContent);
+      const finalVerified = independentOutcome
+        ? independentOutcome.overallVerdict === 'verified' && verification?.outcome !== 'failed'
+        : verification?.outcome === 'verified_fixed';
       setUploadNotice({
-        tone: verification?.outcome === 'verified_fixed' ? 'success' : 'warning',
-        title:
-          verification?.outcome === 'verified_fixed'
-            ? `Verified fix applied to ${fix.filePath}`
-            : `Patch applied to ${fix.filePath} (${verification?.outcome === 'failed' ? 'Verification failed' : 'Verification pending manual review'})`,
-        detail: verification?.summary || 'Original imported file remains preserved in snapshot.',
+        tone: finalVerified ? 'success' : verification?.outcome === 'failed' || independentOutcome?.overallVerdict === 'failed' ? 'error' : 'warning',
+        title: finalVerified
+          ? `Verified fix applied to ${fix.filePath}`
+          : `Patch applied to ${fix.filePath} (${independentOutcome ? independentOutcome.overallVerdict.toUpperCase() : verification?.outcome === 'failed' ? 'Verification failed' : 'Verification pending'})`,
+        detail: independentOutcome
+          ? `Independent Phase 8 verdict: ${independentOutcome.overallVerdict.toUpperCase()} (${independentOutcome.verifiedRepairs}/${independentOutcome.totalRepairsExamined} verified).`
+          : verification?.summary || 'Original imported file remains preserved in snapshot.',
       });
     } else {
       setUploadNotice({
@@ -2542,53 +2642,25 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       repairBatchAbortRef.current = null;
       setRepairBatchProgress(null);
       setBatchPreviewModalOpen(false);
-      setUploadNotice({
-        tone:
-          verifiedCount > 0 &&
-          unverifiedCount === 0 &&
-          failedCount === 0 &&
-          (!fullDetReportRef.current || fullDetReportRef.current.overallVerdict === 'verified')
-            ? 'success'
-            : failedCount > 0 ||
-                fullDetReportRef.current?.overallVerdict === 'failed' ||
-                fullDetReportRef.current?.overallVerdict === 'blocked'
-              ? 'error'
-              : 'warning',
-        title: reconcileBatchVerificationOutcome({
-          counts: {
-            planned: batchPlannedCount,
-            approved: fixesToApply.length,
-            applied: appliedIds.length,
-            rejected: batchRejectedCount,
-            conflicts: Object.keys(conflictReasons).length,
-            legacyVerified: verifiedCount,
-            legacyUnverified: unverifiedCount,
-            legacyFailed: failedCount,
-          },
-          modifiedFilesCount: modifiedFilePaths.length,
-          independentReport: fullDetReportRef.current,
-        }).title,
-        detail: reconcileBatchVerificationOutcome({
-          counts: {
-            planned: batchPlannedCount,
-            approved: fixesToApply.length,
-            applied: appliedIds.length,
-            rejected: batchRejectedCount,
-            conflicts: Object.keys(conflictReasons).length,
-            legacyVerified: verifiedCount,
-            legacyUnverified: unverifiedCount,
-            legacyFailed: failedCount,
-          },
-          modifiedFilesCount: modifiedFilePaths.length,
-          independentReport: fullDetReportRef.current,
-        }).detail,
-          failedCount > 0 ? ` · ${failedCount} Failed` : ''
-        }${
-          Object.keys(conflictReasons).length > 0
-            ? ` · ${Object.keys(conflictReasons).length} Conflict(s)`
-            : ''
-        }`,
+      const finalOutcome = reconcileBatchVerificationOutcome({
+        counts: {
+          planned: batchPlannedCount,
+          approved: fixesToApply.length,
+          applied: appliedIds.length,
+          rejected: batchRejectedCount,
+          conflicts: Object.keys(conflictReasons).length,
+          legacyVerified: verifiedCount,
+          legacyUnverified: unverifiedCount,
+          legacyFailed: failedCount,
+        },
+        modifiedFilesCount: modifiedFilePaths.length,
+        independentReport: fullDetReportRef.current,
       });
+      setBatchSummaryCounts(finalOutcome.summaryCounts);
+      setUploadNotice({
+        tone: finalOutcome.tone,
+        title: finalOutcome.title,
+        detail: finalOutcome.detail,      });
     }
   };
 

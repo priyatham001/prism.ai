@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import { CheckCircle2, ChevronDown, ChevronRight, Lock, ShieldAlert, X } from 'lucide-react';
 import type { IndependentVerificationReportUi } from '../../types/contracts';
+import type { BatchRepairSummaryCounts } from './repairUtils';
 
 interface IndependentVerificationPanelProps {
   report: IndependentVerificationReportUi;
+  repairCounts?: BatchRepairSummaryCounts | null;
   onDismiss?: () => void;
 }
 
@@ -40,6 +42,7 @@ const VERDICT_META: Record<
 
 export function IndependentVerificationPanel({
   report,
+  repairCounts = null,
   onDismiss,
 }: IndependentVerificationPanelProps) {
   const [expanded, setExpanded] = useState(false);
@@ -98,8 +101,19 @@ export function IndependentVerificationPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
+          {repairCounts && (
+            <span>
+              Batch:{' '}
+              <strong className="text-zinc-900 dark:text-[#F4F6F8]">
+                {repairCounts.planned} Planned · {repairCounts.approved} Approved · {repairCounts.applied} Applied
+              </strong>
+              {repairCounts.rejected > 0 ? ` · ${repairCounts.rejected} Rejected` : ''}
+              {repairCounts.conflicts > 0 ? ` · ${repairCounts.conflicts} Conflict` : ''}
+              {repairCounts.failed > 0 ? ` · ${repairCounts.failed} Failed` : ''}
+            </span>
+          )}
           <span>
-            Repairs: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{report.verifiedRepairs}/{report.totalRepairsExamined}</strong>
+            Verified: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{report.verifiedRepairs}/{report.totalRepairsExamined}</strong>
           </span>
           <span>
             Resolved: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{report.findingsResolved}</strong> · Remaining:{' '}

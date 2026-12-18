@@ -5514,42 +5514,92 @@ var init_aiProviders = __esm({
 // server/intelligence/astParser.ts
 import { parse as babelParse } from "@babel/parser";
 import path5 from "node:path";
+function getBabelPluginProfilesForLanguage(language) {
+  const baseLegacy = [
+    "decorators-legacy",
+    "importAttributes",
+    "explicitResourceManagement"
+  ];
+  const baseStage3 = [
+    "decorators",
+    "decoratorAutoAccessors",
+    "deprecatedImportAssert",
+    "explicitResourceManagement"
+  ];
+  if (language === "typescript") {
+    return [
+      ["typescript", ...baseLegacy],
+      ["typescript", ...baseStage3],
+      [["typescript", { dts: true }], ...baseLegacy]
+    ];
+  }
+  if (language === "tsx") {
+    return [
+      ["typescript", "jsx", ...baseLegacy],
+      ["typescript", "jsx", ...baseStage3]
+    ];
+  }
+  return [
+    ["jsx", ...baseLegacy],
+    ["jsx", ...baseStage3],
+    ["flow", "jsx", ...baseLegacy],
+    ["typescript", "jsx", ...baseLegacy]
+  ];
+}
 function parseRawAstProgram(language, content, filePath = "<memory>") {
   const syntaxErrors = [];
   if (language !== "typescript" && language !== "tsx" && language !== "javascript" && language !== "jsx") {
     return { program: null, syntaxErrors };
   }
-  try {
-    const astResult = babelParse(content, {
-      sourceType: "unambiguous",
-      plugins: getBabelPluginsForLanguage(language),
-      errorRecovery: true,
-      allowReturnOutsideFunction: true
-    });
-    if (Array.isArray(astResult?.errors) && astResult.errors.length > 0) {
-      for (const rawErr of astResult.errors) {
-        const loc = rawErr["loc"];
-        syntaxErrors.push({
-          filePath,
-          message: typeof rawErr["message"] === "string" ? rawErr["message"] : "Syntax error recovered",
-          line: Number(loc?.line) || 1,
-          column: (Number(loc?.column) || 0) + 1,
-          fatal: false
-        });
+  const profiles = getBabelPluginProfilesForLanguage(language);
+  let lastFatalErr = null;
+  let bestPartial = null;
+  for (const plugins of profiles) {
+    try {
+      const astResult = babelParse(content, {
+        sourceType: "unambiguous",
+        plugins,
+        errorRecovery: true,
+        allowReturnOutsideFunction: true
+      });
+      const profileErrors = [];
+      if (Array.isArray(astResult?.errors) && astResult.errors.length > 0) {
+        for (const rawErr of astResult.errors) {
+          const loc = rawErr["loc"];
+          profileErrors.push({
+            filePath,
+            message: typeof rawErr["message"] === "string" ? rawErr["message"] : "Syntax error recovered",
+            line: Number(loc?.line) || 1,
+            column: (Number(loc?.column) || 0) + 1,
+            fatal: false
+          });
+        }
+      }
+      if (astResult?.program) {
+        if (profileErrors.length === 0) {
+          return { program: astResult.program, syntaxErrors: [] };
+        }
+        if (!bestPartial || profileErrors.length < bestPartial.syntaxErrors.length) {
+          bestPartial = { program: astResult.program, syntaxErrors: profileErrors };
+        }
+      }
+    } catch (err) {
+      if (!lastFatalErr) {
+        lastFatalErr = err;
       }
     }
-    return { program: astResult?.program ?? null, syntaxErrors };
-  } catch (err) {
-    const rec = err;
-    syntaxErrors.push({
-      filePath,
-      message: rec.message || "Fatal syntax parse error",
-      line: Number(rec.loc?.line) || 1,
-      column: (Number(rec.loc?.column) || 0) + 1,
-      fatal: true
-    });
-    return { program: null, syntaxErrors };
   }
+  if (bestPartial) {
+    return bestPartial;
+  }
+  syntaxErrors.push({
+    filePath,
+    message: lastFatalErr?.message || "Fatal syntax parse error",
+    line: Number(lastFatalErr?.loc?.line) || 1,
+    column: (Number(lastFatalErr?.loc?.column) || 0) + 1,
+    fatal: true
+  });
+  return { program: null, syntaxErrors };
 }
 function toRange(node) {
   const sLine = Number(node.loc?.start?.line) || 1;
@@ -5662,16 +5712,6 @@ function extractParameters(rawParams, code) {
     });
   }
   return out;
-}
-function getBabelPluginsForLanguage(language) {
-  const base = ["decorators-legacy", "importAttributes"];
-  if (language === "typescript") {
-    return ["typescript", ...base];
-  }
-  if (language === "tsx") {
-    return ["typescript", "jsx", ...base];
-  }
-  return ["jsx", ...base];
 }
 function parseJsonManifest(filePath, content) {
   const baseName = path5.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
@@ -12010,11 +12050,15 @@ import { createHash } from "node:crypto";
 function serializeNormalizedAst(bodyNode) {
   let nodeCount = 0;
   let statementCount = 0;
-  function serialize(node) {
+  const seen = /* @__PURE__ */ new WeakSet();
+  function serialize(node, depth = 0) {
     if (node === null || node === void 0) return "_";
+    if (depth > 160) return "$DEPTH_LIMIT";
     if (typeof node !== "object") return String(node);
+    if (seen.has(node)) return "$CYCLE";
+    seen.add(node);
     if (Array.isArray(node)) {
-      return "[" + node.map((item) => serialize(item)).join(",") + "]";
+      return "[" + node.map((item) => serialize(item, depth + 1)).join(",") + "]";
     }
     const n = node;
     nodeCount += 1;
@@ -12042,11 +12086,11 @@ function serializeNormalizedAst(bodyNode) {
     const parts = [];
     for (const k of keys) {
       if (k === "type") continue;
-      parts.push(`${k}:${serialize(n[k])}`);
+      parts.push(`${k}:${serialize(n[k], depth + 1)}`);
     }
     return `${n.type}(${parts.join(",")})`;
   }
-  const signature = serialize(bodyNode);
+  const signature = serialize(bodyNode, 0);
   return { signature, nodeCount, statementCount: Math.max(statementCount, 1) };
 }
 function makeGraphFindingId(ruleId, filePath, startLine, tag) {
@@ -12175,25 +12219,29 @@ function analyzeDuplicationAndModuleGraph(parsedEntries, intelligence, signal) {
   const candidatesByHash = /* @__PURE__ */ new Map();
   for (const entry of parsedEntries) {
     if (signal?.aborted) break;
-    const scopes = extractAllFunctionScopes(entry.program);
-    for (const sc of scopes) {
-      const body = sc.node["body"];
-      if (!body) continue;
-      const serialized = serializeNormalizedAst(body);
-      if (serialized.statementCount < 6 || serialized.nodeCount < 45) continue;
-      const hash = createHash("sha256").update(serialized.signature).digest("hex").slice(0, 16);
-      const list = candidatesByHash.get(hash) ?? [];
-      list.push({
-        filePath: entry.filePath,
-        functionName: sc.name,
-        startLine: sc.startLine,
-        endLine: sc.endLine,
-        hash,
-        nodeCount: serialized.nodeCount,
-        statementCount: serialized.statementCount,
-        evidence: safeEvidenceLine2(entry.lines, sc.startLine)
-      });
-      candidatesByHash.set(hash, list);
+    try {
+      const scopes = extractAllFunctionScopes(entry.program);
+      for (const sc of scopes) {
+        const body = sc.node["body"];
+        if (!body) continue;
+        const serialized = serializeNormalizedAst(body);
+        if (serialized.statementCount < 6 || serialized.nodeCount < 45) continue;
+        const hash = createHash("sha256").update(serialized.signature).digest("hex").slice(0, 16);
+        const list = candidatesByHash.get(hash) ?? [];
+        list.push({
+          filePath: entry.filePath,
+          functionName: sc.name,
+          startLine: sc.startLine,
+          endLine: sc.endLine,
+          hash,
+          nodeCount: serialized.nodeCount,
+          statementCount: serialized.statementCount,
+          evidence: safeEvidenceLine2(entry.lines, sc.startLine)
+        });
+        candidatesByHash.set(hash, list);
+      }
+    } catch (err) {
+      console.error("[PRISM Quality] Duplication analysis failed for file:", entry.filePath, err instanceof Error ? err.message : err);
     }
   }
   let duplicateClustersFound = 0;
@@ -12335,18 +12383,22 @@ function analyzeDuplicationAndModuleGraph(parsedEntries, intelligence, signal) {
   const moduleProfiles = [];
   for (const entry of parsedEntries) {
     if (signal?.aborted) break;
-    const deadResult = detectDeadLocalFunctionsForFile(entry);
-    deadLocalFunctionCount += deadResult.deadNames.length;
-    findings.push(...deadResult.findings);
-    const cyPath = fileCycles.get(entry.filePath);
-    moduleProfiles.push({
-      filePath: entry.filePath,
-      afferentCoupling: afferentCounts.get(entry.filePath) ?? 0,
-      efferentCoupling: efferentCounts.get(entry.filePath) ?? 0,
-      inCircularCycle: Boolean(cyPath),
-      cyclePath: cyPath,
-      deadLocalFunctions: deadResult.deadNames
-    });
+    try {
+      const deadResult = detectDeadLocalFunctionsForFile(entry);
+      deadLocalFunctionCount += deadResult.deadNames.length;
+      findings.push(...deadResult.findings);
+      const cyPath = fileCycles.get(entry.filePath);
+      moduleProfiles.push({
+        filePath: entry.filePath,
+        afferentCoupling: afferentCounts.get(entry.filePath) ?? 0,
+        efferentCoupling: efferentCounts.get(entry.filePath) ?? 0,
+        inCircularCycle: Boolean(cyPath),
+        cyclePath: cyPath,
+        deadLocalFunctions: deadResult.deadNames
+      });
+    } catch (err) {
+      console.error("[PRISM Quality] Dead-function/coupling analysis failed for file:", entry.filePath, err instanceof Error ? err.message : err);
+    }
   }
   return {
     findings,
@@ -12703,568 +12755,721 @@ function analyzePythonQualityRules(filePath, code) {
   }
   return { findings, profiles };
 }
+function analyzeMalformedSourceFallback(filePath, language, content) {
+  const findings = [];
+  if (!content || !content.trim()) return findings;
+  const lines = content.split(/\r?\n/);
+  const isTypeScript = language === "typescript" || language === "tsx";
+  const isCli = isCliOrLoggerFile(filePath, content);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const ln = lines[idx];
+    const lineNo = idx + 1;
+    const trimmed = ln.trim();
+    if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*")) continue;
+    if (/\bvar\s+[A-Za-z_$][A-Za-z0-9_$]*/.test(ln)) {
+      const varRule = getQualityRule("QUAL-VAR-001");
+      findings.push({
+        findingId: makeFindingId3(varRule.ruleId, filePath, lineNo, "fallback_var"),
+        ruleId: varRule.ruleId,
+        ruleVersion: varRule.version,
+        agentId: "quality",
+        title: "Legacy `var` declaration reduces scope safety (fallback analysis)",
+        category: varRule.category,
+        severity: "low",
+        confidence: 0.78,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine3(lines, lineNo),
+        explanation: "`var` is hoisted to function scope rather than block scope; detected via line-level fallback because file had syntax parse errors.",
+        maintainabilityImpact: varRule.explanation,
+        suggestedRefactoring: "Replace `var` with block-scoped `const` or `let` after fixing syntax errors.",
+        remediationGuidance: varRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: true,
+        analysisLimitations: "Fallback line scan used because full AST parsing failed due to syntax errors in this file."
+      });
+    }
+    if (/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(ln)) {
+      const errRule = getQualityRule("QUAL-ERR-001");
+      findings.push({
+        findingId: makeFindingId3(errRule.ruleId, filePath, lineNo, "fallback_empty_catch"),
+        ruleId: errRule.ruleId,
+        ruleVersion: errRule.version,
+        agentId: "quality",
+        title: "Empty `catch` block silently discards errors (fallback analysis)",
+        category: errRule.category,
+        severity: "high",
+        confidence: 0.82,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine3(lines, lineNo),
+        explanation: "Empty `catch` block discards exceptions; detected via fallback scan because file contained syntax errors.",
+        maintainabilityImpact: errRule.explanation,
+        suggestedRefactoring: errRule.suggestedRefactoring,
+        remediationGuidance: errRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: true,
+        analysisLimitations: "Fallback line scan used because full AST parsing failed due to syntax errors in this file."
+      });
+    }
+    if (isTypeScript && /:\s*any\b/.test(ln)) {
+      const typeRule = getQualityRule("QUAL-TYPE-001");
+      findings.push({
+        findingId: makeFindingId3(typeRule.ruleId, filePath, lineNo, "fallback_any"),
+        ruleId: typeRule.ruleId,
+        ruleVersion: typeRule.version,
+        agentId: "quality",
+        title: "Explicit `any` type weakens TypeScript type safety (fallback analysis)",
+        category: typeRule.category,
+        severity: "medium",
+        confidence: 0.78,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine3(lines, lineNo),
+        explanation: "Explicit `: any` disables static type checking; detected via fallback scan while file has syntax errors.",
+        maintainabilityImpact: typeRule.explanation,
+        suggestedRefactoring: "Replace `any` with an explicit type or `unknown`.",
+        remediationGuidance: typeRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: true,
+        analysisLimitations: "Fallback line scan used because full AST parsing failed due to syntax errors in this file."
+      });
+    }
+    if (!isCli && /\bconsole\.(log|debug)\s*\(/.test(ln)) {
+      const debugRule = getQualityRule("QUAL-DEBUG-001");
+      findings.push({
+        findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "fallback_console"),
+        ruleId: debugRule.ruleId,
+        ruleVersion: debugRule.version,
+        agentId: "quality",
+        title: "Debug `console` call in application code (fallback analysis)",
+        category: debugRule.category,
+        severity: "low",
+        confidence: 0.76,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine3(lines, lineNo),
+        explanation: "Unstructured console debug call detected via fallback scan.",
+        maintainabilityImpact: debugRule.explanation,
+        suggestedRefactoring: debugRule.suggestedRefactoring,
+        remediationGuidance: debugRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: true,
+        analysisLimitations: "Fallback line scan used because full AST parsing failed due to syntax errors in this file."
+      });
+    }
+  }
+  return findings;
+}
 function runAstQualityAnalysis(entries, intelligence, signal) {
   const findings = [];
   const functionMetrics = [];
+  const fileErrors = [];
   const parsedByPath = new Map(intelligence.parsedFiles.map((pf) => [pf.filePath, pf]));
   const parsedAstEntries = [];
   let explicitAnyTotal = 0;
   for (const entry of entries) {
-    let walkFileAst = function(node) {
-      if (!node || typeof node !== "object" || signal?.aborted) return;
-      if (Array.isArray(node)) {
-        for (const ch of node) walkFileAst(ch);
-        return;
-      }
-      const n = node;
-      const line = getNodeLine(n);
-      const col = getNodeCol(n);
-      const endLine = getNodeEndLine(n);
-      if (n.type === "CatchClause") {
-        const errRule = getQualityRule("QUAL-ERR-001");
-        const body = n["body"];
-        const stmts = Array.isArray(body?.["body"]) ? body["body"] : [];
-        const param = n["param"];
-        const paramName = param?.type === "Identifier" ? String(param["name"]) : null;
-        if (stmts.length === 0) {
-          findings.push({
-            findingId: makeFindingId3(errRule.ruleId, filePath, line, "empty_catch"),
-            ruleId: errRule.ruleId,
-            ruleVersion: errRule.version,
-            agentId: "quality",
-            title: "Empty `catch` block silently discards errors",
-            category: errRule.category,
-            severity: "high",
-            confidence: 0.96,
-            filePath,
-            startLine: line,
-            endLine,
-            startColumn: col,
-            evidence: safeEvidenceLine3(lines, line),
-            explanation: "Catch clause contains zero statements, completely ignoring any exception thrown inside the `try` block.",
-            maintainabilityImpact: errRule.explanation,
-            suggestedRefactoring: errRule.suggestedRefactoring,
-            remediationGuidance: errRule.remediationGuidance,
-            repairEligible: true,
-            repairRisk: "low",
-            detectionMethod: "ast_structural",
-            manualReviewRequired: false,
-            analysisLimitations: "None on empty AST block."
-          });
-        } else if (paramName && !paramName.startsWith("_")) {
-          const bodyIdents = collectIdentifiersInSubtree(body);
-          let hasThrow = false;
-          const checkThrow = (sub) => {
-            if (!sub || typeof sub !== "object" || hasThrow) return;
-            if (Array.isArray(sub)) {
-              for (const x of sub) checkThrow(x);
-              return;
-            }
-            const sn = sub;
-            if (sn.type === "ThrowStatement") {
-              hasThrow = true;
-              return;
-            }
-            for (const [k, v] of Object.entries(sn)) {
-              if (!SKIP_KEYS4.has(k) && v && typeof v === "object") checkThrow(v);
-            }
-          };
-          checkThrow(body);
-          if (!hasThrow && !bodyIdents.has(paramName)) {
+    if (signal?.aborted) break;
+    const { filePath, language, content, program } = entry;
+    const fileFindingsStart = findings.length;
+    const fileFnStart = functionMetrics.length;
+    try {
+      let walkFileAst = function(node) {
+        if (!node || typeof node !== "object" || signal?.aborted) return;
+        if (Array.isArray(node)) {
+          for (const ch of node) walkFileAst(ch);
+          return;
+        }
+        const n = node;
+        const line = getNodeLine(n);
+        const col = getNodeCol(n);
+        const endLine = getNodeEndLine(n);
+        if (n.type === "CatchClause") {
+          const errRule = getQualityRule("QUAL-ERR-001");
+          const body = n["body"];
+          const stmts = Array.isArray(body?.["body"]) ? body["body"] : [];
+          const param = n["param"];
+          const paramName = param?.type === "Identifier" ? String(param["name"]) : null;
+          if (stmts.length === 0) {
             findings.push({
-              findingId: makeFindingId3(errRule.ruleId, filePath, line, `swallowed:${paramName}`),
+              findingId: makeFindingId3(errRule.ruleId, filePath, line, "empty_catch"),
               ruleId: errRule.ruleId,
               ruleVersion: errRule.version,
               agentId: "quality",
-              title: `Swallowed exception parameter \`${paramName}\` in \`catch\` block`,
+              title: "Empty `catch` block silently discards errors",
               category: errRule.category,
-              severity: "medium",
-              confidence: 0.88,
+              severity: "high",
+              confidence: 0.96,
               filePath,
               startLine: line,
               endLine,
               startColumn: col,
               evidence: safeEvidenceLine3(lines, line),
-              explanation: `Caught error \`${paramName}\` is never referenced, logged, wrapped, or rethrown in the \`catch\` block.`,
+              explanation: "Catch clause contains zero statements, completely ignoring any exception thrown inside the `try` block.",
               maintainabilityImpact: errRule.explanation,
-              suggestedRefactoring: `Log or wrap \`${paramName}\` with diagnostic context instead of discarding it.`,
+              suggestedRefactoring: errRule.suggestedRefactoring,
               remediationGuidance: errRule.remediationGuidance,
               repairEligible: true,
               repairRisk: "low",
               detectionMethod: "ast_structural",
               manualReviewRequired: false,
-              analysisLimitations: "Prefix intentionally unused error bindings with `_err` to signal deliberate fallback."
+              analysisLimitations: "None on empty AST block."
             });
+          } else if (paramName && !paramName.startsWith("_")) {
+            const bodyIdents = collectIdentifiersInSubtree(body);
+            let hasThrow = false;
+            const checkThrow = (sub) => {
+              if (!sub || typeof sub !== "object" || hasThrow) return;
+              if (Array.isArray(sub)) {
+                for (const x of sub) checkThrow(x);
+                return;
+              }
+              const sn = sub;
+              if (sn.type === "ThrowStatement") {
+                hasThrow = true;
+                return;
+              }
+              for (const [k, v] of Object.entries(sn)) {
+                if (!SKIP_KEYS4.has(k) && v && typeof v === "object") checkThrow(v);
+              }
+            };
+            checkThrow(body);
+            if (!hasThrow && !bodyIdents.has(paramName)) {
+              findings.push({
+                findingId: makeFindingId3(errRule.ruleId, filePath, line, `swallowed:${paramName}`),
+                ruleId: errRule.ruleId,
+                ruleVersion: errRule.version,
+                agentId: "quality",
+                title: `Swallowed exception parameter \`${paramName}\` in \`catch\` block`,
+                category: errRule.category,
+                severity: "medium",
+                confidence: 0.88,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine3(lines, line),
+                explanation: `Caught error \`${paramName}\` is never referenced, logged, wrapped, or rethrown in the \`catch\` block.`,
+                maintainabilityImpact: errRule.explanation,
+                suggestedRefactoring: `Log or wrap \`${paramName}\` with diagnostic context instead of discarding it.`,
+                remediationGuidance: errRule.remediationGuidance,
+                repairEligible: true,
+                repairRisk: "low",
+                detectionMethod: "ast_structural",
+                manualReviewRequired: false,
+                analysisLimitations: "Prefix intentionally unused error bindings with `_err` to signal deliberate fallback."
+              });
+            }
           }
         }
-      }
-      if (n.type === "BlockStatement" && Array.isArray(n["body"])) {
-        const stmts = n["body"];
-        for (let idx = 0; idx < stmts.length; idx++) {
-          const st = stmts[idx];
-          const stType = st.type ?? "";
-          if (!stType || !TERMINATING_STMT_TYPES.has(stType)) continue;
-          const deadStmts = [];
-          for (let k = idx + 1; k < stmts.length; k++) {
-            const candidate = stmts[k];
-            const candType = candidate.type ?? "";
-            if (candType && HOISTED_OR_TYPE_STMT_TYPES.has(candType)) continue;
-            deadStmts.push(candidate);
+        if (n.type === "BlockStatement" && Array.isArray(n["body"])) {
+          const stmts = n["body"];
+          for (let idx = 0; idx < stmts.length; idx++) {
+            const st = stmts[idx];
+            const stType = st.type ?? "";
+            if (!stType || !TERMINATING_STMT_TYPES.has(stType)) continue;
+            const deadStmts = [];
+            for (let k = idx + 1; k < stmts.length; k++) {
+              const candidate = stmts[k];
+              const candType = candidate.type ?? "";
+              if (candType && HOISTED_OR_TYPE_STMT_TYPES.has(candType)) continue;
+              deadStmts.push(candidate);
+            }
+            if (deadStmts.length > 0) {
+              const deadRule = getQualityRule("QUAL-DEAD-001");
+              const deadStart = getNodeLine(deadStmts[0]);
+              const deadEnd = getNodeEndLine(deadStmts[deadStmts.length - 1]);
+              findings.push({
+                findingId: makeFindingId3(deadRule.ruleId, filePath, deadStart, "unreachable_stmt"),
+                ruleId: deadRule.ruleId,
+                ruleVersion: deadRule.version,
+                agentId: "quality",
+                title: `Unreachable statement(s) after \`${stType.replace("Statement", "").toLowerCase()}\``,
+                category: deadRule.category,
+                severity: "medium",
+                confidence: 0.97,
+                filePath,
+                startLine: deadStart,
+                endLine: deadEnd,
+                evidence: safeEvidenceLine3(lines, deadStart),
+                explanation: `${deadStmts.length} statement(s) follow an unconditional \`${stType.replace("Statement", "").toLowerCase()}\` in the same block and can never execute (hoisted function declarations excluded).`,
+                maintainabilityImpact: deadRule.explanation,
+                suggestedRefactoring: deadRule.suggestedRefactoring,
+                remediationGuidance: deadRule.remediationGuidance,
+                repairEligible: true,
+                repairRisk: "low",
+                detectionMethod: "ast_structural",
+                manualReviewRequired: false,
+                analysisLimitations: "None on guaranteed unreachable block tails."
+              });
+            }
+            break;
           }
-          if (deadStmts.length > 0) {
-            const deadRule = getQualityRule("QUAL-DEAD-001");
-            const deadStart = getNodeLine(deadStmts[0]);
-            const deadEnd = getNodeEndLine(deadStmts[deadStmts.length - 1]);
+        }
+        if (isTypeScript) {
+          const typeRule = getQualityRule("QUAL-TYPE-001");
+          if (n.type === "TSAnyKeyword") {
             findings.push({
-              findingId: makeFindingId3(deadRule.ruleId, filePath, deadStart, "unreachable_stmt"),
-              ruleId: deadRule.ruleId,
-              ruleVersion: deadRule.version,
+              findingId: makeFindingId3(typeRule.ruleId, filePath, line, `any:${col}`),
+              ruleId: typeRule.ruleId,
+              ruleVersion: typeRule.version,
               agentId: "quality",
-              title: `Unreachable statement(s) after \`${stType.replace("Statement", "").toLowerCase()}\``,
-              category: deadRule.category,
-              severity: "medium",
-              confidence: 0.97,
+              title: "Explicit TypeScript `any` weakens static type guarantees",
+              category: typeRule.category,
+              severity: "low",
+              confidence: typeRule.baseConfidence,
               filePath,
-              startLine: deadStart,
-              endLine: deadEnd,
-              evidence: safeEvidenceLine3(lines, deadStart),
-              explanation: `${deadStmts.length} statement(s) follow an unconditional \`${stType.replace("Statement", "").toLowerCase()}\` in the same block and can never execute (hoisted function declarations excluded).`,
-              maintainabilityImpact: deadRule.explanation,
-              suggestedRefactoring: deadRule.suggestedRefactoring,
-              remediationGuidance: deadRule.remediationGuidance,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine3(lines, line),
+              explanation: "Using explicit `any` disables compile-time property and nullability verification across downstream callers.",
+              maintainabilityImpact: typeRule.explanation,
+              suggestedRefactoring: typeRule.suggestedRefactoring,
+              remediationGuidance: typeRule.remediationGuidance,
               repairEligible: true,
               repairRisk: "low",
-              detectionMethod: "ast_structural",
+              detectionMethod: "ast_type_analysis",
               manualReviewRequired: false,
-              analysisLimitations: "None on guaranteed unreachable block tails."
+              analysisLimitations: "Boundary wrappers around untyped third-party payloads should use `unknown` + runtime validation."
             });
+          } else if (n.type === "TSAsExpression") {
+            const inner = n["expression"];
+            const innerType = inner?.type === "TSAsExpression" ? inner["typeAnnotation"] : void 0;
+            if (innerType?.type === "TSUnknownKeyword") {
+              findings.push({
+                findingId: makeFindingId3(typeRule.ruleId, filePath, line, `double_cast:${col}`),
+                ruleId: typeRule.ruleId,
+                ruleVersion: typeRule.version,
+                agentId: "quality",
+                title: "Unsafe double type assertion (`as unknown as ...`)",
+                category: typeRule.category,
+                severity: "medium",
+                confidence: 0.94,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine3(lines, line),
+                explanation: "Forcing incompatible types through `as unknown as T` bypasses TypeScript structural compatibility verification.",
+                maintainabilityImpact: typeRule.explanation,
+                suggestedRefactoring: "Write a runtime type guard predicate or validate schema fields cleanly.",
+                remediationGuidance: typeRule.remediationGuidance,
+                repairEligible: false,
+                repairRisk: "manual_only",
+                detectionMethod: "ast_type_analysis",
+                manualReviewRequired: true,
+                analysisLimitations: "Static assertion pattern."
+              });
+            }
           }
-          break;
         }
-      }
-      if (isTypeScript) {
-        const typeRule = getQualityRule("QUAL-TYPE-001");
-        if (n.type === "TSAnyKeyword") {
+        if (n.type === "VariableDeclaration" && n["kind"] === "var") {
+          const varRule = getQualityRule("QUAL-VAR-001");
           findings.push({
-            findingId: makeFindingId3(typeRule.ruleId, filePath, line, `any:${col}`),
-            ruleId: typeRule.ruleId,
-            ruleVersion: typeRule.version,
+            findingId: makeFindingId3(varRule.ruleId, filePath, line, `var:${col}`),
+            ruleId: varRule.ruleId,
+            ruleVersion: varRule.version,
             agentId: "quality",
-            title: "Explicit TypeScript `any` weakens static type guarantees",
-            category: typeRule.category,
+            title: "Legacy function-scoped `var` declaration",
+            category: varRule.category,
             severity: "low",
-            confidence: typeRule.baseConfidence,
+            confidence: 0.95,
             filePath,
             startLine: line,
             endLine,
             startColumn: col,
             evidence: safeEvidenceLine3(lines, line),
-            explanation: "Using explicit `any` disables compile-time property and nullability verification across downstream callers.",
-            maintainabilityImpact: typeRule.explanation,
-            suggestedRefactoring: typeRule.suggestedRefactoring,
-            remediationGuidance: typeRule.remediationGuidance,
+            explanation: "`var` is hoisted to enclosing function scope rather than block scope, leading to subtle closure/redeclaration defects.",
+            maintainabilityImpact: varRule.explanation,
+            suggestedRefactoring: "Replace `var` with block-scoped `const` (or `let` if reassigned).",
+            remediationGuidance: varRule.remediationGuidance,
             repairEligible: true,
             repairRisk: "low",
-            detectionMethod: "ast_type_analysis",
+            detectionMethod: "ast_structural",
             manualReviewRequired: false,
-            analysisLimitations: "Boundary wrappers around untyped third-party payloads should use `unknown` + runtime validation."
+            analysisLimitations: "Direct AST declaration kind check."
           });
-        } else if (n.type === "TSAsExpression") {
-          const inner = n["expression"];
-          const innerType = inner?.type === "TSAsExpression" ? inner["typeAnnotation"] : void 0;
-          if (innerType?.type === "TSUnknownKeyword") {
+        }
+        const debugRule = getQualityRule("QUAL-DEBUG-001");
+        if (n.type === "DebuggerStatement") {
+          findings.push({
+            findingId: makeFindingId3(debugRule.ruleId, filePath, line, "debugger"),
+            ruleId: debugRule.ruleId,
+            ruleVersion: debugRule.version,
+            agentId: "quality",
+            title: "Stray `debugger` statement in source code",
+            category: debugRule.category,
+            severity: "medium",
+            confidence: 0.99,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine3(lines, line),
+            explanation: "A `debugger` breakpoint pauses execution whenever DevTools/inspector is attached.",
+            maintainabilityImpact: debugRule.explanation,
+            suggestedRefactoring: "Remove the `debugger` statement before shipping.",
+            remediationGuidance: debugRule.remediationGuidance,
+            repairEligible: true,
+            repairRisk: "low",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: false,
+            analysisLimitations: "None."
+          });
+        } else if (!isCli && n.type === "CallExpression" && n["callee"]) {
+          const callee = n["callee"];
+          if (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") {
+            const obj = callee["object"];
+            const prop = callee["property"];
+            if (obj?.type === "Identifier" && obj["name"] === "console" && prop?.type === "Identifier" && (prop["name"] === "log" || prop["name"] === "debug")) {
+              findings.push({
+                findingId: makeFindingId3(debugRule.ruleId, filePath, line, `console_${prop["name"]}`),
+                ruleId: debugRule.ruleId,
+                ruleVersion: debugRule.version,
+                agentId: "quality",
+                title: `Debug \`console.${prop["name"]}()\` call in application code`,
+                category: debugRule.category,
+                severity: "low",
+                confidence: 0.86,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine3(lines, line),
+                explanation: `Unstructured \`console.${prop["name"]}()\` adds noisy stdout logging and risks leaking operational state outside CLI tools.`,
+                maintainabilityImpact: debugRule.explanation,
+                suggestedRefactoring: debugRule.suggestedRefactoring,
+                remediationGuidance: debugRule.remediationGuidance,
+                repairEligible: true,
+                repairRisk: "low",
+                detectionMethod: "ast_structural",
+                manualReviewRequired: false,
+                analysisLimitations: "CLI scripts under `scripts/` / `bin/` are exempted automatically; `console.warn`/`console.error` are preserved."
+              });
+            }
+          }
+        }
+        if (n.type === "ClassDeclaration" && n["id"] && typeof n["id"] === "object") {
+          const clsName = String(n["id"]["name"] ?? "");
+          if (clsName && !/^[A-Z][A-Za-z0-9_]*$/.test(clsName)) {
+            const namingRule = getQualityRule("QUAL-NAMING-001");
             findings.push({
-              findingId: makeFindingId3(typeRule.ruleId, filePath, line, `double_cast:${col}`),
-              ruleId: typeRule.ruleId,
-              ruleVersion: typeRule.version,
+              findingId: makeFindingId3(namingRule.ruleId, filePath, line, `class_case:${clsName}`),
+              ruleId: namingRule.ruleId,
+              ruleVersion: namingRule.version,
               agentId: "quality",
-              title: "Unsafe double type assertion (`as unknown as ...`)",
-              category: typeRule.category,
-              severity: "medium",
+              title: `Class \`${clsName}\` violates PascalCase naming convention`,
+              category: namingRule.category,
+              severity: "low",
               confidence: 0.94,
               filePath,
               startLine: line,
-              endLine,
+              endLine: line,
               startColumn: col,
               evidence: safeEvidenceLine3(lines, line),
-              explanation: "Forcing incompatible types through `as unknown as T` bypasses TypeScript structural compatibility verification.",
-              maintainabilityImpact: typeRule.explanation,
-              suggestedRefactoring: "Write a runtime type guard predicate or validate schema fields cleanly.",
-              remediationGuidance: typeRule.remediationGuidance,
+              explanation: `TypeScript/JavaScript class \`${clsName}\` starts with a lowercase letter instead of idiomatic PascalCase.`,
+              maintainabilityImpact: namingRule.explanation,
+              suggestedRefactoring: `Rename class \`${clsName}\` to \`${clsName.charAt(0).toUpperCase() + clsName.slice(1)}\` and update its references.`,
+              remediationGuidance: namingRule.remediationGuidance,
               repairEligible: false,
               repairRisk: "manual_only",
-              detectionMethod: "ast_type_analysis",
-              manualReviewRequired: true,
-              analysisLimitations: "Static assertion pattern."
-            });
-          }
-        }
-      }
-      if (n.type === "VariableDeclaration" && n["kind"] === "var") {
-        const varRule = getQualityRule("QUAL-VAR-001");
-        findings.push({
-          findingId: makeFindingId3(varRule.ruleId, filePath, line, `var:${col}`),
-          ruleId: varRule.ruleId,
-          ruleVersion: varRule.version,
-          agentId: "quality",
-          title: "Legacy function-scoped `var` declaration",
-          category: varRule.category,
-          severity: "low",
-          confidence: 0.95,
-          filePath,
-          startLine: line,
-          endLine,
-          startColumn: col,
-          evidence: safeEvidenceLine3(lines, line),
-          explanation: "`var` is hoisted to enclosing function scope rather than block scope, leading to subtle closure/redeclaration defects.",
-          maintainabilityImpact: varRule.explanation,
-          suggestedRefactoring: "Replace `var` with block-scoped `const` (or `let` if reassigned).",
-          remediationGuidance: varRule.remediationGuidance,
-          repairEligible: true,
-          repairRisk: "low",
-          detectionMethod: "ast_structural",
-          manualReviewRequired: false,
-          analysisLimitations: "Direct AST declaration kind check."
-        });
-      }
-      const debugRule = getQualityRule("QUAL-DEBUG-001");
-      if (n.type === "DebuggerStatement") {
-        findings.push({
-          findingId: makeFindingId3(debugRule.ruleId, filePath, line, "debugger"),
-          ruleId: debugRule.ruleId,
-          ruleVersion: debugRule.version,
-          agentId: "quality",
-          title: "Stray `debugger` statement in source code",
-          category: debugRule.category,
-          severity: "medium",
-          confidence: 0.99,
-          filePath,
-          startLine: line,
-          endLine,
-          startColumn: col,
-          evidence: safeEvidenceLine3(lines, line),
-          explanation: "A `debugger` breakpoint pauses execution whenever DevTools/inspector is attached.",
-          maintainabilityImpact: debugRule.explanation,
-          suggestedRefactoring: "Remove the `debugger` statement before shipping.",
-          remediationGuidance: debugRule.remediationGuidance,
-          repairEligible: true,
-          repairRisk: "low",
-          detectionMethod: "ast_structural",
-          manualReviewRequired: false,
-          analysisLimitations: "None."
-        });
-      } else if (!isCli && n.type === "CallExpression" && n["callee"]) {
-        const callee = n["callee"];
-        if (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") {
-          const obj = callee["object"];
-          const prop = callee["property"];
-          if (obj?.type === "Identifier" && obj["name"] === "console" && prop?.type === "Identifier" && (prop["name"] === "log" || prop["name"] === "debug")) {
-            findings.push({
-              findingId: makeFindingId3(debugRule.ruleId, filePath, line, `console_${prop["name"]}`),
-              ruleId: debugRule.ruleId,
-              ruleVersion: debugRule.version,
-              agentId: "quality",
-              title: `Debug \`console.${prop["name"]}()\` call in application code`,
-              category: debugRule.category,
-              severity: "low",
-              confidence: 0.86,
-              filePath,
-              startLine: line,
-              endLine,
-              startColumn: col,
-              evidence: safeEvidenceLine3(lines, line),
-              explanation: `Unstructured \`console.${prop["name"]}()\` adds noisy stdout logging and risks leaking operational state outside CLI tools.`,
-              maintainabilityImpact: debugRule.explanation,
-              suggestedRefactoring: debugRule.suggestedRefactoring,
-              remediationGuidance: debugRule.remediationGuidance,
-              repairEligible: true,
-              repairRisk: "low",
               detectionMethod: "ast_structural",
-              manualReviewRequired: false,
-              analysisLimitations: "CLI scripts under `scripts/` / `bin/` are exempted automatically; `console.warn`/`console.error` are preserved."
+              manualReviewRequired: true,
+              analysisLimitations: "Renaming exported classes may affect external callers."
             });
           }
         }
-      }
-      if (n.type === "ClassDeclaration" && n["id"] && typeof n["id"] === "object") {
-        const clsName = String(n["id"]["name"] ?? "");
-        if (clsName && !/^[A-Z][A-Za-z0-9_]*$/.test(clsName)) {
-          const namingRule = getQualityRule("QUAL-NAMING-001");
-          findings.push({
-            findingId: makeFindingId3(namingRule.ruleId, filePath, line, `class_case:${clsName}`),
-            ruleId: namingRule.ruleId,
-            ruleVersion: namingRule.version,
-            agentId: "quality",
-            title: `Class \`${clsName}\` violates PascalCase naming convention`,
-            category: namingRule.category,
-            severity: "low",
-            confidence: 0.94,
-            filePath,
-            startLine: line,
-            endLine: line,
-            startColumn: col,
-            evidence: safeEvidenceLine3(lines, line),
-            explanation: `TypeScript/JavaScript class \`${clsName}\` starts with a lowercase letter instead of idiomatic PascalCase.`,
-            maintainabilityImpact: namingRule.explanation,
-            suggestedRefactoring: `Rename class \`${clsName}\` to \`${clsName.charAt(0).toUpperCase() + clsName.slice(1)}\` and update its references.`,
-            remediationGuidance: namingRule.remediationGuidance,
-            repairEligible: false,
-            repairRisk: "manual_only",
-            detectionMethod: "ast_structural",
-            manualReviewRequired: true,
-            analysisLimitations: "Renaming exported classes may affect external callers."
-          });
+        for (const [k, v] of Object.entries(n)) {
+          if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+          walkFileAst(v);
         }
+      };
+      if (!content || !content.trim()) {
+        continue;
       }
-      for (const [k, v] of Object.entries(n)) {
-        if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
-        walkFileAst(v);
+      if (language === "python") {
+        const pyRes = analyzePythonQualityRules(filePath, content);
+        findings.push(...pyRes.findings);
+        functionMetrics.push(...pyRes.profiles);
+        continue;
       }
-    };
-    if (signal?.aborted) break;
-    const { filePath, language, content, program } = entry;
-    if (language === "python") {
-      const pyRes = analyzePythonQualityRules(filePath, content);
-      findings.push(...pyRes.findings);
-      functionMetrics.push(...pyRes.profiles);
-      continue;
-    }
-    if (!program) continue;
-    const lines = content.split(/\r?\n/);
-    const isTypeScript = language === "typescript" || language === "tsx";
-    const isCli = isCliOrLoggerFile(filePath, content);
-    parsedAstEntries.push({
-      filePath,
-      language,
-      content,
-      lines,
-      program,
-      parsed: parsedByPath.get(filePath)
-    });
-    const nonEmptyLines = lines.filter((l) => l.trim().length > 0).length;
-    if (nonEmptyLines >= 450) {
-      const modRule = getQualityRule("QUAL-MOD-001");
-      findings.push({
-        findingId: makeFindingId3(modRule.ruleId, filePath, 1, "module_size"),
-        ruleId: modRule.ruleId,
-        ruleVersion: modRule.version,
-        agentId: "quality",
-        title: `Large module (${nonEmptyLines} non-empty lines)`,
-        category: modRule.category,
-        severity: "low",
-        confidence: 0.9,
+      if (!program) {
+        findings.push(...analyzeMalformedSourceFallback(filePath, language, content));
+        continue;
+      }
+      const lines = content.split(/\r?\n/);
+      const isTypeScript = language === "typescript" || language === "tsx";
+      const isCli = isCliOrLoggerFile(filePath, content);
+      parsedAstEntries.push({
         filePath,
-        startLine: 1,
-        endLine: Math.min(lines.length, 5),
-        evidence: `${filePath} (${nonEmptyLines} non-empty source lines)`,
-        explanation: `Module \`${filePath}\` contains ${nonEmptyLines} non-empty lines (>= 450 threshold), indicating multiple responsibilities in one file.`,
-        maintainabilityImpact: modRule.explanation,
-        suggestedRefactoring: "Split cohesive responsibilities into smaller submodules.",
-        remediationGuidance: modRule.remediationGuidance,
-        repairEligible: false,
-        repairRisk: "manual_only",
-        detectionMethod: "ast_structural",
-        manualReviewRequired: true,
-        analysisLimitations: "Cohesive data/constants tables may intentionally span many lines.",
-        measuredMetrics: { nonEmptyLines }
+        language,
+        content,
+        lines,
+        program,
+        parsed: parsedByPath.get(filePath)
       });
-    }
-    for (let idx = 0; idx < lines.length; idx++) {
-      const ln = lines[idx];
-      const lineNo = idx + 1;
-      if (isTypeScript && /\/\/\s*@ts-(ignore|nocheck)\b|\/\*\s*@ts-(ignore|nocheck)\b/.test(ln)) {
-        const typeRule = getQualityRule("QUAL-TYPE-001");
-        findings.push({
-          findingId: makeFindingId3(typeRule.ruleId, filePath, lineNo, "ts_suppress"),
-          ruleId: typeRule.ruleId,
-          ruleVersion: typeRule.version,
-          agentId: "quality",
-          title: "TypeScript compiler check suppressed with `@ts-ignore` / `@ts-nocheck`",
-          category: typeRule.category,
-          severity: "medium",
-          confidence: 0.95,
-          filePath,
-          startLine: lineNo,
-          endLine: lineNo,
-          evidence: safeEvidenceLine3(lines, lineNo),
-          explanation: "Silencing TypeScript compiler diagnostics with `@ts-ignore` hides real type breakages when APIs evolve.",
-          maintainabilityImpact: typeRule.explanation,
-          suggestedRefactoring: "Fix the underlying type mismatch or use `@ts-expect-error` with an explanatory comment.",
-          remediationGuidance: typeRule.remediationGuidance,
-          repairEligible: false,
-          repairRisk: "manual_only",
-          detectionMethod: "ast_type_analysis",
-          manualReviewRequired: true,
-          analysisLimitations: "Static directive check."
-        });
-      }
-      const todoMatch = ln.match(/(?:\/\/|\/\*)\s*(TODO|FIXME|HACK)\b[:\s]*(.*)/i);
-      if (todoMatch) {
-        const debugRule = getQualityRule("QUAL-DEBUG-001");
-        findings.push({
-          findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "todo_comment"),
-          ruleId: debugRule.ruleId,
-          ruleVersion: debugRule.version,
-          agentId: "quality",
-          title: `Unresolved ${todoMatch[1].toUpperCase()} technical-debt marker`,
-          category: debugRule.category,
-          severity: "informational",
-          confidence: 0.9,
-          filePath,
-          startLine: lineNo,
-          endLine: lineNo,
-          evidence: safeEvidenceLine3(lines, lineNo),
-          explanation: `Comment contains unresolved \`${todoMatch[1].toUpperCase()}\` marker.`,
-          maintainabilityImpact: debugRule.explanation,
-          suggestedRefactoring: "Resolve deferred task or link to a tracked issue.",
-          remediationGuidance: debugRule.remediationGuidance,
-          repairEligible: false,
-          repairRisk: "manual_only",
-          detectionMethod: "deterministic_pattern",
-          manualReviewRequired: true,
-          analysisLimitations: "Informational comment marker."
-        });
-      }
-    }
-    const scopes = extractAllFunctionScopes(program);
-    for (const sc of scopes) {
-      const startLine = sc.startLine;
-      const endLine = sc.endLine;
-      const lineCount = Math.max(1, endLine - startLine + 1);
-      const metrics = measureFunctionMetricsAndCheckBody(sc.name, sc.node, startLine, endLine);
-      explicitAnyTotal += metrics.explicitAnyCount;
-      functionMetrics.push({
-        filePath,
-        functionName: sc.name,
-        startLine,
-        endLine,
-        lineCount,
-        parameterCount: metrics.parameterCount,
-        cyclomaticComplexity: metrics.cyclomaticComplexity,
-        maxNestingDepth: metrics.maxNestingDepth,
-        explicitAnyCount: metrics.explicitAnyCount
-      });
-      if (metrics.cyclomaticComplexity >= 11 || metrics.maxNestingDepth >= 4) {
-        const cmplxRule = getQualityRule("QUAL-CMPLX-001");
-        const isHigh = metrics.cyclomaticComplexity >= 20 || metrics.maxNestingDepth >= 6;
-        findings.push({
-          findingId: makeFindingId3(cmplxRule.ruleId, filePath, startLine, `cmplx:${sc.name}`),
-          ruleId: cmplxRule.ruleId,
-          ruleVersion: cmplxRule.version,
-          agentId: "quality",
-          title: `High complexity in \`${sc.name}()\` (CC=${metrics.cyclomaticComplexity}, depth=${metrics.maxNestingDepth})`,
-          category: cmplxRule.category,
-          severity: isHigh ? "high" : "medium",
-          confidence: cmplxRule.baseConfidence,
-          filePath,
-          startLine,
-          endLine,
-          evidence: safeEvidenceLine3(lines, startLine),
-          explanation: `Function \`${sc.name}()\` has cyclomatic complexity ${metrics.cyclomaticComplexity} (threshold 11) and max nesting depth ${metrics.maxNestingDepth} (threshold 4).`,
-          maintainabilityImpact: cmplxRule.explanation,
-          suggestedRefactoring: cmplxRule.suggestedRefactoring,
-          remediationGuidance: cmplxRule.remediationGuidance,
-          repairEligible: false,
-          repairRisk: "manual_only",
-          detectionMethod: "ast_complexity",
-          manualReviewRequired: true,
-          analysisLimitations: "Measured deterministically on independent function scope AST; flat `else if` chains do not increment nesting depth.",
-          measuredMetrics: {
-            cyclomaticComplexity: metrics.cyclomaticComplexity,
-            maxNestingDepth: metrics.maxNestingDepth,
-            lineCount
-          }
-        });
-      }
-      if (lineCount >= 65 || metrics.parameterCount >= 6) {
+      const nonEmptyLines = lines.filter((l) => l.trim().length > 0).length;
+      if (nonEmptyLines >= 450) {
         const modRule = getQualityRule("QUAL-MOD-001");
         findings.push({
-          findingId: makeFindingId3(modRule.ruleId, filePath, startLine, `mod:${sc.name}`),
+          findingId: makeFindingId3(modRule.ruleId, filePath, 1, "module_size"),
           ruleId: modRule.ruleId,
           ruleVersion: modRule.version,
           agentId: "quality",
-          title: metrics.parameterCount >= 6 ? `Too many parameters (${metrics.parameterCount}) on \`${sc.name}()\`` : `Oversized function \`${sc.name}()\` (${lineCount} lines)`,
+          title: `Large module (${nonEmptyLines} non-empty lines)`,
           category: modRule.category,
-          severity: lineCount >= 110 || metrics.parameterCount >= 8 ? "medium" : "low",
-          confidence: modRule.baseConfidence,
+          severity: "low",
+          confidence: 0.9,
           filePath,
-          startLine,
-          endLine,
-          evidence: safeEvidenceLine3(lines, startLine),
-          explanation: `\`${sc.name}()\` spans ${lineCount} lines and declares ${metrics.parameterCount} parameters.`,
+          startLine: 1,
+          endLine: Math.min(lines.length, 5),
+          evidence: `${filePath} (${nonEmptyLines} non-empty source lines)`,
+          explanation: `Module \`${filePath}\` contains ${nonEmptyLines} non-empty lines (>= 450 threshold), indicating multiple responsibilities in one file.`,
           maintainabilityImpact: modRule.explanation,
-          suggestedRefactoring: modRule.suggestedRefactoring,
+          suggestedRefactoring: "Split cohesive responsibilities into smaller submodules.",
           remediationGuidance: modRule.remediationGuidance,
           repairEligible: false,
           repairRisk: "manual_only",
           detectionMethod: "ast_structural",
           manualReviewRequired: true,
-          analysisLimitations: "Metric-based heuristic threshold (65 lines / 6 positional parameters).",
-          measuredMetrics: {
-            lineCount,
-            parameterCount: metrics.parameterCount
-          }
+          analysisLimitations: "Cohesive data/constants tables may intentionally span many lines.",
+          measuredMetrics: { nonEmptyLines }
         });
       }
-      const varRule = getQualityRule("QUAL-VAR-001");
-      for (const ul of metrics.mutableUnusedLets) {
-        findings.push({
-          findingId: makeFindingId3(varRule.ruleId, filePath, ul.line, `let_const:${ul.name}`),
-          ruleId: varRule.ruleId,
-          ruleVersion: varRule.version,
-          agentId: "quality",
-          title: `\`let ${ul.name}\` is never reassigned \u2014 prefer \`const\``,
-          category: varRule.category,
-          severity: "low",
-          confidence: 0.9,
+      for (let idx = 0; idx < lines.length; idx++) {
+        const ln = lines[idx];
+        const lineNo = idx + 1;
+        if (isTypeScript && /\/\/\s*@ts-(ignore|nocheck)\b|\/\*\s*@ts-(ignore|nocheck)\b/.test(ln)) {
+          const typeRule = getQualityRule("QUAL-TYPE-001");
+          findings.push({
+            findingId: makeFindingId3(typeRule.ruleId, filePath, lineNo, "ts_suppress"),
+            ruleId: typeRule.ruleId,
+            ruleVersion: typeRule.version,
+            agentId: "quality",
+            title: "TypeScript compiler check suppressed with `@ts-ignore` / `@ts-nocheck`",
+            category: typeRule.category,
+            severity: "medium",
+            confidence: 0.95,
+            filePath,
+            startLine: lineNo,
+            endLine: lineNo,
+            evidence: safeEvidenceLine3(lines, lineNo),
+            explanation: "Silencing TypeScript compiler diagnostics with `@ts-ignore` hides real type breakages when APIs evolve.",
+            maintainabilityImpact: typeRule.explanation,
+            suggestedRefactoring: "Fix the underlying type mismatch or use `@ts-expect-error` with an explanatory comment.",
+            remediationGuidance: typeRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "ast_type_analysis",
+            manualReviewRequired: true,
+            analysisLimitations: "Static directive check."
+          });
+        }
+        const todoMatch = ln.match(/(?:\/\/|\/\*)\s*(TODO|FIXME|HACK)\b[:\s]*(.*)/i);
+        if (todoMatch) {
+          const debugRule = getQualityRule("QUAL-DEBUG-001");
+          findings.push({
+            findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "todo_comment"),
+            ruleId: debugRule.ruleId,
+            ruleVersion: debugRule.version,
+            agentId: "quality",
+            title: `Unresolved ${todoMatch[1].toUpperCase()} technical-debt marker`,
+            category: debugRule.category,
+            severity: "informational",
+            confidence: 0.9,
+            filePath,
+            startLine: lineNo,
+            endLine: lineNo,
+            evidence: safeEvidenceLine3(lines, lineNo),
+            explanation: `Comment contains unresolved \`${todoMatch[1].toUpperCase()}\` marker.`,
+            maintainabilityImpact: debugRule.explanation,
+            suggestedRefactoring: "Resolve deferred task or link to a tracked issue.",
+            remediationGuidance: debugRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "deterministic_pattern",
+            manualReviewRequired: true,
+            analysisLimitations: "Informational comment marker."
+          });
+        }
+      }
+      const scopes = extractAllFunctionScopes(program);
+      for (const sc of scopes) {
+        const startLine = sc.startLine;
+        const endLine = sc.endLine;
+        const lineCount = Math.max(1, endLine - startLine + 1);
+        const metrics = measureFunctionMetricsAndCheckBody(sc.name, sc.node, startLine, endLine);
+        explicitAnyTotal += metrics.explicitAnyCount;
+        functionMetrics.push({
           filePath,
-          startLine: ul.line,
-          endLine: ul.line,
-          startColumn: ul.col,
-          evidence: safeEvidenceLine3(lines, ul.line),
-          explanation: `Variable \`${ul.name}\` is declared with \`let\` and initialized at declaration without any reassignment or increment in \`${sc.name}()\`.`,
-          maintainabilityImpact: varRule.explanation,
-          suggestedRefactoring: `Change \`let ${ul.name}\` to \`const ${ul.name}\`.`,
-          remediationGuidance: varRule.remediationGuidance,
-          repairEligible: true,
-          repairRisk: "low",
-          detectionMethod: "ast_structural",
-          manualReviewRequired: false,
-          analysisLimitations: "Checks direct AST reassignments within the enclosing function scope."
+          functionName: sc.name,
+          startLine,
+          endLine,
+          lineCount,
+          parameterCount: metrics.parameterCount,
+          cyclomaticComplexity: metrics.cyclomaticComplexity,
+          maxNestingDepth: metrics.maxNestingDepth,
+          explicitAnyCount: metrics.explicitAnyCount
         });
+        if (metrics.cyclomaticComplexity >= 11 || metrics.maxNestingDepth >= 4) {
+          const cmplxRule = getQualityRule("QUAL-CMPLX-001");
+          const isHigh = metrics.cyclomaticComplexity >= 20 || metrics.maxNestingDepth >= 6;
+          findings.push({
+            findingId: makeFindingId3(cmplxRule.ruleId, filePath, startLine, `cmplx:${sc.name}`),
+            ruleId: cmplxRule.ruleId,
+            ruleVersion: cmplxRule.version,
+            agentId: "quality",
+            title: `High complexity in \`${sc.name}()\` (CC=${metrics.cyclomaticComplexity}, depth=${metrics.maxNestingDepth})`,
+            category: cmplxRule.category,
+            severity: isHigh ? "high" : "medium",
+            confidence: cmplxRule.baseConfidence,
+            filePath,
+            startLine,
+            endLine,
+            evidence: safeEvidenceLine3(lines, startLine),
+            explanation: `Function \`${sc.name}()\` has cyclomatic complexity ${metrics.cyclomaticComplexity} (threshold 11) and max nesting depth ${metrics.maxNestingDepth} (threshold 4).`,
+            maintainabilityImpact: cmplxRule.explanation,
+            suggestedRefactoring: cmplxRule.suggestedRefactoring,
+            remediationGuidance: cmplxRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "ast_complexity",
+            manualReviewRequired: true,
+            analysisLimitations: "Measured deterministically on independent function scope AST; flat `else if` chains do not increment nesting depth.",
+            measuredMetrics: {
+              cyclomaticComplexity: metrics.cyclomaticComplexity,
+              maxNestingDepth: metrics.maxNestingDepth,
+              lineCount
+            }
+          });
+        }
+        if (lineCount >= 65 || metrics.parameterCount >= 6) {
+          const modRule = getQualityRule("QUAL-MOD-001");
+          findings.push({
+            findingId: makeFindingId3(modRule.ruleId, filePath, startLine, `mod:${sc.name}`),
+            ruleId: modRule.ruleId,
+            ruleVersion: modRule.version,
+            agentId: "quality",
+            title: metrics.parameterCount >= 6 ? `Too many parameters (${metrics.parameterCount}) on \`${sc.name}()\`` : `Oversized function \`${sc.name}()\` (${lineCount} lines)`,
+            category: modRule.category,
+            severity: lineCount >= 110 || metrics.parameterCount >= 8 ? "medium" : "low",
+            confidence: modRule.baseConfidence,
+            filePath,
+            startLine,
+            endLine,
+            evidence: safeEvidenceLine3(lines, startLine),
+            explanation: `\`${sc.name}()\` spans ${lineCount} lines and declares ${metrics.parameterCount} parameters.`,
+            maintainabilityImpact: modRule.explanation,
+            suggestedRefactoring: modRule.suggestedRefactoring,
+            remediationGuidance: modRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: true,
+            analysisLimitations: "Metric-based heuristic threshold (65 lines / 6 positional parameters).",
+            measuredMetrics: {
+              lineCount,
+              parameterCount: metrics.parameterCount
+            }
+          });
+        }
+        const varRule = getQualityRule("QUAL-VAR-001");
+        for (const ul of metrics.mutableUnusedLets) {
+          findings.push({
+            findingId: makeFindingId3(varRule.ruleId, filePath, ul.line, `let_const:${ul.name}`),
+            ruleId: varRule.ruleId,
+            ruleVersion: varRule.version,
+            agentId: "quality",
+            title: `\`let ${ul.name}\` is never reassigned \u2014 prefer \`const\``,
+            category: varRule.category,
+            severity: "low",
+            confidence: 0.9,
+            filePath,
+            startLine: ul.line,
+            endLine: ul.line,
+            startColumn: ul.col,
+            evidence: safeEvidenceLine3(lines, ul.line),
+            explanation: `Variable \`${ul.name}\` is declared with \`let\` and initialized at declaration without any reassignment or increment in \`${sc.name}()\`.`,
+            maintainabilityImpact: varRule.explanation,
+            suggestedRefactoring: `Change \`let ${ul.name}\` to \`const ${ul.name}\`.`,
+            remediationGuidance: varRule.remediationGuidance,
+            repairEligible: true,
+            repairRisk: "low",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: false,
+            analysisLimitations: "Checks direct AST reassignments within the enclosing function scope."
+          });
+        }
+        const namingRule = getQualityRule("QUAL-NAMING-001");
+        for (const sh of metrics.shadowedNames) {
+          findings.push({
+            findingId: makeFindingId3(namingRule.ruleId, filePath, sh.line, `shadow:${sh.name}`),
+            ruleId: namingRule.ruleId,
+            ruleVersion: namingRule.version,
+            agentId: "quality",
+            title: `Shadowed outer variable \`${sh.name}\``,
+            category: namingRule.category,
+            severity: "low",
+            confidence: 0.85,
+            filePath,
+            startLine: sh.line,
+            endLine: sh.line,
+            startColumn: sh.col,
+            evidence: safeEvidenceLine3(lines, sh.line),
+            explanation: `Inner binding \`${sh.name}\` shadows a parameter or variable with the same name in enclosing function \`${sc.name}()\`.`,
+            maintainabilityImpact: namingRule.explanation,
+            suggestedRefactoring: `Rename inner \`${sh.name}\` to a distinct descriptive identifier.`,
+            remediationGuidance: namingRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: true,
+            analysisLimitations: "Common short loop/error indices (i, j, k, err, e) are excluded."
+          });
+        }
       }
-      const namingRule = getQualityRule("QUAL-NAMING-001");
-      for (const sh of metrics.shadowedNames) {
-        findings.push({
-          findingId: makeFindingId3(namingRule.ruleId, filePath, sh.line, `shadow:${sh.name}`),
-          ruleId: namingRule.ruleId,
-          ruleVersion: namingRule.version,
-          agentId: "quality",
-          title: `Shadowed outer variable \`${sh.name}\``,
-          category: namingRule.category,
-          severity: "low",
-          confidence: 0.85,
-          filePath,
-          startLine: sh.line,
-          endLine: sh.line,
-          startColumn: sh.col,
-          evidence: safeEvidenceLine3(lines, sh.line),
-          explanation: `Inner binding \`${sh.name}\` shadows a parameter or variable with the same name in enclosing function \`${sc.name}()\`.`,
-          maintainabilityImpact: namingRule.explanation,
-          suggestedRefactoring: `Rename inner \`${sh.name}\` to a distinct descriptive identifier.`,
-          remediationGuidance: namingRule.remediationGuidance,
-          repairEligible: false,
-          repairRisk: "manual_only",
-          detectionMethod: "ast_structural",
-          manualReviewRequired: true,
-          analysisLimitations: "Common short loop/error indices (i, j, k, err, e) are excluded."
-        });
-      }
+      walkFileAst(program);
+    } catch (err) {
+      findings.length = fileFindingsStart;
+      functionMetrics.length = fileFnStart;
+      const reason = err instanceof Error ? err.message : "Unexpected per-file AST analysis failure";
+      fileErrors.push({ filePath, reason });
+      console.error("[PRISM Quality] Per-file analysis error:", {
+        filePath,
+        language,
+        reason,
+        stack: err instanceof Error ? err.stack : void 0
+      });
     }
-    walkFileAst(program);
   }
-  const dupAndGraph = analyzeDuplicationAndModuleGraph(parsedAstEntries, intelligence, signal);
-  findings.push(...dupAndGraph.findings);
+  let dupAndGraph = {
+    findings: [],
+    moduleProfiles: [],
+    duplicateClustersFound: 0,
+    circularDependencyCount: 0,
+    deadLocalFunctionCount: 0
+  };
+  try {
+    dupAndGraph = analyzeDuplicationAndModuleGraph(parsedAstEntries, intelligence, signal);
+    findings.push(...dupAndGraph.findings);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : "Cross-file graph quality pass failed";
+    fileErrors.push({ filePath: "<module-graph>", reason });
+    console.error("[PRISM Quality] Module graph analysis error:", reason, err instanceof Error ? err.stack : void 0);
+  }
   return {
     findings,
     functionMetrics,
@@ -13272,7 +13477,8 @@ function runAstQualityAnalysis(entries, intelligence, signal) {
     duplicateClustersFound: dupAndGraph.duplicateClustersFound,
     circularDependencyCount: dupAndGraph.circularDependencyCount,
     deadLocalFunctionCount: dupAndGraph.deadLocalFunctionCount,
-    explicitAnyTotal
+    explicitAnyTotal,
+    fileErrors
   };
 }
 var SKIP_KEYS4, NESTED_FUNCTION_TYPES, TERMINATING_STMT_TYPES, HOISTED_OR_TYPE_STMT_TYPES, SHADOW_EXEMPT_NAMES;
@@ -13321,6 +13527,9 @@ var init_types4 = __esm({
 });
 
 // server/agents/quality/index.ts
+function normalizeLookupPath(rawPath) {
+  return rawPath.trim().replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/^\/+/, "");
+}
 function deduplicateAndSortFindings2(raw) {
   const uniqueMap = /* @__PURE__ */ new Map();
   for (const f of raw) {
@@ -13408,42 +13617,89 @@ function computeQualityMetrics(findings, functionsProfiled, avgCc, maxCc, duplic
 function analyzeCodeQualityWithIntelligence(params) {
   const startedAt = Date.now();
   const warnings = [...params.intelligence.repository.warnings];
+  const importSource = params.importSource ?? "workspace";
   if (params.signal?.aborted) {
     return buildCancelledReport3(startedAt, warnings);
   }
+  const normalizedRawMap = /* @__PURE__ */ new Map();
+  if (params.rawContentsByPath) {
+    for (const [k, v] of params.rawContentsByPath.entries()) {
+      normalizedRawMap.set(normalizeLookupPath(k), v);
+    }
+  }
   const astEntries = [];
+  const supportedLanguageCounts = {};
+  const skippedReasons = [];
+  const pushSkipped = (filePath, reason) => {
+    if (skippedReasons.length < 40) {
+      skippedReasons.push({ filePath, reason });
+    }
+  };
   let filesAnalyzed = 0;
+  let eligibleSourceFiles = 0;
+  let filesParsedAst = 0;
+  let filesFallbackAnalyzed = 0;
   let filesSkippedOrFailed = 0;
+  let syntaxErrorsCount = 0;
   for (const entry of params.intelligence.files) {
     if (params.signal?.aborted) {
       return buildCancelledReport3(startedAt, warnings);
     }
+    const normEntryPath = normalizeLookupPath(entry.path);
     if (entry.skipped) {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, entry.skipReason || (entry.isBinary ? "binary_file" : "skipped"));
       continue;
     }
-    const content = entry.content ?? params.rawContentsByPath?.get(entry.path);
+    const content = entry.content ?? params.rawContentsByPath?.get(entry.path) ?? normalizedRawMap.get(normEntryPath);
     if (typeof content !== "string") {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, "missing_content");
       continue;
     }
     if (entry.language === "typescript" || entry.language === "tsx" || entry.language === "javascript" || entry.language === "jsx") {
+      eligibleSourceFiles += 1;
+      supportedLanguageCounts[entry.language] = (supportedLanguageCounts[entry.language] ?? 0) + 1;
       filesAnalyzed += 1;
-      const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
-      if (program) {
-        astEntries.push({ filePath: entry.path, language: entry.language, content, program });
+      if (content.trim().length === 0) {
+        pushSkipped(normEntryPath, "empty_file");
+        continue;
       }
+      const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
       if (syntaxErrors.length > 0) {
+        syntaxErrorsCount += syntaxErrors.length;
         warnings.push(`Quality AST fallback warning for ${entry.path}: ${syntaxErrors[0].message}`);
       }
+      if (program) {
+        filesParsedAst += 1;
+        astEntries.push({ filePath: entry.path, language: entry.language, content, program });
+      } else {
+        filesFallbackAnalyzed += 1;
+        astEntries.push({ filePath: entry.path, language: entry.language, content });
+      }
     } else if (entry.language === "python") {
+      eligibleSourceFiles += 1;
+      supportedLanguageCounts[entry.language] = (supportedLanguageCounts[entry.language] ?? 0) + 1;
       filesAnalyzed += 1;
+      if (content.trim().length === 0) {
+        pushSkipped(normEntryPath, "empty_file");
+        continue;
+      }
+      filesFallbackAnalyzed += 1;
       astEntries.push({ filePath: entry.path, language: entry.language, content });
     } else {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, `unsupported_language:${entry.language || "unknown"}`);
     }
   }
   const analysisRes = runAstQualityAnalysis(astEntries, params.intelligence, params.signal);
+  if (analysisRes.fileErrors.length > 0) {
+    filesSkippedOrFailed += analysisRes.fileErrors.length;
+    for (const fe of analysisRes.fileErrors) {
+      warnings.push(`Code Quality skipped ${fe.filePath}: ${fe.reason}`);
+      pushSkipped(fe.filePath, `analysis_error: ${fe.reason}`);
+    }
+  }
   if (params.signal?.aborted) {
     return buildCancelledReport3(startedAt, warnings);
   }
@@ -13455,11 +13711,27 @@ function analyzeCodeQualityWithIntelligence(params) {
     0
   );
   const avgCc = fnCount > 0 ? Math.round(sumCc / fnCount * 100) / 100 : 0;
+  const isPartial = params.intelligence.metrics.failedFiles > 0 || analysisRes.fileErrors.length > 0 || syntaxErrorsCount > 0;
+  const status = isPartial ? "partial" : "completed";
+  const diagnostics = {
+    importSource,
+    discoveredFiles: params.intelligence.files.length,
+    eligibleSourceFiles,
+    supportedLanguageCounts,
+    filesParsedAst,
+    filesFallbackAnalyzed,
+    filesSkipped: filesSkippedOrFailed,
+    skippedReasons,
+    syntaxErrorsCount,
+    executionStatus: status,
+    findingsGenerated: findings.length,
+    ...analysisRes.fileErrors.length > 0 ? { failureReason: analysisRes.fileErrors.map((e) => `${e.filePath}: ${e.reason}`).join("; ").slice(0, 260) } : {}
+  };
   return {
     agentId: "quality",
     engineVersion: QUALITY_ENGINE_VERSION,
     externalLlmUsed: false,
-    status: params.intelligence.metrics.failedFiles > 0 ? "partial" : "completed",
+    status,
     findings,
     functionMetrics: analysisRes.functionMetrics,
     moduleProfiles: analysisRes.moduleProfiles,
@@ -13477,7 +13749,8 @@ function analyzeCodeQualityWithIntelligence(params) {
       analysisRes.deadLocalFunctionCount,
       analysisRes.explicitAnyTotal,
       startedAt
-    )
+    ),
+    diagnostics
   };
 }
 async function analyzeCodeQuality(options) {
@@ -13486,7 +13759,7 @@ async function analyzeCodeQuality(options) {
   if (options.files) {
     for (const f of options.files) {
       if (typeof f.path === "string" && typeof f.content === "string") {
-        rawContentsByPath.set(f.path.replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+        rawContentsByPath.set(normalizeLookupPath(f.path), f.content);
       }
     }
   }
@@ -13508,6 +13781,7 @@ async function analyzeCodeQuality(options) {
   const quality = analyzeCodeQualityWithIntelligence({
     intelligence,
     rawContentsByPath,
+    importSource: options.importSource,
     signal: options.signal
   });
   return { intelligence, quality };
@@ -16431,6 +16705,8 @@ function normalizeSecurityFinding(f, filesByPath) {
     filePath: f.filePath,
     startLine: f.startLine,
     endLine: f.endLine,
+    ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
+    ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
     isChangedLine: check.isChangedLine,
     evidence: redactSafe(f.evidence),
     explanation: redactSafe(f.explanation),
@@ -16475,6 +16751,8 @@ function normalizePerformanceFinding(f, filesByPath) {
     filePath: f.filePath,
     startLine: f.startLine,
     endLine: f.endLine,
+    ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
+    ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
     isChangedLine: check.isChangedLine,
     evidence: redactSafe(f.evidence),
     explanation: redactSafe(f.explanation),
@@ -16514,6 +16792,8 @@ function normalizeQualityFinding(f, filesByPath) {
     filePath: f.filePath,
     startLine: f.startLine,
     endLine: f.endLine,
+    ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
+    ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
     isChangedLine: check.isChangedLine,
     evidence: redactSafe(f.evidence),
     explanation: redactSafe(f.explanation),
@@ -16871,6 +17151,8 @@ function toLegacyCodeFindings(findings) {
     filePath: f.filePath || "workspace",
     startLine: f.startLine ?? 1,
     endLine: f.endLine ?? (f.startLine ?? 1),
+    ...typeof f.startColumn === "number" ? { startColumn: f.startColumn } : {},
+    ...typeof f.endColumn === "number" ? { endColumn: f.endColumn } : {},
     isChangedLine: f.isChangedLine,
     snippet: f.evidence,
     evidence: f.evidence,
@@ -16962,7 +17244,10 @@ async function analyzeWithDeterministicCoordinator(options) {
   if (options.files) {
     for (const f of options.files) {
       if (typeof f.path === "string" && typeof f.content === "string") {
-        rawContentsByPath.set(f.path.trim().replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+        rawContentsByPath.set(
+          f.path.trim().replace(/\\/g, "/").replace(/^(\.\/)+/, "").replace(/^\/+/, ""),
+          f.content
+        );
       }
     }
   }
@@ -17129,6 +17414,7 @@ async function analyzeWithDeterministicCoordinator(options) {
       const report = options.precomputed?.quality ?? analyzeCodeQualityWithIntelligence({
         intelligence,
         rawContentsByPath,
+        importSource: options.importSource,
         signal: options.signal
       });
       agentStatuses.push({
@@ -17138,12 +17424,20 @@ async function analyzeWithDeterministicCoordinator(options) {
         externalLlmUsed: false,
         findingsCount: report.findings.length,
         filesAnalyzed: report.filesAnalyzed,
-        durationMs: report.metrics.durationMs
+        durationMs: report.metrics.durationMs,
+        ...report.diagnostics?.failureReason ? { error: report.diagnostics.failureReason } : {}
       });
       warnings.push(...report.warnings);
       return report;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Quality agent failed";
+      console.error("[PRISM Coordinator] Code Quality specialist crashed:", {
+        importSource: options.importSource ?? "workspace",
+        rootLabel: options.rootLabel ?? "workspace",
+        filesCount: intelligence?.files.length ?? 0,
+        error: msg,
+        stack: err instanceof Error ? err.stack : void 0
+      });
       agentStatuses.push({
         agentId: "quality",
         status: "failed",
@@ -17318,7 +17612,8 @@ async function analyzeWithDeterministicCoordinator(options) {
       agentStatuses: sortedStatuses,
       metrics,
       warnings: Array.from(new Set(warnings)),
-      intelligenceMetrics: intelligence.metrics
+      intelligenceMetrics: intelligence.metrics,
+      ...quality?.diagnostics ? { qualityDiagnostics: quality.diagnostics } : {}
     }
   };
 }
@@ -19385,6 +19680,12 @@ function toLegacyCodeFixSuggestions(planBatch, files) {
     const fixedLines = fixedFileContent.split(/\r?\n/);
     const fixedEnd = Math.max(startLine, endLine + lineDelta);
     const fixedSnippet = fixedLines.slice(startLine - 1, fixedEnd).join("\n");
+    const whatChanged = plan.operations.map((op) => {
+      const beforePreview = op.originalText.trim().replace(/\s+/g, " ").slice(0, 70);
+      const afterPreview = op.replacementText.trim().replace(/\s+/g, " ").slice(0, 70);
+      return op.replacementText.trim().length === 0 ? `Lines ${op.startLine}\u2013${op.endLine}: removed \`${beforePreview}\`` : `Lines ${op.startLine}\u2013${op.endLine}: replaced \`${beforePreview}\` with \`${afterPreview}\``;
+    });
+    const whyFixWorks = plan.postconditionChecks.length > 0 ? plan.postconditionChecks.join(" ") : `Eliminates the detected issue pattern under ${plan.repairStrategyId} while keeping surrounding AST semantics intact.`;
     for (const findingId of plan.sourceFindingIds) {
       suggestions.push({
         findingId,
@@ -19392,6 +19693,8 @@ function toLegacyCodeFixSuggestions(planBatch, files) {
         startLine: firstOp ? startLine : 1,
         endLine: lastOp ? endLine : 1,
         explanation: `[${plan.repairStrategyId}] ${redactSecretsInText(plan.explanation).text}`,
+        whyFixWorks: redactSecretsInText(whyFixWorks).text,
+        whatChanged: whatChanged.map((c) => redactSecretsInText(c).text),
         originalSnippet: redactSecretsInText(originalSnippet).text,
         fixedSnippet: redactSecretsInText(fixedSnippet).text,
         fixedFileContent,
@@ -22509,7 +22812,7 @@ function isSupportedCodePath(filePath) {
   if (base === "package-lock.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || normalized.endsWith(".min.js") || normalized.endsWith(".min.css") || normalized.endsWith(".map")) {
     return false;
   }
-  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
+  return /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyw|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
     base
   ) || base === "dockerfile" || base === "makefile" || base === "requirements.txt";
 }
@@ -23162,9 +23465,9 @@ async function analyzeCodeProject(params) {
     error: coordinated.coordinatorStatus.error
   });
   const primaryCoordProvider = coordinated.coordinatorStatus.provider;
-  const resolvedProviderId = primaryCoordProvider !== "static" && primaryCoordProvider !== "osv" && primaryCoordProvider !== "none" ? primaryCoordProvider : "gemini";
+  const resolvedProviderId = primaryCoordProvider !== "static" && primaryCoordProvider !== "osv" && primaryCoordProvider !== "none" && primaryCoordProvider !== "prism-deterministic" ? primaryCoordProvider : "gemini";
   const coordModelUsed = coordinated.coordinatorStatus.model || PRISM_AI_MODEL;
-  const providerBadge = primaryCoordProvider !== "static" && primaryCoordProvider !== "osv" && primaryCoordProvider !== "none" ? `Coordinated by ${primaryCoordProvider} (${coordModelUsed})` : "Reviewed by PRISM Deterministic + Static Coordinator";
+  const providerBadge = primaryCoordProvider !== "static" && primaryCoordProvider !== "osv" && primaryCoordProvider !== "none" && primaryCoordProvider !== "prism-deterministic" ? `Coordinated by ${primaryCoordProvider} (${coordModelUsed})` : "Reviewed by PRISM Deterministic + Static Coordinator";
   const totalMergedDuplicates = duplicatesRemoved + coordinated.findings.reduce((sum, f) => sum + Math.max(0, (f.mergedFindingIds?.length || 1) - 1), 0);
   const coordinatorNote = `Coordinator ran Security, Performance, and Quality agents concurrently \xB7 merged ${totalMergedDuplicates} duplicate ${totalMergedDuplicates === 1 ? "finding" : "findings"}`;
   const durationMs = Date.now() - startedAt;
@@ -30642,7 +30945,7 @@ function createAuthApp() {
   app.disable("x-powered-by");
   const smallJsonParser = express.json({ limit: "16kb" });
   const workspaceJsonParser = express.json({ limit: "512kb" });
-  const codeStudioJsonParser = express.json({ limit: "4mb" });
+  const codeStudioJsonParser = express.json({ limit: "12mb" });
   const teamUploadJsonParser = express.json({ limit: "6mb" });
   const webhookRawParser = express.raw({ type: "application/json", limit: "256kb" });
   app.use((req, res, next) => {
@@ -32081,6 +32384,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       return;
     }
     const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const importSource = req.body?.importSource === "github" || req.body?.importSource === "local" ? req.body.importSource : "workspace";
     const allowNetworkAdvisoryLookup = typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : true;
     const abortController = new AbortController();
     res.on("close", () => {
@@ -32089,6 +32393,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const result = await analyzeWithDeterministicCoordinator({
       files,
       rootLabel,
+      importSource,
       dependencyOptions: { allowNetworkAdvisoryLookup },
       signal: abortController.signal
     });
@@ -32117,6 +32422,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       return;
     }
     const sourceLabel = typeof req.body?.sourceLabel === "string" && req.body.sourceLabel.trim() ? req.body.sourceLabel.trim().slice(0, 120) : "Active Workspace";
+    const importSource = req.body?.importSource === "github" || req.body?.importSource === "local" ? req.body.importSource : "workspace";
     const allowNetworkAdvisoryLookup = typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : true;
     res.status(200);
     res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
@@ -32145,6 +32451,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       const result = await analyzeWithDeterministicCoordinator({
         files,
         rootLabel: sourceLabel,
+        importSource,
         dependencyOptions: { allowNetworkAdvisoryLookup },
         signal: abortController.signal
       });
@@ -32213,12 +32520,14 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         dependencyCheckStatus: depStatus,
         agentStatuses: coord.agentStatuses.map((s) => ({
           agent: mapAgentKey(s.agentId),
-          status: s.status === "failed" ? "failed" : s.status === "partial" ? "partial" : "completed",
+          status: s.status === "failed" ? "failed" : s.status === "partial" ? "partial" : s.status === "skipped" ? "skipped" : "completed",
           durationMs: s.durationMs,
           findingsCount: s.findingsCount,
           provider: "prism-deterministic",
-          model: s.engineVersion
+          model: s.engineVersion,
+          ...s.error ? { error: s.error } : {}
         })),
+        ...coord.qualityDiagnostics ? { qualityDiagnostics: coord.qualityDiagnostics } : {},
         coordinatorStatus: {
           agent: "coordinator",
           status: "completed",

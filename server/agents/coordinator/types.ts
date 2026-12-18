@@ -1,7 +1,7 @@
 import type { MemoryCodeFileInput, RepositoryIntelligenceResult } from '../../intelligence/index.ts';
 import type { DependencyAnalysisOptions, DependencyScanReport } from '../dependency/types.ts';
 import type { PerformanceScanReport } from '../performance/types.ts';
-import type { QualityScanReport } from '../quality/types.ts';
+import type { QualityDiagnostics, QualityScanReport } from '../quality/types.ts';
 import type { SecurityScanReport } from '../security/types.ts';
 
 export type CoordinatorAgentId = 'security' | 'performance' | 'quality' | 'dependency';
@@ -37,6 +37,8 @@ export interface UnifiedCoordinatorFinding {
   filePath: string | null;
   startLine: number | null;
   endLine: number | null;
+  startColumn?: number;
+  endColumn?: number;
   isChangedLine: boolean;
   evidence: string;
   explanation: string;
@@ -120,6 +122,7 @@ export interface CoordinatedDeterministicReport {
   metrics: CoordinatorMetrics;
   warnings: string[];
   intelligenceMetrics: RepositoryIntelligenceResult['metrics'];
+  qualityDiagnostics?: QualityDiagnostics;
 }
 
 export interface CoordinatorPrecomputedInputs {
@@ -134,6 +137,7 @@ export interface CoordinatorAnalysisOptions {
   files?: MemoryCodeFileInput[];
   rootDir?: string;
   rootLabel?: string;
+  importSource?: 'github' | 'local' | 'workspace';
   signal?: AbortSignal;
   includeDocumentationAndFixtures?: boolean;
   dependencyOptions?: Pick<

@@ -371,6 +371,7 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
                           fixedSnippet={fix.fixedSnippet}
                           startLine={fix.startLine}
                           endLine={fix.endLine}
+                          language={fix.validation?.language || 'typescript'}
                           mode="split"
                         />
                       )}

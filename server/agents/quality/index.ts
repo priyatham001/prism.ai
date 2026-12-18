@@ -11,11 +11,16 @@ import { runAstQualityAnalysis } from './astQualityAnalyzer.ts';
 import { QUALITY_ENGINE_VERSION, QUALITY_RULES } from './rules.ts';
 import type {
   QualityAnalysisOptions,
+  QualityDiagnostics,
   QualityFinding,
   QualityScanMetrics,
   QualityScanReport,
   QualitySeverity,
 } from './types.ts';
+
+function normalizeLookupPath(rawPath: string): string {
+  return rawPath.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+}
 
 export * from './types.ts';
 export {
@@ -138,13 +143,22 @@ function computeQualityMetrics(
 export function analyzeCodeQualityWithIntelligence(params: {
   intelligence: RepositoryIntelligenceResult;
   rawContentsByPath?: ReadonlyMap<string, string>;
+  importSource?: 'github' | 'local' | 'workspace';
   signal?: AbortSignal;
 }): QualityScanReport {
   const startedAt = Date.now();
   const warnings = [...params.intelligence.repository.warnings];
+  const importSource = params.importSource ?? 'workspace';
 
   if (params.signal?.aborted) {
     return buildCancelledReport(startedAt, warnings);
+  }
+
+  const normalizedRawMap = new Map<string, string>();
+  if (params.rawContentsByPath) {
+    for (const [k, v] of params.rawContentsByPath.entries()) {
+      normalizedRawMap.set(normalizeLookupPath(k), v);
+    }
   }
 
   const astEntries: Array<{
@@ -154,21 +168,39 @@ export function analyzeCodeQualityWithIntelligence(params: {
     program?: AstNode;
   }> = [];
 
+  const supportedLanguageCounts: Record<string, number> = {};
+  const skippedReasons: Array<{ filePath: string; reason: string }> = [];
+  const pushSkipped = (filePath: string, reason: string) => {
+    if (skippedReasons.length < 40) {
+      skippedReasons.push({ filePath, reason });
+    }
+  };
+
   let filesAnalyzed = 0;
+  let eligibleSourceFiles = 0;
+  let filesParsedAst = 0;
+  let filesFallbackAnalyzed = 0;
   let filesSkippedOrFailed = 0;
+  let syntaxErrorsCount = 0;
 
   for (const entry of params.intelligence.files as ScannedFileEntry[]) {
     if (params.signal?.aborted) {
       return buildCancelledReport(startedAt, warnings);
     }
+    const normEntryPath = normalizeLookupPath(entry.path);
     if (entry.skipped) {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, entry.skipReason || (entry.isBinary ? 'binary_file' : 'skipped'));
       continue;
     }
 
-    const content = entry.content ?? params.rawContentsByPath?.get(entry.path);
+    const content =
+      entry.content ??
+      params.rawContentsByPath?.get(entry.path) ??
+      normalizedRawMap.get(normEntryPath);
     if (typeof content !== 'string') {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, 'missing_content');
       continue;
     }
 
@@ -178,23 +210,50 @@ export function analyzeCodeQualityWithIntelligence(params: {
       entry.language === 'javascript' ||
       entry.language === 'jsx'
     ) {
+      eligibleSourceFiles += 1;
+      supportedLanguageCounts[entry.language] = (supportedLanguageCounts[entry.language] ?? 0) + 1;
       filesAnalyzed += 1;
-      const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
-      if (program) {
-        astEntries.push({ filePath: entry.path, language: entry.language, content, program });
+      if (content.trim().length === 0) {
+        pushSkipped(normEntryPath, 'empty_file');
+        continue;
       }
+      const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
       if (syntaxErrors.length > 0) {
+        syntaxErrorsCount += syntaxErrors.length;
         warnings.push(`Quality AST fallback warning for ${entry.path}: ${syntaxErrors[0].message}`);
       }
+      if (program) {
+        filesParsedAst += 1;
+        astEntries.push({ filePath: entry.path, language: entry.language, content, program });
+      } else {
+        filesFallbackAnalyzed += 1;
+        astEntries.push({ filePath: entry.path, language: entry.language, content });
+      }
     } else if (entry.language === 'python') {
+      eligibleSourceFiles += 1;
+      supportedLanguageCounts[entry.language] = (supportedLanguageCounts[entry.language] ?? 0) + 1;
       filesAnalyzed += 1;
+      if (content.trim().length === 0) {
+        pushSkipped(normEntryPath, 'empty_file');
+        continue;
+      }
+      filesFallbackAnalyzed += 1;
       astEntries.push({ filePath: entry.path, language: entry.language, content });
     } else {
       filesSkippedOrFailed += 1;
+      pushSkipped(normEntryPath, `unsupported_language:${entry.language || 'unknown'}`);
     }
   }
 
   const analysisRes = runAstQualityAnalysis(astEntries, params.intelligence, params.signal);
+
+  if (analysisRes.fileErrors.length > 0) {
+    filesSkippedOrFailed += analysisRes.fileErrors.length;
+    for (const fe of analysisRes.fileErrors) {
+      warnings.push(`Code Quality skipped ${fe.filePath}: ${fe.reason}`);
+      pushSkipped(fe.filePath, `analysis_error: ${fe.reason}`);
+    }
+  }
 
   if (params.signal?.aborted) {
     return buildCancelledReport(startedAt, warnings);
@@ -209,12 +268,34 @@ export function analyzeCodeQualityWithIntelligence(params: {
     0,
   );
   const avgCc = fnCount > 0 ? Math.round((sumCc / fnCount) * 100) / 100 : 0;
+  const isPartial =
+    params.intelligence.metrics.failedFiles > 0 ||
+    analysisRes.fileErrors.length > 0 ||
+    syntaxErrorsCount > 0;
+  const status: 'completed' | 'partial' = isPartial ? 'partial' : 'completed';
+
+  const diagnostics: QualityDiagnostics = {
+    importSource,
+    discoveredFiles: params.intelligence.files.length,
+    eligibleSourceFiles,
+    supportedLanguageCounts,
+    filesParsedAst,
+    filesFallbackAnalyzed,
+    filesSkipped: filesSkippedOrFailed,
+    skippedReasons,
+    syntaxErrorsCount,
+    executionStatus: status,
+    findingsGenerated: findings.length,
+    ...(analysisRes.fileErrors.length > 0
+      ? { failureReason: analysisRes.fileErrors.map((e) => `${e.filePath}: ${e.reason}`).join('; ').slice(0, 260) }
+      : {}),
+  };
 
   return {
     agentId: 'quality',
     engineVersion: QUALITY_ENGINE_VERSION,
     externalLlmUsed: false,
-    status: params.intelligence.metrics.failedFiles > 0 ? 'partial' : 'completed',
+    status,
     findings,
     functionMetrics: analysisRes.functionMetrics,
     moduleProfiles: analysisRes.moduleProfiles,
@@ -233,6 +314,7 @@ export function analyzeCodeQualityWithIntelligence(params: {
       analysisRes.explicitAnyTotal,
       startedAt,
     ),
+    diagnostics,
   };
 }
 
@@ -245,7 +327,7 @@ export async function analyzeCodeQuality(
   if (options.files) {
     for (const f of options.files) {
       if (typeof f.path === 'string' && typeof f.content === 'string') {
-        rawContentsByPath.set(f.path.replace(/\\/g, '/').replace(/^\/+/, ''), f.content);
+        rawContentsByPath.set(normalizeLookupPath(f.path), f.content);
       }
     }
   }
@@ -269,6 +351,7 @@ export async function analyzeCodeQuality(
   const quality = analyzeCodeQualityWithIntelligence({
     intelligence,
     rawContentsByPath,
+    importSource: options.importSource,
     signal: options.signal,
   });
 

@@ -54,6 +54,7 @@ import {
   computeRepairDashboardMetrics,
   formatRepairOutcomeLabel,
   getEffectiveRepairStatus,
+  type BatchRepairSummaryCounts,
 } from './repairUtils';
 import type { EndgameVisualSession } from './uploadMetadata';
 import type {
@@ -101,6 +102,7 @@ interface CodeEditorPaneProps {
   batchPreviewModalOpen?: boolean;
   onSetBatchPreviewModalOpen?: (open: boolean) => void;
   verificationReport?: IndependentVerificationReportUi | null;
+  repairCounts?: BatchRepairSummaryCounts | null;
   onDismissVerificationReport?: () => void;
   preferredAgentFilter?: 'all' | CodeFindingAgent;
   onSelectTab: (path: string) => void;
@@ -291,6 +293,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   batchPreviewModalOpen = false,
   onSetBatchPreviewModalOpen,
   verificationReport = null,
+  repairCounts = null,
   onDismissVerificationReport,
   preferredAgentFilter,
   onSelectTab,
@@ -1101,6 +1104,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             {verificationReport && (
               <IndependentVerificationPanel
                 report={verificationReport}
+                repairCounts={repairCounts}
                 onDismiss={onDismissVerificationReport}
               />
             )}
@@ -1402,6 +1406,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               onOpenBatchPreviewModal={() => setBatchModalOpen(true)}
               onCancelRepairBatch={onCancelRepairBatch}
               onRevertFileToOriginal={onRevertFileToOriginal}
+              onViewFullDiff={(targetPath) => {
+                onSelectTab(targetPath);
+                setCompareModalOpen(true);
+              }}
               onAskAiAboutFinding={onAskAiAboutFinding}
               onPublishPrReview={onPublishPrReview}
             />

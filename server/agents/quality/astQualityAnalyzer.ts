@@ -459,6 +459,135 @@ function analyzePythonQualityRules(
   return { findings, profiles };
 }
 
+export function analyzeMalformedSourceFallback(
+  filePath: string,
+  language: string,
+  content: string,
+): QualityFinding[] {
+  const findings: QualityFinding[] = [];
+  if (!content || !content.trim()) return findings;
+  const lines = content.split(/\r?\n/);
+  const isTypeScript = language === 'typescript' || language === 'tsx';
+  const isCli = isCliOrLoggerFile(filePath, content);
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const ln = lines[idx];
+    const lineNo = idx + 1;
+    const trimmed = ln.trim();
+    if (!trimmed || trimmed.startsWith('//') || trimmed.startsWith('*')) continue;
+
+    if (/\bvar\s+[A-Za-z_$][A-Za-z0-9_$]*/.test(ln)) {
+      const varRule = getQualityRule('QUAL-VAR-001');
+      findings.push({
+        findingId: makeFindingId(varRule.ruleId, filePath, lineNo, 'fallback_var'),
+        ruleId: varRule.ruleId,
+        ruleVersion: varRule.version,
+        agentId: 'quality',
+        title: 'Legacy `var` declaration reduces scope safety (fallback analysis)',
+        category: varRule.category,
+        severity: 'low',
+        confidence: 0.78,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine(lines, lineNo),
+        explanation: '`var` is hoisted to function scope rather than block scope; detected via line-level fallback because file had syntax parse errors.',
+        maintainabilityImpact: varRule.explanation,
+        suggestedRefactoring: 'Replace `var` with block-scoped `const` or `let` after fixing syntax errors.',
+        remediationGuidance: varRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: 'manual_only',
+        detectionMethod: 'deterministic_pattern',
+        manualReviewRequired: true,
+        analysisLimitations: 'Fallback line scan used because full AST parsing failed due to syntax errors in this file.',
+      });
+    }
+
+    if (/\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(ln)) {
+      const errRule = getQualityRule('QUAL-ERR-001');
+      findings.push({
+        findingId: makeFindingId(errRule.ruleId, filePath, lineNo, 'fallback_empty_catch'),
+        ruleId: errRule.ruleId,
+        ruleVersion: errRule.version,
+        agentId: 'quality',
+        title: 'Empty `catch` block silently discards errors (fallback analysis)',
+        category: errRule.category,
+        severity: 'high',
+        confidence: 0.82,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine(lines, lineNo),
+        explanation: 'Empty `catch` block discards exceptions; detected via fallback scan because file contained syntax errors.',
+        maintainabilityImpact: errRule.explanation,
+        suggestedRefactoring: errRule.suggestedRefactoring,
+        remediationGuidance: errRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: 'manual_only',
+        detectionMethod: 'deterministic_pattern',
+        manualReviewRequired: true,
+        analysisLimitations: 'Fallback line scan used because full AST parsing failed due to syntax errors in this file.',
+      });
+    }
+
+    if (isTypeScript && /:\s*any\b/.test(ln)) {
+      const typeRule = getQualityRule('QUAL-TYPE-001');
+      findings.push({
+        findingId: makeFindingId(typeRule.ruleId, filePath, lineNo, 'fallback_any'),
+        ruleId: typeRule.ruleId,
+        ruleVersion: typeRule.version,
+        agentId: 'quality',
+        title: 'Explicit `any` type weakens TypeScript type safety (fallback analysis)',
+        category: typeRule.category,
+        severity: 'medium',
+        confidence: 0.78,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine(lines, lineNo),
+        explanation: 'Explicit `: any` disables static type checking; detected via fallback scan while file has syntax errors.',
+        maintainabilityImpact: typeRule.explanation,
+        suggestedRefactoring: 'Replace `any` with an explicit type or `unknown`.',
+        remediationGuidance: typeRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: 'manual_only',
+        detectionMethod: 'deterministic_pattern',
+        manualReviewRequired: true,
+        analysisLimitations: 'Fallback line scan used because full AST parsing failed due to syntax errors in this file.',
+      });
+    }
+
+    if (!isCli && /\bconsole\.(log|debug)\s*\(/.test(ln)) {
+      const debugRule = getQualityRule('QUAL-DEBUG-001');
+      findings.push({
+        findingId: makeFindingId(debugRule.ruleId, filePath, lineNo, 'fallback_console'),
+        ruleId: debugRule.ruleId,
+        ruleVersion: debugRule.version,
+        agentId: 'quality',
+        title: 'Debug `console` call in application code (fallback analysis)',
+        category: debugRule.category,
+        severity: 'low',
+        confidence: 0.76,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: safeEvidenceLine(lines, lineNo),
+        explanation: 'Unstructured console debug call detected via fallback scan.',
+        maintainabilityImpact: debugRule.explanation,
+        suggestedRefactoring: debugRule.suggestedRefactoring,
+        remediationGuidance: debugRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: 'manual_only',
+        detectionMethod: 'deterministic_pattern',
+        manualReviewRequired: true,
+        analysisLimitations: 'Fallback line scan used because full AST parsing failed due to syntax errors in this file.',
+      });
+    }
+  }
+
+  return findings;
+}
+
 export function runAstQualityAnalysis(
   entries: Array<{
     filePath: string;
@@ -476,9 +605,11 @@ export function runAstQualityAnalysis(
   circularDependencyCount: number;
   deadLocalFunctionCount: number;
   explicitAnyTotal: number;
+  fileErrors: Array<{ filePath: string; reason: string }>;
 } {
   const findings: QualityFinding[] = [];
   const functionMetrics: FunctionQualityProfile[] = [];
+  const fileErrors: Array<{ filePath: string; reason: string }> = [];
   const parsedByPath = new Map(intelligence.parsedFiles.map((pf) => [pf.filePath, pf]));
   const parsedAstEntries: ParsedAstEntry[] = [];
   let explicitAnyTotal = 0;
@@ -486,27 +617,37 @@ export function runAstQualityAnalysis(
   for (const entry of entries) {
     if (signal?.aborted) break;
     const { filePath, language, content, program } = entry;
+    const fileFindingsStart = findings.length;
+    const fileFnStart = functionMetrics.length;
 
-    if (language === 'python') {
-      const pyRes = analyzePythonQualityRules(filePath, content);
-      findings.push(...pyRes.findings);
-      functionMetrics.push(...pyRes.profiles);
-      continue;
-    }
+    try {
+      if (!content || !content.trim()) {
+        continue;
+      }
 
-    if (!program) continue;
-    const lines = content.split(/\r?\n/);
-    const isTypeScript = language === 'typescript' || language === 'tsx';
-    const isCli = isCliOrLoggerFile(filePath, content);
+      if (language === 'python') {
+        const pyRes = analyzePythonQualityRules(filePath, content);
+        findings.push(...pyRes.findings);
+        functionMetrics.push(...pyRes.profiles);
+        continue;
+      }
 
-    parsedAstEntries.push({
-      filePath,
-      language,
-      content,
-      lines,
-      program,
-      parsed: parsedByPath.get(filePath),
-    });
+      if (!program) {
+        findings.push(...analyzeMalformedSourceFallback(filePath, language, content));
+        continue;
+      }
+      const lines = content.split(/\r?\n/);
+      const isTypeScript = language === 'typescript' || language === 'tsx';
+      const isCli = isCliOrLoggerFile(filePath, content);
+
+      parsedAstEntries.push({
+        filePath,
+        language,
+        content,
+        lines,
+        program,
+        parsed: parsedByPath.get(filePath),
+      });
 
     // Module size check
     const nonEmptyLines = lines.filter((l) => l.trim().length > 0).length;
@@ -1078,11 +1219,35 @@ export function runAstQualityAnalysis(
     }
 
     walkFileAst(program);
+    } catch (err) {
+      findings.length = fileFindingsStart;
+      functionMetrics.length = fileFnStart;
+      const reason = err instanceof Error ? err.message : 'Unexpected per-file AST analysis failure';
+      fileErrors.push({ filePath, reason });
+      console.error('[PRISM Quality] Per-file analysis error:', {
+        filePath,
+        language,
+        reason,
+        stack: err instanceof Error ? err.stack : undefined,
+      });
+    }
   }
 
-  // Run cross-file duplication, cycle detection, and dead local function analysis
-  const dupAndGraph = analyzeDuplicationAndModuleGraph(parsedAstEntries, intelligence, signal);
-  findings.push(...dupAndGraph.findings);
+  let dupAndGraph: ReturnType<typeof analyzeDuplicationAndModuleGraph> = {
+    findings: [],
+    moduleProfiles: [],
+    duplicateClustersFound: 0,
+    circularDependencyCount: 0,
+    deadLocalFunctionCount: 0,
+  };
+  try {
+    dupAndGraph = analyzeDuplicationAndModuleGraph(parsedAstEntries, intelligence, signal);
+    findings.push(...dupAndGraph.findings);
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Cross-file graph quality pass failed';
+    fileErrors.push({ filePath: '<module-graph>', reason });
+    console.error('[PRISM Quality] Module graph analysis error:', reason, err instanceof Error ? err.stack : undefined);
+  }
 
   return {
     findings,
@@ -1092,5 +1257,6 @@ export function runAstQualityAnalysis(
     circularDependencyCount: dupAndGraph.circularDependencyCount,
     deadLocalFunctionCount: dupAndGraph.deadLocalFunctionCount,
     explicitAnyTotal,
+    fileErrors,
   };
 }

@@ -95,7 +95,23 @@ export interface QualityAnalysisOptions {
   files?: MemoryCodeFileInput[];
   rootDir?: string;
   rootLabel?: string;
+  importSource?: 'github' | 'local' | 'workspace';
   signal?: AbortSignal;
+}
+
+export interface QualityDiagnostics {
+  importSource: 'github' | 'local' | 'workspace';
+  discoveredFiles: number;
+  eligibleSourceFiles: number;
+  supportedLanguageCounts: Record<string, number>;
+  filesParsedAst: number;
+  filesFallbackAnalyzed: number;
+  filesSkipped: number;
+  skippedReasons: Array<{ filePath: string; reason: string }>;
+  syntaxErrorsCount: number;
+  executionStatus: 'completed' | 'partial' | 'cancelled' | 'failed';
+  findingsGenerated: number;
+  failureReason?: string;
 }
 
 export interface QualityScanMetrics {
@@ -125,4 +141,5 @@ export interface QualityScanReport {
   filesSkippedOrFailed: number;
   warnings: string[];
   metrics: QualityScanMetrics;
+  diagnostics?: QualityDiagnostics;
 }

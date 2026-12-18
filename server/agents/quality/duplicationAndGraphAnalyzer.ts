@@ -33,12 +33,16 @@ interface SerializedSubtree {
 function serializeNormalizedAst(bodyNode: AstNode): SerializedSubtree {
   let nodeCount = 0;
   let statementCount = 0;
+  const seen = new WeakSet<object>();
 
-  function serialize(node: unknown): string {
+  function serialize(node: unknown, depth = 0): string {
     if (node === null || node === undefined) return '_';
+    if (depth > 160) return '$DEPTH_LIMIT';
     if (typeof node !== 'object') return String(node);
+    if (seen.has(node)) return '$CYCLE';
+    seen.add(node);
     if (Array.isArray(node)) {
-      return '[' + node.map((item) => serialize(item)).join(',') + ']';
+      return '[' + node.map((item) => serialize(item, depth + 1)).join(',') + ']';
     }
     const n = node as AstNode;
     nodeCount += 1;
@@ -75,12 +79,12 @@ function serializeNormalizedAst(bodyNode: AstNode): SerializedSubtree {
     const parts: string[] = [];
     for (const k of keys) {
       if (k === 'type') continue;
-      parts.push(`${k}:${serialize(n[k])}`);
+      parts.push(`${k}:${serialize(n[k], depth + 1)}`);
     }
     return `${n.type}(${parts.join(',')})`;
   }
 
-  const signature = serialize(bodyNode);
+  const signature = serialize(bodyNode, 0);
 
   return { signature, nodeCount, statementCount: Math.max(statementCount, 1) };
 }
@@ -291,26 +295,30 @@ export function analyzeDuplicationAndModuleGraph(
   const candidatesByHash = new Map<string, DuplicateCandidate[]>();
   for (const entry of parsedEntries) {
     if (signal?.aborted) break;
-    const scopes = extractAllFunctionScopes(entry.program);
-    for (const sc of scopes) {
-      const body = sc.node['body'] as AstNode | undefined;
-      if (!body) continue;
-      const serialized = serializeNormalizedAst(body);
-      if (serialized.statementCount < 6 || serialized.nodeCount < 45) continue;
+    try {
+      const scopes = extractAllFunctionScopes(entry.program);
+      for (const sc of scopes) {
+        const body = sc.node['body'] as AstNode | undefined;
+        if (!body) continue;
+        const serialized = serializeNormalizedAst(body);
+        if (serialized.statementCount < 6 || serialized.nodeCount < 45) continue;
 
-      const hash = createHash('sha256').update(serialized.signature).digest('hex').slice(0, 16);
-      const list = candidatesByHash.get(hash) ?? [];
-      list.push({
-        filePath: entry.filePath,
-        functionName: sc.name,
-        startLine: sc.startLine,
-        endLine: sc.endLine,
-        hash,
-        nodeCount: serialized.nodeCount,
-        statementCount: serialized.statementCount,
-        evidence: safeEvidenceLine(entry.lines, sc.startLine),
-      });
-      candidatesByHash.set(hash, list);
+        const hash = createHash('sha256').update(serialized.signature).digest('hex').slice(0, 16);
+        const list = candidatesByHash.get(hash) ?? [];
+        list.push({
+          filePath: entry.filePath,
+          functionName: sc.name,
+          startLine: sc.startLine,
+          endLine: sc.endLine,
+          hash,
+          nodeCount: serialized.nodeCount,
+          statementCount: serialized.statementCount,
+          evidence: safeEvidenceLine(entry.lines, sc.startLine),
+        });
+        candidatesByHash.set(hash, list);
+      }
+    } catch (err) {
+      console.error('[PRISM Quality] Duplication analysis failed for file:', entry.filePath, err instanceof Error ? err.message : err);
     }
   }
 
@@ -472,19 +480,23 @@ export function analyzeDuplicationAndModuleGraph(
   const moduleProfiles: ModuleCouplingProfile[] = [];
   for (const entry of parsedEntries) {
     if (signal?.aborted) break;
-    const deadResult = detectDeadLocalFunctionsForFile(entry);
-    deadLocalFunctionCount += deadResult.deadNames.length;
-    findings.push(...deadResult.findings);
+    try {
+      const deadResult = detectDeadLocalFunctionsForFile(entry);
+      deadLocalFunctionCount += deadResult.deadNames.length;
+      findings.push(...deadResult.findings);
 
-    const cyPath = fileCycles.get(entry.filePath);
-    moduleProfiles.push({
-      filePath: entry.filePath,
-      afferentCoupling: afferentCounts.get(entry.filePath) ?? 0,
-      efferentCoupling: efferentCounts.get(entry.filePath) ?? 0,
-      inCircularCycle: Boolean(cyPath),
-      cyclePath: cyPath,
-      deadLocalFunctions: deadResult.deadNames,
-    });
+      const cyPath = fileCycles.get(entry.filePath);
+      moduleProfiles.push({
+        filePath: entry.filePath,
+        afferentCoupling: afferentCounts.get(entry.filePath) ?? 0,
+        efferentCoupling: efferentCounts.get(entry.filePath) ?? 0,
+        inCircularCycle: Boolean(cyPath),
+        cyclePath: cyPath,
+        deadLocalFunctions: deadResult.deadNames,
+      });
+    } catch (err) {
+      console.error('[PRISM Quality] Dead-function/coupling analysis failed for file:', entry.filePath, err instanceof Error ? err.message : err);
+    }
   }
 
   return {

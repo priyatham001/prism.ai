@@ -92,6 +92,17 @@ export function toLegacyCodeFixSuggestions(
     const fixedEnd = Math.max(startLine, endLine + lineDelta);
     const fixedSnippet = fixedLines.slice(startLine - 1, fixedEnd).join('\n');
 
+    const whatChanged = plan.operations.map((op) => {
+      const beforePreview = op.originalText.trim().replace(/\s+/g, ' ').slice(0, 70);
+      const afterPreview = op.replacementText.trim().replace(/\s+/g, ' ').slice(0, 70);
+      return op.replacementText.trim().length === 0
+        ? `Lines ${op.startLine}–${op.endLine}: removed \`${beforePreview}\``
+        : `Lines ${op.startLine}–${op.endLine}: replaced \`${beforePreview}\` with \`${afterPreview}\``;
+    });
+    const whyFixWorks = plan.postconditionChecks.length > 0
+      ? plan.postconditionChecks.join(' ')
+      : `Eliminates the detected issue pattern under ${plan.repairStrategyId} while keeping surrounding AST semantics intact.`;
+
     for (const findingId of plan.sourceFindingIds) {
       suggestions.push({
         findingId,
@@ -99,6 +110,8 @@ export function toLegacyCodeFixSuggestions(
         startLine: firstOp ? startLine : 1,
         endLine: lastOp ? endLine : 1,
         explanation: `[${plan.repairStrategyId}] ${redactSecretsInText(plan.explanation).text}`,
+        whyFixWorks: redactSecretsInText(whyFixWorks).text,
+        whatChanged: whatChanged.map((c) => redactSecretsInText(c).text),
         originalSnippet: redactSecretsInText(originalSnippet).text,
         fixedSnippet: redactSecretsInText(fixedSnippet).text,
         fixedFileContent,

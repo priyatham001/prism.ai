@@ -230,6 +230,8 @@ export function toLegacyCodeFindings(
     filePath: f.filePath || 'workspace',
     startLine: f.startLine ?? 1,
     endLine: f.endLine ?? (f.startLine ?? 1),
+    ...(typeof f.startColumn === 'number' ? { startColumn: f.startColumn } : {}),
+    ...(typeof f.endColumn === 'number' ? { endColumn: f.endColumn } : {}),
     isChangedLine: f.isChangedLine,
     snippet: f.evidence,
     evidence: f.evidence,

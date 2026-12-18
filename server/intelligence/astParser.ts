@@ -26,6 +26,40 @@ export type AstNode = Record<string, unknown> & {
   } | null;
 };
 
+function getBabelPluginProfilesForLanguage(language: string): ParserPlugin[][] {
+  const baseLegacy: ParserPlugin[] = [
+    'decorators-legacy',
+    'importAttributes',
+    'explicitResourceManagement',
+  ];
+  const baseStage3: ParserPlugin[] = [
+    'decorators',
+    'decoratorAutoAccessors',
+    'deprecatedImportAssert',
+    'explicitResourceManagement',
+  ];
+
+  if (language === 'typescript') {
+    return [
+      ['typescript', ...baseLegacy],
+      ['typescript', ...baseStage3],
+      [['typescript', { dts: true }], ...baseLegacy],
+    ];
+  }
+  if (language === 'tsx') {
+    return [
+      ['typescript', 'jsx', ...baseLegacy],
+      ['typescript', 'jsx', ...baseStage3],
+    ];
+  }
+  return [
+    ['jsx', ...baseLegacy],
+    ['jsx', ...baseStage3],
+    ['flow', 'jsx', ...baseLegacy],
+    ['typescript', 'jsx', ...baseLegacy],
+  ];
+}
+
 export function parseRawAstProgram(
   language: string,
   content: string,
@@ -41,39 +75,61 @@ export function parseRawAstProgram(
     return { program: null, syntaxErrors };
   }
 
-  try {
-    const astResult = babelParse(content, {
-      sourceType: 'unambiguous',
-      plugins: getBabelPluginsForLanguage(language),
-      errorRecovery: true,
-      allowReturnOutsideFunction: true,
-    }) as unknown as { program?: AstNode; errors?: Array<Record<string, unknown>> };
+  const profiles = getBabelPluginProfilesForLanguage(language);
+  let lastFatalErr: { message?: string; loc?: { line?: number; column?: number } } | null = null;
+  let bestPartial: { program: AstNode; syntaxErrors: SyntaxErrorRecord[] } | null = null;
 
-    if (Array.isArray(astResult?.errors) && astResult.errors.length > 0) {
-      for (const rawErr of astResult.errors) {
-        const loc = rawErr['loc'] as { line?: number; column?: number } | undefined;
-        syntaxErrors.push({
-          filePath,
-          message:
-            typeof rawErr['message'] === 'string' ? rawErr['message'] : 'Syntax error recovered',
-          line: Number(loc?.line) || 1,
-          column: (Number(loc?.column) || 0) + 1,
-          fatal: false,
-        });
+  for (const plugins of profiles) {
+    try {
+      const astResult = babelParse(content, {
+        sourceType: 'unambiguous',
+        plugins,
+        errorRecovery: true,
+        allowReturnOutsideFunction: true,
+      }) as unknown as { program?: AstNode; errors?: Array<Record<string, unknown>> };
+
+      const profileErrors: SyntaxErrorRecord[] = [];
+      if (Array.isArray(astResult?.errors) && astResult.errors.length > 0) {
+        for (const rawErr of astResult.errors) {
+          const loc = rawErr['loc'] as { line?: number; column?: number } | undefined;
+          profileErrors.push({
+            filePath,
+            message:
+              typeof rawErr['message'] === 'string' ? rawErr['message'] : 'Syntax error recovered',
+            line: Number(loc?.line) || 1,
+            column: (Number(loc?.column) || 0) + 1,
+            fatal: false,
+          });
+        }
+      }
+
+      if (astResult?.program) {
+        if (profileErrors.length === 0) {
+          return { program: astResult.program, syntaxErrors: [] };
+        }
+        if (!bestPartial || profileErrors.length < bestPartial.syntaxErrors.length) {
+          bestPartial = { program: astResult.program, syntaxErrors: profileErrors };
+        }
+      }
+    } catch (err) {
+      if (!lastFatalErr) {
+        lastFatalErr = err as { message?: string; loc?: { line?: number; column?: number } };
       }
     }
-    return { program: astResult?.program ?? null, syntaxErrors };
-  } catch (err) {
-    const rec = err as { message?: string; loc?: { line?: number; column?: number } };
-    syntaxErrors.push({
-      filePath,
-      message: rec.message || 'Fatal syntax parse error',
-      line: Number(rec.loc?.line) || 1,
-      column: (Number(rec.loc?.column) || 0) + 1,
-      fatal: true,
-    });
-    return { program: null, syntaxErrors };
   }
+
+  if (bestPartial) {
+    return bestPartial;
+  }
+
+  syntaxErrors.push({
+    filePath,
+    message: lastFatalErr?.message || 'Fatal syntax parse error',
+    line: Number(lastFatalErr?.loc?.line) || 1,
+    column: (Number(lastFatalErr?.loc?.column) || 0) + 1,
+    fatal: true,
+  });
+  return { program: null, syntaxErrors };
 }
 
 const CHILD_SKIP_KEYS = new Set(['loc', 'start', 'end', 'extra', 'leadingComments', 'trailingComments', 'innerComments']);
@@ -215,16 +271,7 @@ function extractParameters(rawParams: unknown, code: string): ParameterInfo[] {
   return out;
 }
 
-function getBabelPluginsForLanguage(language: string): ParserPlugin[] {
-  const base: ParserPlugin[] = ['decorators-legacy', 'importAttributes'];
-  if (language === 'typescript') {
-    return ['typescript', ...base];
-  }
-  if (language === 'tsx') {
-    return ['typescript', 'jsx', ...base];
-  }
-  return ['jsx', ...base];
-}
+// Plugin profiles computed in getBabelPluginProfilesForLanguage above
 
 function parseJsonManifest(
   filePath: string,

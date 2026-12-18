@@ -244,7 +244,7 @@ function isSupportedCodePath(filePath: string): boolean {
     return false;
   }
   return (
-    /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
+    /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs|py|pyw|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
       base,
     ) ||
     base === 'dockerfile' ||
@@ -1437,12 +1437,18 @@ export async function analyzeCodeProject(params: {
 
   const primaryCoordProvider = coordinated.coordinatorStatus.provider;
   const resolvedProviderId: ManagedProviderId =
-    primaryCoordProvider !== 'static' && primaryCoordProvider !== 'osv' && primaryCoordProvider !== 'none'
+    primaryCoordProvider !== 'static' &&
+    primaryCoordProvider !== 'osv' &&
+    primaryCoordProvider !== 'none' &&
+    primaryCoordProvider !== 'prism-deterministic'
       ? primaryCoordProvider
       : 'gemini';
   const coordModelUsed = coordinated.coordinatorStatus.model || PRISM_AI_MODEL;
   const providerBadge =
-    primaryCoordProvider !== 'static' && primaryCoordProvider !== 'osv' && primaryCoordProvider !== 'none'
+    primaryCoordProvider !== 'static' &&
+    primaryCoordProvider !== 'osv' &&
+    primaryCoordProvider !== 'none' &&
+    primaryCoordProvider !== 'prism-deterministic'
       ? `Coordinated by ${primaryCoordProvider} (${coordModelUsed})`
       : 'Reviewed by PRISM Deterministic + Static Coordinator';
   const totalMergedDuplicates =

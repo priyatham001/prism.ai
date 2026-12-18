@@ -16,7 +16,19 @@ import {
   detectPatchConflicts,
   formatRepairOutcomeLabel,
   getEffectiveRepairStatus,
+  matchPlannedFixesToCandidates,
+  reconcileBatchVerificationOutcome,
+  selectApprovedDeterministicPlans,
 } from '../src/modules/studio/repairUtils';
+import {
+  buildSplitDiffRows,
+  buildStructuredFindingExplanation,
+  computeLineDiff,
+  formatDetailedRepairStatusLabel,
+} from '../src/modules/studio/findingExplanations';
+import { analyzeWithDeterministicCoordinator, toLegacyCodeFindings } from '../server/agents/coordinator/index';
+import { createDeterministicRepairPlan, toLegacyCodeFixSuggestions, applyDeterministicRepairPlan } from '../server/agents/repair/index';
+import { verifyRepairsIndependently } from '../server/agents/verification/index';
 import {
   DEMO_VULNERABLE_FILES,
   analyzeCodeProject,
@@ -654,5 +666,286 @@ describe('Backend Post-Repair Verification & AI Unconfigured Guard', () => {
     });
     const clsManual = classifyFindingForRepair(noFixedVersionFinding, [pkgFile]);
     assert.equal(clsManual.eligibility, 'manual_review');
+  });
+});
+
+describe('Phase 9/10 Regression ? Repair Consistency (3 Planned / 3 Applied), Diffs & Structured Explanations', () => {
+  it('pairs 3 planned repairs (including adjacent QUAL-VAR on line 4 and PERF-ASYNC on lines 5-6) without hijack and passes Phase 8 verification', async () => {
+    const fixtureFiles = [
+      {
+        path: 'src/service.ts',
+        content: [
+          'export async function loadDashboard(userId: string) {',
+          '  var tag = "v1";',
+          '  const profile = await fetch(`/api/users/${userId}`);',
+          '  const stats = await fetch(`/api/stats/${userId}`);',
+          '  return { tag, profile, stats };',
+          '}',
+        ].join('\n'),
+      },
+      {
+        path: 'src/tls.ts',
+        content: 'export const tlsOpts = { rejectUnauthorized: false };\n',
+      },
+    ];
+
+    const coordOut = await analyzeWithDeterministicCoordinator({
+      files: fixtureFiles,
+      rootLabel: 'three-planned-regression',
+      dependencyOptions: { allowNetworkAdvisoryLookup: false },
+    });
+    const uiFindings = toLegacyCodeFindings(coordOut.coordinator.findings);
+    const planBatch = createDeterministicRepairPlan({
+      coordinatorReport: coordOut.coordinator,
+      files: fixtureFiles,
+      workspaceId: 'ws-three-planned',
+    });
+    const fixSuggestions = toLegacyCodeFixSuggestions(planBatch, fixtureFiles);
+    assert.equal(planBatch.plans.length, 3, 'Expected 3 planned repairs (var, sequential await, tls)');
+    assert.equal(fixSuggestions.length, 3);
+
+    const { matchedByCandidateId } = matchPlannedFixesToCandidates({
+      candidates: uiFindings,
+      fixSuggestions,
+    });
+    const pairedFixes = Object.values(matchedByCandidateId).map((m) => m.fix);
+    assert.equal(pairedFixes.length, 3, 'All 3 planned repairs must pair 1:1 without adjacent line overwrite');
+
+    const projFiles = fixtureFiles.map((x) => makeSampleFile(x.path, x.content));
+    const conflictCheck = detectPatchConflicts(pairedFixes, projFiles, [], {});
+    assert.equal(conflictCheck.conflictingIds.size, 0);
+
+    const applied = applyNonConflictingPatches({
+      fixes: pairedFixes,
+      currentFiles: projFiles,
+      dirtyPaths: [],
+      fixLedger: {},
+    });
+    assert.equal(applied.appliedIds.length, 3, 'All 3 approved fixes must apply cleanly');
+
+    const planIdByFinding: Record<string, string> = {};
+    for (const p of planBatch.plans) {
+      for (const fid of p.sourceFindingIds) planIdByFinding[fid] = p.repairId;
+    }
+    const approvedPlans = selectApprovedDeterministicPlans({
+      plans: planBatch.plans,
+      appliedFindingIds: applied.appliedIds,
+      findingToPlanIdMap: planIdByFinding,
+    });
+    assert.equal(approvedPlans.length, 3);
+
+    const approvedIds = approvedPlans.map((p) => p.repairId);
+    const scopedBatch = { ...planBatch, plans: approvedPlans };
+    const applyOut = applyDeterministicRepairPlan({
+      workspaceId: 'ws-three-planned',
+      ownerUserId: 'test-user',
+      planBatch: scopedBatch,
+      approvedRepairIds: approvedIds,
+      explicitApproval: true,
+      originalFiles: fixtureFiles,
+    });
+
+    const verifyReport = await verifyRepairsIndependently({
+      originalWorkspaceId: 'ws-three-planned',
+      repairedWorkspaceId: 'ws-three-planned:repaired',
+      ownerUserId: 'test-user',
+      requestOwnerUserId: 'test-user',
+      repairPlanBatch: scopedBatch,
+      repairResults: applyOut.results,
+      approvedRepairIds: approvedIds,
+      originalFiles: fixtureFiles,
+      repairedFiles: applied.nextFiles.map((nf) => ({ path: nf.path, content: nf.content, language: nf.language })),
+      executeTests: false,
+    });
+
+    assert.equal(verifyReport.overallVerdict, 'verified');
+    assert.equal(verifyReport.verifiedRepairs, 3);
+    const uiOutcome = reconcileBatchVerificationOutcome({
+      counts: {
+        planned: 3,
+        approved: 3,
+        applied: 3,
+        rejected: 0,
+        conflicts: 0,
+        legacyVerified: 3,
+        legacyUnverified: 0,
+        legacyFailed: 0,
+      },
+      modifiedFilesCount: applied.modifiedFilePaths.length,
+      independentReport: {
+        verificationId: verifyReport.verificationId,
+        engineVersion: verifyReport.engineVersion,
+        verdictRuleVersion: verifyReport.verdictRuleVersion,
+        externalLlmUsed: false,
+        readOnlyVerified: verifyReport.readOnlyVerified,
+        status: verifyReport.status,
+        overallVerdict: verifyReport.overallVerdict,
+        totalRepairsExamined: verifyReport.totalRepairsExamined,
+        verifiedRepairs: verifyReport.verifiedRepairs,
+        partiallyVerifiedRepairs: verifyReport.partiallyVerifiedRepairs,
+        failedRepairs: verifyReport.failedRepairs,
+        inconclusiveRepairs: verifyReport.inconclusiveRepairs,
+        blockedRepairs: verifyReport.blockedRepairs,
+        regressionsDetected: verifyReport.regressionsDetected,
+        findingsResolved: verifyReport.findingsResolved,
+        findingsRemaining: verifyReport.findingsRemaining,
+        newFindingsIntroduced: verifyReport.newFindingsIntroduced,
+        snapshotComparison: {
+          originalFileCount: fixtureFiles.length,
+          repairedFileCount: applied.nextFiles.length,
+          modifiedFiles: verifyReport.snapshotComparison.modifiedFiles,
+          addedFiles: verifyReport.snapshotComparison.addedFiles,
+          deletedFiles: verifyReport.snapshotComparison.deletedFiles,
+          unexpectedModifiedFiles: verifyReport.snapshotComparison.unexpectedModifiedFiles,
+          unexpectedAddedFiles: verifyReport.snapshotComparison.unexpectedAddedFiles,
+          unexpectedDeletedFiles: verifyReport.snapshotComparison.unexpectedDeletedFiles,
+          boundaryErrors: verifyReport.snapshotComparison.boundaryErrors,
+        },
+        patchIntegrity: {
+          passed: verifyReport.patchIntegrity.passed,
+          ownershipValid: verifyReport.patchIntegrity.ownershipValid,
+          trustedPhase7Metadata: false,
+          issues: verifyReport.patchIntegrity.issues,
+          verifiedRepairCount: verifyReport.patchIntegrity.verifiedRepairCount,
+        },
+        repairVerifications: verifyReport.repairVerifications.map((r) => ({
+          repairId: r.repairId,
+          originalFindingIds: r.originalFindingIds,
+          repairStrategyId: r.repairStrategyId,
+          filePath: r.filePath,
+          verdict: r.verdict,
+          explanation: r.explanation,
+          findingComparisons: r.findingComparisons,
+          regressions: r.regressions,
+          limitations: r.limitations,
+        })),
+        repairedFindingsClassified: verifyReport.repairedFindingsClassified,
+        syntaxResults: verifyReport.syntaxResults.map((s) => ({
+          filePath: s.filePath,
+          language: s.language,
+          supported: s.supported,
+          valid: s.valid,
+          errors: s.errors.map((errMsg) => ({ line: null, message: errMsg })),
+        })),
+        testResults: {
+          requested: verifyReport.testResults.requested,
+          newlyPassing: verifyReport.testResults.newlyPassing,
+          stillFailing: verifyReport.testResults.stillFailing,
+          newlyFailing: verifyReport.testResults.newlyFailing,
+          summary: verifyReport.testResults.summary,
+        },
+        limitations: verifyReport.limitations,
+        warnings: verifyReport.warnings,
+        durationMs: verifyReport.durationMs,
+      },
+    });
+    assert.equal(uiOutcome.tone, 'success');
+    assert.equal(uiOutcome.summaryCounts.planned, 3);
+    assert.equal(uiOutcome.summaryCounts.applied, 3);
+    assert.equal(uiOutcome.summaryCounts.verified, 3);
+  });
+
+  it('never marks partially verified or failed reconciliation as green success and builds 11-element structured explanations + line diffs', () => {
+    const partialUi = reconcileBatchVerificationOutcome({
+      counts: {
+        planned: 3,
+        approved: 2,
+        applied: 2,
+        rejected: 1,
+        conflicts: 0,
+        legacyVerified: 2,
+        legacyUnverified: 0,
+        legacyFailed: 0,
+      },
+      modifiedFilesCount: 1,
+      independentReport: {
+        verificationId: 'ver_partial',
+        engineVersion: 'v1',
+        verdictRuleVersion: 'v1',
+        externalLlmUsed: false,
+        readOnlyVerified: true,
+        status: 'partial',
+        overallVerdict: 'partially_verified',
+        totalRepairsExamined: 2,
+        verifiedRepairs: 1,
+        partiallyVerifiedRepairs: 1,
+        failedRepairs: 0,
+        inconclusiveRepairs: 0,
+        blockedRepairs: 0,
+        regressionsDetected: 0,
+        findingsResolved: 1,
+        findingsRemaining: 1,
+        newFindingsIntroduced: 0,
+        snapshotComparison: {
+          originalFileCount: 1,
+          repairedFileCount: 1,
+          modifiedFiles: ['a.ts'],
+          addedFiles: [],
+          deletedFiles: [],
+          unexpectedModifiedFiles: [],
+          unexpectedAddedFiles: [],
+          unexpectedDeletedFiles: [],
+          boundaryErrors: [],
+        },
+        patchIntegrity: { passed: true, ownershipValid: true, trustedPhase7Metadata: false, issues: [], verifiedRepairCount: 2 },
+        repairVerifications: [],
+        repairedFindingsClassified: [],
+        syntaxResults: [],
+        testResults: { requested: false, newlyPassing: false, stillFailing: false, newlyFailing: false, summary: 'skipped' },
+        limitations: [],
+        warnings: [],
+        durationMs: 10,
+      },
+    });
+    assert.equal(partialUi.tone, 'warning');
+    assert.equal(partialUi.summaryCounts.rejected, 1);
+
+    const sampleFile = makeSampleFile('src/varCase.ts', 'const a = 1;\nvar count = 5;\nexport const total = a + count;\n');
+    const sampleFinding = makeFinding({
+      id: 'qf_var_1',
+      agent: 'quality',
+      ruleId: 'QUAL-VAR-001',
+      title: 'Use block-scoped const instead of var',
+      severity: 'low',
+      filePath: 'src/varCase.ts',
+      startLine: 2,
+      endLine: 2,
+      startColumn: 3,
+    });
+    const structured = buildStructuredFindingExplanation(sampleFinding, [sampleFile], {
+      findingId: 'qf_var_1',
+      filePath: 'src/varCase.ts',
+      startLine: 2,
+      endLine: 2,
+      explanation: 'Replace var with const',
+      whyFixWorks: 'const enforces block scoping cleanly.',
+      originalSnippet: 'var count = 5;',
+      fixedSnippet: 'const count = 5;',
+      fixedFileContent: 'const a = 1;\nconst count = 5;\nexport const total = a + count;\n',
+      model: 'REP-QUAL-VAR',
+      durationMs: 1,
+    });
+    assert.equal(structured.locationLabel, 'src/varCase.ts:2 (col 3)');
+    assert.equal(structured.problematicCode, 'var count = 5;');
+    assert.equal(structured.fixedCode, 'const count = 5;');
+    assert.equal(structured.contextBefore[0]?.text, 'const a = 1;');
+    assert.equal(structured.contextAfter[0]?.text, 'export const total = a + count;');
+
+    const unified = computeLineDiff('a\nold\nb', 'a\nnew\nb', 10);
+    assert.deepEqual(
+      unified.map((r) => `${r.kind}:${r.oldLine ?? '-'}:${r.newLine ?? '-'}:${r.text}`),
+      ['context:10:10:a', 'removed:11:-:old', 'added:-:11:new', 'context:12:12:b'],
+    );
+    const split = buildSplitDiffRows(unified);
+    assert.equal(split[1]?.left.kind, 'removed');
+    assert.equal(split[1]?.right.kind, 'added');
+    assert.equal(formatDetailedRepairStatusLabel('verified_fixed'), 'Fixed and verified');
+    assert.equal(formatDetailedRepairStatusLabel('applied_not_verified'), 'Fixed, but verification incomplete');
+    assert.equal(formatDetailedRepairStatusLabel('failed'), 'Repair failed');
+    assert.equal(formatDetailedRepairStatusLabel('manual_review_required'), 'Manual intervention required');
+    assert.equal(
+      formatDetailedRepairStatusLabel('manual_review_required', 'manual_review', 'Unsupported language'),
+      'Not eligible for automatic repair',
+    );
   });
 });

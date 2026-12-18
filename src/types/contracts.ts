@@ -167,7 +167,7 @@ export type FindingVerificationStatus =
 export type AgentExecutionStatus = 'completed' | 'partial' | 'skipped' | 'failed';
 
 export interface AgentTokenUsage {
-  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  provider: ExternalAiProviderId | 'prism-deterministic' | 'osv' | 'static' | 'none';
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -177,7 +177,7 @@ export interface AgentTokenUsage {
 export interface AgentExecutionSummary {
   agent: ReviewAgentRole | 'dependencies' | 'coordinator';
   status: AgentExecutionStatus;
-  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  provider: ExternalAiProviderId | 'prism-deterministic' | 'osv' | 'static' | 'none';
   model: string;
   durationMs: number;
   findingsCount: number;
@@ -214,6 +214,8 @@ export interface CodeFinding {
   filePath: string;
   startLine: number;
   endLine: number;
+  startColumn?: number;
+  endColumn?: number;
   isChangedLine?: boolean;
   snippet: string;
   evidence?: string;
@@ -273,6 +275,20 @@ export interface CodeReviewReport {
   aiNotice?: string;
   dismissedFindingsCount?: number;
   externalLlmUsed?: boolean;
+  qualityDiagnostics?: {
+    importSource?: 'github' | 'local' | 'workspace';
+    discoveredFiles: number;
+    eligibleSourceFiles: number;
+    supportedLanguageCounts: Record<string, number>;
+    filesParsedAst: number;
+    filesFallbackAnalyzed: number;
+    filesSkipped: number;
+    skippedReasons: Array<{ filePath: string; reason: string }>;
+    syntaxErrorsCount: number;
+    executionStatus: 'completed' | 'partial' | 'cancelled' | 'failed';
+    findingsGenerated: number;
+    failureReason?: string;
+  };
   deterministicSummary?: DeterministicReviewSummary;
 }
 
@@ -492,6 +508,8 @@ export interface CodeFixSuggestion {
   startLine: number;
   endLine: number;
   explanation: string;
+  whyFixWorks?: string;
+  whatChanged?: string[];
   originalSnippet: string;
   fixedSnippet: string;
   fixedFileContent: string;

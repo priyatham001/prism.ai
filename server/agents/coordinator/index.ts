@@ -113,7 +113,10 @@ export async function analyzeWithDeterministicCoordinator(
   if (options.files) {
     for (const f of options.files) {
       if (typeof f.path === 'string' && typeof f.content === 'string') {
-        rawContentsByPath.set(f.path.trim().replace(/\\/g, '/').replace(/^\/+/, ''), f.content);
+        rawContentsByPath.set(
+          f.path.trim().replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, ''),
+          f.content,
+        );
       }
     }
   }
@@ -295,6 +298,7 @@ export async function analyzeWithDeterministicCoordinator(
         analyzeCodeQualityWithIntelligence({
           intelligence: intelligence!,
           rawContentsByPath,
+          importSource: options.importSource,
           signal: options.signal,
         });
       agentStatuses.push({
@@ -305,11 +309,19 @@ export async function analyzeWithDeterministicCoordinator(
         findingsCount: report.findings.length,
         filesAnalyzed: report.filesAnalyzed,
         durationMs: report.metrics.durationMs,
+        ...(report.diagnostics?.failureReason ? { error: report.diagnostics.failureReason } : {}),
       });
       warnings.push(...report.warnings);
       return report;
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Quality agent failed';
+      console.error('[PRISM Coordinator] Code Quality specialist crashed:', {
+        importSource: options.importSource ?? 'workspace',
+        rootLabel: options.rootLabel ?? 'workspace',
+        filesCount: intelligence?.files.length ?? 0,
+        error: msg,
+        stack: err instanceof Error ? err.stack : undefined,
+      });
       agentStatuses.push({
         agentId: 'quality',
         status: 'failed',
@@ -498,6 +510,7 @@ export async function analyzeWithDeterministicCoordinator(
       metrics,
       warnings: Array.from(new Set(warnings)),
       intelligenceMetrics: intelligence.metrics,
+      ...(quality?.diagnostics ? { qualityDiagnostics: quality.diagnostics } : {}),
     },
   };
 }

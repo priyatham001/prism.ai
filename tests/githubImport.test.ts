@@ -31,6 +31,8 @@ import {
   validateBranchRef,
   validateOwnerOrRepoSlug,
 } from '../server/githubService';
+import { analyzeWithDeterministicCoordinator, toLegacyCodeFindings } from '../server/agents/coordinator/index';
+import { analyzeCodeQuality } from '../server/agents/quality/index';
 
 function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
@@ -947,5 +949,157 @@ describe('GitHub App Callback URL Resolution & Installation Auth', () => {
       (err: unknown) =>
         err instanceof GitHubServiceError && err.code === 'GITHUB_INSTALL_SUSPENDED',
     );
+  });
+});
+
+describe('GitHub-Imported Repositories ? Code Quality Agent End-to-End Regression Suite', () => {
+  function makeMockRepoFetch(blobs: Record<string, { content: string; failStatus?: number }>) {
+    const paths = Object.keys(blobs);
+    const blobBySha = new Map<string, { path: string; content: string; failStatus?: number }>();
+    const tree = paths.map((p, idx) => {
+      const sha = `sha_${idx}`;
+      blobBySha.set(sha, { path: p, content: blobs[p].content, failStatus: blobs[p].failStatus });
+      return { path: p, type: 'blob' as const, sha, size: blobs[p].content.length };
+    });
+    return (async (input: URL | RequestInfo): Promise<Response> => {
+      const url = String(input);
+      if (url.endsWith('/user')) {
+        return jsonResponse({ id: 91, login: 'gh-qa-user', avatar_url: '', html_url: 'https://github.com/gh-qa-user' });
+      }
+      if (url.endsWith('/repos/gh-qa-user/sample-repo')) {
+        return jsonResponse({
+          id: 901,
+          name: 'sample-repo',
+          full_name: 'gh-qa-user/sample-repo',
+          private: false,
+          visibility: 'public',
+          default_branch: 'main',
+          updated_at: '2026-12-18T00:00:00Z',
+          html_url: 'https://github.com/gh-qa-user/sample-repo',
+          owner: { login: 'gh-qa-user', avatar_url: '', type: 'User' },
+          permissions: { admin: false, push: false, pull: true },
+        });
+      }
+      if (url.endsWith('/repos/gh-qa-user/sample-repo/branches/main')) {
+        return jsonResponse({ name: 'main', commit: { sha: 'commit_abc1234567' } });
+      }
+      if (url.includes('/git/trees/commit_abc1234567')) {
+        return jsonResponse({ sha: 'commit_abc1234567', truncated: false, tree });
+      }
+      const blobMatch = url.match(/\/git\/blobs\/(sha_\d+)$/);
+      if (blobMatch) {
+        const b = blobBySha.get(blobMatch[1]);
+        if (!b) return jsonResponse({ message: 'Missing blob' }, 404);
+        if (b.failStatus) return jsonResponse({ message: 'GitHub blob unavailable' }, b.failStatus);
+        return jsonResponse({
+          sha: blobMatch[1],
+          size: b.content.length,
+          encoding: 'base64',
+          content: Buffer.from(b.content, 'utf8').toString('base64'),
+        });
+      }
+      return jsonResponse({ message: `Unmocked ${url}` }, 404);
+    }) as typeof fetch;
+  }
+
+  it('runs Code Quality Agent reliably across GitHub-imported JS, TS, TSX, nested, mixed, empty, malformed, binary, unsupported, large, and partial-failure repos', async () => {
+    await saveUserGitHubConnection({
+      userId: 'gh-qa-user',
+      accessToken: 'gho_quality_regression_token',
+      scopes: ['repo'],
+      account: { id: 91, login: 'gh-qa-user', name: 'QA User', avatarUrl: '', htmlUrl: '', email: null },
+    });
+
+    const mixedBlobs: Record<string, { content: string; failStatus?: number }> = {
+      'src/legacy.js': { content: 'export function run(x) { var a = x; try { console.log(a); } catch (e) {} }\n' },
+      'src/modern.ts': { content: 'function dec(t: any, k?: any) {}\n@dec\nexport class Svc { accessor val = 1; }\nexport function fn(v: any) { try { return v; } catch {} }\n' },
+      'src/components/Card.tsx': { content: 'import React from "react";\nexport function Card({ item }: { item: any }) { try { return <div>{item}</div>; } catch (e) {} }\n' },
+      'nested/deep/module.py': { content: 'def load(v):\n    try:\n        return int(v)\n    except:\n        pass\n' },
+      'src/empty.ts': { content: '   \n' },
+      'src/malformed.ts': { content: 'export function broken( {\n  var bad = 1;\n  try { return 1; } catch (e) {}\n' },
+      'assets/logo.png': { content: 'PNG\u0000\u0001\u0002' },
+      'docs/spec.customext': { content: 'custom text artifact' },
+      'src/partialFail.ts': { content: 'export const unreachable = true;', failStatus: 500 },
+    };
+
+    // 1-9 & 11-12: Mixed GitHub import with partial blob failure -> Coordinator -> Code Quality
+    const ghImport = await streamImportGitHubRepository({
+      userId: 'gh-qa-user',
+      owner: 'gh-qa-user',
+      repo: 'sample-repo',
+      branch: 'main',
+      fetchImpl: makeMockRepoFetch(mixedBlobs),
+      onProgress: () => {},
+    });
+    assert.ok(ghImport.metadata.fileErrors?.some((e) => e.path === 'src/partialFail.ts'));
+
+    const coordGh = await analyzeWithDeterministicCoordinator({
+      files: ghImport.files.map((f) => ({ path: f.path, content: f.content })),
+      rootLabel: 'gh-qa-user/sample-repo',
+      importSource: 'github',
+      dependencyOptions: { allowNetworkAdvisoryLookup: false },
+    });
+
+    const qStatus = coordGh.coordinator.agentStatuses.find((s) => s.agentId === 'quality');
+    assert.ok(qStatus && qStatus.status !== 'failed', 'Code Quality Agent must not fail on GitHub-imported mixed repo');
+    assert.ok((coordGh.quality?.findings.length ?? 0) >= 6, 'Expected real Code Quality findings across JS, TS, TSX, Python, and malformed fallback');
+    assert.ok(coordGh.coordinator.qualityDiagnostics);
+    assert.equal(coordGh.coordinator.qualityDiagnostics?.importSource, 'github');
+    assert.ok((coordGh.coordinator.qualityDiagnostics?.filesParsedAst ?? 0) >= 3);
+    assert.ok((coordGh.coordinator.qualityDiagnostics?.filesFallbackAnalyzed ?? 0) >= 2);
+    assert.ok(!JSON.stringify(coordGh.coordinator).includes('gho_quality_regression_token'));
+
+    const legacyFindings = toLegacyCodeFindings(coordGh.coordinator.findings);
+    const legacyQuality = legacyFindings.filter((f) => f.agent === 'quality');
+    assert.ok(legacyQuality.some((f) => f.filePath === 'src/legacy.js'));
+    assert.ok(legacyQuality.some((f) => f.filePath === 'src/modern.ts'));
+    assert.ok(legacyQuality.some((f) => f.filePath === 'src/components/Card.tsx'));
+    assert.ok(legacyQuality.some((f) => f.filePath === 'nested/deep/module.py'));
+
+    // 13: Local upload vs GitHub import equivalence on identical clean files
+    const cleanLocal = [
+      { path: 'src/a.ts', content: 'export function dupA(v: any) { var x = 1; try { return v + x; } catch {} }\n' },
+      { path: 'src/b.tsx', content: 'export function Btn({ onClick }: { onClick: any }) { return <button onClick={onClick}>Ok</button>; }\n' },
+    ];
+    const ghClean = await streamImportGitHubRepository({
+      userId: 'gh-qa-user',
+      owner: 'gh-qa-user',
+      repo: 'sample-repo',
+      branch: 'main',
+      fetchImpl: makeMockRepoFetch({
+        'src/a.ts': { content: cleanLocal[0].content },
+        'src/b.tsx': { content: cleanLocal[1].content },
+      }),
+      onProgress: () => {},
+    });
+    const [resLocal, resGh] = await Promise.all([
+      analyzeWithDeterministicCoordinator({ files: cleanLocal, importSource: 'local', dependencyOptions: { allowNetworkAdvisoryLookup: false } }),
+      analyzeWithDeterministicCoordinator({ files: ghClean.files.map((x) => ({ path: x.path, content: x.content })), importSource: 'github', dependencyOptions: { allowNetworkAdvisoryLookup: false } }),
+    ]);
+    const sig = (list: typeof resLocal.coordinator.findings) =>
+      list.filter((x) => x.primaryAgent === 'quality').map((x) => `${x.ruleId}@${x.filePath}:${x.startLine}`);
+    assert.deepEqual(sig(resGh.coordinator.findings), sig(resLocal.coordinator.findings));
+
+    // 10: Large GitHub repo (>250 files) cleanly enforces import priority caps without crashing Quality Agent
+    const largeBlobs: Record<string, { content: string }> = {};
+    for (let i = 0; i < 270; i += 1) {
+      largeBlobs[`src/mod_${i}.ts`] = { content: `export function fn_${i}(v: any) { return v; }\n` };
+    }
+    const largeImport = await streamImportGitHubRepository({
+      userId: 'gh-qa-user',
+      owner: 'gh-qa-user',
+      repo: 'sample-repo',
+      branch: 'main',
+      fetchImpl: makeMockRepoFetch(largeBlobs),
+      onProgress: () => {},
+    });
+    assert.equal(largeImport.files.length, 250);
+    assert.equal(largeImport.metadata.truncated, true);
+    const largeQual = await analyzeCodeQuality({
+      files: largeImport.files.map((x) => ({ path: x.path, content: x.content })),
+      importSource: 'github',
+    });
+    assert.equal(largeQual.quality.filesAnalyzed, 250);
+    assert.ok(largeQual.quality.findings.length >= 250);
   });
 });

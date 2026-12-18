@@ -411,6 +411,7 @@ export async function streamDeterministicCoordinatorAnalysis(
   payload: {
     files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
     sourceLabel?: string;
+    importSource?: 'github' | 'local' | 'workspace';
     allowNetworkAdvisoryLookup?: boolean;
   },
   options?: {
@@ -639,7 +640,7 @@ export async function planDeterministicRepairs(
   externalLlmUsed: boolean;
   planBatch: {
     workspaceId: string;
-    plans: Array<{ repairId: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
+    plans: Array<{ repairId: string; repairStrategyId?: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
     candidates?: Array<{
       findingId: string;
       filePath: string | null;
