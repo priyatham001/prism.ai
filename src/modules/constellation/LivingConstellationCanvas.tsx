@@ -106,7 +106,7 @@ const AGENT_CONFIGS: AgentConfig[] = [
     label: 'SECURITY',
     anchorX: 0.13,
     anchorY: 0.24,
-    darkColor: [244, 63, 94], // controlled rose/coral
+    darkColor: [255, 100, 124], // #FF647C Security Rose
     lightColor: [225, 29, 72],
     orbitPhase: 0.4,
   },
@@ -115,7 +115,7 @@ const AGENT_CONFIGS: AgentConfig[] = [
     label: 'PERFORMANCE',
     anchorX: 0.87,
     anchorY: 0.24,
-    darkColor: [245, 158, 11], // controlled amber
+    darkColor: [255, 184, 77], // #FFB84D Performance Amber
     lightColor: [217, 119, 6],
     orbitPhase: 1.9,
   },
@@ -124,7 +124,7 @@ const AGENT_CONFIGS: AgentConfig[] = [
     label: 'CODE QUALITY',
     anchorX: 0.14,
     anchorY: 0.77,
-    darkColor: [16, 185, 129], // controlled emerald/teal
+    darkColor: [53, 214, 160], // #35D6A0 Code Quality Emerald
     lightColor: [5, 150, 105],
     orbitPhase: 3.4,
   },
@@ -133,7 +133,7 @@ const AGENT_CONFIGS: AgentConfig[] = [
     label: 'COORDINATOR',
     anchorX: 0.86,
     anchorY: 0.76,
-    darkColor: [139, 92, 246], // controlled violet
+    darkColor: [167, 139, 250], // #A78BFA Coordinator Violet
     lightColor: [124, 58, 237],
     orbitPhase: 4.8,
   },

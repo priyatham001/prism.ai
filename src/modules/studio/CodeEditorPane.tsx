@@ -133,8 +133,6 @@ interface CodeEditorPaneProps {
   onDownloadSingleFile?: (path?: string) => void;
   onDownloadRepairedZip?: () => void;
   onAskAiAboutFinding: (finding: CodeFinding) => void;
-  onOpenVoiceMode?: () => void;
-  onOpenVoiceSettings?: () => void;
   onSubmitInitialPrompt?: (text: string, mode: 'ask' | 'review_code') => void;
   onPublishPrReview?: (payload: {
     repository: string;
@@ -318,8 +316,6 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   onDownloadSingleFile,
   onDownloadRepairedZip,
   onAskAiAboutFinding,
-  onOpenVoiceMode,
-  onOpenVoiceSettings,
   onSubmitInitialPrompt,
   onPublishPrReview,
 }) => {
@@ -571,10 +567,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             uploadProgress={uploadProgress}
             uploadNotice={uploadNotice}
             onDismissUploadNotice={onDismissUploadNotice}
-            onStartDemoReview={(focus) => onRunDemoReview?.(focus)}
             onOpenPasteCode={() => onTriggerImport('paste')}
-            onOpenVoiceMode={() => onOpenVoiceMode?.()}
-            onOpenVoiceSettings={() => onOpenVoiceSettings?.()}
             onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
           />
         </section>

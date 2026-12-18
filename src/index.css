@@ -987,8 +987,23 @@
   animation: prismLogoGlowPulse 1.4s ease-in-out infinite;
 }
 
+@keyframes prismComposerDockEnter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
 .prism-composer-enter {
   animation: prismComposerFadeUp 560ms cubic-bezier(0.16, 1, 0.3, 1) 70ms both;
+}
+
+.prism-composer-dock-enter {
+  animation: prismComposerDockEnter 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 .prism-shortcuts-enter {
@@ -1043,11 +1058,11 @@
   pointer-events: none;
   background: linear-gradient(
     115deg,
-    rgba(56, 189, 248, 0.48),
-    rgba(99, 102, 241, 0.56),
-    rgba(168, 85, 247, 0.5),
-    rgba(34, 211, 238, 0.42),
-    rgba(56, 189, 248, 0.48)
+    rgba(53, 207, 255, 0.56),
+    rgba(99, 102, 241, 0.54),
+    rgba(167, 139, 250, 0.58),
+    rgba(53, 207, 255, 0.44),
+    rgba(53, 207, 255, 0.56)
   );
   background-size: 240% 240%;
   -webkit-mask:
@@ -1363,6 +1378,7 @@
   .prism-hero-logo-glow--idle,
   .prism-hero-logo-glow--active,
   .prism-composer-enter,
+  .prism-composer-dock-enter,
   .prism-shortcuts-enter,
   .prism-hero-title-shimmer,
   .prism-sidebar-tooltip,

@@ -1,8 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   Archive,
-  AudioLines,
   BarChart3,
   Bookmark,
   Brain,
@@ -10,36 +9,34 @@ import {
   Check,
   CheckSquare,
   ChevronDown,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   Code2,
   Download,
   FileCode2,
   Files,
   FileText,
-  Folder,
-  FolderGit2,
+  FolderKanban,
   FolderTree,
   Gauge,
   GitBranch,
+  Github,
   GitPullRequest,
   HelpCircle,
   History,
   LayoutDashboard,
   LogOut,
   Menu,
+  MessageCircle,
+  MessageSquarePlus,
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
   Search,
-  Settings,
+  Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Sparkles,
-  SquarePen,
   Sun,
   Trash2,
   Upload,
@@ -105,6 +102,7 @@ import {
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { DashboardView } from '../dashboard/DashboardView';
 import { AiWorkspaceView, StudioSharedContext } from '../workspace/AiWorkspaceView';
+import { VoiceModeModal } from '../workspace/VoiceModeModal';
 import { ProjectsView } from '../projects/ProjectsView';
 import { HistoryView } from '../history/HistoryView';
 import { SettingsView } from '../settings/SettingsView';
@@ -260,16 +258,30 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 }) => {
   const { theme, setTheme, toggleTheme } = useTheme();
   const [activeTab, setActiveTab] = useState<ActiveTab>('workspace');
-  const [sidebarOpen, setSidebarOpen] = useState(true);
-  const [sidebarWidth, setSidebarWidth] = useState(272);
-  const [sidebarManualLock, setSidebarManualLock] = useState(false);
-  const [sidebarHovered, setSidebarHovered] = useState(false);
-  const [sidebarFocused, setSidebarFocused] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    try {
+      return window.localStorage.getItem('prism_sidebar_open') !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    if (typeof window === 'undefined') return 268;
+    try {
+      const stored = Number(window.localStorage.getItem('prism_sidebar_width'));
+      if (Number.isFinite(stored) && stored >= 228 && stored <= 360) return stored;
+    } catch {
+      // ignore storage errors
+    }
+    return 268;
+  });
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
-  const [sidebarAutoHintVisible, setSidebarAutoHintVisible] = useState(false);
   const [railTooltip, setRailTooltip] = useState<{ label: string; top: number; left: number } | null>(
     null,
   );
+  const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
+  const sidebarScrollTopRef = useRef(0);
   const [assistantView, setAssistantView] = useState<FloatingAssistantView>('closed');
   const [mainChatActive, setMainChatActive] = useState(false);
   const [assistantStreaming, setAssistantStreaming] = useState(false);
@@ -2599,8 +2611,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   );
 
   const handleManualToggleSidebar = useCallback(() => {
-    setSidebarManualLock(true);
-    setSidebarAutoHintVisible(false);
     setRailTooltip(null);
     setSidebarOpen((prev) => !prev);
   }, []);
@@ -2633,13 +2643,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       if (!didDrag && Math.abs(delta) >= 4) {
         didDrag = true;
         setIsResizingSidebar(true);
-        setSidebarManualLock(true);
-        setSidebarAutoHintVisible(false);
         setRailTooltip(null);
       }
       if (!didDrag) return;
       const nextW = startW + delta;
-      if (nextW < 132) {
+      if (nextW < 140) {
         setSidebarOpen(false);
       } else {
         setSidebarOpen(true);
@@ -2651,9 +2659,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       setIsResizingSidebar(false);
-      if (!didDrag) {
-        handleManualToggleSidebar();
-      }
     };
 
     window.addEventListener('pointermove', onMove);
@@ -2753,79 +2758,45 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
-  // Smart 7-second desktop auto-collapse when workspace is ready and sidebar is untouched
   useEffect(() => {
-    if (typeof window === 'undefined') return undefined;
-    const isDesktop = window.matchMedia('(min-width: 1024px)').matches;
-    if (
-      !isDesktop ||
-      loading ||
-      !sidebarOpen ||
-      sidebarManualLock ||
-      sidebarHovered ||
-      sidebarFocused ||
-      isResizingSidebar ||
-      modelMenuOpen ||
-      chatSearchOpen ||
-      adminDrawerOpen ||
-      helpModalOpen ||
-      githubModalOpen ||
-      githubSyncModalOpen
-    ) {
-      return undefined;
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('prism_sidebar_open', String(sidebarOpen));
+    } catch {
+      // ignore storage errors
     }
-
-    const timer = window.setTimeout(() => {
-      setSidebarOpen(false);
-      try {
-        if (window.localStorage.getItem('prism_sidebar_autohint_seen') !== '1') {
-          window.localStorage.setItem('prism_sidebar_autohint_seen', '1');
-          setSidebarAutoHintVisible(true);
-        }
-      } catch {
-        setSidebarAutoHintVisible(true);
-      }
-    }, 7000);
-
-    return () => window.clearTimeout(timer);
-  }, [
-    loading,
-    sidebarOpen,
-    sidebarManualLock,
-    sidebarHovered,
-    sidebarFocused,
-    isResizingSidebar,
-    modelMenuOpen,
-    chatSearchOpen,
-    adminDrawerOpen,
-    helpModalOpen,
-    githubModalOpen,
-    githubSyncModalOpen,
-  ]);
-
-  useEffect(() => {
-    if (!sidebarAutoHintVisible) return undefined;
-    const timer = window.setTimeout(() => setSidebarAutoHintVisible(false), 6500);
-    return () => window.clearTimeout(timer);
-  }, [sidebarAutoHintVisible]);
-
-  useEffect(() => {
     if (sidebarOpen) {
       setRailTooltip(null);
     }
   }, [sidebarOpen]);
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('prism_sidebar_width', String(sidebarWidth));
+    } catch {
+      // ignore storage errors
+    }
+  }, [sidebarWidth]);
+
+  useLayoutEffect(() => {
+    const el = sidebarScrollRef.current;
+    if (el && sidebarScrollTopRef.current > 0) {
+      el.scrollTop = sidebarScrollTopRef.current;
+    }
+  }, [sidebarOpen]);
+
   const navButtonClass = (active: boolean, compact: boolean) =>
     compact
-      ? `relative group w-10 h-9 mx-auto flex items-center justify-center rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+      ? `relative group w-10 h-9 mx-auto flex items-center justify-center rounded-xl text-[12.5px] font-medium transition-colors duration-150 cursor-pointer ${
           active
-            ? 'bg-sky-500/[0.12] dark:bg-white/[0.09] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/25 dark:border-white/[0.12] shadow-xs'
-            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
+            ? 'bg-sky-500/[0.12] dark:bg-sky-400/[0.11] text-sky-600 dark:text-[#35CFFF] border border-sky-500/25 dark:border-sky-400/25 shadow-xs'
+            : 'text-slate-500 dark:text-[#A8B1C7] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
         }`
-      : `relative group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-all duration-150 cursor-pointer ${
+      : `relative group w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-xl text-[12.5px] font-medium transition-colors duration-150 cursor-pointer ${
           active
-            ? 'bg-sky-500/[0.09] dark:bg-white/[0.07] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/20 dark:border-white/[0.1] shadow-xs'
-            : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/60 dark:hover:bg-white/[0.05] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:translate-x-0.5 border border-transparent'
+            ? 'bg-sky-500/[0.09] dark:bg-sky-400/[0.09] text-zinc-950 dark:text-[#F4F6F8] border border-sky-500/20 dark:border-sky-400/20 shadow-xs'
+            : 'text-slate-600 dark:text-[#A8B1C7] hover:bg-zinc-200/60 dark:hover:bg-white/[0.05] hover:text-zinc-950 dark:hover:text-[#F4F6F8] border border-transparent'
         }`;
 
   const renderNavItem = (opts: {
@@ -2837,12 +2808,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   }) => (
     <button
       type="button"
-      onClick={() => {
-        if (!opts.compact) {
-          setSidebarManualLock(true);
-        }
-        opts.onClick();
-      }}
+      onClick={opts.onClick}
       onMouseEnter={(e) => showRailTooltip(e, opts.label, opts.compact)}
       onMouseLeave={hideRailTooltip}
       onFocus={(e) => showRailTooltip(e, opts.label, opts.compact)}
@@ -2853,7 +2819,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       {opts.active && (
         <span
           aria-hidden="true"
-          className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-4 rounded-r-full bg-gradient-to-b from-sky-400 via-indigo-400 to-violet-400"
+          className="absolute left-0 top-1/2 -translate-y-1/2 w-[3px] h-4 rounded-r-full bg-gradient-to-b from-[#35CFFF] via-indigo-400 to-[#A78BFA]"
         />
       )}
       {opts.icon}
@@ -2862,11 +2828,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   );
 
   const renderSidebar = (compact: boolean, isMobile = false) => (
-    <div className="flex flex-col h-full bg-[#f4f5f7]/95 dark:bg-[#0d1016]/95 backdrop-blur-xl border-r border-zinc-200/80 dark:border-white/[0.08] select-none overflow-hidden">
-      {/* Top Row: PRISM AI Logo & Collapse / Expand */}
+    <div className="flex flex-col h-full min-h-0 bg-[#f4f5f7]/95 dark:bg-[#0b0e15]/95 backdrop-blur-xl border-r border-zinc-200/80 dark:border-white/[0.08] select-none overflow-hidden">
+      {/* Top Row: Consistent Header Height & Collapse / Expand Toggle in Top Header */}
       <div
         className={`h-14 flex items-center shrink-0 border-b border-zinc-200/70 dark:border-white/[0.07] ${
-          compact ? 'justify-center px-2' : 'justify-between px-3'
+          compact ? 'justify-between px-1.5' : 'justify-between px-3'
         }`}
       >
         <button
@@ -2892,25 +2858,39 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           )}
         </button>
 
-        {!compact && (
+        {compact ? (
+          <button
+            type="button"
+            onClick={handleManualToggleSidebar}
+            onMouseEnter={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
+            onMouseLeave={hideRailTooltip}
+            onFocus={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
+            onBlur={hideRailTooltip}
+            aria-label="Expand sidebar"
+            title="Expand sidebar"
+            className="w-7 h-7 flex items-center justify-center rounded-lg text-slate-600 dark:text-[#A8B1C7] hover:text-zinc-950 dark:hover:text-[#35CFFF] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer shrink-0"
+          >
+            <PanelLeftOpen className="w-4 h-4" strokeWidth={1.75} />
+          </button>
+        ) : (
           <div className="flex items-center gap-0.5">
             <button
               type="button"
               onClick={handleStartNewWorkspace}
-              title="New workspace / reset studio"
-              aria-label="New workspace"
-              className="p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+              title="New chat / reset studio"
+              aria-label="New chat"
+              className="p-2 rounded-lg text-slate-600 dark:text-[#A8B1C7] hover:text-zinc-950 dark:hover:text-[#35CFFF] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
             >
-              <SquarePen className="w-4 h-4" strokeWidth={1.75} />
+              <MessageSquarePlus className="w-4 h-4" strokeWidth={1.75} />
             </button>
 
             {!isMobile && (
               <button
                 type="button"
                 onClick={handleManualToggleSidebar}
-                title="Collapse sidebar to icon rail"
+                title="Collapse sidebar"
                 aria-label="Collapse sidebar"
-                className="hidden lg:flex p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+                className="hidden lg:flex p-2 rounded-lg text-slate-600 dark:text-[#A8B1C7] hover:text-zinc-950 dark:hover:text-[#35CFFF] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
               >
                 <PanelLeftClose className="w-4 h-4" strokeWidth={1.75} />
               </button>
@@ -2921,7 +2901,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 type="button"
                 onClick={() => setMobileNavOpen(false)}
                 aria-label="Close navigation"
-                className="lg:hidden p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] cursor-pointer"
+                className="lg:hidden p-2 rounded-lg text-slate-600 dark:text-[#A8B1C7] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] cursor-pointer"
               >
                 <X className="w-4 h-4" strokeWidth={1.75} />
               </button>
@@ -2930,32 +2910,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         )}
       </div>
 
-      {/* Compact Quick Expand / New Workspace Strip */}
+      {/* Compact Quick New Chat Strip / Expanded Project Selector */}
       {compact ? (
-        <div className="px-2 py-2 border-b border-zinc-200/70 dark:border-white/[0.07] flex flex-col items-center gap-1 shrink-0">
-          <button
-            type="button"
-            onClick={handleManualToggleSidebar}
-            onMouseEnter={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
-            onMouseLeave={hideRailTooltip}
-            onFocus={(e) => showRailTooltip(e, 'Expand sidebar', compact)}
-            onBlur={hideRailTooltip}
-            aria-label="Expand sidebar"
-            className="w-10 h-8 flex items-center justify-center rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
-          >
-            <PanelLeftOpen className="w-4 h-4" strokeWidth={1.75} />
-          </button>
+        <div className="px-2 py-2 border-b border-zinc-200/70 dark:border-white/[0.07] flex flex-col items-center shrink-0">
           <button
             type="button"
             onClick={handleStartNewWorkspace}
-            onMouseEnter={(e) => showRailTooltip(e, 'New workspace', compact)}
+            onMouseEnter={(e) => showRailTooltip(e, 'New chat', compact)}
             onMouseLeave={hideRailTooltip}
-            onFocus={(e) => showRailTooltip(e, 'New workspace', compact)}
+            onFocus={(e) => showRailTooltip(e, 'New chat', compact)}
             onBlur={hideRailTooltip}
-            aria-label="New workspace"
-            className="w-10 h-8 flex items-center justify-center rounded-xl text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
+            aria-label="New chat"
+            className="w-10 h-8 flex items-center justify-center rounded-xl text-slate-600 dark:text-[#A8B1C7] hover:text-zinc-950 dark:hover:text-[#35CFFF] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
           >
-            <SquarePen className="w-4 h-4" strokeWidth={1.75} />
+            <MessageSquarePlus className="w-4 h-4" strokeWidth={1.75} />
           </button>
         </div>
       ) : (
@@ -2965,7 +2933,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             <select
               value={selectedProjectId || ''}
               onChange={(e) => {
-                setSidebarManualLock(true);
                 const val = e.target.value;
                 if (!val) {
                   setSelectedProjectId(null);
@@ -2987,7 +2954,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             <button
               type="button"
               onClick={() => {
-                setSidebarManualLock(true);
                 setActiveTab('projects');
                 setMobileNavOpen(false);
               }}
@@ -3001,15 +2967,21 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </div>
       )}
 
-      {/* Scrollable Navigation + Explorers (Exact Navigation Order Preserved) */}
+      {/* Single Smooth Vertical Scroll Region */}
       <div
-        onScroll={hideRailTooltip}
-        className={`flex-1 overflow-y-auto py-2.5 ${compact ? 'px-1.5 space-y-2.5' : 'px-2 space-y-4'}`}
+        ref={sidebarScrollRef}
+        onScroll={(e) => {
+          sidebarScrollTopRef.current = e.currentTarget.scrollTop;
+          hideRailTooltip();
+        }}
+        className={`flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain py-2.5 ${
+          compact ? 'px-1.5 space-y-2.5' : 'px-2 space-y-4'
+        }`}
       >
         {/* Section 1: Workspace */}
         <div className="space-y-0.5">
           {!compact && (
-            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#A8B1C7]/65">
               Workspace
             </p>
           )}
@@ -3021,7 +2993,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('home');
               setMobileNavOpen(false);
             },
-            icon: <LayoutDashboard className="w-4 h-4 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />,
+            icon: (
+              <LayoutDashboard
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'home' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3032,7 +3011,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('workspace');
               setMobileNavOpen(false);
             },
-            icon: <Code2 className="w-4 h-4 shrink-0 text-blue-500 dark:text-blue-400" strokeWidth={1.75} />,
+            icon: (
+              <Code2
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'workspace' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3042,7 +3028,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('projects');
               setMobileNavOpen(false);
             },
-            icon: <Folder className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <FolderKanban
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'projects' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3052,7 +3045,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('repository');
               setMobileNavOpen(false);
             },
-            icon: <GitBranch className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <GitBranch
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'repository' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3061,18 +3061,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onClick: () => {
               setActiveTab('workspace');
               setSidebarOpen(true);
-              setSidebarManualLock(true);
               setMobileNavOpen(false);
               if (codeFiles.length === 0) handleTriggerImport('files');
             },
-            icon: <Files className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: <Files className="w-4 h-4 shrink-0 text-slate-500 dark:text-[#A8B1C7]" strokeWidth={1.75} />,
           })}
         </div>
 
         {/* Section 2: AI Analysis */}
         <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
           {!compact && (
-            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#A8B1C7]/65">
               AI Analysis
             </p>
           )}
@@ -3082,28 +3081,37 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             active:
               activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport),
             onClick: () => handleSelectAgentFocus('all'),
-            icon: <Sparkles className="w-4 h-4 shrink-0 text-cyan-500 dark:text-cyan-400" strokeWidth={1.75} />,
+            icon: (
+              <MessageCircle
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'workspace' && preferredAgentFilter === 'all' && Boolean(codeReport)
+                    ? 'text-sky-600 dark:text-[#35CFFF]'
+                    : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
             label: 'Security Analysis',
             active: activeTab === 'workspace' && preferredAgentFilter === 'security',
             onClick: () => handleSelectAgentFocus('security'),
-            icon: <ShieldCheck className="w-4 h-4 shrink-0 text-rose-500 dark:text-rose-400" strokeWidth={1.75} />,
+            icon: <ShieldCheck className="w-4 h-4 shrink-0 text-rose-500 dark:text-[#FF647C]" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Performance Analysis',
             active: activeTab === 'workspace' && preferredAgentFilter === 'performance',
             onClick: () => handleSelectAgentFocus('performance'),
-            icon: <Gauge className="w-4 h-4 shrink-0 text-amber-500 dark:text-amber-400" strokeWidth={1.75} />,
+            icon: <Gauge className="w-4 h-4 shrink-0 text-amber-500 dark:text-[#FFB84D]" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
             label: 'Code Quality',
             active: activeTab === 'workspace' && preferredAgentFilter === 'quality',
             onClick: () => handleSelectAgentFocus('quality'),
-            icon: <Bug className="w-4 h-4 shrink-0 text-emerald-500 dark:text-emerald-400" strokeWidth={1.75} />,
+            icon: <Bug className="w-4 h-4 shrink-0 text-emerald-500 dark:text-[#35D6A0]" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
@@ -3113,14 +3121,21 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('analysis_history');
               setMobileNavOpen(false);
             },
-            icon: <History className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <History
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'analysis_history' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
         </div>
 
         {/* Section 3: Development */}
         <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
           {!compact && (
-            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#A8B1C7]/65">
               Development
             </p>
           )}
@@ -3132,7 +3147,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('pull_requests');
               setMobileNavOpen(false);
             },
-            icon: <GitPullRequest className="w-4 h-4 shrink-0 text-violet-500 dark:text-violet-400" strokeWidth={1.75} />,
+            icon: <GitPullRequest className="w-4 h-4 shrink-0 text-violet-500 dark:text-[#A78BFA]" strokeWidth={1.75} />,
           })}
           {renderNavItem({
             compact,
@@ -3142,7 +3157,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('github_integration');
               setMobileNavOpen(false);
             },
-            icon: <FolderGit2 className="w-4 h-4 shrink-0 text-sky-500 dark:text-sky-400" strokeWidth={1.75} />,
+            icon: (
+              <Github
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'github_integration' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3152,7 +3174,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab(teamIdentity?.isTeamMember ? 'team_tasks' : 'projects');
               setMobileNavOpen(false);
             },
-            icon: <CheckSquare className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <CheckSquare
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'team_tasks' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3170,14 +3199,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               }
               setMobileNavOpen(false);
             },
-            icon: <BarChart3 className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <BarChart3
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'team_reports' || activeTab === 'admin_prompt_archive'
+                    ? 'text-sky-600 dark:text-[#35CFFF]'
+                    : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
         </div>
 
         {/* Section 4: Personal */}
         <div className={compact ? 'pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5' : 'space-y-0.5'}>
           {!compact && (
-            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
+            <p className="px-2.5 pb-1 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#A8B1C7]/65">
               Personal
             </p>
           )}
@@ -3189,7 +3227,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('saved');
               setMobileNavOpen(false);
             },
-            icon: <Bookmark className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <Bookmark
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'saved' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3203,7 +3248,16 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               }
               setMobileNavOpen(false);
             },
-            icon: <FileText className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <FileText
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'team_docs' || activeTab === 'admin_team_docs'
+                    ? 'text-sky-600 dark:text-[#35CFFF]'
+                    : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3213,7 +3267,16 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab(teamIdentity?.isTeamMember ? 'team_prompts' : 'history');
               setMobileNavOpen(false);
             },
-            icon: <Clock className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <Clock
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'history' || activeTab === 'team_prompts'
+                    ? 'text-sky-600 dark:text-[#35CFFF]'
+                    : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3223,7 +3286,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setActiveTab('settings');
               setMobileNavOpen(false);
             },
-            icon: <Settings className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <Settings2
+                className={`w-4 h-4 shrink-0 ${
+                  activeTab === 'settings' ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3234,7 +3304,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setMobileNavOpen(false);
               void loadAdminDrawerData();
             },
-            icon: <SlidersHorizontal className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <SlidersHorizontal
+                className={`w-4 h-4 shrink-0 ${
+                  adminDrawerOpen ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
           {renderNavItem({
             compact,
@@ -3244,7 +3321,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               setHelpModalOpen(true);
               setMobileNavOpen(false);
             },
-            icon: <HelpCircle className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            icon: (
+              <HelpCircle
+                className={`w-4 h-4 shrink-0 ${
+                  helpModalOpen ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
+                }`}
+                strokeWidth={1.75}
+              />
+            ),
           })}
         </div>
 
@@ -3578,50 +3662,34 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         className="hidden"
       />
 
-      {/* Unified Desktop Sidebar (Smoothly auto-collapses to 68px icon rail after 7s unless locked/hovered) */}
+      {/* Unified Desktop Sidebar (Strict User-Controlled Collapse/Expand + LocalStorage Persisted) */}
       <aside
         aria-label={sidebarOpen ? 'Primary Navigation Sidebar' : 'Compact Navigation Rail'}
         style={{ width: sidebarOpen ? `${sidebarWidth}px` : '68px' }}
-        onMouseEnter={() => setSidebarHovered(true)}
-        onMouseLeave={() => {
-          setSidebarHovered(false);
-          hideRailTooltip();
-        }}
-        onFocusCapture={() => setSidebarFocused(true)}
+        onMouseLeave={hideRailTooltip}
         onBlurCapture={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node)) {
-            setSidebarFocused(false);
             hideRailTooltip();
           }
         }}
         className={`hidden lg:block shrink-0 h-full relative z-20 ${
           isResizingSidebar
             ? 'transition-none'
-            : 'transition-[width] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
+            : 'transition-[width] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]'
         }`}
       >
         {renderSidebar(!sidebarOpen, false)}
       </aside>
 
-      {/* Permanently Visible Desktop Sidebar Expansion & Drag-Resize Handle */}
+      {/* Flush Edge Drag-Resize Handle (Drag Only — Zero Accidental Toggle Overlay) */}
       <div
         onPointerDown={startSidebarResize}
         role="separator"
         aria-orientation="vertical"
-        aria-label={sidebarOpen ? 'Collapse or drag to resize sidebar' : 'Expand or drag to resize sidebar'}
-        title={sidebarOpen ? 'Click to collapse · Drag to resize' : 'Click to expand · Drag to resize'}
-        className="hidden lg:flex relative z-30 w-0 shrink-0 items-center justify-center cursor-col-resize group select-none"
-      >
-        <div className="w-2.5 -ml-[5px] h-full flex items-center justify-center bg-transparent hover:bg-sky-500/20 transition-colors">
-          <span className="flex items-center justify-center w-4 h-10 rounded-full border border-zinc-300/90 dark:border-white/[0.15] bg-white/95 dark:bg-[#131722]/95 text-zinc-500 dark:text-zinc-300 shadow-md group-hover:border-sky-400/70 group-hover:text-sky-500 dark:group-hover:text-sky-300 group-hover:scale-105 transition-all">
-            {sidebarOpen ? (
-              <ChevronLeft className="w-3 h-3" strokeWidth={2} />
-            ) : (
-              <ChevronRight className="w-3 h-3" strokeWidth={2} />
-            )}
-          </span>
-        </div>
-      </div>
+        aria-label="Drag to resize sidebar"
+        title="Drag to resize sidebar"
+        className="hidden lg:block relative z-30 w-1.5 -ml-[3px] h-full shrink-0 cursor-col-resize bg-transparent hover:bg-sky-400/35 active:bg-sky-400/55 transition-colors select-none"
+      />
 
       {/* Unclipped Floating Tooltip for Compact Rail */}
       {!sidebarOpen && railTooltip && (
@@ -3634,7 +3702,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </div>
       )}
 
-      {/* Mobile Left Drawer (Always expanded, never auto-collapsed) */}
+      {/* Mobile Left Drawer */}
       {mobileNavOpen && (
         <div className="fixed inset-0 z-50 lg:hidden flex">
           <div
@@ -3651,31 +3719,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       {/* Main Content Area with Persistent Living Constellation Background */}
       <div className="flex-1 min-w-0 flex flex-col h-full relative overflow-hidden bg-[#f8fafc] dark:bg-[#05060a]">
         <LivingConstellationBackdrop theme={theme} />
-
-        {/* Subtle First-Time Auto-Collapse Hint */}
-        {sidebarAutoHintVisible && !sidebarOpen && (
-          <div
-            role="status"
-            className="hidden lg:flex fixed left-[82px] bottom-4 z-40 items-center gap-2.5 px-3.5 py-2 rounded-xl border border-zinc-200/90 dark:border-white/[0.12] bg-white/95 dark:bg-[#111520]/95 backdrop-blur-md text-xs text-zinc-700 dark:text-zinc-200 shadow-lg prism-message-enter"
-          >
-            <span>Your sidebar automatically minimizes to give you more workspace. Expand it anytime.</span>
-            <button
-              type="button"
-              onClick={handleManualToggleSidebar}
-              className="px-2 py-0.5 rounded-md bg-sky-500/15 text-sky-600 dark:text-sky-300 font-medium hover:bg-sky-500/25 cursor-pointer shrink-0"
-            >
-              Expand
-            </button>
-            <button
-              type="button"
-              onClick={() => setSidebarAutoHintVisible(false)}
-              aria-label="Dismiss sidebar tip"
-              className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-white cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
 
         {/* Compact AI Studio Top Bar */}
         <header className="relative z-10 h-14 shrink-0 px-3 sm:px-4 border-b border-zinc-200/80 dark:border-white/[0.08] bg-white/85 dark:bg-[#0B0D10]/75 backdrop-blur-md flex items-center justify-between gap-2">
@@ -3780,16 +3823,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
             <button
               type="button"
-              onClick={handleOpenVoiceMode}
-              title="Open Voice Conversation"
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full border border-zinc-200 dark:border-white/[0.12] hover:bg-zinc-100 dark:hover:bg-white/[0.08] text-xs font-medium text-zinc-700 dark:text-zinc-200 transition-colors cursor-pointer"
-            >
-              <AudioLines className="w-3.5 h-3.5" />
-              <span>Voice</span>
-            </button>
-
-            <button
-              type="button"
               onClick={handleToggleTheme}
               aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
               title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
@@ -3858,7 +3891,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   speed={speed}
                   mode={mode}
                   providerMode={providerMode}
-                  voiceModalOpen={voiceModalOpen}
                   embedded={true}
                   floating={false}
                   mainWorkspaceChat={true}
@@ -3869,12 +3901,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onModeChange={setMode}
                   onSpeedChange={setSpeed}
                   onProviderModeChange={setProviderMode}
-                  onVoiceModalChange={setVoiceModalOpen}
                   onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
                   onSelectConversation={setActiveConversationId}
                   onSelectProject={setSelectedProjectId}
                   onSelectTask={setSelectedTaskId}
-                  onOpenVoiceSettings={() => setActiveTab('settings')}
+                  onTriggerImport={handleTriggerImport}
                   onStartNewChat={handleStartNewWorkspace}
                   onStreamingStateChange={setAssistantStreaming}
                   onWorkspaceMutated={refreshSummaryAndLists}
@@ -3966,8 +3997,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onDownloadSingleFile={handleDownloadSingleFile}
                   onDownloadRepairedZip={handleDownloadRepairedZip}
                   onAskAiAboutFinding={handleAskAiAboutFinding}
-                  onOpenVoiceMode={handleOpenVoiceMode}
-                  onOpenVoiceSettings={() => setActiveTab('settings')}
                   onSubmitInitialPrompt={(txt, pm) => void handleSubmitInitialPrompt(txt, pm)}
                   onPublishPrReview={publishGitHubPrReview}
                 />
@@ -4162,7 +4191,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 : 'text-zinc-500 dark:text-[#9BA4B0]'
             }`}
           >
-            <Sparkles className="w-4 h-4" />
+            <MessageCircle className="w-4 h-4" />
             <span>AI Chat</span>
           </button>
           <button
@@ -4198,7 +4227,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 speed={speed}
                 mode={mode}
                 providerMode={providerMode}
-                voiceModalOpen={voiceModalOpen}
                 embedded={true}
                 floating={true}
                 studioContext={studioContext}
@@ -4208,15 +4236,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 onModeChange={setMode}
                 onSpeedChange={setSpeed}
                 onProviderModeChange={setProviderMode}
-                onVoiceModalChange={setVoiceModalOpen}
                 onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
                 onSelectConversation={setActiveConversationId}
                 onSelectProject={setSelectedProjectId}
                 onSelectTask={setSelectedTaskId}
-                onOpenVoiceSettings={() => {
-                  setAssistantView('minimized');
-                  setActiveTab('settings');
-                }}
+                onTriggerImport={handleTriggerImport}
                 onMinimize={() => setAssistantView('minimized')}
                 onClose={() => setAssistantView('closed')}
                 onStreamingStateChange={setAssistantStreaming}
@@ -4254,6 +4278,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             </div>
           )}
         </>
+      )}
+
+      {activeTab === 'home' && voiceModalOpen && (
+        <VoiceModeModal
+          open={voiceModalOpen}
+          conversationId={activeConversationId}
+          projectId={selectedProjectId}
+          mode={mode}
+          studioContext={studioContext}
+          onClose={() => setVoiceModalOpen(false)}
+          onConversationUpdated={handleConversationUpdated}
+          onSelectConversation={setActiveConversationId}
+          onWorkspaceMutated={refreshSummaryAndLists}
+        />
       )}
 
       <HelpModal open={helpModalOpen} onClose={() => setHelpModalOpen(false)} />

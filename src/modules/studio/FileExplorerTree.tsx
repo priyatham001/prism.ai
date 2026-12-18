@@ -369,7 +369,7 @@ export const FileExplorerTree: React.FC<FileExplorerTreeProps> = ({
         </div>
       )}
 
-      <div className="space-y-0.5 max-h-64 overflow-y-auto pr-0.5">
+      <div className="space-y-0.5 pr-0.5">
         {tree.length > 0 ? (
           renderNodes(tree)
         ) : (
