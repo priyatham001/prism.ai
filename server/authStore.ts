@@ -2,11 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-export type OAuthProviderId = 'google' | 'github' | 'apple' | 'microsoft';
-export type AuthProviderId = OAuthProviderId | 'email' | 'guest';
+export type OAuthProviderId = 'google' | 'apple' | 'microsoft';
+export type AuthProviderId = OAuthProviderId | 'github' | 'email' | 'guest';
 
 export interface LinkedProvider {
-  provider: OAuthProviderId;
+  provider: OAuthProviderId | 'github';
   providerUserId: string;
   email: string;
   linkedAt: string;
@@ -1247,25 +1247,6 @@ export function isAllowedRequestOrigin(
 }
 
 export function getRedirectUri(provider: OAuthProviderId, req?: RequestLike): string {
-  if (provider === 'github') {
-    const explicit = (process.env['GITHUB_LOGIN_REDIRECT_URI'] || '').trim().replace(/\/+$/, '');
-    if (explicit) {
-      try {
-        const parsed = new URL(explicit);
-        const isProd =
-          process.env['VERCEL_ENV'] === 'production' || process.env['NODE_ENV'] === 'production';
-        const validProd =
-          !isProd ||
-          (parsed.protocol === 'https:' && !isLocalhostHost(explicit) && !isVercelPreviewOrigin(explicit));
-        if (validProd && !parsed.pathname.includes('/api/integrations/github/callback')) {
-          return parsed.toString().replace(/\/+$/, '');
-        }
-      } catch {
-        // Ignore malformed explicit override and use canonical URL
-      }
-    }
-  }
-
   const baseUrl = getAppUrl(req).replace(/\/+$/, '');
   return `${baseUrl}/auth/callback/${provider}`;
 }

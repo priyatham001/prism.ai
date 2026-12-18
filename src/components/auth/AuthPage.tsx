@@ -47,7 +47,6 @@ import { AuthBackdrop } from './AuthBackdrop';
 import { HeroRobot3D, type PrismAuthFeedback, type PrismFocusZone } from './HeroRobot3D';
 import {
   AppleIcon,
-  GitHubIcon,
   GoogleIcon,
   MicrosoftIcon,
   PrismLogoMark,
@@ -76,12 +75,11 @@ export interface AuthPageProps {
 }
 
 export const PRIMARY_OAUTH_PROVIDERS: Array<{
-  id: 'google' | 'github';
+  id: 'google';
   label: string;
   Icon: React.FC<{ className?: string }>;
 }> = [
   { id: 'google', label: 'Continue with Google', Icon: GoogleIcon },
-  { id: 'github', label: 'Continue with GitHub', Icon: GitHubIcon },
 ];
 
 const OPTIONAL_OAUTH_PROVIDERS: Array<{
@@ -105,7 +103,6 @@ function readInitialLastProvider(): AuthMethodHistoryId | null {
   try {
     const val = window.localStorage.getItem(STORAGE_LAST_PROVIDER);
     if (
-      val === 'github' ||
       val === 'google' ||
       val === 'apple' ||
       val === 'microsoft' ||
@@ -451,7 +448,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
 
     const providerLabel =
       providerStatuses?.[provider]?.label ||
-      (provider === 'github' ? 'GitHub' : provider === 'apple' ? 'Apple' : 'Microsoft');
+      (provider === 'apple' ? 'Apple' : provider === 'microsoft' ? 'Microsoft' : 'Google');
     const knownUnconfigured = providerStatuses?.[provider]?.configured === false;
 
     // Open blank popup synchronously on the click gesture BEFORE awaiting the server OAuth URL
@@ -1154,7 +1151,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                         />
                       )}
 
-                      {/* OAuth Social Providers: 1. Google, 2. GitHub */}
+                      {/* OAuth Social Providers: Google (+ optional Apple / Microsoft when configured) */}
                       <div className="space-y-2.5">
                         {PRIMARY_OAUTH_PROVIDERS.map(({ id, label, Icon }) => {
                           const isBusy = activeOAuthProvider === id;
@@ -1187,7 +1184,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                                 )}
                                 <span>
                                   {isBusy
-                                    ? `Connecting to ${status?.label || (id === 'github' ? 'GitHub' : 'Google')}...`
+                                    ? `Connecting to ${status?.label || 'Google'}...`
                                     : label}
                                 </span>
                               </span>

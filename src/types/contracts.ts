@@ -24,8 +24,8 @@ export type AppSectionId =
   | 'admin_team_docs'
   | 'admin_prompt_archive';
 
-export type OAuthProviderId = 'google' | 'github' | 'apple' | 'microsoft';
-export type AuthProviderId = OAuthProviderId | 'email' | 'guest';
+export type OAuthProviderId = 'google' | 'apple' | 'microsoft';
+export type AuthProviderId = OAuthProviderId | 'github' | 'email' | 'guest';
 export type AiWorkspaceMode = 'general' | 'code' | 'writing' | 'analyze';
 export type AiSpeedMode = 'fast' | 'deep';
 

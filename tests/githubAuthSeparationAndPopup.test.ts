@@ -2,15 +2,18 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import {
   getRedirectUri,
   renderOAuthCallbackHtml,
 } from '../server/authStore.ts';
+import { createAuthApp } from '../server/createAuthApp.ts';
 import {
   buildProviderAuthorizeUrl,
   getAllProviderStatuses,
+  isOAuthProviderId,
 } from '../server/oauthProviders.ts';
 import {
   __setGitHubStoreDataDirForTests,
@@ -64,7 +67,26 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
+async function startTempServer(): Promise<{ baseUrl: string; close: () => Promise<void> }> {
+  const app = createAuthApp();
+  const server = http.createServer(app);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind ephemeral port');
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise<void>((resolve, reject) => {
+        server.close((err) => (err ? reject(err) : resolve()));
+      }),
+  };
+}
+
+describe('GitHub Login Removal & GitHub App Repository Connect Preservation', () => {
   let tmpDir: string;
 
   beforeEach(() => {
@@ -77,7 +99,12 @@ describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('enforces exact production HTTPS callbacks without trailing slashes or preview leakage', () => {
+  it('removes GitHub from account OAuth providers while retaining Google, Apple, Microsoft and GitHub App callback', () => {
+    assert.equal(isOAuthProviderId('github'), false);
+    assert.equal(isOAuthProviderId('google'), true);
+    assert.equal(isOAuthProviderId('apple'), true);
+    assert.equal(isOAuthProviderId('microsoft'), true);
+
     const previewReq = {
       headers: {
         'x-forwarded-host': 'prism-ai-git-feature-branch.vercel.app',
@@ -92,15 +119,16 @@ describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
         VERCEL_PROJECT_PRODUCTION_URL: 'prismai001.vercel.app',
         VERCEL_URL: 'prism-ai-git-feature-branch.vercel.app',
         APP_URL: undefined,
-        GITHUB_LOGIN_REDIRECT_URI: undefined,
         GITHUB_APP_REDIRECT_URI: undefined,
         GITHUB_REDIRECT_URI: undefined,
         GITHUB_CALLBACK_URL: undefined,
       },
       () => {
+        const statuses = getAllProviderStatuses(previewReq);
+        assert.equal('github' in statuses, false);
         assert.equal(
-          getRedirectUri('github', previewReq),
-          'https://prismai001.vercel.app/auth/callback/github',
+          getRedirectUri('google', previewReq),
+          'https://prismai001.vercel.app/auth/callback/google',
         );
         assert.equal(
           resolveGitHubAppCallbackUrl(previewReq),
@@ -110,75 +138,47 @@ describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
     );
   });
 
-  it('prevents GITHUB_CALLBACK_URL pointing to /auth/callback/github from hijacking GitHub App callback', () => {
+  it('retains GITHUB_CLIENT_ID fallback for GitHub App connection and blocks legacy login callback hijacking', () => {
     withEnv(
       {
         VERCEL: '1',
         VERCEL_ENV: 'production',
         VERCEL_PROJECT_PRODUCTION_URL: 'prismai001.vercel.app',
         APP_URL: undefined,
+        GOOGLE_CLIENT_ID: 'google_client_id_test',
+        GOOGLE_CLIENT_SECRET: 'google_client_secret_test',
+        GITHUB_APP_CLIENT_ID: undefined,
+        GITHUB_APP_CLIENT_SECRET: undefined,
+        GITHUB_CLIENT_ID: 'Iv23li_shared_github_app_client',
+        GITHUB_CLIENT_SECRET: 'shared_github_app_secret',
         GITHUB_CALLBACK_URL: 'https://prismai001.vercel.app/auth/callback/github',
         GITHUB_REDIRECT_URI: undefined,
         GITHUB_APP_REDIRECT_URI: undefined,
       },
       () => {
-        assert.equal(
-          getRedirectUri('github'),
-          'https://prismai001.vercel.app/auth/callback/github',
-        );
-        assert.equal(
-          resolveGitHubAppCallbackUrl(),
-          'https://prismai001.vercel.app/api/integrations/github/callback',
-        );
-      },
-    );
-  });
-
-  it('keeps dedicated GitHub login Client ID separate from GitHub App Client ID and verifies authorize query params', () => {
-    withEnv(
-      {
-        VERCEL: '1',
-        VERCEL_ENV: 'production',
-        VERCEL_PROJECT_PRODUCTION_URL: 'prismai001.vercel.app',
-        APP_URL: undefined,
-        GITHUB_LOGIN_CLIENT_ID: 'Ov23li_login_app_client',
-        GITHUB_LOGIN_CLIENT_SECRET: 'login_secret_value',
-        GITHUB_APP_CLIENT_ID: 'Iv23li_repo_github_app_client',
-        GITHUB_APP_CLIENT_SECRET: 'repo_app_secret_value',
-        GITHUB_CLIENT_ID: 'legacy_client',
-        GITHUB_CLIENT_SECRET: 'legacy_secret',
-        GITHUB_LOGIN_REDIRECT_URI: undefined,
-        GITHUB_APP_REDIRECT_URI: undefined,
-        GITHUB_REDIRECT_URI: undefined,
-        GITHUB_CALLBACK_URL: undefined,
-      },
-      () => {
         const statuses = getAllProviderStatuses();
-        assert.equal(statuses.github.configured, true);
+        assert.equal(statuses.google.configured, true);
         assert.equal(
-          statuses.github.callbackUrl,
-          'https://prismai001.vercel.app/auth/callback/github',
+          statuses.google.callbackUrl,
+          'https://prismai001.vercel.app/auth/callback/google',
         );
 
-        const loginAuthUrl = new URL(
+        const googleAuthUrl = new URL(
           buildProviderAuthorizeUrl({
-            provider: 'github',
-            state: 'test_state_123',
-            codeChallenge: null,
+            provider: 'google',
+            state: 'test_google_state',
+            codeChallenge: 'challenge_123',
           }),
         );
-        assert.equal(loginAuthUrl.origin, 'https://github.com');
-        assert.equal(loginAuthUrl.pathname, '/login/oauth/authorize');
-        assert.equal(loginAuthUrl.searchParams.get('client_id'), 'Ov23li_login_app_client');
+        assert.equal(googleAuthUrl.origin, 'https://accounts.google.com');
         assert.equal(
-          loginAuthUrl.searchParams.get('redirect_uri'),
-          'https://prismai001.vercel.app/auth/callback/github',
+          googleAuthUrl.searchParams.get('redirect_uri'),
+          'https://prismai001.vercel.app/auth/callback/google',
         );
-        assert.equal(loginAuthUrl.searchParams.get('scope'), 'read:user user:email');
-        assert.equal(loginAuthUrl.searchParams.get('state'), 'test_state_123');
 
         const connectConfig = getGitHubConnectConfig();
-        assert.equal(connectConfig.clientId, 'Iv23li_repo_github_app_client');
+        assert.equal(connectConfig.oauthConfigured, true);
+        assert.equal(connectConfig.clientId, 'Iv23li_shared_github_app_client');
         assert.equal(
           connectConfig.callbackUrl,
           'https://prismai001.vercel.app/api/integrations/github/callback',
@@ -187,8 +187,106 @@ describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
     );
   });
 
+  it('disables GitHub account login endpoints while keeping Email login and GitHub App connect URL active', async () => {
+    await withEnv(
+      {
+        NODE_ENV: 'test',
+        VERCEL: undefined,
+        VERCEL_ENV: undefined,
+        APP_URL: 'http://127.0.0.1:3000',
+        GITHUB_APP_CLIENT_ID: 'Iv23li_app_client',
+        GITHUB_APP_CLIENT_SECRET: 'app_secret_val',
+        GITHUB_APP_ID: '6267284',
+      },
+      async () => {
+        const srv = await startTempServer();
+        try {
+          const providersRes = await fetch(`${srv.baseUrl}/api/auth/providers`);
+          assert.equal(providersRes.status, 200);
+          const providersJson = (await providersRes.json()) as {
+            providers: Record<string, unknown>;
+          };
+          assert.equal('github' in providersJson.providers, false);
+          assert.equal('google' in providersJson.providers, true);
+
+          const ghLoginUrlRes = await fetch(`${srv.baseUrl}/api/auth/oauth/github/url`);
+          assert.equal(ghLoginUrlRes.status, 410);
+
+          const ghLoginCbRes = await fetch(`${srv.baseUrl}/auth/callback/github?code=abc`);
+          assert.equal(ghLoginCbRes.status, 410);
+
+          // Email signup + verify + login still works
+          const uniqueEmail = `test-${Date.now()}@example.com`;
+          const signupRes = await fetch(`${srv.baseUrl}/api/auth/signup`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: 'http://127.0.0.1:3000',
+            },
+            body: JSON.stringify({
+              name: 'Test Developer',
+              email: uniqueEmail,
+              password: 'StrongPassword123!',
+              confirmPassword: 'StrongPassword123!',
+            }),
+          });
+          assert.equal(signupRes.status, 201);
+          const signupData = (await signupRes.json()) as { previewVerifyUrl?: string };
+          assert.ok(signupData.previewVerifyUrl);
+          const verifyToken = new URL(signupData.previewVerifyUrl).searchParams.get('verify');
+          assert.ok(verifyToken);
+
+          const verifyRes = await fetch(`${srv.baseUrl}/api/auth/verify-email`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: 'http://127.0.0.1:3000',
+            },
+            body: JSON.stringify({ token: verifyToken }),
+          });
+          assert.equal(verifyRes.status, 200);
+
+          const loginRes = await fetch(`${srv.baseUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Origin: 'http://127.0.0.1:3000',
+            },
+            body: JSON.stringify({
+              email: uniqueEmail,
+              password: 'StrongPassword123!',
+            }),
+          });
+          assert.equal(loginRes.status, 200);
+          const loginData = (await loginRes.json()) as { ok: boolean; sessionToken?: string };
+          assert.equal(loginData.ok, true);
+          assert.ok(loginData.sessionToken);
+
+          // Authenticated user can start GitHub App repository connection
+          const connectRes = await fetch(`${srv.baseUrl}/api/github/connect/url`, {
+            headers: {
+              Authorization: `Bearer ${loginData.sessionToken}`,
+            },
+          });
+          assert.equal(connectRes.status, 200);
+          const connectJson = (await connectRes.json()) as { url: string; callbackUrl: string };
+          const parsedAuth = new URL(connectJson.url);
+          assert.equal(parsedAuth.origin, 'https://github.com');
+          assert.equal(parsedAuth.pathname, '/login/oauth/authorize');
+          assert.equal(parsedAuth.searchParams.get('client_id'), 'Iv23li_app_client');
+          assert.equal(
+            parsedAuth.searchParams.get('redirect_uri'),
+            'http://127.0.0.1:3000/api/integrations/github/callback',
+          );
+        } finally {
+          await srv.close();
+        }
+      },
+    );
+  });
+
   it('embeds query params in same-tab callback HTML when popup opener is absent', () => {
-    const loginErrHtml = renderOAuthCallbackHtml(false, 'github', 'GitHub authorization cancelled');
+    const loginErrHtml = renderOAuthCallbackHtml(false, 'google', 'Google authorization cancelled');
     assert.match(loginErrHtml, /oauth_error=/);
     assert.match(loginErrHtml, /#\/auth/);
 
@@ -310,7 +408,7 @@ describe('GitHub Login vs GitHub App Repository Connect Separation', () => {
 });
 
 describe('Popup Gesture & Compact Login Redesign Verification', () => {
-  it('opens OAuth popup synchronously before await with same-tab fallback and compact mascot sizing', () => {
+  it('opens OAuth popup synchronously before await with same-tab fallback and preserves GitHub connect modal flow', () => {
     const authPageSource = fs.readFileSync(
       path.resolve(process.cwd(), 'src/components/auth/AuthPage.tsx'),
       'utf8',
@@ -324,7 +422,6 @@ describe('Popup Gesture & Compact Login Redesign Verification', () => {
       'utf8',
     );
 
-    // Synchronous popup invocation precedes awaiting backend URL
     const popupIdx = authPageSource.indexOf('openPendingOAuthPopup(');
     const awaitUrlIdx = authPageSource.indexOf('await requestOAuthUrl(provider)');
     assert.ok(popupIdx > -1 && awaitUrlIdx > popupIdx);
@@ -335,7 +432,6 @@ describe('Popup Gesture & Compact Login Redesign Verification', () => {
     assert.ok(modalPopupIdx > -1 && modalAwaitIdx > modalPopupIdx);
     assert.match(modalSource, /window\.location\.assign\(url\)/);
 
-    // Compact mascot & professional login copy checks
     assert.match(authPageSource, /Welcome to Prism AI/);
     assert.match(authPageSource, /Sign in to continue your journey/);
     assert.match(authPageSource, /ONE LIGHT\./);

@@ -89,7 +89,7 @@ describe('Mandatory First-Time Intro Gate', () => {
 });
 
 describe('AuthPage Robot Showcase & Provider Order', () => {
-  it('places Google first, GitHub second, and Email/Password form below with HeroRobot3D', () => {
+  it('displays Google OAuth and Email/Password without Continue with GitHub while keeping HeroRobot3D', () => {
     const authPagePath = path.resolve(process.cwd(), 'src/components/auth/AuthPage.tsx');
     const source = fs.readFileSync(authPagePath, 'utf8');
 
@@ -97,15 +97,20 @@ describe('AuthPage Robot Showcase & Provider Order', () => {
     assert.equal(source.includes('HeroPrism3D'), false);
 
     const googleIdx = source.indexOf("id: 'google', label: 'Continue with Google'");
-    const githubIdx = source.indexOf("id: 'github', label: 'Continue with GitHub'");
     assert.ok(googleIdx > -1, 'Google provider entry must exist');
-    assert.ok(githubIdx > -1, 'GitHub provider entry must exist');
-    assert.ok(googleIdx < githubIdx, 'Google must appear before GitHub');
+    assert.equal(source.includes('Continue with GitHub'), false, 'Continue with GitHub button must be removed');
+    assert.equal(source.includes("id: 'github'"), false, 'GitHub OAuth login provider must be removed');
 
     const dividerIdx = source.indexOf('OR CONTINUE WITH EMAIL');
     const emailInputIdx = source.indexOf('id="login-email"');
     const logInButtonIdx = source.indexOf("loginLoading ? 'Logging in...' : 'Log In'");
-    assert.ok(dividerIdx > -1 && emailInputIdx > dividerIdx && logInButtonIdx > emailInputIdx);
+    const skipSignInIdx = source.indexOf('Skip sign in (Guest)');
+    assert.ok(
+      dividerIdx > -1 &&
+        emailInputIdx > dividerIdx &&
+        logInButtonIdx > emailInputIdx &&
+        skipSignInIdx > logInButtonIdx,
+    );
   });
 
   it('keeps HeroRobot3D free of AISTA placeholder copy and old prism visuals', () => {

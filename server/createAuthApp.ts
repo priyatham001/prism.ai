@@ -285,15 +285,18 @@ export function createAuthApp(): Express {
         const bearerToken = authHeader.slice(7).trim();
         const decoded = await verifyFirebaseBearerToken(bearerToken);
         const signInProvider = (decoded as { firebase?: { sign_in_provider?: string } } | null)?.firebase?.sign_in_provider;
-        const isGitHub = signInProvider === 'github.com';
-        const resolvedEmail =
-          decoded?.email || (isGitHub && decoded?.uid ? `${decoded.uid}@users.noreply.github.com` : '');
-        if (decoded && decoded.uid && resolvedEmail && (isGitHub || decoded.email_verified)) {
+        if (
+          decoded &&
+          decoded.uid &&
+          decoded.email &&
+          decoded.email_verified &&
+          signInProvider !== 'github.com'
+        ) {
           const synced = await upsertOAuthUser({
-            provider: isGitHub ? 'github' : 'google',
+            provider: 'google',
             providerUserId: decoded.uid,
             preferredId: decoded.uid,
-            email: resolvedEmail,
+            email: decoded.email,
             emailVerified: true,
             name:
               (typeof decoded.name === 'string' && decoded.name.trim()) ||
@@ -391,11 +394,19 @@ export function createAuthApp(): Express {
   });
 
   // ---------------------------------------------------------------------------
-  // 2. Real Server-Side OAuth 2.0 Flows (Google, GitHub, Apple, Microsoft)
+  // 2. Real Server-Side OAuth 2.0 Flows (Google, Apple, Microsoft)
   // ---------------------------------------------------------------------------
 
   app.get('/api/auth/oauth/:provider/url', (req, res) => {
     const rawProvider = String(req.params['provider'] || '').toLowerCase();
+    if (rawProvider === 'github') {
+      res.status(410).json({
+        code: 'GITHUB_LOGIN_DISABLED',
+        error:
+          'GitHub account sign-in is disabled. Sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+      });
+      return;
+    }
     if (!isOAuthProviderId(rawProvider)) {
       res.status(400).json({ error: 'Unsupported authentication provider.' });
       return;
@@ -442,6 +453,19 @@ export function createAuthApp(): Express {
   async function handleOAuthCallback(req: Request, res: Response): Promise<void> {
     await syncStoreFromRemote();
     const rawProvider = String(req.params['provider'] || '').toLowerCase();
+    if (rawProvider === 'github') {
+      res
+        .status(410)
+        .type('html')
+        .send(
+          renderOAuthCallbackHtml(
+            false,
+            'google',
+            'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+          ),
+        );
+      return;
+    }
     if (!isOAuthProviderId(rawProvider)) {
       res.status(400).type('html').send('Invalid OAuth provider.');
       return;
@@ -926,11 +950,14 @@ export function createAuthApp(): Express {
     }
 
     if (!user.passwordHash) {
-      const providerLabels = user.providers.map((p) => getProviderMeta(p.provider).label).join(' or ');
+      const activeOAuthLabels = user.providers
+        .map((p) => (p.provider === 'github' ? null : getProviderMeta(p.provider).label))
+        .filter((label): label is string => Boolean(label));
+      const providerLabels = activeOAuthLabels.join(' or ');
       res.status(400).json({
         error: providerLabels
           ? `This account uses ${providerLabels} sign-in. Please continue with ${providerLabels}, or use Forgot password to set an email password.`
-          : 'Please sign in using your connected provider.',
+          : 'This account does not have a password set yet. Use Forgot password to set an email password.',
       });
       return;
     }
@@ -1112,17 +1139,19 @@ export function createAuthApp(): Express {
     }
 
     const signInProvider = (decoded as { firebase?: { sign_in_provider?: string } }).firebase?.sign_in_provider;
-    const isGitHub = signInProvider === 'github.com';
-    const oauthProvider: 'google' | 'github' = isGitHub ? 'github' : 'google';
-    const resolvedEmail =
-      (typeof decoded.email === 'string' && decoded.email.trim()) ||
-      (isGitHub && decoded.uid ? `${decoded.uid}@users.noreply.github.com` : '');
-
-    if (!decoded.uid || !resolvedEmail || (!isGitHub && decoded.email_verified !== true)) {
+    if (signInProvider === 'github.com') {
       res.status(401).json({
-        error: isGitHub
-          ? 'Unable to verify your GitHub account details.'
-          : 'Please sign in with a verified Google account.',
+        error:
+          'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+      });
+      return;
+    }
+
+    const resolvedEmail = typeof decoded.email === 'string' ? decoded.email.trim() : '';
+
+    if (!decoded.uid || !resolvedEmail || decoded.email_verified !== true) {
+      res.status(401).json({
+        error: 'Please sign in with a verified Google account.',
       });
       return;
     }
@@ -1137,11 +1166,11 @@ export function createAuthApp(): Express {
           : null;
 
       const user = await upsertOAuthUser({
-        provider: oauthProvider,
+        provider: 'google',
         providerUserId: decoded.uid,
         preferredId: decoded.uid,
         email: resolvedEmail,
-        emailVerified: Boolean(decoded.email_verified || isGitHub),
+        emailVerified: Boolean(decoded.email_verified),
         name: displayName,
         avatarUrl,
       });
