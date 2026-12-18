@@ -69,6 +69,7 @@ import type {
   PrismProject,
   ProviderExecutionMode,
   RepairBatchProgress,
+  RepairHistoryEntry,
   SavedItem,
   TeamAuditLogRecord,
   TeamMemberIdentity,
@@ -99,6 +100,7 @@ import {
   testAdminProvider,
   updateAdminProvider,
   updateSettings,
+  verifyCodeRepair,
 } from '../../services/workspaceService';
 import { PrismLogoMark } from '../../components/auth/ProviderIcons';
 import { DashboardView } from '../dashboard/DashboardView';
@@ -109,6 +111,11 @@ import { SettingsView } from '../settings/SettingsView';
 import { TeamDocsView } from '../team/TeamDocsView';
 import { PromptArchiveView } from '../team/PromptArchiveView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
+import {
+  applyNonConflictingPatches,
+  classifyFindingForRepair,
+  computeContentDigest,
+} from '../studio/repairUtils';
 import {
   classifyCodeSetUpload,
   classifyRawUploadEntries,
@@ -428,9 +435,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [fixPreview, setFixPreview] = useState<CodeFixSuggestion | null>(null);
   const [generatingFixId, setGeneratingFixId] = useState<string | null>(null);
+  const [verifyingFindingId, setVerifyingFindingId] = useState<string | null>(null);
   const [fixError, setFixError] = useState<string | null>(null);
   const [fixLedger, setFixLedger] = useState<Record<string, CodeFixItemState>>({});
   const [repairBatchProgress, setRepairBatchProgress] = useState<RepairBatchProgress | null>(null);
+  const [batchPreviewModalOpen, setBatchPreviewModalOpen] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   const [uploadNotice, setUploadNotice] = useState<UploadNoticeState | null>(null);
 
@@ -803,6 +812,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       }
       setFixLedger({});
       setRepairBatchProgress(null);
+      setBatchPreviewModalOpen(false);
+      setVerifyingFindingId(null);
       setAnalysisError(null);
       setCodeReport(null);
       setActiveTab('workspace');
@@ -1485,6 +1496,22 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     );
   };
 
+  const makeHistoryEntry = (params: {
+    findingId: string;
+    filePath: string;
+    action: RepairHistoryEntry['action'];
+    status: RepairHistoryEntry['status'];
+    summary: string;
+    model?: string;
+    provider?: string;
+    startLine?: number;
+    endLine?: number;
+  }): RepairHistoryEntry => ({
+    id: `rh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: new Date().toISOString(),
+    ...params,
+  });
+
   const handleRequestFix = async (
     finding: CodeFinding,
     options?: { regenerate?: boolean; instruction?: string },
@@ -1493,10 +1520,43 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     if (!file) return;
     openFileTab(finding.filePath, finding.startLine);
     setSelectedFinding(finding);
+
+    const classification = classifyFindingForRepair(finding, codeFiles);
+    if (classification.eligibility === 'manual_review') {
+      setFixError(`Manual Review Required: ${classification.reason}`);
+      setFixLedger((prev) => {
+        const prior = prev[finding.id];
+        const hist = makeHistoryEntry({
+          findingId: finding.id,
+          filePath: finding.filePath,
+          action: 'manual_review',
+          status: 'manual_review_required',
+          summary: classification.reason,
+        });
+        return {
+          ...prev,
+          [finding.id]: {
+            findingId: finding.id,
+            filePath: finding.filePath,
+            status: 'manual_review',
+            eligibility: 'manual_review',
+            eligibilityReason: classification.reason,
+            verificationOutcome: 'manual_review_required',
+            fix: prior?.fix || null,
+            error: null,
+            attempts: prior?.attempts || 0,
+            history: [hist, ...(prior?.history || [])].slice(0, 20),
+          },
+        };
+      });
+      return;
+    }
+
     setGeneratingFixId(finding.id);
     setFixError(null);
     const priorEntry = fixLedger[finding.id];
     const nextAttempt = options?.regenerate ? (priorEntry?.attempts || 1) + 1 : 1;
+    const baseSha = computeContentDigest(file.content);
 
     setFixLedger((prev) => ({
       ...prev,
@@ -1504,9 +1564,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         findingId: finding.id,
         filePath: finding.filePath,
         status: 'generating',
+        eligibility: 'auto_fixable',
+        eligibilityReason: classification.reason,
+        verificationOutcome: prev[finding.id]?.verificationOutcome || 'unverified',
         fix: priorEntry?.fix || null,
         error: null,
         attempts: nextAttempt,
+        baseContentSha: baseSha,
+        history: priorEntry?.history || [],
       },
     }));
 
@@ -1521,30 +1586,58 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         instruction: options?.instruction,
         attempt: nextAttempt,
       });
+      const hist = makeHistoryEntry({
+        findingId: finding.id,
+        filePath: finding.filePath,
+        action: options?.regenerate ? 'regenerated' : 'generated',
+        status: 'unverified',
+        summary: `Generated patch (lines ${fix.startLine}-${fix.endLine}) via ${fix.model}`,
+        model: fix.model,
+        provider: fix.provider,
+        startLine: fix.startLine,
+        endLine: fix.endLine,
+      });
       setFixLedger((prev) => ({
         ...prev,
         [finding.id]: {
           findingId: finding.id,
           filePath: finding.filePath,
           status: 'ready',
+          eligibility: 'auto_fixable',
+          eligibilityReason: classification.reason,
+          verificationOutcome: prev[finding.id]?.verificationOutcome || 'unverified',
           fix,
           error: null,
           attempts: fix.attempt || nextAttempt,
+          approved: fix.validation?.valid !== false,
+          baseContentSha: baseSha,
+          history: [hist, ...(prev[finding.id]?.history || [])].slice(0, 20),
         },
       }));
       setFixPreview(fix);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to generate code fix.';
       setFixError(msg);
+      const hist = makeHistoryEntry({
+        findingId: finding.id,
+        filePath: finding.filePath,
+        action: 'failed',
+        status: 'failed',
+        summary: `Patch generation failed: ${msg}`,
+      });
       setFixLedger((prev) => ({
         ...prev,
         [finding.id]: {
           findingId: finding.id,
           filePath: finding.filePath,
           status: 'error',
+          eligibility: 'auto_fixable',
+          eligibilityReason: classification.reason,
+          verificationOutcome: 'failed',
           fix: priorEntry?.fix || null,
           error: msg,
           attempts: nextAttempt,
+          history: [hist, ...(prev[finding.id]?.history || [])].slice(0, 20),
         },
       }));
     } finally {
@@ -1552,24 +1645,127 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
+  const handleToggleApproveFix = (findingId: string, approved: boolean) => {
+    setFixLedger((prev) => {
+      const existing = prev[findingId];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [findingId]: { ...existing, approved },
+      };
+    });
+  };
+
   const handleRejectFix = (target: CodeFinding | CodeFixSuggestion) => {
     const findingId = 'findingId' in target ? target.findingId : target.id;
     const filePath = target.filePath;
+    const hist = makeHistoryEntry({
+      findingId,
+      filePath,
+      action: 'rejected',
+      status: 'unverified',
+      summary: 'Suggested patch rejected by user.',
+    });
     setFixLedger((prev) => ({
       ...prev,
       [findingId]: {
+        ...(prev[findingId] || {}),
         findingId,
         filePath,
         status: 'rejected',
+        approved: false,
         fix: prev[findingId]?.fix || ('findingId' in target ? target : null),
         error: null,
         attempts: prev[findingId]?.attempts || 1,
+        history: [hist, ...(prev[findingId]?.history || [])].slice(0, 20),
       },
     }));
     if (fixPreview?.findingId === findingId) {
       setFixPreview(null);
     }
     setFixError(null);
+  };
+
+  const handleVerifyFix = async (
+    finding: CodeFinding,
+    filesOverride?: CodeProjectFile[],
+    originalOverride?: string,
+  ) => {
+    const targetFiles = filesOverride || codeFiles;
+    const repairedFile = targetFiles.find((f) => f.path === finding.filePath);
+    const originalSnap =
+      originalOverride ??
+      originalCodeFiles.find((f) => f.path === finding.filePath)?.content ??
+      '';
+    if (!repairedFile) return null;
+
+    setVerifyingFindingId(finding.id);
+    try {
+      const verification = await verifyCodeRepair({
+        filePath: finding.filePath,
+        originalContent: originalSnap,
+        repairedContent: repairedFile.content,
+        finding,
+      });
+      const hist = makeHistoryEntry({
+        findingId: finding.id,
+        filePath: finding.filePath,
+        action: verification.outcome === 'failed' ? 'failed' : 'verified',
+        status: verification.outcome,
+        summary: verification.summary,
+      });
+      setFixLedger((prev) => {
+        const prior = prev[finding.id];
+        return {
+          ...prev,
+          [finding.id]: {
+            ...(prior || {
+              findingId: finding.id,
+              filePath: finding.filePath,
+              fix: null,
+              attempts: 1,
+            }),
+            findingId: finding.id,
+            filePath: finding.filePath,
+            status:
+              verification.outcome === 'verified_fixed'
+                ? 'verified_fixed'
+                : verification.outcome === 'applied_not_verified'
+                  ? 'applied_not_verified'
+                  : 'error',
+            verificationOutcome: verification.outcome,
+            verification,
+            error: verification.outcome === 'failed' ? verification.summary : null,
+            history: [hist, ...(prior?.history || [])].slice(0, 20),
+          },
+        };
+      });
+      return verification;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to verify repair.';
+      setFixLedger((prev) => {
+        const prior = prev[finding.id];
+        return {
+          ...prev,
+          [finding.id]: {
+            ...(prior || {
+              findingId: finding.id,
+              filePath: finding.filePath,
+              fix: null,
+              attempts: 1,
+            }),
+            findingId: finding.id,
+            filePath: finding.filePath,
+            status: 'applied_not_verified',
+            verificationOutcome: 'applied_not_verified',
+            error: msg,
+          },
+        };
+      });
+      return null;
+    } finally {
+      setVerifyingFindingId(null);
+    }
   };
 
   const handleConfirmApplyFix = async (fix: CodeFixSuggestion) => {
@@ -1579,65 +1775,177 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       );
       return;
     }
-    const nextFiles = codeFiles.map((f) =>
-      f.path === fix.filePath
-        ? { ...f, content: fix.fixedFileContent, size: fix.fixedFileContent.length, changed: true }
-        : f,
-    );
+
+    const beforeFileContent =
+      codeFiles.find((f) => f.path === fix.filePath)?.content || '';
+    const { nextFiles, appliedIds, conflictReasons } = applyNonConflictingPatches({
+      fixes: [fix],
+      currentFiles: codeFiles,
+      dirtyPaths,
+      fixLedger,
+    });
+
+    if (conflictReasons[fix.findingId] || !appliedIds.includes(fix.findingId)) {
+      const reason = conflictReasons[fix.findingId] || 'Target lines changed since patch was generated.';
+      const hist = makeHistoryEntry({
+        findingId: fix.findingId,
+        filePath: fix.filePath,
+        action: 'conflict',
+        status: 'conflict',
+        summary: `Patch conflict prevented overwrite: ${reason}`,
+      });
+      setFixLedger((prev) => ({
+        ...prev,
+        [fix.findingId]: {
+          ...(prev[fix.findingId] || { findingId: fix.findingId, filePath: fix.filePath, attempts: 1 }),
+          fix,
+          status: 'conflict',
+          verificationOutcome: 'conflict',
+          error: reason,
+          history: [hist, ...(prev[fix.findingId]?.history || [])].slice(0, 20),
+        },
+      }));
+      setFixError(`Conflict in ${fix.filePath}: ${reason}`);
+      return;
+    }
+
     setCodeFiles(nextFiles);
+    setDirtyPaths((prev) => prev.filter((p) => p !== fix.filePath));
     setWorkspaceViewMode('repaired');
+    setFixPreview(null);
+    setFixError(null);
+
+    const appliedHist = makeHistoryEntry({
+      findingId: fix.findingId,
+      filePath: fix.filePath,
+      action: 'applied',
+      status: 'applied_not_verified',
+      summary: `Applied patch to ${fix.filePath}:${fix.startLine}-${fix.endLine}`,
+      model: fix.model,
+      provider: fix.provider,
+      startLine: fix.startLine,
+      endLine: fix.endLine,
+    });
+
     setFixLedger((prev) => ({
       ...prev,
       [fix.findingId]: {
+        ...(prev[fix.findingId] || { findingId: fix.findingId, filePath: fix.filePath, attempts: 1 }),
         findingId: fix.findingId,
         filePath: fix.filePath,
-        status: 'applied',
+        status: 'verifying',
+        verificationOutcome: 'applied_not_verified',
         fix,
         error: null,
-        attempts: prev[fix.findingId]?.attempts || fix.attempt || 1,
+        appliedAt: new Date().toISOString(),
+        history: [appliedHist, ...(prev[fix.findingId]?.history || [])].slice(0, 20),
       },
     }));
-    setFixPreview(null);
-    setFixError(null);
-    setUploadNotice({
-      tone: 'success',
-      title: `Applied verified repair to ${fix.filePath}`,
-      detail: 'Original imported file remains preserved. Re-scanning Repaired Workspace...',
-    });
-    await handleRunCodeReview(nextFiles);
+
+    const matchedFinding = codeReport?.findings.find((f) => f.id === fix.findingId);
+    if (matchedFinding) {
+      const verification = await handleVerifyFix(matchedFinding, nextFiles, beforeFileContent);
+      setUploadNotice({
+        tone: verification?.outcome === 'verified_fixed' ? 'success' : 'warning',
+        title:
+          verification?.outcome === 'verified_fixed'
+            ? `Verified fix applied to ${fix.filePath}`
+            : `Patch applied to ${fix.filePath} (${verification?.outcome === 'failed' ? 'Verification failed' : 'Verification pending manual review'})`,
+        detail: verification?.summary || 'Original imported file remains preserved in snapshot.',
+      });
+    } else {
+      setUploadNotice({
+        tone: 'success',
+        title: `Applied repair to ${fix.filePath}`,
+        detail: 'Original imported file remains preserved.',
+      });
+    }
   };
 
   const handleRepairAllFindings = async () => {
     if (!codeReport || codeReport.findings.length === 0) return;
-    const candidates = codeReport.findings.filter((f) => {
-      const st = fixLedger[f.id]?.status;
-      return st !== 'applied' && st !== 'ready' && st !== 'rejected';
+
+    // Step 1: Collect & classify eligible auto-fixable findings vs manual-review exclusions
+    setFixError(null);
+    setRepairBatchProgress({
+      active: true,
+      phase: 'collecting',
+      total: codeReport.findings.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      manualReviewCount: 0,
+      currentFindingTitle: 'Classifying findings for safe automated repair...',
     });
-    if (candidates.length === 0) {
-      const firstReady = Object.values(fixLedger).find(
-        (entry) => entry.status === 'ready' && entry.fix,
-      )?.fix;
-      if (firstReady) {
-        setFixPreview(firstReady);
-        openFileTab(firstReady.filePath, firstReady.startLine);
+
+    const candidates: CodeFinding[] = [];
+    let manualCount = 0;
+    const manualUpdates: Record<string, CodeFixItemState> = {};
+
+    for (const f of codeReport.findings) {
+      const existing = fixLedger[f.id];
+      if (
+        existing?.verificationOutcome === 'verified_fixed' ||
+        existing?.status === 'verified_fixed' ||
+        existing?.status === 'rejected'
+      ) {
+        continue;
       }
+
+      const cls = classifyFindingForRepair(f, codeFiles);
+      if (cls.eligibility === 'manual_review') {
+        manualCount += 1;
+        manualUpdates[f.id] = {
+          ...(existing || {
+            findingId: f.id,
+            filePath: f.filePath,
+            fix: null,
+            attempts: 0,
+          }),
+          findingId: f.id,
+          filePath: f.filePath,
+          status: 'manual_review',
+          eligibility: 'manual_review',
+          eligibilityReason: cls.reason,
+          verificationOutcome: 'manual_review_required',
+          error: null,
+        };
+        continue;
+      }
+
+      if (existing?.status === 'ready' && existing.fix) {
+        continue; // Already generated patch ready for Step 3 preview
+      }
+
+      candidates.push(f);
+    }
+
+    if (Object.keys(manualUpdates).length > 0) {
+      setFixLedger((prev) => ({ ...prev, ...manualUpdates }));
+    }
+
+    if (candidates.length === 0) {
+      setRepairBatchProgress(null);
+      setBatchPreviewModalOpen(true);
       return;
     }
 
+    // Step 2: Generate patches safely for each eligible candidate
     const controller = new AbortController();
     repairBatchAbortRef.current = controller;
     let completed = 0;
     let succeeded = 0;
     let failed = 0;
-    let firstGeneratedFix: CodeFixSuggestion | null = null;
+    let providerUnconfiguredMsg: string | null = null;
 
-    setFixError(null);
     setRepairBatchProgress({
       active: true,
+      phase: 'generating',
       total: candidates.length,
       completed: 0,
       succeeded: 0,
       failed: 0,
+      manualReviewCount: manualCount,
       currentFindingTitle: candidates[0]?.title || null,
     });
 
@@ -1650,13 +1958,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           failed += 1;
           continue;
         }
+        const baseSha = computeContentDigest(file.content);
+
         setRepairBatchProgress({
           active: true,
+          phase: 'generating',
           total: candidates.length,
           completed,
           succeeded,
           failed,
-          currentFindingTitle: finding.title,
+          manualReviewCount: manualCount,
+          currentFindingTitle: `${finding.filePath}:${finding.startLine} — ${finding.title}`,
         });
         setGeneratingFixId(finding.id);
         setFixLedger((prev) => ({
@@ -1665,9 +1977,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             findingId: finding.id,
             filePath: finding.filePath,
             status: 'generating',
+            eligibility: 'auto_fixable',
             fix: prev[finding.id]?.fix || null,
             error: null,
             attempts: prev[finding.id]?.attempts || 1,
+            baseContentSha: baseSha,
+            history: prev[finding.id]?.history || [],
           },
         }));
 
@@ -1682,33 +1997,66 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             controller.signal,
           );
           succeeded += 1;
-          if (!firstGeneratedFix) firstGeneratedFix = fix;
+          const hist = makeHistoryEntry({
+            findingId: finding.id,
+            filePath: finding.filePath,
+            action: 'generated',
+            status: 'unverified',
+            summary: `Generated batch patch (${fix.startLine}-${fix.endLine}) via ${fix.model}`,
+            model: fix.model,
+            provider: fix.provider,
+            startLine: fix.startLine,
+            endLine: fix.endLine,
+          });
           setFixLedger((prev) => ({
             ...prev,
             [finding.id]: {
               findingId: finding.id,
               filePath: finding.filePath,
               status: 'ready',
+              eligibility: 'auto_fixable',
+              verificationOutcome: prev[finding.id]?.verificationOutcome || 'unverified',
               fix,
               error: null,
               attempts: fix.attempt || 1,
+              approved: fix.validation?.valid !== false,
+              baseContentSha: baseSha,
+              history: [hist, ...(prev[finding.id]?.history || [])].slice(0, 20),
             },
           }));
         } catch (err) {
           if (controller.signal.aborted) break;
           failed += 1;
           const msg = err instanceof Error ? err.message : 'Unable to generate fix.';
+          const isConfigErr =
+            (err instanceof WorkspaceApiError && err.code === 'AI_PROVIDER_UNCONFIGURED') ||
+            msg.toLowerCase().includes('not configured');
+          const hist = makeHistoryEntry({
+            findingId: finding.id,
+            filePath: finding.filePath,
+            action: 'failed',
+            status: 'failed',
+            summary: msg,
+          });
           setFixLedger((prev) => ({
             ...prev,
             [finding.id]: {
               findingId: finding.id,
               filePath: finding.filePath,
               status: 'error',
+              eligibility: 'auto_fixable',
+              verificationOutcome: 'failed',
               fix: prev[finding.id]?.fix || null,
               error: msg,
               attempts: prev[finding.id]?.attempts || 1,
+              history: [hist, ...(prev[finding.id]?.history || [])].slice(0, 20),
             },
           }));
+          if (isConfigErr) {
+            providerUnconfiguredMsg = msg;
+            setFixError(msg);
+            break; // Don't repeat identical unconfigured calls for remaining items
+          }
         } finally {
           completed += 1;
           setGeneratingFixId(null);
@@ -1718,17 +2066,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       repairBatchAbortRef.current = null;
       setRepairBatchProgress(null);
       setGeneratingFixId(null);
-      if (firstGeneratedFix) {
-        setFixPreview(firstGeneratedFix);
-        openFileTab(firstGeneratedFix.filePath, firstGeneratedFix.startLine);
-      }
       if (!controller.signal.aborted) {
-        setUploadNotice({
-          tone: failed > 0 && succeeded === 0 ? 'warning' : 'success',
-          title: `Batch repair prepared ${succeeded}/${candidates.length} fix(es)`,
-          detail:
-            'Review each Original vs Corrected diff card or click Apply Ready Fixes to update the Repaired Workspace.',
-        });
+        // Step 3: Present Repair Preview Modal before applying!
+        setBatchPreviewModalOpen(true);
+        if (providerUnconfiguredMsg) {
+          setUploadNotice({
+            tone: 'error',
+            title: 'AI Repair Provider Not Configured',
+            detail: providerUnconfiguredMsg,
+          });
+        } else {
+          setUploadNotice({
+            tone: failed > 0 && succeeded === 0 ? 'warning' : 'success',
+            title: `Prepared ${succeeded}/${candidates.length} patch(es)${manualCount > 0 ? ` · ${manualCount} manual review` : ''}`,
+            detail:
+              'Review proposed line changes and conflict checks before clicking Apply All Approved Fixes.',
+          });
+        }
       }
     }
   };
@@ -1741,66 +2095,162 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   };
 
   const handleApplyBatchFixes = async (fixesToApply: CodeFixSuggestion[]) => {
-    const validFixes = fixesToApply.filter((f) => f.validation?.valid !== false);
-    if (validFixes.length === 0) return;
+    if (fixesToApply.length === 0) return;
 
-    const byFile = new Map<string, CodeFixSuggestion[]>();
-    for (const f of validFixes) {
-      const list = byFile.get(f.filePath) || [];
-      list.push(f);
-      byFile.set(f.filePath, list);
-    }
+    const controller = new AbortController();
+    repairBatchAbortRef.current = controller;
 
-    const appliedIds = new Set<string>();
-    const nextFiles = codeFiles.map((file) => {
-      const fileFixes = byFile.get(file.path);
-      if (!fileFixes || fileFixes.length === 0) return file;
-
-      // Apply non-overlapping fixes from bottom line range to top so earlier lines stay aligned
-      const sorted = [...fileFixes].sort((a, b) => b.startLine - a.startLine);
-      const lines = file.content.replace(/\r\n/g, '\n').split('\n');
-      let lastAppliedStart = Number.POSITIVE_INFINITY;
-
-      for (const patch of sorted) {
-        if (patch.endLine >= lastAppliedStart) {
-          continue;
-        }
-        const sIdx = Math.max(0, Math.min(lines.length, patch.startLine - 1));
-        const eIdx = Math.max(sIdx + 1, Math.min(lines.length, patch.endLine));
-        lines.splice(sIdx, eIdx - sIdx, ...patch.fixedSnippet.replace(/\r\n/g, '\n').split('\n'));
-        lastAppliedStart = patch.startLine;
-        appliedIds.add(patch.findingId);
-      }
-
-      const nextContent = lines.join('\n');
-      return {
-        ...file,
-        content: nextContent,
-        size: nextContent.length,
-        changed: nextContent !== file.content || file.changed,
-      };
+    // Step 4: Safe Non-Conflicting Transactional Application
+    setRepairBatchProgress({
+      active: true,
+      phase: 'applying',
+      total: fixesToApply.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      currentFindingTitle: 'Applying approved non-conflicting patches...',
     });
 
+    const originalByPath = new Map(codeFiles.map((f) => [f.path, f.content]));
+    const { nextFiles, appliedIds, conflictReasons, modifiedFilePaths } =
+      applyNonConflictingPatches({
+        fixes: fixesToApply,
+        currentFiles: codeFiles,
+        dirtyPaths,
+        fixLedger,
+      });
+
+    if (Object.keys(conflictReasons).length > 0) {
+      setFixLedger((prev) => {
+        const next = { ...prev };
+        for (const [fId, reason] of Object.entries(conflictReasons)) {
+          const prior = next[fId];
+          const hist = makeHistoryEntry({
+            findingId: fId,
+            filePath: prior?.filePath || '',
+            action: 'conflict',
+            status: 'conflict',
+            summary: `Skipped during batch apply: ${reason}`,
+          });
+          if (prior) {
+            next[fId] = {
+              ...prior,
+              status: 'conflict',
+              verificationOutcome: 'conflict',
+              error: reason,
+              history: [hist, ...(prior.history || [])].slice(0, 20),
+            };
+          }
+        }
+        return next;
+      });
+    }
+
+    if (appliedIds.length === 0) {
+      repairBatchAbortRef.current = null;
+      setRepairBatchProgress(null);
+      setUploadNotice({
+        tone: 'warning',
+        title: 'No patches could be applied safely',
+        detail: `${Object.keys(conflictReasons).length} conflict(s) detected. Review highlighted conflicts in the preview.`,
+      });
+      return;
+    }
+
     setCodeFiles(nextFiles);
+    setDirtyPaths((prev) => prev.filter((p) => !modifiedFilePaths.includes(p)));
     setWorkspaceViewMode('repaired');
     setFixLedger((prev) => {
       const next = { ...prev };
       for (const id of appliedIds) {
-        if (next[id]) {
-          next[id] = { ...next[id], status: 'applied', error: null };
+        const prior = next[id];
+        if (prior) {
+          const hist = makeHistoryEntry({
+            findingId: id,
+            filePath: prior.filePath,
+            action: 'applied',
+            status: 'applied_not_verified',
+            summary: 'Applied in approved batch; queued for verification.',
+          });
+          next[id] = {
+            ...prior,
+            status: 'verifying',
+            verificationOutcome: 'applied_not_verified',
+            error: null,
+            appliedAt: new Date().toISOString(),
+            history: [hist, ...(prior.history || [])].slice(0, 20),
+          };
         }
       }
       return next;
     });
-    if (fixPreview && appliedIds.has(fixPreview.findingId)) {
+    if (fixPreview && appliedIds.includes(fixPreview.findingId)) {
       setFixPreview(null);
     }
-    setUploadNotice({
-      tone: 'success',
-      title: `Applied ${appliedIds.size} validated repair(s) to Repaired Workspace`,
-      detail: 'Original files remain preserved. Re-scanning Repaired Workspace to verify fixes...',
+
+    // Step 5: Post-Patch Verification against backend rules/AI for every applied finding
+    let verifiedCount = 0;
+    let unverifiedCount = 0;
+    let failedCount = 0;
+    let doneCount = 0;
+
+    setRepairBatchProgress({
+      active: true,
+      phase: 'verifying',
+      total: appliedIds.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      verifiedCount: 0,
+      conflictCount: Object.keys(conflictReasons).length,
+      currentFindingTitle: 'Running post-patch verification checks...',
     });
-    await handleRunCodeReview(nextFiles);
+
+    try {
+      for (const fId of appliedIds) {
+        if (controller.signal.aborted) break;
+        const finding = codeReport?.findings.find((f) => f.id === fId);
+        if (!finding) {
+          doneCount += 1;
+          continue;
+        }
+        setRepairBatchProgress({
+          active: true,
+          phase: 'verifying',
+          total: appliedIds.length,
+          completed: doneCount,
+          succeeded: verifiedCount,
+          failed: failedCount,
+          verifiedCount,
+          conflictCount: Object.keys(conflictReasons).length,
+          currentFindingTitle: `Verifying ${finding.filePath}:${finding.startLine} — ${finding.title}`,
+        });
+        const verification = await handleVerifyFix(
+          finding,
+          nextFiles,
+          originalByPath.get(finding.filePath),
+        );
+        if (verification?.outcome === 'verified_fixed') verifiedCount += 1;
+        else if (verification?.outcome === 'failed') failedCount += 1;
+        else unverifiedCount += 1;
+        doneCount += 1;
+      }
+    } finally {
+      repairBatchAbortRef.current = null;
+      setRepairBatchProgress(null);
+      setBatchPreviewModalOpen(false);
+      setUploadNotice({
+        tone: verifiedCount > 0 ? 'success' : 'warning',
+        title: `Applied ${appliedIds.length} repair(s) across ${modifiedFilePaths.length} file(s)`,
+        detail: `${verifiedCount} VERIFIED FIXED · ${unverifiedCount} Applied – Not Verified${
+          failedCount > 0 ? ` · ${failedCount} Failed` : ''
+        }${
+          Object.keys(conflictReasons).length > 0
+            ? ` · ${Object.keys(conflictReasons).length} Conflict(s)`
+            : ''
+        }`,
+      });
+    }
   };
 
   const handleRevertFileToOriginal = (targetPath: string) => {
@@ -1810,11 +2260,27 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       f.path === targetPath ? { ...orig, changed: false } : f,
     );
     setCodeFiles(nextFiles);
+    setDirtyPaths((prev) => prev.filter((p) => p !== targetPath));
     setFixLedger((prev) => {
       const next = { ...prev };
       for (const [k, v] of Object.entries(next)) {
-        if (v.filePath === targetPath && v.status === 'applied') {
-          next[k] = { ...v, status: 'ready' };
+        if (v.filePath === targetPath) {
+          const hist = makeHistoryEntry({
+            findingId: k,
+            filePath: targetPath,
+            action: 'reverted',
+            status: 'unverified',
+            summary: `Reverted ${targetPath} to original imported snapshot.`,
+          });
+          next[k] = {
+            ...v,
+            status: v.fix ? 'ready' : 'idle',
+            verificationOutcome: 'unverified',
+            verification: null,
+            error: null,
+            appliedAt: null,
+            history: [hist, ...(v.history || [])].slice(0, 20),
+          };
         }
       }
       return next;
@@ -1822,8 +2288,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setUploadNotice({
       tone: 'success',
       title: `Reverted ${targetPath} to Original Snapshot`,
+      detail: 'Unverified active counts restored cleanly.',
     });
-    void handleRunCodeReview(nextFiles);
   };
 
   const handleResetRepairWorkspace = () => {
@@ -1833,10 +2299,22 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setDirtyPaths([]);
     setWorkspaceViewMode('repaired');
     setFixPreview(null);
+    setBatchPreviewModalOpen(false);
     setFixLedger((prev) => {
       const next: Record<string, CodeFixItemState> = {};
       for (const [k, v] of Object.entries(prev)) {
-        next[k] = v.status === 'applied' ? { ...v, status: 'ready' } : v;
+        if (v.appliedAt || v.verificationOutcome === 'verified_fixed' || v.status === 'applied' || v.status === 'verified_fixed' || v.status === 'applied_not_verified') {
+          next[k] = {
+            ...v,
+            status: v.fix ? 'ready' : 'idle',
+            verificationOutcome: 'unverified',
+            verification: null,
+            error: null,
+            appliedAt: null,
+          };
+        } else {
+          next[k] = v;
+        }
       }
       return next;
     });
@@ -1844,7 +2322,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       tone: 'success',
       title: 'Reset Repaired Workspace to Original Snapshot',
     });
-    void handleRunCodeReview(restored);
   };
 
   const handleDownloadSingleFile = (targetPath?: string) => {
@@ -1901,6 +2378,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setWorkspaceViewMode('repaired');
     setFixLedger({});
     setRepairBatchProgress(null);
+    setBatchPreviewModalOpen(false);
+    setVerifyingFindingId(null);
     setOpenTabs([]);
     setActiveFilePath(null);
     setHighlightLine(null);
@@ -3352,9 +3831,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   analysisError={analysisError}
                   fixPreview={fixPreview}
                   generatingFixId={generatingFixId}
+                  verifyingFindingId={verifyingFindingId}
                   fixError={fixError}
                   fixLedger={fixLedger}
                   repairBatchProgress={repairBatchProgress}
+                  batchPreviewModalOpen={batchPreviewModalOpen}
+                  onSetBatchPreviewModalOpen={setBatchPreviewModalOpen}
                   preferredAgentFilter={preferredAgentFilter}
                   onSelectTab={(path) => openFileTab(path)}
                   onCloseTab={closeFileTab}
@@ -3386,7 +3868,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   }}
                   onRequestFix={(finding, opts) => void handleRequestFix(finding, opts)}
                   onConfirmApplyFix={(fix) => void handleConfirmApplyFix(fix)}
+                  onVerifyFix={(finding) => void handleVerifyFix(finding)}
                   onRejectFix={handleRejectFix}
+                  onToggleApproveFix={handleToggleApproveFix}
                   onDiscardFix={() => {
                     setFixPreview(null);
                     setFixError(null);
@@ -3397,7 +3881,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   }}
                   onRepairAllFindings={() => void handleRepairAllFindings()}
                   onCancelRepairBatch={handleCancelRepairBatch}
-                  onApplyBatchFixes={(fixes) => void handleApplyBatchFixes(fixes)}
+                  onApplyBatchFixes={(fixes) => handleApplyBatchFixes(fixes)}
                   onRevertFileToOriginal={handleRevertFileToOriginal}
                   onResetRepairWorkspace={handleResetRepairWorkspace}
                   onDownloadSingleFile={handleDownloadSingleFile}

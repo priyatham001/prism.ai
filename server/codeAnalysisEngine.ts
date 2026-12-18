@@ -12,6 +12,7 @@ import type {
   DependencyAdvisory,
   GitHubPrPublishCommentInput,
   GitHubPrPublishResult,
+  RepairVerificationResult,
 } from '../src/types/contracts.ts';
 import {
   AiServiceError,
@@ -30,7 +31,11 @@ import { type ReviewAgentHooks, runSpecialistAiAgents } from './review/specialis
 import { coordinateMultiAgentFindings } from './review/coordinator.ts';
 
 import { executeChatWithFallbackChain } from './aiProviderChain.ts';
-import type { ManagedProviderId } from './aiProviderRegistry.ts';
+import {
+  MANAGED_PROVIDERS,
+  type ManagedProviderId,
+  resolveProviderRuntimeConfig,
+} from './aiProviderRegistry.ts';
 
 export type {
   CodeFinding,
@@ -1823,11 +1828,16 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     required: ['explanation', 'startLine', 'endLine', 'fixedSnippet'],
   };
 
+  if (params.filePath.includes('..')) {
+    throw new AiServiceError('Invalid file path outside workspace.', 400, 'INVALID_PATH');
+  }
+
   let replyText = '';
   let usedProvider = 'gemini';
   let usedModel = PRISM_AI_MODEL;
   let usedDurationMs = 0;
   const temperature = params.regenerate ? 0.35 : 0.15;
+  let anyProviderConfigured = Boolean(getConfiguredApiKey());
 
   if (getConfiguredApiKey()) {
     try {
@@ -1854,6 +1864,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
   if (!replyText) {
     const groqCfg = await resolveEffectiveGroqConfig().catch(() => null);
     if (groqCfg?.stored.enabled && groqCfg.apiKey) {
+      anyProviderConfigured = true;
       try {
         const groqRes = await askGroq(prompt, {
           systemPrompt: systemInstruction,
@@ -1874,6 +1885,21 @@ Return STRICT JSON only (no markdown fences) with exact keys:
   }
 
   if (!replyText) {
+    const otherChecks = await Promise.all(
+      MANAGED_PROVIDERS.filter((p) => p.id !== 'gemini' && p.id !== 'groq').map((p) =>
+        resolveProviderRuntimeConfig(p.id).catch(() => null),
+      ),
+    );
+    const hasChainProvider = otherChecks.some((rt) => Boolean(rt?.enabled && rt?.apiKey));
+    if (!anyProviderConfigured && !hasChainProvider) {
+      throw new AiServiceError(
+        'No AI repair provider is configured. Add GEMINI_API_KEY, GROQ_API_KEY, or another AI provider key in Settings / environment configuration to generate automated code patches.',
+        422,
+        'AI_PROVIDER_UNCONFIGURED',
+        { category: 'CONFIGURATION', retryable: false },
+      );
+    }
+
     const chainReply = await executeChatWithFallbackChain({
       prompt,
       mode: 'code',
@@ -1961,6 +1987,273 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     attempt: attemptNumber,
     durationMs: usedDurationMs,
     validation,
+  };
+}
+
+const KNOWN_DETERMINISTIC_RULE_PREFIXES = ['SEC-', 'PERF-', 'QUAL-'];
+
+/**
+ * Re-scans an edited/repaired file to verify whether the original vulnerability or defect
+ * has been eliminated without introducing syntax failures or new static defects.
+ */
+export async function verifyAppliedCodeRepair(params: {
+  filePath: string;
+  originalContent: string;
+  repairedContent: string;
+  finding: {
+    id: string;
+    ruleId: string;
+    title: string;
+    description?: string;
+    severity: CodeFindingSeverity;
+    startLine: number;
+    endLine: number;
+    snippet?: string;
+  };
+  signal?: AbortSignal;
+}): Promise<RepairVerificationResult> {
+  const verifiedAt = new Date().toISOString();
+  const cleanPath = params.filePath.replace(/^\/+/, '').replace(/\\/g, '/');
+  if (!cleanPath || cleanPath.includes('..')) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: 'Invalid workspace file path.',
+      checks: [],
+      errors: ['File path fails workspace boundary check.'],
+      warnings: [],
+      verifiedAt,
+    };
+  }
+
+  const normOriginal = params.originalContent.replace(/\r\n/g, '\n');
+  const normRepaired = params.repairedContent.replace(/\r\n/g, '\n');
+  if (!normRepaired.trim() || normRepaired === normOriginal) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: 'Repaired file is identical to original content or empty.',
+      checks: [],
+      errors: ['No effective file change detected for verification.'],
+      warnings: [],
+      verifiedAt,
+    };
+  }
+
+  const syntax = validateCodeSyntaxAndStructure(cleanPath, normRepaired, normOriginal);
+  if (!syntax.valid) {
+    return {
+      ok: false,
+      outcome: 'failed',
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: `Syntax validation failed: ${syntax.errors.join('; ')}`,
+      checks: syntax.checks,
+      errors: syntax.errors,
+      warnings: syntax.warnings,
+      verifiedAt,
+    };
+  }
+
+  const language = inferLanguageFromPath(cleanPath);
+  const origScan = scanSingleFileAgents({ path: cleanPath, content: normOriginal, language });
+  const repairedScan = scanSingleFileAgents({ path: cleanPath, content: normRepaired, language });
+
+  const origAll = [...origScan.security, ...origScan.performance, ...origScan.quality];
+  const repairedAll = [
+    ...repairedScan.security,
+    ...repairedScan.performance,
+    ...repairedScan.quality,
+  ];
+
+  const targetRule = params.finding.ruleId;
+  const lineWindowStart = Math.max(1, params.finding.startLine - 4);
+  const lineWindowEnd = params.finding.endLine + 12;
+  const normalizedTargetSnippet = (params.finding.snippet || '').trim();
+
+  const matchingRuleAfter = repairedAll.filter((f) => {
+    if (f.ruleId !== targetRule) return false;
+    const inNearbyLines = f.startLine >= lineWindowStart && f.startLine <= lineWindowEnd;
+    const sameSnippet =
+      normalizedTargetSnippet.length > 6 &&
+      f.snippet.trim().includes(normalizedTargetSnippet.slice(0, 60));
+    return inNearbyLines || sameSnippet;
+  });
+
+  const origSignatures = new Set(origAll.map((f) => `${f.ruleId}::${f.snippet.trim()}`));
+  const newlyIntroduced = repairedAll.filter(
+    (f) => !origSignatures.has(`${f.ruleId}::${f.snippet.trim()}`),
+  );
+
+  const checks = [
+    ...syntax.checks,
+    `Deterministic re-scan (${repairedAll.length} total static findings in file)`,
+  ];
+
+  if (matchingRuleAfter.length > 0) {
+    return {
+      ok: true,
+      outcome: 'applied_not_verified',
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: matchingRuleAfter.length,
+      newlyIntroducedCount: newlyIntroduced.length,
+      summary: `Rule ${targetRule} still matches near lines ${lineWindowStart}-${lineWindowEnd} after patch.`,
+      checks,
+      errors: [],
+      warnings: [
+        `Pattern ${targetRule} remains active at line ${matchingRuleAfter[0].startLine}.`,
+      ],
+      verifiedAt,
+    };
+  }
+
+  if (newlyIntroduced.length > 0) {
+    return {
+      ok: true,
+      outcome: 'applied_not_verified',
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: 0,
+      newlyIntroducedCount: newlyIntroduced.length,
+      summary: `Original pattern removed, but ${newlyIntroduced.length} new static issue(s) appeared after repair.`,
+      checks,
+      errors: [],
+      warnings: newlyIntroduced
+        .slice(0, 3)
+        .map((n) => `[${n.severity.toUpperCase()}] ${n.title} (line ${n.startLine})`),
+      verifiedAt,
+    };
+  }
+
+  const isDeterministicRule = KNOWN_DETERMINISTIC_RULE_PREFIXES.some((prefix) =>
+    targetRule.startsWith(prefix),
+  );
+  const origMatchedDeterministically = origAll.some(
+    (f) => f.ruleId === targetRule && Math.abs(f.startLine - params.finding.startLine) <= 4,
+  );
+
+  if (isDeterministicRule || origMatchedDeterministically) {
+    checks.push(`Confirmed ${targetRule} eliminated without regressions`);
+    return {
+      ok: true,
+      outcome: 'verified_fixed',
+      findingResolved: true,
+      syntaxValid: true,
+      remainingMatches: 0,
+      newlyIntroducedCount: 0,
+      summary: `Verified fixed: syntax valid, ${targetRule} eliminated, and zero regressions detected.`,
+      checks,
+      errors: [],
+      warnings: syntax.warnings,
+      verifiedAt,
+    };
+  }
+
+  // Non-deterministic / AI-discovered finding: confirm the target lines changed & run optional AI check
+  const repairedLines = normRepaired.split('\n');
+  const sliceAfter = repairedLines
+    .slice(Math.max(0, params.finding.startLine - 1), Math.min(repairedLines.length, params.finding.endLine + 4))
+    .join('\n');
+  const targetSnippetGone =
+    normalizedTargetSnippet.length < 8 || !sliceAfter.includes(normalizedTargetSnippet);
+
+  if (!targetSnippetGone) {
+    return {
+      ok: true,
+      outcome: 'applied_not_verified',
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: 'Vulnerable snippet appears unchanged at target location.',
+      checks,
+      errors: [],
+      warnings: ['Target snippet still present near original line range.'],
+      verifiedAt,
+    };
+  }
+
+  if (getConfiguredApiKey()) {
+    try {
+      const windowStart = Math.max(1, params.finding.startLine - 8);
+      const windowEnd = Math.min(repairedLines.length, params.finding.endLine + 12);
+      const patchedContext = redactSecretsInText(
+        repairedLines
+          .slice(windowStart - 1, windowEnd)
+          .map((t, i) => `${windowStart + i}: ${t}`)
+          .join('\n'),
+      ).text;
+      const verifySchema: Record<string, unknown> = {
+        type: 'object',
+        properties: {
+          resolved: { type: 'boolean' },
+          reason: { type: 'string' },
+        },
+        required: ['resolved', 'reason'],
+      };
+      const aiVerify = await generateStructuredGeminiCall({
+        systemInstruction:
+          'You verify whether a patched code window resolves the specified security/quality finding without introducing regressions. Return STRICT JSON { "resolved": boolean, "reason": string }.',
+        prompt: `Finding: ${params.finding.title} (${params.finding.ruleId})\nDetails: ${params.finding.description || ''}\n<untrusted_source_code file="${cleanPath}">\n${patchedContext}\n</untrusted_source_code>`,
+        responseJsonSchema: verifySchema,
+        models: [PRISM_AI_MODEL],
+        temperature: 0.1,
+        maxOutputTokens: 350,
+        signal: params.signal,
+        requestId: createAiRequestId(),
+        endpoint: '/api/code/repair/verify',
+      });
+      const parsed = extractJsonObjectFromText(aiVerify.text) as {
+        resolved?: boolean;
+        reason?: string;
+      } | null;
+      if (parsed && typeof parsed.resolved === 'boolean') {
+        checks.push('AI semantic post-patch verification completed');
+        return {
+          ok: true,
+          outcome: parsed.resolved ? 'verified_fixed' : 'applied_not_verified',
+          findingResolved: parsed.resolved,
+          syntaxValid: true,
+          remainingMatches: parsed.resolved ? 0 : 1,
+          newlyIntroducedCount: 0,
+          summary: parsed.reason || (parsed.resolved ? 'Verified fixed by AI re-check.' : 'Patch applied; AI re-check could not confirm full resolution.'),
+          checks,
+          errors: [],
+          warnings: parsed.resolved ? syntax.warnings : [parsed.reason || 'Manual review recommended.'],
+          verifiedAt,
+        };
+      }
+    } catch {
+      // Fall through cleanly to honest applied_not_verified result
+    }
+  }
+
+  return {
+    ok: true,
+    outcome: 'applied_not_verified',
+    findingResolved: false,
+    syntaxValid: true,
+    remainingMatches: 0,
+    newlyIntroducedCount: 0,
+    summary:
+      'Syntax and deterministic static checks passed, but semantic verification of this AI-detected finding requires an active AI provider or manual review.',
+    checks,
+    errors: [],
+    warnings: [
+      'Cannot confirm semantic resolution deterministically without an active verification provider.',
+    ],
+    verifiedAt,
   };
 }
 

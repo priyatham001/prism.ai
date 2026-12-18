@@ -37,6 +37,7 @@ import type {
   MultiProviderResponse,
   PrismProject,
   ProviderExecutionMode,
+  RepairVerificationResult,
   SavedItem,
   TeamAdminOverview,
   TeamApprovalStatus,
@@ -566,6 +567,28 @@ export async function requestCodeFix(
     },
   );
   return data.fix;
+}
+
+export async function verifyCodeRepair(
+  payload: {
+    filePath: string;
+    originalContent: string;
+    repairedContent: string;
+    finding: CodeFinding;
+  },
+  signal?: AbortSignal,
+): Promise<RepairVerificationResult> {
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    verification: RepairVerificationResult;
+  }>('/api/code/repair/verify', {
+    method: 'POST',
+    timeoutMs: 30_000,
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return data.verification;
 }
 
 export async function fetchCodeReviews(): Promise<CodeReviewHistoryEntry[]> {

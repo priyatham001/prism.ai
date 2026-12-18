@@ -225,6 +225,9 @@ export interface CodeFinding {
   verificationStatus?: FindingVerificationStatus;
   contributingAgents?: CodeFindingAgent[];
   mergedFindingIds?: string[];
+  repairStatus?: RepairVerificationOutcome;
+  repairEligibility?: RepairEligibility;
+  repairEligibilityReason?: string;
 }
 
 export interface DependencyAdvisory {
@@ -328,6 +331,53 @@ export interface GitHubPrPublishResult {
   message: string;
 }
 
+export type RepairEligibility = 'auto_fixable' | 'manual_review';
+
+export type RepairVerificationOutcome =
+  | 'unverified'
+  | 'verified_fixed'
+  | 'applied_not_verified'
+  | 'failed'
+  | 'manual_review_required'
+  | 'conflict';
+
+export interface RepairHistoryEntry {
+  id: string;
+  findingId: string;
+  filePath: string;
+  timestamp: string;
+  action:
+    | 'generated'
+    | 'regenerated'
+    | 'applied'
+    | 'verified'
+    | 'rejected'
+    | 'reverted'
+    | 'conflict'
+    | 'failed'
+    | 'manual_review';
+  status: RepairVerificationOutcome;
+  summary: string;
+  model?: string;
+  provider?: string;
+  startLine?: number;
+  endLine?: number;
+}
+
+export interface RepairVerificationResult {
+  ok: boolean;
+  outcome: 'verified_fixed' | 'applied_not_verified' | 'failed';
+  findingResolved: boolean;
+  syntaxValid: boolean;
+  remainingMatches: number;
+  newlyIntroducedCount: number;
+  summary: string;
+  checks: string[];
+  errors: string[];
+  warnings: string[];
+  verifiedAt: string;
+}
+
 export interface CodeFixValidationResult {
   valid: boolean;
   language: string;
@@ -356,9 +406,15 @@ export type CodeFixItemStatus =
   | 'idle'
   | 'generating'
   | 'ready'
+  | 'applying'
+  | 'verifying'
   | 'applied'
+  | 'verified_fixed'
+  | 'applied_not_verified'
   | 'rejected'
-  | 'error';
+  | 'error'
+  | 'manual_review'
+  | 'conflict';
 
 export interface CodeFixItemState {
   findingId: string;
@@ -367,14 +423,32 @@ export interface CodeFixItemState {
   fix: CodeFixSuggestion | null;
   error: string | null;
   attempts: number;
+  eligibility?: RepairEligibility;
+  eligibilityReason?: string | null;
+  verificationOutcome?: RepairVerificationOutcome;
+  verification?: RepairVerificationResult | null;
+  approved?: boolean;
+  appliedAt?: string | null;
+  baseContentSha?: string | null;
+  history?: RepairHistoryEntry[];
 }
 
 export interface RepairBatchProgress {
   active: boolean;
+  phase?:
+    | 'collecting'
+    | 'generating'
+    | 'reviewing_conflicts'
+    | 'applying'
+    | 'verifying'
+    | 'completed';
   total: number;
   completed: number;
   succeeded: number;
   failed: number;
+  verifiedCount?: number;
+  manualReviewCount?: number;
+  conflictCount?: number;
   currentFindingTitle: string | null;
 }
 

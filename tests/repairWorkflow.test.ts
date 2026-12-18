@@ -1,0 +1,585 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { describe, it } from 'node:test';
+import type {
+  CodeFinding,
+  CodeFixItemState,
+  CodeFixSuggestion,
+  CodeProjectFile,
+  CodeReviewReport,
+} from '../src/types/contracts';
+import {
+  applyNonConflictingPatches,
+  classifyFindingForRepair,
+  computeContentDigest,
+  computeRepairDashboardMetrics,
+  detectPatchConflicts,
+  formatRepairOutcomeLabel,
+  getEffectiveRepairStatus,
+} from '../src/modules/studio/repairUtils';
+import {
+  DEMO_VULNERABLE_FILES,
+  analyzeCodeProject,
+  generateCodeFixSuggestion,
+  verifyAppliedCodeRepair,
+} from '../server/codeAnalysisEngine';
+import { AiServiceError } from '../server/aiService';
+import { createAuthApp } from '../server/createAuthApp';
+
+function makeSampleFile(path: string, content: string): CodeProjectFile {
+  return {
+    path,
+    name: path.split('/').pop() || path,
+    content,
+    language: path.endsWith('.py') ? 'python' : 'typescript',
+    size: content.length,
+    changed: false,
+  };
+}
+
+function makeFinding(overrides: Partial<CodeFinding>): CodeFinding {
+  return {
+    id: overrides.id || 'f_1',
+    agent: overrides.agent || 'security',
+    tool: overrides.tool || 'PRISM Security Scanner',
+    ruleId: overrides.ruleId || 'SEC-SQLI-001',
+    title: overrides.title || 'SQL injection via string interpolation',
+    description: overrides.description || 'User input concatenated directly into SQL query.',
+    severity: overrides.severity || 'critical',
+    confidence: overrides.confidence || 'high',
+    filePath: overrides.filePath || 'app/auth_service.py',
+    startLine: overrides.startLine ?? 5,
+    endLine: overrides.endLine ?? 6,
+    snippet: overrides.snippet ?? 'query = f"SELECT * FROM users WHERE username = \'{username}\'"',
+    recommendation: overrides.recommendation || 'Use parameterized queries.',
+    ...overrides,
+  };
+}
+
+function makeFix(overrides: Partial<CodeFixSuggestion>): CodeFixSuggestion {
+  const { durationMs, ...rest } = overrides;
+  return {
+    findingId: overrides.findingId || 'f_1',
+    filePath: overrides.filePath || 'app/auth_service.py',
+    startLine: overrides.startLine ?? 5,
+    endLine: overrides.endLine ?? 6,
+    explanation: overrides.explanation || 'Use parameterized query binding.',
+    originalSnippet: overrides.originalSnippet || 'line5\nline6',
+    fixedSnippet: overrides.fixedSnippet || 'fixed5\nfixed6',
+    fixedFileContent: overrides.fixedFileContent || '',
+    model: overrides.model || 'gemini:test',
+    attempt: overrides.attempt ?? 1,
+    durationMs: durationMs ?? 12,
+    validation: overrides.validation ?? {
+      valid: true,
+      language: 'python',
+      checks: ['Delimiter balance'],
+      warnings: [],
+      errors: [],
+    },
+    ...rest,
+  };
+}
+
+describe('Repair Eligibility, Conflict Detection & Metrics Accounting', () => {
+  it('classifies bounded single-file findings as auto_fixable and architectural/OSV/false-positive findings as manual_review', () => {
+    const file = makeSampleFile(
+      'src/service.ts',
+      'const a = 1;\nconst secret = "hardcoded_123456";\nexport { a };\n',
+    );
+    const files = [file];
+
+    const fixable = classifyFindingForRepair(
+      makeFinding({
+        id: 'sec_1',
+        filePath: 'src/service.ts',
+        startLine: 2,
+        endLine: 2,
+        snippet: 'const secret = "hardcoded_123456";',
+      }),
+      files,
+    );
+    assert.equal(fixable.eligibility, 'auto_fixable');
+
+    const depFinding = classifyFindingForRepair(
+      makeFinding({
+        id: 'dep_1',
+        agent: 'dependencies',
+        ruleId: 'GHSA-1234-5678',
+        filePath: 'src/service.ts',
+        startLine: 1,
+        endLine: 1,
+      }),
+      files,
+    );
+    assert.equal(depFinding.eligibility, 'manual_review');
+
+    const largeModule = classifyFindingForRepair(
+      makeFinding({
+        id: 'qual_size',
+        agent: 'quality',
+        ruleId: 'QUAL-SIZE-006',
+        filePath: 'src/service.ts',
+        startLine: 1,
+        endLine: 3,
+      }),
+      files,
+    );
+    assert.equal(largeModule.eligibility, 'manual_review');
+
+    const dupBlock = classifyFindingForRepair(
+      makeFinding({
+        id: 'qual_dup',
+        agent: 'quality',
+        ruleId: 'QUAL-DUP-005',
+        filePath: 'src/service.ts',
+        startLine: 1,
+        endLine: 3,
+      }),
+      files,
+    );
+    assert.equal(dupBlock.eligibility, 'manual_review');
+
+    const dismissed = classifyFindingForRepair(
+      makeFinding({
+        id: 'dismissed_1',
+        filePath: 'src/service.ts',
+        startLine: 2,
+        endLine: 2,
+        verificationStatus: 'false_positive',
+      }),
+      files,
+    );
+    assert.equal(dismissed.eligibility, 'manual_review');
+
+    const missingSnippet = classifyFindingForRepair(
+      makeFinding({
+        id: 'no_ev',
+        filePath: 'src/service.ts',
+        startLine: 2,
+        endLine: 2,
+        snippet: '',
+        evidence: '',
+      }),
+      files,
+    );
+    assert.equal(missingSnippet.eligibility, 'manual_review');
+  });
+
+  it('detects dirty-file conflicts and overlapping line ranges, applying non-overlapping patches cleanly bottom-to-top', () => {
+    const initialLines = [
+      'import sqlite3',
+      'PASSWORD = "demo_password_value"',
+      'def a():',
+      '    return 1',
+      'def b():',
+      '    return 2',
+      'def c(conn, username):',
+      '    q = f"SELECT * FROM users WHERE u = \'{username}\'"',
+      '    return conn.execute(q)',
+    ];
+    const fileContent = initialLines.join('\n');
+    const file = makeSampleFile('app/auth.py', fileContent);
+    const baseSha = computeContentDigest(fileContent);
+
+    const fixTop = makeFix({
+      findingId: 'fix_top',
+      filePath: 'app/auth.py',
+      startLine: 2,
+      endLine: 2,
+      originalSnippet: initialLines[1],
+      fixedSnippet: 'import os\nPASSWORD = os.environ["APP_PASSWORD"]',
+    });
+    const fixOverlap = makeFix({
+      findingId: 'fix_overlap',
+      filePath: 'app/auth.py',
+      startLine: 2,
+      endLine: 3,
+      originalSnippet: `${initialLines[1]}\n${initialLines[2]}`,
+      fixedSnippet: '# overlapping change',
+    });
+    const fixBottom = makeFix({
+      findingId: 'fix_bottom',
+      filePath: 'app/auth.py',
+      startLine: 8,
+      endLine: 9,
+      originalSnippet: `${initialLines[7]}\n${initialLines[8]}`,
+      fixedSnippet: '    q = "SELECT * FROM users WHERE u = ?"\n    return conn.execute(q, (username,))',
+    });
+
+    const ledger: Record<string, CodeFixItemState> = {
+      fix_top: {
+        findingId: 'fix_top',
+        filePath: 'app/auth.py',
+        status: 'ready',
+        fix: fixTop,
+        error: null,
+        attempts: 1,
+        baseContentSha: baseSha,
+      },
+      fix_overlap: {
+        findingId: 'fix_overlap',
+        filePath: 'app/auth.py',
+        status: 'ready',
+        fix: fixOverlap,
+        error: null,
+        attempts: 1,
+        baseContentSha: baseSha,
+      },
+      fix_bottom: {
+        findingId: 'fix_bottom',
+        filePath: 'app/auth.py',
+        status: 'ready',
+        fix: fixBottom,
+        error: null,
+        attempts: 1,
+        baseContentSha: baseSha,
+      },
+    };
+
+    const applied = applyNonConflictingPatches({
+      fixes: [fixTop, fixOverlap, fixBottom],
+      currentFiles: [file],
+      dirtyPaths: [],
+      fixLedger: ledger,
+    });
+
+    assert.ok(applied.appliedIds.includes('fix_top'));
+    assert.ok(applied.appliedIds.includes('fix_bottom'));
+    assert.equal(applied.appliedIds.includes('fix_overlap'), false);
+    assert.ok(applied.conflictReasons.fix_overlap.includes('Overlaps'));
+
+    const updatedFile = applied.nextFiles[0];
+    assert.ok(updatedFile.content.includes('os.environ["APP_PASSWORD"]'));
+    assert.ok(updatedFile.content.includes('return conn.execute(q, (username,))'));
+    assert.equal(updatedFile.content.includes('overlapping change'), false);
+
+    // Dirty modified file should flag conflict if target range changed
+    const modifiedFile = makeSampleFile(
+      'app/auth.py',
+      fileContent.replace('PASSWORD = "demo_password_value"', 'PASSWORD = "edited_by_user"'),
+    );
+    const conflictMap = detectPatchConflicts([fixTop], [modifiedFile], ['app/auth.py'], ledger);
+    assert.equal(conflictMap.conflictingIds.has('fix_top'), true);
+    assert.ok(conflictMap.byFindingId.fix_top.includes('unsaved user edits'));
+  });
+
+  it('reduces unresolved severity counts ONLY for findings verified_fixed and never for applied_not_verified or failed', () => {
+    const file = makeSampleFile('app/main.ts', 'line1\nline2\nline3\nline4\n');
+    const findings: CodeFinding[] = [
+      makeFinding({ id: 'f_crit_verified', severity: 'critical', filePath: 'app/main.ts', startLine: 1, endLine: 1 }),
+      makeFinding({ id: 'f_high_unverified', severity: 'high', filePath: 'app/main.ts', startLine: 2, endLine: 2 }),
+      makeFinding({ id: 'f_med_failed', severity: 'medium', filePath: 'app/main.ts', startLine: 3, endLine: 3 }),
+      makeFinding({ id: 'f_low_conflict', severity: 'low', filePath: 'app/main.ts', startLine: 4, endLine: 4 }),
+    ];
+
+    const report: CodeReviewReport = {
+      scanId: 'scan_test',
+      analyzedAt: new Date().toISOString(),
+      durationMs: 20,
+      sourceLabel: 'Test',
+      filesScanned: 1,
+      changedFilesPrioritized: 0,
+      cacheHits: 0,
+      duplicatesRemoved: 0,
+      coordinatorNote: 'Test scan',
+      providerId: 'gemini',
+      providerBadge: 'Test',
+      summaryCounts: { critical: 1, high: 1, medium: 1, low: 1 },
+      byAgent: { security: 4, performance: 0, quality: 0, dependencies: 0 },
+      findings,
+      dependencyAdvisories: [],
+      dependencyCheckStatus: 'skipped',
+    };
+
+    const ledger: Record<string, CodeFixItemState> = {
+      f_crit_verified: {
+        findingId: 'f_crit_verified',
+        filePath: 'app/main.ts',
+        status: 'verified_fixed',
+        fix: null,
+        error: null,
+        attempts: 1,
+        verificationOutcome: 'verified_fixed',
+      },
+      f_high_unverified: {
+        findingId: 'f_high_unverified',
+        filePath: 'app/main.ts',
+        status: 'applied_not_verified',
+        fix: null,
+        error: null,
+        attempts: 1,
+        verificationOutcome: 'applied_not_verified',
+      },
+      f_med_failed: {
+        findingId: 'f_med_failed',
+        filePath: 'app/main.ts',
+        status: 'error',
+        fix: null,
+        error: 'Failed validation',
+        attempts: 1,
+        verificationOutcome: 'failed',
+      },
+      f_low_conflict: {
+        findingId: 'f_low_conflict',
+        filePath: 'app/main.ts',
+        status: 'conflict',
+        fix: null,
+        error: 'Conflict detected',
+        attempts: 1,
+        verificationOutcome: 'conflict',
+      },
+    };
+
+    const metrics = computeRepairDashboardMetrics(report, ledger, new Set(['app/main.ts']), [file]);
+    assert.equal(metrics.totalFindings, 4);
+    assert.equal(metrics.verifiedFixedCount, 1);
+    assert.equal(metrics.resolvedCount, 1);
+    assert.equal(metrics.appliedNotVerifiedCount, 1);
+    assert.equal(metrics.failedCount, 1);
+    assert.equal(metrics.conflictCount, 1);
+    assert.equal(metrics.totalUnresolved, 3);
+    assert.equal(metrics.unresolvedCounts.critical, 0);
+    assert.equal(metrics.unresolvedCounts.high, 1);
+    assert.equal(metrics.unresolvedCounts.medium, 1);
+    assert.equal(metrics.unresolvedCounts.low, 1);
+
+    assert.equal(getEffectiveRepairStatus(findings[0], ledger.f_crit_verified), 'verified_fixed');
+    assert.equal(formatRepairOutcomeLabel('applied_not_verified'), 'APPLIED – NOT VERIFIED');
+  });
+});
+
+describe('Backend Post-Repair Verification & AI Unconfigured Guard', () => {
+  it('verifies fixed code as verified_fixed when deterministic rule disappears with valid syntax and zero regressions', async () => {
+    const authFile = DEMO_VULNERABLE_FILES[0];
+    const report = await analyzeCodeProject({
+      files: [{ path: authFile.path, content: authFile.content }],
+      includeAiSummary: false,
+    });
+
+    const sqlFinding = report.findings.find(
+      (f) => f.filePath === authFile.path && f.ruleId.startsWith('SEC-') && /SELECT/i.test(f.snippet),
+    );
+    assert.ok(sqlFinding, 'Expected deterministic SQL finding on demo auth_service.py');
+
+    // Cleanly replace the vulnerable f-string SQL query + execute with parameterized placeholder
+    const repairedSql = authFile.content
+      .replace(
+        `    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"\n    cursor.execute(query)`,
+        `    query = "SELECT id, username, role FROM users WHERE username = ?"\n    cursor.execute(query, (username,))`,
+      );
+
+    const verified = await verifyAppliedCodeRepair({
+      filePath: authFile.path,
+      originalContent: authFile.content,
+      repairedContent: repairedSql,
+      finding: {
+        id: sqlFinding.id,
+        ruleId: sqlFinding.ruleId,
+        title: sqlFinding.title,
+        description: sqlFinding.description,
+        severity: sqlFinding.severity,
+        startLine: sqlFinding.startLine,
+        endLine: sqlFinding.endLine,
+        snippet: sqlFinding.snippet,
+      },
+    });
+
+    assert.equal(verified.outcome, 'verified_fixed');
+    assert.equal(verified.findingResolved, true);
+    assert.equal(verified.syntaxValid, true);
+    assert.equal(verified.remainingMatches, 0);
+    assert.equal(verified.newlyIntroducedCount, 0);
+  });
+
+  it('returns applied_not_verified when vulnerable pattern remains or introduces a regression, and failed on invalid syntax', async () => {
+    const orig = [
+      "import type { Request, Response } from 'express';",
+      'export async function run(req: Request, res: Response, db: any) {',
+      '  const q = `SELECT * FROM items WHERE id = ${req.query.id}`;',
+      '  res.json(await db.query(q));',
+      '}',
+    ].join('\n');
+
+    const report = await analyzeCodeProject({
+      files: [{ path: 'src/query.ts', content: orig }],
+      includeAiSummary: false,
+    });
+    const finding = report.findings.find((f) => f.ruleId.startsWith('SEC-'));
+    assert.ok(finding);
+
+    // Case A: patch keeps SQL interpolation intact (adds harmless comment only)
+    const stillVuln = orig.replace('const q =', '// comment\n  const q =');
+    const resRemaining = await verifyAppliedCodeRepair({
+      filePath: 'src/query.ts',
+      originalContent: orig,
+      repairedContent: stillVuln,
+      finding,
+    });
+    assert.equal(resRemaining.outcome, 'applied_not_verified');
+    assert.equal(resRemaining.findingResolved, false);
+
+    // Case B: patch introduces invalid unbalanced syntax
+    const brokenSyntax = orig.replace(
+      'const q = `SELECT * FROM items WHERE id = ${req.query.id}`;',
+      'const q = "SELECT * FROM items WHERE id = ?"; // unclosed ( {',
+    ).replace(/\}$/, '');
+    const resSyntaxFail = await verifyAppliedCodeRepair({
+      filePath: 'src/query.ts',
+      originalContent: orig,
+      repairedContent: brokenSyntax,
+      finding,
+    });
+    assert.equal(resSyntaxFail.outcome, 'failed');
+    assert.equal(resSyntaxFail.syntaxValid, false);
+    assert.ok(resSyntaxFail.errors.length > 0);
+  });
+
+  it('throws 422 AI_PROVIDER_UNCONFIGURED instead of 503 when no AI keys exist, and 400 on path traversal', async () => {
+    await assert.rejects(
+      () =>
+        generateCodeFixSuggestion({
+          filePath: '../secrets.ts',
+          fileContent: 'const x = 1;',
+          finding: {
+            id: 'f_path',
+            ruleId: 'SEC-TEST',
+            title: 'Test',
+            description: 'Desc',
+            severity: 'high',
+            startLine: 1,
+            endLine: 1,
+            recommendation: 'Fix',
+          },
+        }),
+      (err: unknown) => err instanceof AiServiceError && err.status === 400 && err.code === 'INVALID_PATH',
+    );
+
+    const prevGemini = process.env.GEMINI_API_KEY;
+    const prevGroq = process.env.GROQ_API_KEY;
+    delete process.env.GEMINI_API_KEY;
+    delete process.env.GROQ_API_KEY;
+    try {
+      await assert.rejects(
+        () =>
+          generateCodeFixSuggestion({
+            filePath: 'src/app.ts',
+            fileContent: 'const x = eval(userInput);',
+            finding: {
+              id: 'f_ai',
+              ruleId: 'SEC-EVAL-001',
+              title: 'Unsafe eval',
+              description: 'Avoid eval',
+              severity: 'critical',
+              startLine: 1,
+              endLine: 1,
+              recommendation: 'Use JSON.parse',
+            },
+          }),
+        (err: unknown) =>
+          err instanceof AiServiceError && err.status === 422 && err.code === 'AI_PROVIDER_UNCONFIGURED',
+      );
+    } finally {
+      if (prevGemini !== undefined) process.env.GEMINI_API_KEY = prevGemini;
+      if (prevGroq !== undefined) process.env.GROQ_API_KEY = prevGroq;
+    }
+  });
+
+  it('exposes authenticated POST /api/code/repair/verify Express endpoint returning live verification results', async () => {
+    const app = await createAuthApp();
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    try {
+      const addr = server.address();
+      assert.ok(addr && typeof addr === 'object');
+      const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+      // Unauthenticated request must be rejected with 401
+      const unauthRes = await fetch(`${baseUrl}/api/code/repair/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({
+          filePath: 'src/test.ts',
+          originalContent: 'eval(x);',
+          repairedContent: 'JSON.parse(x);',
+          finding: { id: 'f1', ruleId: 'SEC-EVAL-001', title: 'Unsafe eval', startLine: 1, endLine: 1 },
+        }),
+      });
+      assert.equal(unauthRes.status, 401);
+
+      // Sign in as guest to obtain real authenticated session cookie
+      const guestRes = await fetch(`${baseUrl}/api/auth/guest`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+        },
+        body: JSON.stringify({}),
+      });
+      assert.equal(guestRes.status, 201);
+      const setCookieHeader = guestRes.headers.get('set-cookie') || '';
+      const cookiePair = setCookieHeader.split(';')[0];
+      assert.ok(cookiePair.includes('prism_session='));
+
+      const origCode = 'export function parse(v: string) { return eval(v); }\n';
+      const fixedCode = 'export function parse(v: string) { return JSON.parse(v); }\n';
+      const scanRes = await fetch(`${baseUrl}/api/code/analyze`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          Cookie: cookiePair,
+        },
+        body: JSON.stringify({
+          sourceLabel: 'Repair Test',
+          includeAiSummary: false,
+          files: [{ path: 'src/evalCheck.ts', content: origCode }],
+        }),
+      });
+      assert.equal(scanRes.status, 200);
+      const scanPayload = (await scanRes.json()) as { ok: boolean; report: { findings: CodeFinding[] } };
+      const evalFinding = scanPayload.report.findings.find(
+        (f) => /eval/i.test(f.title) || /eval/i.test(f.snippet),
+      );
+      assert.ok(evalFinding, 'Expected deterministic finding for eval()');
+
+      const verifyRes = await fetch(`${baseUrl}/api/code/repair/verify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: baseUrl,
+          Cookie: cookiePair,
+        },
+        body: JSON.stringify({
+          filePath: 'src/evalCheck.ts',
+          originalContent: origCode,
+          repairedContent: fixedCode,
+          finding: {
+            id: evalFinding.id,
+            ruleId: evalFinding.ruleId,
+            title: evalFinding.title,
+            description: evalFinding.description,
+            severity: evalFinding.severity,
+            startLine: evalFinding.startLine,
+            endLine: evalFinding.endLine,
+            snippet: evalFinding.snippet,
+          },
+        }),
+      });
+      assert.equal(verifyRes.status, 200);
+      const verifyPayload = (await verifyRes.json()) as {
+        ok: boolean;
+        verification: { outcome: string; findingResolved: boolean; syntaxValid: boolean };
+      };
+      assert.equal(verifyPayload.verification.outcome, 'verified_fixed');
+      assert.equal(verifyPayload.verification.findingResolved, true);
+      assert.equal(verifyPayload.verification.syntaxValid, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+});

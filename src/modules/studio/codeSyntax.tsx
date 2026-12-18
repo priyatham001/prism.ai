@@ -181,6 +181,7 @@ interface CodeEditorCanvasProps {
   highlightLine: number | null;
   editMode: boolean;
   isDirty?: boolean;
+  verifiedFixedIds?: Set<string>;
   canPreview?: boolean;
   previewOpen?: boolean;
   onTogglePreview?: () => void;
@@ -198,6 +199,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
   highlightLine,
   editMode,
   isDirty = false,
+  verifiedFixedIds,
   canPreview = false,
   previewOpen = false,
   onTogglePreview,
@@ -631,6 +633,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
 
             const lineFindings = findingsByLine.get(lineNum) || [];
             const topFinding = lineFindings[0];
+            const topResolved = Boolean(topFinding && verifiedFixedIds?.has(topFinding.id));
             const isSearchHit = activeSearchLine === lineNum;
             const isSelected = Boolean(
               isSearchHit ||
@@ -638,9 +641,11 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
                 lineFindings.some((f) => f.id === selectedFindingId),
             );
             const bgClass = isSelected
-              ? 'bg-amber-500/18 ring-1 ring-inset ring-amber-500/35'
+              ? 'bg-amber-500/16 ring-1 ring-inset ring-amber-500/35'
               : topFinding
-                ? LINE_BG_BY_SEVERITY[topFinding.severity]
+                ? topResolved
+                  ? 'bg-emerald-500/[0.06] hover:bg-emerald-500/[0.1]'
+                  : LINE_BG_BY_SEVERITY[topFinding.severity]
                 : 'hover:bg-zinc-100/70 dark:hover:bg-[#171B22]/60';
 
             return (
@@ -689,10 +694,20 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
                 {/* Finding Indicator */}
                 <span className="w-5 shrink-0 flex items-center justify-center pt-1">
                   {topFinding && (
-                    <span title={`${topFinding.severity.toUpperCase()}: ${topFinding.title}`}>
-                      <ShieldAlert
-                        className={`w-3.5 h-3.5 ${BADGE_COLOR_BY_SEVERITY[topFinding.severity]}`}
-                      />
+                    <span
+                      title={
+                        topResolved
+                          ? `VERIFIED FIXED: ${topFinding.title}`
+                          : `${topFinding.severity.toUpperCase()}: ${topFinding.title}`
+                      }
+                    >
+                      {topResolved ? (
+                        <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
+                      ) : (
+                        <ShieldAlert
+                          className={`w-3.5 h-3.5 ${BADGE_COLOR_BY_SEVERITY[topFinding.severity]}`}
+                        />
+                      )}
                     </span>
                   )}
                 </span>
@@ -1001,6 +1016,98 @@ export const FileComparisonModal: React.FC<FileComparisonModalProps> = ({
             })}
           </div>
         </div>
+      </div>
+    </div>
+  );
+};
+
+interface LineDiffViewerProps {
+  originalSnippet: string;
+  fixedSnippet: string;
+  startLine: number;
+  endLine: number;
+  mode?: 'split' | 'unified';
+}
+
+export const LineDiffViewer: React.FC<LineDiffViewerProps> = ({
+  originalSnippet,
+  fixedSnippet,
+  startLine,
+  endLine,
+  mode = 'unified',
+}) => {
+  const beforeLines = originalSnippet.replace(/\r\n/g, '\n').split('\n');
+  const afterLines = fixedSnippet.replace(/\r\n/g, '\n').split('\n');
+
+  if (mode === 'split') {
+    return (
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-2 font-mono-dev text-[11px] leading-5">
+        <div className="rounded-lg border border-rose-500/25 bg-rose-500/[0.06] overflow-x-auto p-2">
+          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-rose-600 dark:text-rose-400 mb-1">
+            Removed (Lines {startLine}–{endLine})
+          </p>
+          {beforeLines.map((ln, idx) => (
+            <div key={idx} className="flex items-start whitespace-pre text-rose-800 dark:text-rose-200">
+              <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
+                {startLine + idx}
+              </span>
+              <span className="select-none opacity-70 mr-1.5">-</span>
+              <span>{ln}</span>
+            </div>
+          ))}
+        </div>
+        <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] overflow-x-auto p-2">
+          <p className="text-[10px] font-sans font-semibold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 mb-1">
+            Added Replacement
+          </p>
+          {afterLines.map((ln, idx) => (
+            <div key={idx} className="flex items-start whitespace-pre text-emerald-900 dark:text-emerald-200">
+              <span className="select-none opacity-55 w-7 shrink-0 text-right pr-2 tabular-nums">
+                {startLine + idx}
+              </span>
+              <span className="select-none opacity-70 mr-1.5">+</span>
+              <span>{ln}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] overflow-x-auto font-mono-dev text-[11px] leading-5">
+      <div className="px-2.5 py-1 border-b border-zinc-200/80 dark:border-[#272D36] text-[10px] font-sans text-zinc-500 dark:text-[#9BA4B0] flex items-center justify-between">
+        <span>Unified Diff · Lines {startLine}–{endLine}</span>
+        <span className="tabular-nums">
+          <span className="text-rose-500">-{beforeLines.length}</span>{' '}
+          <span className="text-emerald-500">+{afterLines.length}</span>
+        </span>
+      </div>
+      <div className="py-1">
+        {beforeLines.map((ln, idx) => (
+          <div
+            key={`del-${idx}`}
+            className="flex items-start whitespace-pre px-2.5 bg-rose-500/10 text-rose-800 dark:text-rose-200"
+          >
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">
+              {startLine + idx}
+            </span>
+            <span className="select-none opacity-75 mr-1.5">-</span>
+            <span>{ln}</span>
+          </div>
+        ))}
+        {afterLines.map((ln, idx) => (
+          <div
+            key={`add-${idx}`}
+            className="flex items-start whitespace-pre px-2.5 bg-emerald-500/10 text-emerald-900 dark:text-emerald-200"
+          >
+            <span className="select-none opacity-50 w-7 shrink-0 text-right pr-2 tabular-nums">
+              {startLine + idx}
+            </span>
+            <span className="select-none opacity-75 mr-1.5">+</span>
+            <span>{ln}</span>
+          </div>
+        ))}
       </div>
     </div>
   );

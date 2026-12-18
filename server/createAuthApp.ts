@@ -105,6 +105,7 @@ import {
   importGitHubRepository,
   parseUnifiedDiffToFiles,
   publishGitHubPrReview,
+  verifyAppliedCodeRepair,
   verifyGitHubWebhookSignature,
 } from './codeAnalysisEngine.ts';
 import { isFirebaseAdminConfigured, verifyFirebaseIdToken } from '../src/lib/firebase-admin.ts';
@@ -2037,6 +2038,64 @@ export function createAuthApp(): Express {
       }
       console.error('Code fix generation error:', err);
       res.status(500).json({ error: 'Unable to generate a code fix right now.' });
+    }
+  });
+
+  app.post('/api/code/repair/verify', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_verify:${user.id}`, 120, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many repair verification requests. Please pause a moment.' });
+      return;
+    }
+
+    const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath.trim() : '';
+    const originalContent =
+      typeof req.body?.originalContent === 'string' ? req.body.originalContent : '';
+    const repairedContent =
+      typeof req.body?.repairedContent === 'string' ? req.body.repairedContent : '';
+    const finding = req.body?.finding as Record<string, unknown> | undefined;
+
+    if (!filePath || !repairedContent || !finding || typeof finding['title'] !== 'string') {
+      res.status(400).json({ error: 'File path, repaired content, and finding metadata are required.' });
+      return;
+    }
+
+    const validSeverities: CodeFindingSeverity[] = ['critical', 'high', 'medium', 'low'];
+    const severity: CodeFindingSeverity = validSeverities.includes(finding['severity'] as CodeFindingSeverity)
+      ? (finding['severity'] as CodeFindingSeverity)
+      : 'medium';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const verification = await verifyAppliedCodeRepair({
+        filePath,
+        originalContent: originalContent.slice(0, 90_000),
+        repairedContent: repairedContent.slice(0, 90_000),
+        finding: {
+          id: typeof finding['id'] === 'string' ? finding['id'] : 'fnd',
+          ruleId: typeof finding['ruleId'] === 'string' ? finding['ruleId'] : 'RULE',
+          title: finding['title'],
+          description: typeof finding['description'] === 'string' ? finding['description'] : '',
+          severity,
+          startLine: Math.max(1, Number(finding['startLine']) || 1),
+          endLine: Math.max(1, Number(finding['endLine']) || Number(finding['startLine']) || 1),
+          snippet: typeof finding['snippet'] === 'string' ? finding['snippet'] : '',
+        },
+        signal: abortController.signal,
+      });
+
+      res.json({ ok: true, verification });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error('Code repair verification error:', err);
+      res.status(500).json({ error: 'Unable to verify code repair right now.' });
     }
   });
 
