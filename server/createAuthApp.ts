@@ -293,7 +293,6 @@ export function createAuthApp(): Express {
             emailVerified: true,
             name:
               (typeof decoded.name === 'string' && decoded.name.trim()) ||
-              resolvedEmail.split('@')[0] ||
               'Prism User',
             avatarUrl:
               typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
@@ -1127,7 +1126,6 @@ export function createAuthApp(): Express {
     try {
       const displayName =
         (typeof decoded.name === 'string' && decoded.name.trim().slice(0, 80)) ||
-        resolvedEmail.split('@')[0] ||
         'Prism User';
       const avatarUrl =
         typeof decoded.picture === 'string' && decoded.picture.startsWith('https://')
@@ -1873,6 +1871,94 @@ export function createAuthApp(): Express {
       }
       console.error('Code analysis error:', err);
       res.status(500).json({ error: 'Unable to complete code review scan.' });
+    }
+  });
+
+  app.post('/api/code/analyze/stream', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    await syncWorkspaceFromRemote();
+
+    if (!checkRateLimit(`code_scan:${user.id}`, 30, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many code review scans. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 80);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Import or open at least one code file before running review.' });
+      return;
+    }
+
+    const sourceLabel =
+      typeof req.body?.sourceLabel === 'string' && req.body.sourceLabel.trim()
+        ? req.body.sourceLabel.trim().slice(0, 120)
+        : 'Active Workspace';
+    const includeAiSummary = req.body?.includeAiSummary !== false;
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let streamClosed = false;
+    res.on('close', () => {
+      streamClosed = true;
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const writeSse = (payload: unknown) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    try {
+      const report = await analyzeCodeProject({
+        files,
+        sourceLabel,
+        includeAiSummary,
+        signal: abortController.signal,
+        onEvent: (event) => {
+          writeSse(event);
+        },
+      });
+
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        ...(report.aiSummary ? { aiSummary: report.aiSummary } : {}),
+      });
+
+      if (!streamClosed && !res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || streamClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error('Code analysis stream error:', err);
+      writeSse({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'Unable to complete code review scan.',
+      });
+      if (!res.writableEnded) res.end();
     }
   });
 

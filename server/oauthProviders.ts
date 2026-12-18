@@ -256,7 +256,7 @@ export async function exchangeCodeForProfile(params: {
       providerUserId: String(userData.sub),
       email: userData.email,
       emailVerified: Boolean(userData.email_verified),
-      name: userData.name || userData.email.split('@')[0],
+      name: (typeof userData.name === 'string' && userData.name.trim()) || 'Prism User',
       avatarUrl: userData.picture || null,
     };
   }

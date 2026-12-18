@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type {
+  CodeAnalyzeStreamEvent,
   CodeFinding,
   CodeFindingAgent,
   CodeFindingConfidence,
@@ -1186,9 +1187,17 @@ export async function analyzeCodeProject(params: {
   includeAiSummary?: boolean;
   signal?: AbortSignal;
   hooks?: ReviewAgentHooks;
+  onEvent?: (event: CodeAnalyzeStreamEvent) => void;
 }): Promise<CodeReviewReport> {
   const startedAt = Date.now();
   const scanId = `scan_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  const emit = (event: CodeAnalyzeStreamEvent) => {
+    try {
+      params.onEvent?.(event);
+    } catch {
+      // Never abort analysis if stream listener throws
+    }
+  };
 
   const normalizedFiles: Array<{
     path: string;
@@ -1225,7 +1234,18 @@ export async function analyzeCodeProject(params: {
 
   let cacheHits = 0;
   const changedCount = normalizedFiles.filter((f) => f.changed).length;
+  const sourceLabel = params.sourceLabel || 'Workspace';
+  emit({
+    type: 'started',
+    scanId,
+    filesCount: normalizedFiles.length,
+    sourceLabel,
+  });
+
+  const staticStartedAt = Date.now();
   const depStartedAt = Date.now();
+  emit({ type: 'agent_stage', agent: 'static', phase: 'started' });
+  emit({ type: 'agent_stage', agent: 'dependencies', phase: 'started' });
 
   // Stage A: Run deterministic static scanners + OSV.dev dependency check concurrently
   const [perFileResults, depResult] = await Promise.all([
@@ -1242,8 +1262,42 @@ export async function analyzeCodeProject(params: {
         setCacheEntry(cacheKey, combined);
         return combined;
       }),
-    ),
-    scanDependenciesWithOsv(normalizedFiles),
+    ).then((res) => {
+      const flatStatic = res.flat();
+      emit({
+        type: 'agent_stage',
+        agent: 'static',
+        phase: 'completed',
+        status: 'completed',
+        durationMs: Date.now() - staticStartedAt,
+        findingsCount: flatStatic.length,
+      });
+      if (flatStatic.length > 0) {
+        emit({ type: 'findings_batch', agent: 'static', findings: flatStatic });
+      }
+      return res;
+    }),
+    scanDependenciesWithOsv(normalizedFiles).then((depOut) => {
+      emit({
+        type: 'agent_stage',
+        agent: 'dependencies',
+        phase: 'completed',
+        status:
+          depOut.status === 'checked'
+            ? 'completed'
+            : depOut.status === 'skipped'
+              ? 'skipped'
+              : 'failed',
+        durationMs: Date.now() - depStartedAt,
+        findingsCount: depOut.findings.length,
+        provider: depOut.status === 'checked' ? 'osv' : 'none',
+        model: 'osv.dev/v1/querybatch',
+      });
+      if (depOut.findings.length > 0) {
+        emit({ type: 'findings_batch', agent: 'dependencies', findings: depOut.findings });
+      }
+      return depOut;
+    }),
   ]);
   const dependencyDurationMs = Date.now() - depStartedAt;
 
@@ -1262,7 +1316,6 @@ export async function analyzeCodeProject(params: {
     }
   }
 
-  const sourceLabel = params.sourceLabel || 'Workspace';
   const runAi = params.includeAiSummary !== false && normalizedFiles.length > 0;
 
   // Stage B: Execute real AI Security, Performance, and Quality specialist agents concurrently
@@ -1274,6 +1327,51 @@ export async function analyzeCodeProject(params: {
         sourceLabel,
         signal: params.signal,
         hooks: params.hooks,
+        onAgentProgress: (ev) => {
+          if (ev.phase === 'started') {
+            emit({ type: 'agent_stage', agent: ev.agent, phase: 'started' });
+          } else {
+            const out = ev.output;
+            emit({
+              type: 'agent_stage',
+              agent: ev.agent,
+              phase: 'completed',
+              status: out ? out.status : 'failed',
+              durationMs: out?.durationMs,
+              findingsCount: out?.findings.length ?? 0,
+              provider: out?.usage.provider,
+              model: out?.usage.model,
+              error: out?.error || ev.error,
+            });
+            if (out && out.findings.length > 0) {
+              const converted: CodeFinding[] = out.findings.map((f) => ({
+                id: f.id,
+                agent: ev.agent,
+                tool: `PRISM AI ${ev.agent.charAt(0).toUpperCase() + ev.agent.slice(1)} Agent (${out.usage.model})`,
+                ruleId: `AI-${ev.agent.slice(0, 4).toUpperCase()}-${f.category.replace(/[^a-z0-9]/gi, '').slice(0, 8).toUpperCase() || 'GEN'}`,
+                category: f.category,
+                title: f.title,
+                description: f.explanation,
+                severity: f.severity,
+                confidence: f.confidence >= 0.85 ? 'high' : f.confidence >= 0.6 ? 'medium' : 'low',
+                confidenceScore: f.confidence,
+                filePath: f.file,
+                startLine: f.startLine,
+                endLine: f.endLine,
+                isChangedLine: f.isChangedLine,
+                snippet: f.evidence,
+                evidence: f.evidence,
+                explanation: f.explanation,
+                impact: f.impact,
+                recommendation: f.recommendation,
+                source: f.source,
+                verificationStatus: f.verificationStatus,
+                contributingAgents: [ev.agent],
+              }));
+              emit({ type: 'findings_batch', agent: ev.agent, findings: converted });
+            }
+          }
+        },
       })
     : {
         security: {
@@ -1304,6 +1402,7 @@ export async function analyzeCodeProject(params: {
       };
 
   // Stage C: Coordinator validates, deduplicates, reconciles severity/confidence & summarizes
+  emit({ type: 'agent_stage', agent: 'coordinator', phase: 'started' });
   const coordinated = await coordinateMultiAgentFindings({
     files: normalizedFiles,
     staticFindings,
@@ -1318,6 +1417,17 @@ export async function analyzeCodeProject(params: {
     includeAiCoordinator: runAi,
     signal: params.signal,
     hooks: params.hooks,
+  });
+  emit({
+    type: 'agent_stage',
+    agent: 'coordinator',
+    phase: 'completed',
+    status: coordinated.coordinatorStatus.status,
+    durationMs: coordinated.coordinatorStatus.durationMs,
+    findingsCount: coordinated.findings.length,
+    provider: coordinated.coordinatorStatus.provider,
+    model: coordinated.coordinatorStatus.model,
+    error: coordinated.coordinatorStatus.error,
   });
 
   const primaryCoordProvider = coordinated.coordinatorStatus.provider;
@@ -1348,7 +1458,7 @@ export async function analyzeCodeProject(params: {
     responseReceived: true,
   });
 
-  return {
+  const finalReport: CodeReviewReport = {
     scanId,
     analyzedAt: new Date().toISOString(),
     durationMs,
@@ -1376,6 +1486,8 @@ export async function analyzeCodeProject(params: {
     ...(coordinated.aiNotice ? { aiNotice: coordinated.aiNotice } : {}),
     dismissedFindingsCount: coordinated.dismissedFindingsCount,
   };
+  emit({ type: 'complete', report: finalReport });
+  return finalReport;
 }
 
 /**

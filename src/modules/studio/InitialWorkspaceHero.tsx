@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -6,6 +6,7 @@ import {
   AudioLines,
   CheckCircle2,
   FileCode2,
+  FolderUp,
   GitBranch,
   Loader2,
   Mic,
@@ -16,6 +17,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import type { AuthUser } from '../../types/contracts';
 import {
   collectDroppedFilesFromDataTransfer,
   type UploadNoticeState,
@@ -61,6 +63,9 @@ interface DroppedPreviewChip {
 }
 
 interface InitialWorkspaceHeroProps {
+  user?: AuthUser | null;
+  isProcessingUpload?: boolean;
+  processingStatusLabel?: string | null;
   onImportGitHub: () => void;
   onUploadFiles: (files: FileList | File[] | UploadedFileEntry[]) => void;
   uploadProgress?: UploadProgressState | null;
@@ -71,6 +76,27 @@ interface InitialWorkspaceHeroProps {
   onOpenVoiceMode: () => void;
   onOpenVoiceSettings: () => void;
   onSubmitPromptOrCode: (text: string, mode: 'ask' | 'review_code') => void;
+}
+
+function getLocalTimeGreeting(hour: number): string {
+  if (hour >= 5 && hour < 12) return 'Good morning';
+  if (hour >= 12 && hour < 17) return 'Good afternoon';
+  if (hour >= 17 && hour < 21) return 'Good evening';
+  return 'Welcome back';
+}
+
+function extractSafeGoogleDisplayName(user?: AuthUser | null): string | null {
+  if (!user) return null;
+  if (user.isGuest === true) return null;
+  if (Array.isArray(user.providers) && user.providers.includes('guest')) return null;
+  const raw = typeof user.name === 'string' ? user.name.trim() : '';
+  if (!raw || raw.includes('@')) return null;
+  const lower = raw.toLowerCase();
+  if (lower === 'guest' || lower === 'guest user' || lower === 'prism user') {
+    return null;
+  }
+  const firstToken = raw.split(/\s+/)[0]?.trim() || raw;
+  return firstToken.slice(0, 40);
 }
 
 function looksLikeCodeSnippet(value: string): boolean {
@@ -93,6 +119,9 @@ function formatCompactBytes(bytes: number): string {
 }
 
 export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
+  user = null,
+  isProcessingUpload = false,
+  processingStatusLabel = null,
   onImportGitHub,
   onUploadFiles,
   uploadProgress = null,
@@ -111,14 +140,60 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
   const [isListening, setIsListening] = useState(false);
   const [voiceFeedback, setVoiceFeedback] = useState<string | null>(null);
   const [interimTranscript, setInterimTranscript] = useState('');
+  const [logoImgFailed, setLogoImgFailed] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const zipInputRef = useRef<HTMLInputElement | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const preDictationPromptRef = useRef<string>('');
   const cancelledDictationRef = useRef<boolean>(false);
 
   const { settings, recognitionSupported } = useVoiceSettings();
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      el.setAttribute('webkitdirectory', '');
+      el.setAttribute('directory', '');
+    }
+  }, []);
+
+  const greetingContent = useMemo(() => {
+    const isGuest =
+      !user ||
+      user.isGuest === true ||
+      (Array.isArray(user.providers) && user.providers.includes('guest'));
+    if (isGuest) {
+      return {
+        heading: 'Welcome to PRISM AI.',
+        primarySub: 'Your intelligent code review and development workspace.',
+        secondarySub:
+          'Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.',
+      };
+    }
+
+    const displayName = extractSafeGoogleDisplayName(user);
+    const timeGreeting = getLocalTimeGreeting(new Date().getHours());
+    if (displayName) {
+      return {
+        heading: `${timeGreeting}, ${displayName}!`,
+        primarySub: 'Welcome back to PRISM AI.',
+        secondarySub: 'What are we building today?',
+      };
+    }
+    return {
+      heading: 'Welcome back to PRISM AI.',
+      primarySub: 'What are we building today?',
+      secondarySub:
+        'Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.',
+    };
+  }, [user]);
+
+  const logoRotating = Boolean(isProcessingUpload || uploadProgress?.active);
+  const activeLogoStatus =
+    processingStatusLabel ||
+    (uploadProgress?.active ? uploadProgress.label : null);
 
   useEffect(() => {
     return () => {
@@ -347,27 +422,85 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
       {/* Scrollable Centered Studio Landing Canvas */}
       <div className="relative z-10 flex-1 min-h-0 overflow-y-auto flex flex-col items-center justify-center px-4 sm:px-6 lg:px-8 py-8 sm:py-12">
         <div className="w-full max-w-[780px] space-y-6 sm:space-y-7">
-          {/* PRISM AI Centered Hero */}
-          <header className="relative text-center space-y-2.5 prism-hero-enter">
+          {/* PRISM AI Centered Hero with Official Logo & Personalized Greeting */}
+          <header className="relative text-center space-y-3 prism-hero-enter">
             {/* Soft Ambient Blue-Violet Glow Behind Heading */}
             <div
               aria-hidden="true"
-              className="pointer-events-none absolute left-1/2 top-4 -translate-x-1/2 w-[300px] sm:w-[440px] h-24 rounded-full blur-3xl opacity-35 dark:opacity-70"
+              className="pointer-events-none absolute left-1/2 top-8 -translate-x-1/2 w-[300px] sm:w-[440px] h-28 rounded-full blur-3xl opacity-35 dark:opacity-70"
               style={{
                 background:
                   'radial-gradient(circle, rgba(99, 102, 241, 0.36) 0%, rgba(56, 189, 248, 0.22) 48%, transparent 76%)',
               }}
             />
 
-            <h1 className="relative font-display text-3xl sm:text-4xl lg:text-[2.65rem] font-semibold tracking-tight leading-[1.12] prism-hero-title-shimmer">
-              PRISM AI
-            </h1>
-            <p className="relative text-sm sm:text-base font-medium text-zinc-800 dark:text-[#E6ECF5] max-w-xl mx-auto">
-              Your intelligent code review and development workspace.
-            </p>
-            <p className="relative text-xs sm:text-[13.5px] text-zinc-500 dark:text-[#9BA4B0] max-w-xl mx-auto leading-relaxed">
-              Analyze code. Discover vulnerabilities. Improve performance. Build with confidence.
-            </p>
+            {/* Official PRISM AI Logo directly above heading */}
+            <div className="relative flex flex-col items-center justify-center gap-2 pb-1">
+              <div className="relative flex items-center justify-center w-14 h-14 sm:w-16 sm:h-16">
+                <div
+                  aria-hidden="true"
+                  className={`prism-hero-logo-glow pointer-events-none absolute -inset-3 rounded-full blur-xl ${
+                    logoRotating
+                      ? 'prism-hero-logo-glow--active opacity-90'
+                      : 'opacity-45 dark:opacity-65'
+                  }`}
+                  style={{
+                    background: logoRotating
+                      ? 'radial-gradient(circle, rgba(56, 189, 248, 0.52) 0%, rgba(168, 85, 247, 0.44) 48%, rgba(244, 63, 94, 0.22) 72%, transparent 82%)'
+                      : 'radial-gradient(circle, rgba(99, 102, 241, 0.4) 0%, rgba(56, 189, 248, 0.2) 55%, transparent 78%)',
+                  }}
+                />
+                {logoImgFailed ? (
+                  <div
+                    className={`prism-hero-logo-img relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl bg-[#070910] border border-white/15 shadow-xl flex items-center justify-center text-white font-display font-bold text-lg ${
+                      logoRotating ? 'prism-hero-logo-img--spinning' : ''
+                    }`}
+                    aria-label="PRISM AI Logo"
+                  >
+                    P
+                  </div>
+                ) : (
+                  <img
+                    src="/assets/aistudio/image_3916696a.png"
+                    alt="PRISM AI"
+                    referrerPolicy="no-referrer"
+                    onError={() => setLogoImgFailed(true)}
+                    data-testid="prism-hero-logo"
+                    data-spinning={logoRotating ? 'true' : 'false'}
+                    className={`prism-hero-logo-img relative w-14 h-14 sm:w-16 sm:h-16 rounded-2xl object-cover shadow-[0_10px_32px_-8px_rgba(0,0,0,0.65)] ring-1 ring-white/15 select-none ${
+                      logoRotating ? 'prism-hero-logo-img--spinning' : ''
+                    }`}
+                  />
+                )}
+              </div>
+
+              {logoRotating && activeLogoStatus && (
+                <p
+                  role="status"
+                  aria-live="polite"
+                  data-testid="prism-logo-status-label"
+                  className="text-[11.5px] font-medium text-sky-600 dark:text-sky-300 tracking-wide truncate max-w-xs"
+                >
+                  {activeLogoStatus}
+                </p>
+              )}
+            </div>
+
+            <div key={greetingContent.heading} className="prism-greeting-reveal space-y-2">
+              <h1
+                data-testid="prism-hero-greeting"
+                className="relative font-display text-3xl sm:text-4xl lg:text-[2.65rem] font-semibold tracking-tight leading-[1.14] prism-hero-title-shimmer"
+                style={{ textWrap: 'balance' }}
+              >
+                {greetingContent.heading}
+              </h1>
+              <p className="relative text-sm sm:text-base font-medium text-zinc-800 dark:text-[#E6ECF5] max-w-xl mx-auto">
+                {greetingContent.primarySub}
+              </p>
+              <p className="relative text-xs sm:text-[13.5px] text-zinc-500 dark:text-[#9BA4B0] max-w-xl mx-auto leading-relaxed">
+                {greetingContent.secondarySub}
+              </p>
+            </div>
           </header>
 
           {/* Real Upload Progress & Pipeline Status */}
@@ -565,6 +698,16 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                   }}
                 />
                 <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    if (e.target.files?.length) dispatchUploadedFiles(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+                <input
                   ref={zipInputRef}
                   type="file"
                   multiple
@@ -585,6 +728,17 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                 >
                   <Upload className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400" strokeWidth={1.75} />
                   <span>Upload Files</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => folderInputRef.current?.click()}
+                  title="Upload project folder"
+                  aria-label="Upload project folder"
+                  className="prism-workspace-btn inline-flex items-center gap-1.5 min-h-[34px] px-2.5 py-1.5 rounded-lg border border-zinc-200/90 dark:border-white/[0.08] bg-zinc-50/80 dark:bg-white/[0.03] text-xs font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:border-zinc-300 dark:hover:border-white/[0.16] hover:bg-zinc-100 dark:hover:bg-white/[0.06] cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  <FolderUp className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400" strokeWidth={1.75} />
+                  <span>Folder</span>
                 </button>
 
                 <button

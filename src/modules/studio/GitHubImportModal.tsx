@@ -131,7 +131,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
   const [selectedBranch, setSelectedBranch] = useState('');
   const [branchCommits, setBranchCommits] = useState<GitHubCommitItem[]>([]);
   const [commitsLoading, setCommitsLoading] = useState(false);
-  const [runAnalysisAfter, setRunAnalysisAfter] = useState(false);
+  const [runAnalysisAfter, setRunAnalysisAfter] = useState(true);
 
   // 7-stage real import stream state
   const [importing, setImporting] = useState(false);

@@ -10,6 +10,7 @@ import {
   FileCode2,
   FolderGit2,
   FolderKanban,
+  FolderUp,
   GitBranch,
   GitCompare,
   Layers,
@@ -34,6 +35,7 @@ import {
   Plus,
 } from 'lucide-react';
 import type {
+  AuthUser,
   CodeFinding,
   CodeFindingAgent,
   CodeFindingDecision,
@@ -52,6 +54,8 @@ import type {
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
 import { FileConstellationPanel, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
+import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
+import type { EndgameVisualSession } from './uploadMetadata';
 import type {
   UploadNoticeState,
   UploadProgressState,
@@ -61,12 +65,19 @@ import type {
 export type ImportMenuAction =
   | 'github'
   | 'zip'
+  | 'folder'
   | 'files'
   | 'paste'
   | 'diff'
   | 'project';
 
 interface CodeEditorPaneProps {
+  user?: AuthUser | null;
+  isProcessingUpload?: boolean;
+  processingStatusLabel?: string | null;
+  visualSession?: EndgameVisualSession | null;
+  onCancelVisualSession?: () => void;
+  onEnterWorkspaceFromVisual?: () => void;
   sourceLabel: string;
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
@@ -213,6 +224,12 @@ export function buildMarkdownReport(
 }
 
 export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
+  user = null,
+  isProcessingUpload = false,
+  processingStatusLabel = null,
+  visualSession = null,
+  onCancelVisualSession,
+  onEnterWorkspaceFromVisual,
   sourceLabel,
   githubMeta,
   files,
@@ -290,6 +307,23 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [previewOpen, setPreviewOpen] = useState(false);
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const dirtySet = useMemo(() => new Set(dirtyPaths), [dirtyPaths]);
+  const liveStream = useMemo(
+    () =>
+      visualSession
+        ? {
+            activeAgents: visualSession.activeAgents,
+            completedAgents: visualSession.completedAgents,
+            liveFindings: visualSession.liveFindings,
+          }
+        : null,
+    [visualSession],
+  );
+
+  useEffect(() => {
+    if (analyzing) {
+      setAnalysisOpen(true);
+    }
+  }, [analyzing]);
 
   useEffect(() => {
     if (preferredAgentFilter) {
@@ -475,6 +509,12 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
       Icon: Archive,
     },
     {
+      id: 'folder',
+      label: 'Upload project folder',
+      subtitle: 'Select an entire directory tree',
+      Icon: FolderUp,
+    },
+    {
       id: 'files',
       label: 'Upload individual files',
       subtitle: 'Select one or multiple code files',
@@ -500,28 +540,6 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     },
   ];
 
-  if (files.length === 0) {
-    return (
-      <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-transparent">
-        <InitialWorkspaceHero
-          onImportGitHub={() => onTriggerImport('github')}
-          onUploadFiles={(fileList) => {
-            if (onUploadFiles) onUploadFiles(fileList);
-            else onTriggerImport('files');
-          }}
-          uploadProgress={uploadProgress}
-          uploadNotice={uploadNotice}
-          onDismissUploadNotice={onDismissUploadNotice}
-          onStartDemoReview={(focus) => onRunDemoReview?.(focus)}
-          onOpenPasteCode={() => onTriggerImport('paste')}
-          onOpenVoiceMode={() => onOpenVoiceMode?.()}
-          onOpenVoiceSettings={() => onOpenVoiceSettings?.()}
-          onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
-        />
-      </section>
-    );
-  }
-
   const pipelineStatus = analyzing
     ? { label: 'Analyzing', tone: 'text-sky-600 dark:text-sky-300 border-sky-500/30 bg-sky-500/10' }
     : demoLoading
@@ -532,11 +550,48 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           ? { label: 'Completed', tone: 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10' }
           : { label: 'Ready', tone: 'text-zinc-600 dark:text-[#9BA4B0] border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22]' };
 
+  const visualOverlay = visualSession?.active ? (
+    <EndgameDisintegrationOverlay
+      session={visualSession}
+      onCancel={() => onCancelVisualSession?.()}
+      onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
+    />
+  ) : null;
+
+  if (files.length === 0) {
+    return (
+      <div className="relative flex flex-col h-full min-h-0 bg-transparent overflow-hidden">
+        <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-transparent">
+          <InitialWorkspaceHero
+            user={user}
+            isProcessingUpload={isProcessingUpload}
+            processingStatusLabel={processingStatusLabel}
+            onImportGitHub={() => onTriggerImport('github')}
+            onUploadFiles={(fileList) => {
+              if (onUploadFiles) onUploadFiles(fileList);
+              else onTriggerImport('files');
+            }}
+            uploadProgress={uploadProgress}
+            uploadNotice={uploadNotice}
+            onDismissUploadNotice={onDismissUploadNotice}
+            onStartDemoReview={(focus) => onRunDemoReview?.(focus)}
+            onOpenPasteCode={() => onTriggerImport('paste')}
+            onOpenVoiceMode={() => onOpenVoiceMode?.()}
+            onOpenVoiceSettings={() => onOpenVoiceSettings?.()}
+            onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
+          />
+        </section>
+        {visualOverlay}
+      </div>
+    );
+  }
+
   return (
-    <section
-      aria-label="Code Workspace"
-      className="flex flex-col h-full min-h-0 bg-white dark:bg-[#0B0D10]"
-    >
+    <div className="relative flex flex-col h-full min-h-0 bg-transparent overflow-hidden">
+      <section
+        aria-label="Code Workspace"
+        className="flex flex-col h-full min-h-0 bg-white dark:bg-[#0B0D10]"
+      >
       {/* Top Studio Action Bar */}
       <div className="px-3 py-2 border-b border-zinc-200/80 dark:border-[#272D36] bg-zinc-50/90 dark:bg-[#111419] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="flex items-center gap-2 min-w-0">
@@ -845,6 +900,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               demoLoading={demoLoading}
               report={report}
               analysisError={analysisError}
+              liveStream={liveStream}
             />
           )}
         </div>
@@ -1168,7 +1224,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             )}
 
             {analyzing ? (
-              <div className="p-3.5 overflow-y-auto">
+              <div className="p-3.5 overflow-y-auto space-y-3">
                 <ProjectAnalysisPipeline
                   uploadProgress={uploadProgress}
                   fileCount={files.length}
@@ -1176,7 +1232,62 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   demoLoading={demoLoading}
                   report={report}
                   analysisError={analysisError}
+                  liveStream={liveStream}
                 />
+
+                {liveStream && liveStream.liveFindings.length > 0 && (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-zinc-600 dark:text-[#9BA4B0]">
+                      <span>Live detected issues ({liveStream.liveFindings.length})</span>
+                      <span>Click any finding to inspect in editor</span>
+                    </div>
+                    <div className="divide-y divide-zinc-200/70 dark:divide-[#272D36] rounded-xl border border-zinc-200/80 dark:border-[#272D36] bg-white/80 dark:bg-[#111419]/85 overflow-hidden">
+                      {liveStream.liveFindings.map((finding) => {
+                        const accentClass =
+                          finding.agent === 'security'
+                            ? 'border-l-2 border-l-rose-500/80'
+                            : finding.agent === 'performance'
+                              ? 'border-l-2 border-l-sky-500/80'
+                              : 'border-l-2 border-l-emerald-500/80';
+                        return (
+                          <div
+                            key={finding.id}
+                            onClick={() => onSelectFinding(finding)}
+                            className={`px-3 py-2.5 cursor-pointer hover:bg-zinc-100/80 dark:hover:bg-[#171B22] transition-colors prism-finding-card-reveal ${accentClass}`}
+                          >
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${SEVERITY_PILL[finding.severity]}`}
+                              >
+                                {finding.severity}
+                              </span>
+                              <span className="text-[10px] font-medium uppercase px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0]">
+                                {finding.agent}
+                              </span>
+                              <span className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
+                                {finding.title}
+                              </span>
+                              <span className="text-[11px] font-mono-dev text-zinc-500 dark:text-[#9BA4B0]">
+                                {finding.filePath}:{finding.startLine}
+                              </span>
+                            </div>
+                            <p className="text-[11.5px] text-zinc-600 dark:text-[#F4F6F8]/85 mt-1 leading-relaxed">
+                              {finding.explanation || finding.description}
+                            </p>
+                            {finding.recommendation && (
+                              <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] mt-1">
+                                <strong className="font-medium text-zinc-800 dark:text-[#F4F6F8]">
+                                  Recommended Fix:
+                                </strong>{' '}
+                                {finding.recommendation}
+                              </p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             ) : !report ? (
               <div className="px-4 py-5 text-xs text-zinc-500 dark:text-[#9BA4B0] text-center space-y-2">
@@ -1597,11 +1708,19 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                             : 'border-zinc-300 dark:border-[#272D36] text-zinc-600 dark:text-[#9BA4B0]';
                       const hasSecurityTone =
                         finding.agent === 'security' || finding.severity === 'critical';
+                      const agentAccent =
+                        finding.agent === 'security'
+                          ? 'border-l-2 border-l-rose-500/75'
+                          : finding.agent === 'performance'
+                            ? 'border-l-2 border-l-sky-500/75'
+                            : finding.agent === 'quality'
+                              ? 'border-l-2 border-l-emerald-500/75'
+                              : '';
                       return (
                         <div
                           key={finding.id}
                           onClick={() => onSelectFinding(finding)}
-                          className={`px-3.5 py-3 transition-colors cursor-pointer ${
+                          className={`px-3.5 py-3 transition-colors cursor-pointer prism-finding-card-reveal ${agentAccent} ${
                             isSel
                               ? hasSecurityTone
                                 ? 'bg-rose-500/[0.08] ring-1 ring-inset ring-rose-500/25'
@@ -1967,6 +2086,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         </div>
       )}
-    </section>
+      </section>
+      {visualOverlay}
+    </div>
   );
 };

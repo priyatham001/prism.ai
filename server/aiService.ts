@@ -198,6 +198,12 @@ export function createAiRequestId(): string {
  * passwords, prompts, attachments, or source code content.
  */
 export function logAiDiagnostic(diag: AiRequestDiagnostics): void {
+  if (
+    (!diag.errorCategory && diag.httpStatus >= 200 && diag.httpStatus < 400) ||
+    diag.errorCategory === 'CLIENT_ABORTED'
+  ) {
+    return;
+  }
   const line = JSON.stringify({
     event: 'prism_ai_diagnostic',
     requestId: diag.requestId,
@@ -210,11 +216,7 @@ export function logAiDiagnostic(diag: AiRequestDiagnostics): void {
     errorCategory: diag.errorCategory,
     responseReceived: diag.responseReceived,
   });
-  if (diag.errorCategory) {
-    console.warn(line);
-  } else {
-    console.info(line);
-  }
+  console.warn(line);
 }
 
 export function getConfiguredApiKey(): string | null {

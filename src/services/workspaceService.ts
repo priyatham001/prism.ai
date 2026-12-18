@@ -11,6 +11,7 @@ import type {
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
+  CodeAnalyzeStreamEvent,
   CodeFinding,
   CodeFixSuggestion,
   CodeProjectFile,
@@ -401,6 +402,125 @@ export async function runCodeAnalysis(
     },
   );
   return data.report;
+}
+
+export async function streamCodeAnalysis(
+  payload: {
+    files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
+    sourceLabel?: string;
+    includeAiSummary?: boolean;
+  },
+  options?: {
+    signal?: AbortSignal;
+    onEvent?: (event: CodeAnalyzeStreamEvent) => void;
+  },
+): Promise<CodeReviewReport> {
+  const callerSignal = options?.signal;
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 65_000);
+
+  const onCallerAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+  }
+
+  try {
+    const authHeader = await resolveAuthHeader();
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'text/event-stream',
+    };
+    if (authHeader) {
+      headers['Authorization'] = authHeader;
+    }
+
+    const resp = await fetch(apiUrl('/api/code/analyze/stream'), {
+      method: 'POST',
+      credentials: 'include',
+      signal: controller.signal,
+      headers,
+      body: JSON.stringify(payload),
+    });
+
+    if (!resp.ok) {
+      let msg = `Code review stream failed (HTTP ${resp.status}).`;
+      try {
+        const json = (await resp.json()) as { error?: string };
+        if (json?.error) msg = json.error;
+      } catch {
+        // ignore parse failure
+      }
+      throw new WorkspaceApiError(msg, resp.status);
+    }
+
+    const contentType = resp.headers.get('content-type') || '';
+    if (!contentType.includes('text/event-stream') || !resp.body) {
+      const json = (await resp.json()) as { ok?: boolean; report?: CodeReviewReport; error?: string };
+      if (json.report) {
+        options?.onEvent?.({ type: 'complete', report: json.report });
+        return json.report;
+      }
+      throw new WorkspaceApiError(json.error || 'Analysis stream returned no report.', resp.status);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let finalReport: CodeReviewReport | null = null;
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+
+      const chunks = buffer.split(/\r?\n\r?\n/);
+      buffer = chunks.pop() || '';
+
+      for (const chunk of chunks) {
+        const dataLines = chunk
+          .split(/\r?\n/)
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim())
+          .filter(Boolean);
+        for (const rawJson of dataLines) {
+          let parsed: CodeAnalyzeStreamEvent | null = null;
+          try {
+            parsed = JSON.parse(rawJson) as CodeAnalyzeStreamEvent;
+          } catch {
+            continue;
+          }
+          if (!parsed) continue;
+          options?.onEvent?.(parsed);
+          if (parsed.type === 'complete') {
+            finalReport = parsed.report;
+          } else if (parsed.type === 'error') {
+            throw new WorkspaceApiError(parsed.error || 'Code review scan failed.', 500);
+          }
+        }
+      }
+    }
+
+    if (finalReport) {
+      return finalReport;
+    }
+
+    return await runCodeAnalysis(payload, callerSignal);
+  } catch (err) {
+    if (timedOut) {
+      throw new WorkspaceApiError('Code analysis timed out. Please retry.', 504, 'AI_TIMEOUT', {
+        retryable: true,
+      });
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
 }
 
 export async function publishGitHubPrReview(payload: {

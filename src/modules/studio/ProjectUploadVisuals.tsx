@@ -13,9 +13,12 @@ import {
 } from 'lucide-react';
 import type {
   AgentExecutionSummary,
+  CodeAnalyzeStreamAgent,
+  CodeFinding,
   CodeProjectFile,
   CodeReviewReport,
 } from '../../types/contracts';
+import type { EndgameVisualSession } from './uploadMetadata';
 import {
   collectDroppedFilesFromDataTransfer,
   type UploadProgressState,
@@ -443,11 +446,19 @@ interface PipelineStageItem {
   status: StageStatus;
 }
 
+export interface LiveAgentStreamState {
+  activeAgents: CodeAnalyzeStreamAgent[];
+  completedAgents: EndgameVisualSession['completedAgents'];
+  liveFindings: CodeFinding[];
+}
+
 function mapAgentStatusToStage(
+  agentKey: 'dependencies' | 'security' | 'performance' | 'quality',
   agentSummary: AgentExecutionSummary | undefined,
   analyzing: boolean,
   hasReport: boolean,
   analysisError: string | null,
+  liveStream: LiveAgentStreamState | null | undefined,
   fallbackActiveLabel: string,
   fallbackDoneLabel: string,
 ): { status: StageStatus; detail: string } {
@@ -455,6 +466,38 @@ function mapAgentStatusToStage(
     return { status: 'error', detail: 'Halted due to analysis error' };
   }
   if (analyzing) {
+    const streamCompleted = liveStream?.completedAgents?.[agentKey];
+    if (streamCompleted) {
+      if (streamCompleted.status === 'failed') {
+        return {
+          status: 'error',
+          detail: streamCompleted.error || 'Agent execution returned an error',
+        };
+      }
+      const count = streamCompleted.findingsCount ?? 0;
+      const ms = streamCompleted.durationMs ? ` · ${streamCompleted.durationMs}ms` : '';
+      return {
+        status: 'completed',
+        detail: `${count} real ${count === 1 ? 'finding' : 'findings'}${ms}`,
+      };
+    }
+    if (liveStream?.activeAgents?.includes(agentKey)) {
+      return { status: 'active', detail: fallbackActiveLabel };
+    }
+    if (agentKey !== 'dependencies') {
+      const staticDone = liveStream?.completedAgents?.static;
+      if (staticDone && liveStream?.activeAgents?.includes('coordinator')) {
+        const count =
+          liveStream.liveFindings.filter((f) => f.agent === agentKey).length;
+        return {
+          status: 'completed',
+          detail: `${count} real ${count === 1 ? 'finding' : 'findings'} · Consolidating`,
+        };
+      }
+      if (liveStream?.activeAgents?.includes('static')) {
+        return { status: 'active', detail: fallbackActiveLabel };
+      }
+    }
     return { status: 'active', detail: fallbackActiveLabel };
   }
   if (agentSummary) {
@@ -484,6 +527,7 @@ interface ProjectAnalysisPipelineProps {
   demoLoading?: boolean;
   report: CodeReviewReport | null;
   analysisError: string | null;
+  liveStream?: LiveAgentStreamState | null;
 }
 
 export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = ({
@@ -493,10 +537,27 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
   demoLoading = false,
   report,
   analysisError,
+  liveStream = null,
 }) => {
   const uploadingActive = Boolean(uploadProgress?.active);
   const uploadPct = uploadProgress?.percent ?? 0;
   const hasReport = Boolean(report);
+
+  const findingsByAgent = useMemo(() => {
+    const sourceFindings = report?.findings || liveStream?.liveFindings || [];
+    const counts = {
+      security: 0,
+      performance: 0,
+      quality: 0,
+      dependencies: 0,
+    };
+    for (const f of sourceFindings) {
+      if (f.agent in counts) {
+        counts[f.agent as keyof typeof counts] += 1;
+      }
+    }
+    return counts;
+  }, [liveStream?.liveFindings, report?.findings]);
 
   const stages: PipelineStageItem[] = useMemo(() => {
     const depAgent = report?.agentStatuses?.find((a) => a.agent === 'dependencies');
@@ -523,34 +584,42 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
           : 'pending';
 
     const depMapped = mapAgentStatusToStage(
+      'dependencies',
       depAgent,
       analyzing,
       hasReport,
       analysisError,
+      liveStream,
       'Checking package manifests & OSV advisories...',
       'Dependency graph & advisories inspected',
     );
     const secMapped = mapAgentStatusToStage(
+      'security',
       secAgent,
       analyzing,
       hasReport,
       analysisError,
+      liveStream,
       'Scanning vulnerabilities, secrets & injection sinks...',
       'Security audit completed',
     );
     const perfMapped = mapAgentStatusToStage(
+      'performance',
       perfAgent,
       analyzing,
       hasReport,
       analysisError,
+      liveStream,
       'Evaluating complexity, I/O loops & memory paths...',
       'Performance review completed',
     );
     const qualMapped = mapAgentStatusToStage(
+      'quality',
       qualAgent,
       analyzing,
       hasReport,
       analysisError,
+      liveStream,
       'Checking maintainability, types & edge cases...',
       'Quality verification completed',
     );
@@ -558,7 +627,13 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
     const workspaceReady: { status: StageStatus; detail: string } = analysisError && !hasReport
       ? { status: 'error', detail: analysisError }
       : analyzing
-        ? { status: 'pending', detail: 'Pending agent consolidation' }
+        ? {
+            status: 'pending',
+            detail:
+              (liveStream?.liveFindings?.length || 0) > 0
+                ? `${liveStream!.liveFindings.length} real findings streaming...`
+                : 'Pending agent consolidation',
+          }
         : hasReport && fileCount > 0
           ? {
               status: 'completed',
@@ -611,11 +686,24 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
         ...workspaceReady,
       },
     ];
-  }, [analysisError, analyzing, demoLoading, fileCount, hasReport, report, uploadPct, uploadProgress?.label, uploadingActive]);
+  }, [
+    analysisError,
+    analyzing,
+    demoLoading,
+    fileCount,
+    hasReport,
+    liveStream,
+    report,
+    uploadPct,
+    uploadProgress?.label,
+    uploadingActive,
+  ]);
 
   const completedCount = stages.filter((s) => s.status === 'completed').length;
   const anyError = stages.some((s) => s.status === 'error');
   const allComplete = hasReport && !analyzing && !anyError;
+  const coordinatorRunning = analyzing || Boolean(liveStream?.activeAgents?.includes('coordinator'));
+  const totalLiveOrFinal = report ? report.findings.length : liveStream?.liveFindings?.length || 0;
 
   return (
     <div
@@ -661,9 +749,71 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
         </span>
       </div>
 
+      {/* Subtle Coordinator Connection Strip linking active specialist agents */}
+      {(analyzing || hasReport) && (
+        <div className="relative z-10 mb-2.5 rounded-lg border border-zinc-200/75 dark:border-[#272D36] bg-white/70 dark:bg-[#10141C]/80 px-2.5 py-1.5 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-300 shrink-0">
+              Coordinator
+            </span>
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 120 12"
+              className="w-16 sm:w-24 h-3 shrink-0 overflow-visible"
+              preserveAspectRatio="none"
+            >
+              <line
+                x1="0"
+                y1="6"
+                x2="120"
+                y2="6"
+                stroke={allComplete ? '#34d399' : '#38bdf8'}
+                strokeOpacity={coordinatorRunning ? '0.85' : '0.45'}
+                strokeWidth="1.5"
+                className={coordinatorRunning ? 'prism-coordinator-flow-line' : undefined}
+              />
+              <circle cx="4" cy="6" r="2.2" fill="#f43f5e" />
+              <circle cx="44" cy="6" r="2.2" fill="#38bdf8" />
+              <circle cx="84" cy="6" r="2.2" fill="#34d399" />
+              <circle cx="116" cy="6" r="2.5" fill="#818cf8" />
+            </svg>
+            <span className="text-[10.5px] text-zinc-600 dark:text-[#9BA4B0] truncate">
+              {allComplete
+                ? `Consolidated ${totalLiveOrFinal} real ${totalLiveOrFinal === 1 ? 'finding' : 'findings'}`
+                : totalLiveOrFinal > 0
+                  ? `Correlating ${totalLiveOrFinal} streamed ${totalLiveOrFinal === 1 ? 'finding' : 'findings'}...`
+                  : 'Synchronizing specialist agent pipelines...'}
+            </span>
+          </div>
+          <div className="hidden sm:flex items-center gap-1.5 text-[10px] shrink-0 tabular-nums">
+            <span className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300">
+              Sec {findingsByAgent.security}
+            </span>
+            <span className="px-1.5 py-0.5 rounded border border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300">
+              Perf {findingsByAgent.performance}
+            </span>
+            <span className="px-1.5 py-0.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">
+              Qual {findingsByAgent.quality}
+            </span>
+          </div>
+        </div>
+      )}
+
       <ol className="relative z-10 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
         {stages.map((stage) => {
-          const cardTone =
+          const agentCount =
+            stage.id === 'security'
+              ? findingsByAgent.security
+              : stage.id === 'performance'
+                ? findingsByAgent.performance
+                : stage.id === 'quality'
+                  ? findingsByAgent.quality
+                  : stage.id === 'dependencies'
+                    ? findingsByAgent.dependencies
+                    : 0;
+
+          let agentMotionClass = '';
+          let cardTone =
             stage.status === 'error'
               ? 'border-rose-500/35 bg-rose-500/10 text-rose-800 dark:text-rose-200'
               : stage.status === 'completed'
@@ -672,27 +822,84 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
                   ? 'border-sky-500/45 bg-sky-500/10 text-sky-900 dark:text-sky-100'
                   : 'border-zinc-200/75 dark:border-[#272D36] bg-white/50 dark:bg-[#111419]/65 text-zinc-500 dark:text-[#9BA4B0]';
 
+          if (stage.id === 'security') {
+            if (stage.status === 'active') {
+              agentMotionClass = 'prism-agent-security-scan';
+              cardTone =
+                'border-rose-500/45 bg-gradient-to-r from-rose-500/12 via-cyan-500/10 to-sky-500/12 text-rose-900 dark:text-rose-100';
+            } else if (agentCount > 0) {
+              agentMotionClass = 'prism-agent-security-alert';
+              cardTone =
+                'border-rose-500/45 bg-rose-500/[0.08] text-rose-950 dark:text-rose-100';
+            }
+          } else if (stage.id === 'performance') {
+            if (stage.status === 'active') {
+              agentMotionClass = 'prism-agent-performance-wave';
+              cardTone =
+                'border-sky-500/50 bg-sky-500/12 text-sky-950 dark:text-sky-100';
+            } else if (agentCount > 0) {
+              agentMotionClass = 'prism-agent-performance-alert';
+              cardTone =
+                'border-sky-500/45 bg-sky-500/[0.08] text-sky-950 dark:text-sky-100';
+            }
+          } else if (stage.id === 'quality') {
+            if (stage.status === 'active') {
+              agentMotionClass = 'prism-agent-quality-scan';
+              cardTone =
+                'border-emerald-500/45 bg-emerald-500/10 text-emerald-950 dark:text-emerald-100';
+            } else if (stage.status === 'completed' && agentCount === 0) {
+              agentMotionClass = 'prism-agent-quality-clean';
+            }
+          }
+
           return (
             <li
               key={stage.id}
               data-stage-id={stage.id}
               data-stage-status={stage.status}
-              className={`rounded-lg border px-2.5 py-2 flex items-start gap-2 transition-colors ${cardTone}`}
+              className={`rounded-lg border px-2.5 py-2 flex items-start gap-2 transition-colors ${cardTone} ${agentMotionClass}`}
             >
               <span className="mt-0.5 shrink-0">
                 {stage.status === 'completed' ? (
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 prism-confirm-pop" />
+                  agentCount > 0 && stage.id === 'security' ? (
+                    <ShieldAlert className="w-3.5 h-3.5 text-rose-500 prism-confirm-pop" />
+                  ) : (
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 prism-confirm-pop" />
+                  )
                 ) : stage.status === 'active' ? (
-                  <Loader2 className="w-3.5 h-3.5 text-sky-500 animate-spin" />
+                  <Loader2
+                    className={`w-3.5 h-3.5 animate-spin ${
+                      stage.id === 'security'
+                        ? 'text-rose-500'
+                        : stage.id === 'quality'
+                          ? 'text-emerald-500'
+                          : 'text-sky-500'
+                    }`}
+                  />
                 ) : stage.status === 'error' ? (
                   <AlertTriangle className="w-3.5 h-3.5 text-rose-500" />
                 ) : (
                   <Circle className="w-3.5 h-3.5 opacity-45" />
                 )}
               </span>
-              <span className="min-w-0">
-                <span className="block text-[11px] font-medium leading-tight truncate">
-                  {stage.label}
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center justify-between gap-1.5">
+                  <span className="text-[11px] font-medium leading-tight truncate">
+                    {stage.label}
+                  </span>
+                  {agentCount > 0 && (
+                    <span
+                      className={`text-[9.5px] font-semibold px-1 rounded tabular-nums shrink-0 ${
+                        stage.id === 'security'
+                          ? 'bg-rose-500/20 text-rose-700 dark:text-rose-200'
+                          : stage.id === 'performance'
+                            ? 'bg-sky-500/20 text-sky-700 dark:text-sky-200'
+                            : 'bg-emerald-500/20 text-emerald-700 dark:text-emerald-200'
+                      }`}
+                    >
+                      {agentCount}
+                    </span>
+                  )}
                 </span>
                 <span className="block text-[10px] opacity-80 mt-0.5 truncate" title={stage.detail}>
                   {stage.detail}

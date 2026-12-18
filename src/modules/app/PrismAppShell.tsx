@@ -95,7 +95,7 @@ import {
   parseCodeDiff,
   publishGitHubPrReview,
   requestCodeFix,
-  runCodeAnalysis,
+  streamCodeAnalysis,
   testAdminProvider,
   updateAdminProvider,
   updateSettings,
@@ -109,6 +109,12 @@ import { SettingsView } from '../settings/SettingsView';
 import { TeamDocsView } from '../team/TeamDocsView';
 import { PromptArchiveView } from '../team/PromptArchiveView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
+import {
+  classifyCodeSetUpload,
+  classifyRawUploadEntries,
+  type EndgameVisualSession,
+  type UploadVisualKind,
+} from '../studio/uploadMetadata';
 import { FileExplorerTree } from '../studio/FileExplorerTree';
 import { GitHubImportModal } from '../studio/GitHubImportModal';
 import { GitHubSyncModal } from '../studio/GitHubSyncModal';
@@ -232,20 +238,25 @@ const WORKSPACE_AURORA_PARTICLES: Array<{
   size: string;
   dur: string;
   delay: string;
+  glimmer?: boolean;
   hideOnMobile?: boolean;
 }> = [
-  { left: '10%', top: '22%', size: '2px', dur: '11s', delay: '0s' },
-  { left: '23%', top: '68%', size: '2.5px', dur: '14s', delay: '-3s' },
-  { left: '36%', top: '16%', size: '1.5px', dur: '12s', delay: '-6s', hideOnMobile: true },
-  { left: '51%', top: '76%', size: '2px', dur: '13s', delay: '-2s' },
-  { left: '66%', top: '20%', size: '2.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
-  { left: '79%', top: '60%', size: '2px', dur: '10s', delay: '-4s' },
-  { left: '87%', top: '32%', size: '1.5px', dur: '13s', delay: '-7s', hideOnMobile: true },
-  { left: '17%', top: '46%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
-  { left: '71%', top: '84%', size: '2px', dur: '12s', delay: '-1s', hideOnMobile: true },
-  { left: '44%', top: '32%', size: '2px', dur: '14s', delay: '-9s' },
-  { left: '59%', top: '48%', size: '1.5px', dur: '15s', delay: '-4s', hideOnMobile: true },
-  { left: '31%', top: '86%', size: '2px', dur: '13s', delay: '-6s', hideOnMobile: true },
+  { left: '8%', top: '18%', size: '2px', dur: '11s', delay: '0s', glimmer: true },
+  { left: '16%', top: '74%', size: '2.5px', dur: '14s', delay: '-3s' },
+  { left: '24%', top: '34%', size: '1.5px', dur: '12s', delay: '-5s', hideOnMobile: true },
+  { left: '32%', top: '86%', size: '2px', dur: '13s', delay: '-6s', hideOnMobile: true },
+  { left: '38%', top: '14%', size: '2px', dur: '15s', delay: '-2s', glimmer: true, hideOnMobile: true },
+  { left: '46%', top: '58%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
+  { left: '53%', top: '24%', size: '2.5px', dur: '13s', delay: '-4s', glimmer: true },
+  { left: '61%', top: '78%', size: '2px', dur: '12s', delay: '-1s' },
+  { left: '68%', top: '19%', size: '2px', dur: '14s', delay: '-9s', hideOnMobile: true },
+  { left: '75%', top: '52%', size: '2.5px', dur: '11s', delay: '-7s', glimmer: true },
+  { left: '83%', top: '28%', size: '1.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
+  { left: '90%', top: '71%', size: '2px', dur: '13s', delay: '-3s' },
+  { left: '13%', top: '49%', size: '1.5px', dur: '17s', delay: '-10s', hideOnMobile: true },
+  { left: '58%', top: '41%', size: '2px', dur: '14s', delay: '-6s', hideOnMobile: true },
+  { left: '81%', top: '88%', size: '1.5px', dur: '12s', delay: '-2s', hideOnMobile: true },
+  { left: '28%', top: '62%', size: '2px', dur: '15s', delay: '-11s', glimmer: true },
 ];
 
 const WorkspaceAuroraBackdrop: React.FC = React.memo(() => (
@@ -253,56 +264,67 @@ const WorkspaceAuroraBackdrop: React.FC = React.memo(() => (
     aria-hidden="true"
     className="pointer-events-none absolute inset-0 overflow-hidden select-none z-0"
   >
-    {/* Deep subtle radial base depth */}
+    {/* Deep midnight black ambient vignette & base depth */}
     <div
-      className="absolute inset-0 opacity-30 dark:opacity-100"
+      className="absolute inset-0 opacity-35 dark:opacity-100"
       style={{
         background:
-          'radial-gradient(ellipse 90% 72% at 50% 38%, rgba(15, 23, 42, 0.34) 0%, transparent 74%)',
+          'radial-gradient(ellipse 95% 78% at 50% 34%, rgba(15, 23, 42, 0.48) 0%, rgba(4, 5, 10, 0.85) 55%, rgba(2, 3, 7, 1) 100%)',
       }}
     />
 
-    {/* Aurora Wave A — Royal Blue & Indigo */}
+    {/* Aurora Wave A — Royal Blue & Indigo Fluid Mesh */}
     <div
-      className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[78vw] max-w-[960px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[82px] sm:blur-[118px]"
+      className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[80vw] max-w-[980px] h-[70vh] rounded-full opacity-25 dark:opacity-90 blur-[84px] sm:blur-[122px]"
       style={{
         background:
-          'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.38) 0%, rgba(99, 102, 241, 0.25) 42%, transparent 74%)',
+          'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.36) 0%, rgba(99, 102, 241, 0.24) 44%, transparent 74%)',
       }}
     />
 
-    {/* Aurora Wave B — Violet & Deep Purple */}
+    {/* Aurora Wave B — Violet & Deep Purple Drift */}
     <div
-      className="prism-aurora-layer-b absolute -top-[14%] -right-[14%] w-[74vw] max-w-[900px] h-[68vh] rounded-full opacity-25 dark:opacity-85 blur-[86px] sm:blur-[126px]"
+      className="prism-aurora-layer-b absolute -top-[16%] -right-[14%] w-[76vw] max-w-[920px] h-[70vh] rounded-full opacity-25 dark:opacity-85 blur-[88px] sm:blur-[128px]"
       style={{
         background:
-          'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.34) 0%, rgba(168, 85, 247, 0.22) 44%, transparent 74%)',
+          'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.32) 0%, rgba(168, 85, 247, 0.2) 46%, transparent 76%)',
       }}
     />
 
     {/* Aurora Wave C — Cyan, Indigo & Faint Magenta Whisper */}
     <div
-      className="prism-aurora-layer-c absolute -bottom-[26%] left-[18%] w-[74vw] max-w-[840px] h-[56vh] rounded-full opacity-20 dark:opacity-75 blur-[86px] sm:blur-[122px]"
+      className="prism-aurora-layer-c absolute -bottom-[26%] left-[14%] w-[78vw] max-w-[880px] h-[58vh] rounded-full opacity-20 dark:opacity-80 blur-[86px] sm:blur-[124px]"
       style={{
         background:
-          'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.26) 0%, rgba(79, 70, 229, 0.18) 46%, rgba(217, 70, 239, 0.08) 64%, transparent 78%)',
+          'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.28) 0%, rgba(79, 70, 229, 0.2) 46%, rgba(217, 70, 239, 0.09) 66%, transparent 78%)',
       }}
     />
 
-    {/* Diagonal Fluid Light Curtain */}
+    {/* Fluid Secondary Mesh Node — Subtle Cyan / Magenta Whisper */}
     <div
-      className="prism-aurora-curtain absolute top-[12%] -left-[8%] w-[116%] h-[42vh] rounded-full opacity-20 dark:opacity-55 blur-[92px]"
+      className="prism-aurora-mesh-d absolute top-[24%] right-[8%] w-[56vw] max-w-[680px] h-[52vh] rounded-full opacity-15 dark:opacity-65 blur-[90px] sm:blur-[120px]"
+      style={{
+        background:
+          'radial-gradient(circle at 52% 48%, rgba(34, 211, 238, 0.18) 0%, rgba(168, 85, 247, 0.14) 48%, rgba(236, 72, 153, 0.06) 68%, transparent 80%)',
+      }}
+    />
+
+    {/* Diagonal Fluid Aurora Curtain */}
+    <div
+      className="prism-aurora-curtain absolute top-[10%] -left-[8%] w-[116%] h-[44vh] rounded-full opacity-20 dark:opacity-60 blur-[92px]"
       style={{
         background:
           'linear-gradient(108deg, transparent 10%, rgba(56, 189, 248, 0.16) 32%, rgba(129, 140, 248, 0.2) 52%, rgba(168, 85, 247, 0.15) 72%, transparent 90%)',
       }}
     />
 
-    {/* Subtle Ambient Drifting Particles */}
+    {/* Glowing Ambient Floating & Glimmering Particles */}
     {WORKSPACE_AURORA_PARTICLES.map((p, idx) => (
       <span
         key={idx}
-        className={`prism-studio-particle absolute rounded-full bg-indigo-400/50 dark:bg-sky-200/75 shadow-[0_0_8px_rgba(129,140,248,0.6)] ${
+        className={`${
+          p.glimmer ? 'prism-studio-particle--glimmer' : 'prism-studio-particle'
+        } absolute rounded-full bg-indigo-400/55 dark:bg-sky-200/80 shadow-[0_0_9px_rgba(129,140,248,0.7)] ${
           p.hideOnMobile ? 'hidden sm:block' : ''
         }`}
         style={
@@ -422,12 +444,41 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [diffLoading, setDiffLoading] = useState(false);
   const [diffError, setDiffError] = useState<string | null>(null);
   const [openProjectModalOpen, setOpenProjectModalOpen] = useState(false);
+  const [visualSession, setVisualSession] = useState<EndgameVisualSession | null>(null);
+  const [activeTaskCount, setActiveTaskCount] = useState(0);
+  const [processingStatusLabel, setProcessingStatusLabel] = useState<string | null>(null);
 
   const zipInputRef = useRef<HTMLInputElement | null>(null);
+  const folderInputRef = useRef<HTMLInputElement | null>(null);
   const filesInputRef = useRef<HTMLInputElement | null>(null);
   const modelMenuRef = useRef<HTMLDivElement | null>(null);
   const guestRecoveryAttemptedRef = useRef(false);
   const repairBatchAbortRef = useRef<AbortController | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const activeOperationIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const el = folderInputRef.current;
+    if (el) {
+      el.setAttribute('webkitdirectory', '');
+      el.setAttribute('directory', '');
+    }
+  }, []);
+
+  const beginBackgroundTask = useCallback((label: string) => {
+    setActiveTaskCount((prev) => prev + 1);
+    setProcessingStatusLabel(label);
+  }, []);
+
+  const endBackgroundTask = useCallback(() => {
+    setActiveTaskCount((prev) => {
+      const next = Math.max(0, prev - 1);
+      if (next === 0) {
+        setProcessingStatusLabel(null);
+      }
+      return next;
+    });
+  }, []);
 
   const loadWorkspaceData = useCallback(async () => {
     setWorkspaceError(null);
@@ -564,6 +615,159 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [activeFilePath],
   );
 
+  const executeStreamingAnalysis = useCallback(
+    async (params: {
+      opId: string;
+      files: CodeProjectFile[];
+      label: string;
+    }) => {
+      const { opId, files, label } = params;
+      scanAbortRef.current?.abort();
+      const controller = new AbortController();
+      scanAbortRef.current = controller;
+      activeOperationIdRef.current = opId;
+
+      setAnalyzingCode(true);
+      setAnalysisError(null);
+      beginBackgroundTask('Running multi-agent analysis...');
+
+      try {
+        const rep = await streamCodeAnalysis(
+          {
+            files: files.map((f) => ({
+              path: f.path,
+              content: f.content,
+              changed: f.changed,
+              ...(f.changedLines ? { changedLines: f.changedLines } : {}),
+            })),
+            sourceLabel: label,
+            includeAiSummary: true,
+          },
+          {
+            signal: controller.signal,
+            onEvent: (ev) => {
+              if (activeOperationIdRef.current !== opId) return;
+              if (ev.type === 'started') {
+                setVisualSession((prev) =>
+                  prev && prev.operationId === opId
+                    ? { ...prev, stagePhase: 'analyzing' }
+                    : prev,
+                );
+              } else if (ev.type === 'agent_stage') {
+                setVisualSession((prev) => {
+                  if (!prev || prev.operationId !== opId) return prev;
+                  if (ev.phase === 'started') {
+                    const nextActive = prev.activeAgents.includes(ev.agent)
+                      ? prev.activeAgents
+                      : [...prev.activeAgents, ev.agent];
+                    return {
+                      ...prev,
+                      stagePhase: 'analyzing',
+                      activeAgents: nextActive,
+                    };
+                  }
+                  const nextActive = prev.activeAgents.filter((a) => a !== ev.agent);
+                  return {
+                    ...prev,
+                    activeAgents: nextActive,
+                    completedAgents: {
+                      ...prev.completedAgents,
+                      [ev.agent]: {
+                        status: ev.status || 'completed',
+                        durationMs: ev.durationMs,
+                        findingsCount: ev.findingsCount,
+                        provider: ev.provider,
+                        model: ev.model,
+                        error: ev.error,
+                      },
+                    },
+                  };
+                });
+              } else if (ev.type === 'findings_batch') {
+                setVisualSession((prev) => {
+                  if (!prev || prev.operationId !== opId) return prev;
+                  const seen = new Set(prev.liveFindings.map((f) => f.id));
+                  const added = ev.findings.filter((f) => !seen.has(f.id));
+                  if (added.length === 0) return prev;
+                  return {
+                    ...prev,
+                    liveFindings: [...prev.liveFindings, ...added],
+                  };
+                });
+              } else if (ev.type === 'complete') {
+                setVisualSession((prev) =>
+                  prev && prev.operationId === opId
+                    ? {
+                        ...prev,
+                        stagePhase: 'completed',
+                        activeAgents: [],
+                        liveFindings: ev.report.findings,
+                        finalReport: ev.report,
+                      }
+                    : prev,
+                );
+              } else if (ev.type === 'error') {
+                setVisualSession((prev) =>
+                  prev && prev.operationId === opId
+                    ? {
+                        ...prev,
+                        stagePhase: 'error',
+                        activeAgents: [],
+                        errorMessage: ev.error,
+                      }
+                    : prev,
+                );
+              }
+            },
+          },
+        );
+
+        if (activeOperationIdRef.current !== opId) return;
+        setCodeReport(rep);
+        if (rep.findings[0]) {
+          setSelectedFinding(rep.findings[0]);
+          openFileTab(rep.findings[0].filePath, rep.findings[0].startLine);
+        }
+        setVisualSession((prev) =>
+          prev && prev.operationId === opId
+            ? {
+                ...prev,
+                stagePhase: 'completed',
+                activeAgents: [],
+                liveFindings: rep.findings,
+                finalReport: rep,
+              }
+            : prev,
+        );
+        refreshSummaryAndLists();
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+          return;
+        }
+        const msg = err instanceof Error ? err.message : 'Unable to scan workspace files.';
+        if (activeOperationIdRef.current === opId) {
+          setAnalysisError(msg);
+          setVisualSession((prev) =>
+            prev && prev.operationId === opId
+              ? {
+                  ...prev,
+                  stagePhase: 'error',
+                  activeAgents: [],
+                  errorMessage: msg,
+                }
+              : prev,
+          );
+        }
+      } finally {
+        if (activeOperationIdRef.current === opId) {
+          setAnalyzingCode(false);
+        }
+        endBackgroundTask();
+      }
+    },
+    [beginBackgroundTask, endBackgroundTask, openFileTab, refreshSummaryAndLists],
+  );
+
   const loadCodeSetIntoWorkspace = useCallback(
     async (
       nextFiles: CodeProjectFile[],
@@ -571,6 +775,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       ghMeta: GitHubImportMetadata | null,
       autoScan = true,
       nextOriginals?: CodeProjectFile[],
+      visualOverride?: {
+        operationId?: string;
+        uploadKind?: UploadVisualKind;
+        objectTitle?: string;
+        objectSubtitle?: string;
+        branchName?: string;
+        previewFileNames?: string[];
+      },
     ) => {
       const snapshotOriginals = (nextOriginals ?? nextFiles).map((f) => ({ ...f, changed: false }));
       setOriginalCodeFiles(snapshotOriginals);
@@ -597,63 +809,98 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setMobileNavOpen(false);
 
       if (autoScan && nextFiles.length > 0) {
-        setAnalyzingCode(true);
-        try {
-          const rep = await runCodeAnalysis({
-            files: nextFiles.map((f) => ({
-              path: f.path,
-              content: f.content,
-              changed: f.changed,
-              ...(f.changedLines ? { changedLines: f.changedLines } : {}),
-            })),
-            sourceLabel: label,
-            includeAiSummary: true,
-          });
-          setCodeReport(rep);
-          if (rep.findings[0]) {
-            setSelectedFinding(rep.findings[0]);
-            openFileTab(rep.findings[0].filePath, rep.findings[0].startLine);
+        const opId =
+          visualOverride?.operationId ||
+          `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const classified = classifyCodeSetUpload({
+          files: nextFiles,
+          sourceLabel: label,
+          githubMeta: ghMeta,
+          explicitKind: visualOverride?.uploadKind,
+          explicitTitle: visualOverride?.objectTitle,
+          explicitSubtitle: visualOverride?.objectSubtitle,
+        });
+
+        activeOperationIdRef.current = opId;
+        setVisualSession((prev) => {
+          if (prev && prev.operationId === opId) {
+            return {
+              ...prev,
+              active: true,
+              uploadKind: classified.uploadKind,
+              objectTitle: classified.objectTitle,
+              objectSubtitle: classified.objectSubtitle,
+              branchName: visualOverride?.branchName || classified.branchName,
+              previewFileNames:
+                visualOverride?.previewFileNames || classified.previewFileNames,
+              files: nextFiles,
+              stagePhase: 'analyzing',
+              errorMessage: null,
+            };
           }
-          refreshSummaryAndLists();
-        } catch (err) {
-          setAnalysisError(err instanceof Error ? err.message : 'Unable to scan workspace files.');
-        } finally {
-          setAnalyzingCode(false);
-        }
+          return {
+            operationId: opId,
+            active: true,
+            uploadKind: classified.uploadKind,
+            objectTitle: classified.objectTitle,
+            objectSubtitle: classified.objectSubtitle,
+            branchName: visualOverride?.branchName || classified.branchName,
+            previewFileNames:
+              visualOverride?.previewFileNames || classified.previewFileNames,
+            files: nextFiles,
+            stagePhase: 'analyzing',
+            activeAgents: [],
+            completedAgents: {},
+            liveFindings: [],
+            finalReport: null,
+            errorMessage: null,
+          };
+        });
+
+        await executeStreamingAnalysis({
+          opId,
+          files: nextFiles,
+          label,
+        });
       }
     },
-    [openFileTab, refreshSummaryAndLists],
+    [executeStreamingAnalysis],
   );
 
   const handleRunCodeReview = useCallback(
     async (overrideFiles?: CodeProjectFile[]) => {
       const targetFiles = overrideFiles || codeFiles;
       if (targetFiles.length === 0 || analyzingCode) return;
-      setAnalyzingCode(true);
-      setAnalysisError(null);
-      try {
-        const rep = await runCodeAnalysis({
-          files: targetFiles.map((f) => ({
-            path: f.path,
-            content: f.content,
-            changed: f.changed,
-            ...(f.changedLines ? { changedLines: f.changedLines } : {}),
-          })),
-          sourceLabel,
-          includeAiSummary: true,
-        });
-        setCodeReport(rep);
-        if (rep.findings[0]) {
-          setSelectedFinding(rep.findings[0]);
-        }
-        refreshSummaryAndLists();
-      } catch (err) {
-        setAnalysisError(err instanceof Error ? err.message : 'Code review scan failed.');
-      } finally {
-        setAnalyzingCode(false);
-      }
+      const opId = `scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const classified = classifyCodeSetUpload({
+        files: targetFiles,
+        sourceLabel,
+        githubMeta,
+      });
+      activeOperationIdRef.current = opId;
+      setVisualSession({
+        operationId: opId,
+        active: false,
+        uploadKind: classified.uploadKind,
+        objectTitle: classified.objectTitle,
+        objectSubtitle: classified.objectSubtitle,
+        branchName: classified.branchName,
+        previewFileNames: classified.previewFileNames,
+        files: targetFiles,
+        stagePhase: 'analyzing',
+        activeAgents: [],
+        completedAgents: {},
+        liveFindings: [],
+        finalReport: null,
+        errorMessage: null,
+      });
+      await executeStreamingAnalysis({
+        opId,
+        files: targetFiles,
+        label: sourceLabel,
+      });
     },
-    [analyzingCode, codeFiles, refreshSummaryAndLists, sourceLabel],
+    [analyzingCode, codeFiles, executeStreamingAnalysis, githubMeta, sourceLabel],
   );
 
   const handleRunDemoReview = useCallback(
@@ -663,6 +910,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setActiveTab('workspace');
       setDemoLoading(true);
       setAnalysisError(null);
+      beginBackgroundTask('Preparing demo project...');
       try {
         const demo = await fetchDemoCodeFiles();
         await loadCodeSetIntoWorkspace(demo.files, demo.sourceLabel, null, true);
@@ -670,9 +918,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         setAnalysisError(err instanceof Error ? err.message : 'Unable to load demo code sample.');
       } finally {
         setDemoLoading(false);
+        endBackgroundTask();
       }
     },
-    [analyzingCode, demoLoading, loadCodeSetIntoWorkspace],
+    [analyzingCode, beginBackgroundTask, demoLoading, endBackgroundTask, loadCodeSetIntoWorkspace],
   );
 
   useEffect(() => {
@@ -689,6 +938,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setGithubModalOpen(true);
     } else if (action === 'zip') {
       zipInputRef.current?.click();
+    } else if (action === 'folder') {
+      folderInputRef.current?.click();
     } else if (action === 'files') {
       filesInputRef.current?.click();
     } else if (action === 'paste') {
@@ -699,6 +950,22 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     } else if (action === 'project') {
       setOpenProjectModalOpen(true);
     }
+  }, []);
+
+  const handleCancelVisualSession = useCallback(() => {
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    activeOperationIdRef.current = null;
+    setAnalyzingCode(false);
+    setDemoLoading(false);
+    setUploadProgress(null);
+    setActiveTaskCount(0);
+    setProcessingStatusLabel(null);
+    setVisualSession(null);
+  }, []);
+
+  const handleEnterWorkspaceFromVisual = useCallback(() => {
+    setVisualSession((prev) => (prev ? { ...prev, active: false } : null));
   }, []);
 
   const handleRemoveCodeFile = useCallback(
@@ -770,8 +1037,34 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       ).map((item) => (item instanceof File ? { file: item } : item));
       if (rawEntries.length === 0) return;
 
+      const opId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const rawClassified = classifyRawUploadEntries(rawEntries);
+      activeOperationIdRef.current = opId;
+      beginBackgroundTask(
+        rawClassified.uploadKind === 'zip'
+          ? 'Extracting project archive...'
+          : rawClassified.uploadKind === 'folder'
+            ? 'Preparing uploaded folder...'
+            : 'Uploading files...',
+      );
+
       setAnalysisError(null);
       setUploadNotice(null);
+      setVisualSession({
+        operationId: opId,
+        active: true,
+        uploadKind: rawClassified.uploadKind,
+        objectTitle: rawClassified.objectTitle,
+        objectSubtitle: rawClassified.objectSubtitle,
+        previewFileNames: rawClassified.previewFileNames,
+        files: [],
+        stagePhase: 'preparing',
+        activeAgents: [],
+        completedAgents: {},
+        liveFindings: [],
+        finalReport: null,
+        errorMessage: null,
+      });
 
       const zipEntries = rawEntries.filter((e) => e.file.name.toLowerCase().endsWith('.zip'));
       const sourceEntries = rawEntries.filter((e) => !e.file.name.toLowerCase().endsWith('.zip'));
@@ -782,8 +1075,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
       try {
         for (let z = 0; z < zipEntries.length; z += 1) {
+          if (activeOperationIdRef.current !== opId) return;
           const zFile = zipEntries[z].file;
           const report = await extractFilesFromZipDetailed(zFile, (processed, total, curPath) => {
+            if (activeOperationIdRef.current !== opId) return;
             const pct = Math.round((processed / Math.max(1, total)) * 85);
             setUploadProgress({
               active: true,
@@ -804,7 +1099,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         }
 
         if (sourceEntries.length > 0) {
+          if (activeOperationIdRef.current !== opId) return;
           const report = await readUploadedSourceFilesDetailed(sourceEntries, (processed, total, curPath) => {
+            if (activeOperationIdRef.current !== opId) return;
             const pct = Math.round((processed / Math.max(1, total)) * 85);
             setUploadProgress({
               active: true,
@@ -823,6 +1120,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             else aggregatedFiles.push(f);
           }
         }
+
+        if (activeOperationIdRef.current !== opId) return;
 
         // Replace workspace on clean ZIP-only import into empty or new archive; merge when adding individual files
         const baseList = zipEntries.length > 0 && sourceEntries.length === 0 ? [] : [...codeFiles];
@@ -843,15 +1142,21 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           }
         }
 
+        if (baseList.length === 0) {
+          throw new Error('No inspectable source files were found in the selected upload.');
+        }
+
         const meaningfulSkips = aggregatedSkipped.filter((s) => s.reason !== 'ignored_folder');
         const nextLabel =
           zipEntries.length === 1 && sourceEntries.length === 0
             ? zipEntries[0].file.name.replace(/\.zip$/i, '')
             : codeFiles.length > 0 && !(zipEntries.length > 0 && sourceEntries.length === 0)
               ? sourceLabel
-              : baseList.length === 1
-                ? baseList[0].name
-                : `${baseList.length} Uploaded Files`;
+              : rawClassified.uploadKind === 'folder'
+                ? rawClassified.objectTitle
+                : baseList.length === 1
+                  ? baseList[0].name
+                  : `${baseList.length} Uploaded Files`;
 
         setUploadProgress({
           active: true,
@@ -877,8 +1182,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 title: `Loaded ${addedCount} file(s) into Code Workspace`,
                 detail:
                   totalInputFiles > addedCount
-                    ? `Total workspace files: ${baseList.length} (ignored build/lock assets).`:
-                    `Ready in workspace (${baseList.length} total).`,
+                    ? `Total workspace files: ${baseList.length} (ignored build/lock assets).`
+                    : `Ready in workspace (${baseList.length} total).`,
               },
         );
 
@@ -892,8 +1197,19 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               }
               return baseList.map((f) => origMap.get(f.path) || { ...f, changed: false });
             })();
-        await loadCodeSetIntoWorkspace(baseList, nextLabel, null, true, mergedOriginals);
+
+        await loadCodeSetIntoWorkspace(baseList, nextLabel, null, true, mergedOriginals, {
+          operationId: opId,
+          uploadKind: rawClassified.uploadKind,
+          objectTitle:
+            rawClassified.uploadKind === 'zip' || rawClassified.uploadKind === 'folder'
+              ? rawClassified.objectTitle
+              : nextLabel,
+          objectSubtitle: `${baseList.length} source ${baseList.length === 1 ? 'file' : 'files'}`,
+          previewFileNames: baseList.slice(0, 6).map((f) => f.path),
+        });
       } catch (err) {
+        if (activeOperationIdRef.current !== opId) return;
         const msg = err instanceof Error ? err.message : 'Unable to upload or extract selected files.';
         setAnalysisError(msg);
         setUploadNotice({
@@ -901,14 +1217,35 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           title: 'Upload failed',
           detail: msg,
         });
+        setVisualSession((prev) =>
+          prev && prev.operationId === opId
+            ? { ...prev, stagePhase: 'error', errorMessage: msg }
+            : prev,
+        );
       } finally {
         setUploadProgress(null);
+        endBackgroundTask();
       }
     },
-    [codeFiles, loadCodeSetIntoWorkspace, originalCodeFiles, sourceLabel],
+    [
+      beginBackgroundTask,
+      codeFiles,
+      endBackgroundTask,
+      loadCodeSetIntoWorkspace,
+      originalCodeFiles,
+      sourceLabel,
+    ],
   );
 
   const handleZipSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files;
+    if (!files || files.length === 0) return;
+    const copy = Array.from(files);
+    e.target.value = '';
+    await handleUploadFileList(copy);
+  };
+
+  const handleFolderSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
     if (!files || files.length === 0) return;
     const copy = Array.from(files);
@@ -988,7 +1325,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   : ' loaded.'
               }`,
       });
-      await loadCodeSetIntoWorkspace(files, label, metadata, Boolean(runAnalysisAfter));
+      await loadCodeSetIntoWorkspace(
+        files,
+        label,
+        metadata,
+        Boolean(runAnalysisAfter),
+        undefined,
+        {
+          uploadKind: 'github',
+          objectTitle: `${metadata.owner}/${metadata.repo}`,
+          branchName: metadata.branch,
+        },
+      );
     },
     [loadCodeSetIntoWorkspace],
   );
@@ -1540,6 +1888,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setActiveConversationId(null);
     repairBatchAbortRef.current?.abort();
     repairBatchAbortRef.current = null;
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    activeOperationIdRef.current = null;
+    setVisualSession(null);
+    setAnalyzingCode(false);
+    setActiveTaskCount(0);
+    setProcessingStatusLabel(null);
     setOriginalCodeFiles([]);
     setCodeFiles([]);
     setDirtyPaths([]);
@@ -2676,13 +3031,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
   return (
     <div className="h-[100dvh] w-full bg-white dark:bg-[#05060a] text-zinc-900 dark:text-[#F4F6F8] flex overflow-hidden">
-      {/* Hidden File Inputs for ZIP & Individual File Uploads */}
+      {/* Hidden File Inputs for ZIP, Folder & Individual File Uploads */}
       <input
         ref={zipInputRef}
         type="file"
         multiple
         accept=".zip,application/zip,application/x-zip-compressed"
         onChange={handleZipSelected}
+        className="hidden"
+      />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        onChange={handleFolderSelected}
         className="hidden"
       />
       <input
@@ -2966,6 +3328,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             <div className="flex-1 min-w-0 min-h-0 flex">
               <div className="flex flex-1 min-w-0 min-h-0 flex-col">
                 <CodeEditorPane
+                  user={user}
+                  isProcessingUpload={
+                    activeTaskCount > 0 || Boolean(uploadProgress?.active) || demoLoading
+                  }
+                  processingStatusLabel={processingStatusLabel}
+                  visualSession={visualSession}
+                  onCancelVisualSession={handleCancelVisualSession}
+                  onEnterWorkspaceFromVisual={handleEnterWorkspaceFromVisual}
                   sourceLabel={sourceLabel}
                   githubMeta={githubMeta}
                   files={codeFiles}

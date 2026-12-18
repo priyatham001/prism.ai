@@ -271,6 +271,46 @@ export interface CodeReviewReport {
   dismissedFindingsCount?: number;
 }
 
+export type CodeAnalyzeStreamAgent =
+  | 'static'
+  | 'dependencies'
+  | 'security'
+  | 'performance'
+  | 'quality'
+  | 'coordinator';
+
+export type CodeAnalyzeStreamEvent =
+  | {
+      type: 'started';
+      scanId: string;
+      filesCount: number;
+      sourceLabel: string;
+    }
+  | {
+      type: 'agent_stage';
+      agent: CodeAnalyzeStreamAgent;
+      phase: 'started' | 'completed';
+      status?: AgentExecutionStatus;
+      durationMs?: number;
+      findingsCount?: number;
+      provider?: string;
+      model?: string;
+      error?: string;
+    }
+  | {
+      type: 'findings_batch';
+      agent: CodeAnalyzeStreamAgent;
+      findings: CodeFinding[];
+    }
+  | {
+      type: 'complete';
+      report: CodeReviewReport;
+    }
+  | {
+      type: 'error';
+      error: string;
+    };
+
 export interface GitHubPrPublishCommentInput {
   findingId: string;
   filePath: string;

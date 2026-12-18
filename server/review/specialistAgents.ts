@@ -393,6 +393,12 @@ export async function runSpecialistAiAgents(params: {
   sourceLabel: string;
   signal?: AbortSignal;
   hooks?: ReviewAgentHooks;
+  onAgentProgress?: (event: {
+    agent: ReviewAgentRole;
+    phase: 'started' | 'completed';
+    output?: StandardizedAgentOutput;
+    error?: string;
+  }) => void;
 }): Promise<{
   security: StandardizedAgentOutput;
   performance: StandardizedAgentOutput;
@@ -415,37 +421,39 @@ export async function runSpecialistAiAgents(params: {
   const perfStatic = params.staticFindings.filter((f) => f.agent === 'performance');
   const qualityStatic = params.staticFindings.filter((f) => f.agent === 'quality');
 
+  const trackedRun = async (
+    agent: ReviewAgentRole,
+    domainStaticFindings: CodeFinding[],
+    dependencyAdvisories: DependencyAdvisory[],
+  ) => {
+    params.onAgentProgress?.({ agent, phase: 'started' });
+    try {
+      const output = await runSingleSpecialistAgent({
+        agent,
+        sourceLabel: params.sourceLabel,
+        context,
+        filesByPath,
+        domainStaticFindings,
+        dependencyAdvisories,
+        signal: params.signal,
+        hooks: params.hooks,
+      });
+      params.onAgentProgress?.({ agent, phase: 'completed', output });
+      return output;
+    } catch (err) {
+      params.onAgentProgress?.({
+        agent,
+        phase: 'completed',
+        error: err instanceof Error ? err.message : 'Specialist agent failed.',
+      });
+      throw err;
+    }
+  };
+
   const [secSettled, perfSettled, qualSettled] = await Promise.allSettled([
-    runSingleSpecialistAgent({
-      agent: 'security',
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: securityStatic,
-      dependencyAdvisories: params.dependencyAdvisories,
-      signal: params.signal,
-      hooks: params.hooks,
-    }),
-    runSingleSpecialistAgent({
-      agent: 'performance',
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: perfStatic,
-      dependencyAdvisories: [],
-      signal: params.signal,
-      hooks: params.hooks,
-    }),
-    runSingleSpecialistAgent({
-      agent: 'quality',
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: qualityStatic,
-      dependencyAdvisories: [],
-      signal: params.signal,
-      hooks: params.hooks,
-    }),
+    trackedRun('security', securityStatic, params.dependencyAdvisories),
+    trackedRun('performance', perfStatic, []),
+    trackedRun('quality', qualityStatic, []),
   ]);
 
   const toFailedOutput = (agent: ReviewAgentRole, reason: unknown): StandardizedAgentOutput => ({

@@ -37,7 +37,7 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
   onRunNewScan,
 }) => {
   return (
-    <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-[#fafafa] dark:bg-[#0B0D10]">
+    <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-transparent">
       <div className="max-w-5xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
@@ -160,7 +160,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
         : 'Repository Overview';
 
   return (
-    <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-[#fafafa] dark:bg-[#0B0D10]">
+    <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-transparent">
       <div className="max-w-4xl mx-auto space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
