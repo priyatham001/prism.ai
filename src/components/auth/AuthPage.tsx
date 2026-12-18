@@ -1025,7 +1025,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                     isLight ? 'text-slate-600' : 'text-slate-400'
                   }`}
                 >
-                  Multi-agent code review, live GitHub repository intelligence, and interactive architecture inside one focused studio.
+                  Multi-agent code review, live GitHub repository intelligence, and interactive architecture inside one focused workspace.
                 </p>
               </div>
 

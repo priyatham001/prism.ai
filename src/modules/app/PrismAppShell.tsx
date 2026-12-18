@@ -298,6 +298,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     message: string;
   } | null>(null);
   const [githubModalConnectError, setGithubModalConnectError] = useState<string | null>(null);
+  const [githubModalConnectErrorCode, setGithubModalConnectErrorCode] = useState<string | null>(null);
 
   const [summary, setSummary] = useState<DashboardSummary | null>(null);
   const [projects, setProjects] = useState<PrismProject[]>([]);
@@ -540,9 +541,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       if (!status) return;
       const login = params.get('github_login') || '';
       const errMsg = params.get('github_error') || '';
+      const errCode = params.get('github_error_code') || '';
+      const installationId = params.get('installation_id') || '';
       params.delete('github_connect');
       params.delete('github_login');
       params.delete('github_error');
+      params.delete('github_error_code');
+      params.delete('installation_id');
       const nextSearch = params.toString();
       window.history.replaceState(
         null,
@@ -568,16 +573,24 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   ? `Connected GitHub account @${login}.`
                   : 'GitHub account connected successfully.',
               }
-            : {
-                status: 'error',
-                message: errMsg || 'GitHub authorization could not be completed.',
-              },
+            : status === 'installed'
+              ? {
+                  status: 'success',
+                  message: installationId
+                    ? `GitHub App installation (#${installationId}) updated. Refreshing accessible repositories.`
+                    : 'GitHub App installation updated successfully.',
+                }
+              : {
+                  status: 'error',
+                  message: errMsg || 'GitHub authorization could not be completed.',
+                },
         );
       } else {
         setGithubModalPrMode(false);
         setGithubModalOpen(true);
-        if (status !== 'success') {
+        if (status !== 'success' && status !== 'installed') {
           setGithubModalConnectError(errMsg || 'GitHub authorization could not be completed.');
+          setGithubModalConnectErrorCode(errCode || 'OAUTH_CALLBACK_FAILED');
         }
       }
     } catch {
@@ -3131,7 +3144,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             <button
               type="button"
               onClick={handleStartNewWorkspace}
-              title="New chat / reset studio"
+              title="New chat / reset workspace"
               aria-label="New chat"
               className="p-2 rounded-lg text-slate-600 dark:text-[#A8B1C7] hover:text-zinc-950 dark:hover:text-[#35CFFF] hover:bg-zinc-200/70 dark:hover:bg-white/[0.06] transition-colors cursor-pointer"
             >
@@ -4607,7 +4620,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         open={githubModalOpen}
         defaultTab={githubModalPrMode ? 'pull_request' : 'browser'}
         initialConnectError={githubModalConnectError}
-        onClearInitialConnectError={() => setGithubModalConnectError(null)}
+        initialConnectErrorCode={githubModalConnectErrorCode}
+        onClearInitialConnectError={() => {
+          setGithubModalConnectError(null);
+          setGithubModalConnectErrorCode(null);
+        }}
         onClose={() => setGithubModalOpen(false)}
         onImported={(result) => void handleGitHubImported(result)}
       />
@@ -4692,7 +4709,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   Team Role: {teamIdentity.displayName} ({teamIdentity.code}) · Super Admin
                 </p>
                 <p className="text-zinc-500 dark:text-zinc-400 tabular-nums">
-                  Files in studio: {codeFiles.length} · Saved code scans: {reviewHistory.length}
+                  Files in PRISM AI: {codeFiles.length} · Saved code scans: {reviewHistory.length}
                 </p>
               </div>
 

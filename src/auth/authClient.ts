@@ -779,6 +779,22 @@ export async function signInWithFirebaseGoogle(): Promise<{
       return { ok: false, cancelled: true };
     }
     if (code === 'auth/popup-blocked') {
+      const isEmbedded =
+        typeof window !== 'undefined' &&
+        (() => {
+          try {
+            return window.self !== window.top;
+          } catch {
+            return true;
+          }
+        })();
+      if (isEmbedded) {
+        return {
+          ok: false,
+          error:
+            'Pop-up window was blocked by your browser inside this embedded view. Allow pop-ups for this site or open PRISM AI in a new tab to sign in with Google.',
+        };
+      }
       try {
         await signInWithRedirect(auth, googleProvider);
         return { ok: false, redirecting: true };

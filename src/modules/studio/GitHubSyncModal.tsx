@@ -346,7 +346,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                         </p>
                         <p className="mt-0.5 text-emerald-700/80 dark:text-emerald-300/80">
                           {dirtyPaths.length > 0
-                            ? `No new remote commits. You have ${dirtyPaths.length} unsaved local file edit(s) preserved in Studio.`
+                            ? `No new remote commits. You have ${dirtyPaths.length} unsaved local file edit(s) preserved in PRISM AI.`
                             : 'No remote changes since your last import/sync.'}
                         </p>
                       </div>
@@ -467,7 +467,7 @@ export const GitHubSyncModal: React.FC<GitHubSyncModalProps> = ({
                               <div className="rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] p-2.5 space-y-2">
                                 {localFile && isConflict && (
                                   <p className="text-[11px] text-amber-600 dark:text-amber-300">
-                                    Local file has {localFile.content.split('\n').length} lines (edited in Studio).
+                                    Local file has {localFile.content.split('\n').length} lines (edited in PRISM AI).
                                   </p>
                                 )}
                                 <pre className="text-[11px] font-mono-dev overflow-x-auto max-h-56 text-zinc-700 dark:text-zinc-300 whitespace-pre">

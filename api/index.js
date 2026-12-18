@@ -3628,7 +3628,11 @@ function getCipherKey() {
     fs3.writeFileSync(CIPHER_SEED_FILE2, seed, { mode: 384 });
     return crypto4.createHash("sha256").update(seed).digest();
   } catch {
-    return crypto4.createHash("sha256").update("prism-prov-ephemeral").digest();
+    const g = globalThis;
+    if (!g.__prismProvFallbackKey) {
+      g.__prismProvFallbackKey = crypto4.randomBytes(32);
+    }
+    return g.__prismProvFallbackKey;
   }
 }
 function encryptSecret(plaintext) {
@@ -10146,7 +10150,7 @@ async function importGitHubRepository(params) {
   const authToken = params.token?.trim() || process.env["GITHUB_IMPORT_TOKEN"]?.trim() || "";
   const ghHeaders = {
     Accept: "application/vnd.github+json",
-    "User-Agent": "PRISM-AI-Code-Studio",
+    "User-Agent": "PRISM-AI",
     "X-GitHub-Api-Version": "2022-11-28"
   };
   if (authToken) {
@@ -10444,7 +10448,7 @@ async function publishGitHubPrReview(params) {
   const ghHeaders = {
     Accept: "application/vnd.github+json",
     Authorization: `Bearer ${authToken}`,
-    "User-Agent": "PRISM-AI-Code-Studio",
+    "User-Agent": "PRISM-AI",
     "X-GitHub-Api-Version": "2022-11-28",
     "Content-Type": "application/json"
   };
@@ -12743,7 +12747,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
       relPath: "PRISM_AI_AI_RELIABILITY_REPORT.md",
       memberKey: "priyatham",
       subfolder: "Implementation_Reports",
-      title: "PRISM AI Reliability & Code Studio Report (Imported)"
+      title: "PRISM AI Reliability & Code Analysis Report (Imported)"
     },
     {
       id: "imp_repo_auth_fix_report",
@@ -13019,7 +13023,7 @@ ${proj.notes.slice(0, 3e3)}` : ""}`;
 Attached Workspace / Code Files:
 ${attachments.map((a) => `### ${a.name}
 ${a.content.slice(0, 18e3)}`).join("\n\n")}` : "";
-    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering studio.${projectNote}${attachmentContext}`;
+    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering workspace.${projectNote}${attachmentContext}`;
     const initialModel = requestedModel || cfg.stored.defaultModel;
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
@@ -14501,8 +14505,11 @@ function createGitHubConnectState(prismUserId, redirectUri) {
   return { state, nonce };
 }
 async function consumeGitHubConnectState(incomingState, cookieNonce) {
-  if (!incomingState || !cookieNonce) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+  if (!incomingState) {
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "missing_state" };
+  }
+  if (!cookieNonce) {
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "missing_nonce_cookie" };
   }
   const store = getStore4();
   await kvSyncFromRemote(store);
@@ -14512,29 +14519,29 @@ async function consumeGitHubConnectState(incomingState, cookieNonce) {
   }
   const decryptedJson = decryptSecretToken(incomingState);
   if (!decryptedJson) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "decrypt_failed" };
   }
   let parsed;
   try {
     parsed = JSON.parse(decryptedJson);
   } catch {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "malformed_state" };
   }
   if (parsed.v !== 1 || parsed.purpose !== "github-connect" || !parsed.jti || !parsed.prismUserId || !parsed.nonceHash || !parsed.redirectUri || typeof parsed.exp !== "number") {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "malformed_state" };
   }
   if (store.consumedJtis.has(parsed.jti)) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "replayed_state" };
   }
   store.consumedJtis.set(parsed.jti, parsed.exp);
   if (parsed.exp <= now) {
     await flushStore2(store);
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "expired_state" };
   }
   const actualNonceHash = sha256Hex2(cookieNonce);
   if (!constantTimeEqualHex2(parsed.nonceHash, actualNonceHash)) {
     await flushStore2(store);
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: "nonce_mismatch" };
   }
   await flushStore2(store);
   return {
@@ -14660,8 +14667,12 @@ function getGitHubConnectConfig(req) {
     grantAccessUrl
   };
 }
-function renderGitHubConnectCallbackHtml(success, loginOrError) {
-  const payload = success ? { type: "GITHUB_CONNECT_SUCCESS", login: loginOrError } : { type: "GITHUB_CONNECT_ERROR", error: loginOrError || "GitHub authorization failed." };
+function renderGitHubConnectCallbackHtml(success, loginOrError, errorCode) {
+  const payload = success ? { type: "GITHUB_CONNECT_SUCCESS", login: loginOrError } : {
+    type: "GITHUB_CONNECT_ERROR",
+    error: loginOrError || "GitHub authorization failed.",
+    ...errorCode ? { code: errorCode } : {}
+  };
   const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
   const statusText = success ? "GitHub account connected to PRISM AI. Returning to your workspace..." : "Could not connect GitHub. You may close this window and try again.";
   return `<!doctype html>
@@ -14700,11 +14711,63 @@ function renderGitHubConnectCallbackHtml(success, loginOrError) {
         if (msg.type === 'GITHUB_CONNECT_SUCCESS') {
           window.location.href = '/?github_connect=success&github_login=' + encodeURIComponent(msg.login || '') + '#/app';
         } else {
-          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + '#/app';
+          var codeParam = msg.code ? '&github_error_code=' + encodeURIComponent(msg.code) : '';
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + codeParam + '#/app';
         }
       })();
     </script>
     <p>${statusText}</p>
+  </body>
+</html>`;
+}
+function renderGitHubSetupCallbackHtml(success, message, installationId) {
+  const payload = {
+    type: success ? "GITHUB_APP_INSTALL_UPDATED" : "GITHUB_CONNECT_ERROR",
+    ...success ? { installationId: installationId || null, message } : { error: message, code: "OAUTH_CALLBACK_FAILED" }
+  };
+  const safeJson = JSON.stringify(payload).replace(/</g, "\\u003c");
+  const safeHeading = success ? "GitHub App installation updated. Returning to PRISM AI..." : "Unable to verify GitHub App installation. You may close this window.";
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PRISM AI \u2014 GitHub App Setup</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #060708;
+        color: #e4e4e7;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        text-align: center;
+        padding: 24px;
+      }
+      p { font-size: 14px; opacity: 0.85; max-width: 380px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        if (msg.type === 'GITHUB_APP_INSTALL_UPDATED') {
+          window.location.href = '/?github_connect=installed&installation_id=' + encodeURIComponent(msg.installationId || '') + '#/app';
+        } else {
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub App setup failed.') + '&github_error_code=OAUTH_CALLBACK_FAILED#/app';
+        }
+      })();
+    </script>
+    <p>${safeHeading}</p>
   </body>
 </html>`;
 }
@@ -14720,6 +14783,74 @@ var init_githubConnectionStore = __esm({
     KV_KEY = "prism:github:connections:v1";
     globalRef6 = globalThis;
     cachedResolvedAppSlug = "";
+  }
+});
+
+// server/errorTypes.ts
+function redactSensitiveText(raw) {
+  if (!raw || typeof raw !== "string") return "";
+  let out = raw;
+  out = out.replace(SECRET_PATTERNS2[0], "[REDACTED_GITHUB_TOKEN]");
+  out = out.replace(SECRET_PATTERNS2[1], "[REDACTED_GITHUB_PAT]");
+  out = out.replace(SECRET_PATTERNS2[2], "[REDACTED_API_KEY]");
+  out = out.replace(SECRET_PATTERNS2[3], "[REDACTED_API_KEY]");
+  out = out.replace(SECRET_PATTERNS2[4], "[REDACTED_API_KEY]");
+  out = out.replace(SECRET_PATTERNS2[5], "$1[REDACTED]");
+  out = out.replace(SECRET_PATTERNS2[6], "$1=[REDACTED]");
+  return out;
+}
+function describeOAuthStateFailure(reason) {
+  switch (reason) {
+    case "missing_state":
+      return {
+        code: "OAUTH_CALLBACK_FAILED",
+        message: "GitHub did not return an OAuth state parameter. Verify that your GitHub App Callback URL matches PRISM AI and try again."
+      };
+    case "missing_nonce_cookie":
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "Your browser did not send the OAuth verification cookie back to PRISM AI. Allow cookies for this site (or open outside strict cookie blocking) and try connecting again."
+      };
+    case "decrypt_failed":
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "The OAuth state token could not be verified on this server instance. Set a consistent AUTH_SECRET in your server environment variables and reconnect."
+      };
+    case "replayed_state":
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "This GitHub authorization link was already used. Start a fresh connection from PRISM AI."
+      };
+    case "expired_state":
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "The GitHub authorization request expired after 10 minutes. Start a fresh connection and complete authorization promptly."
+      };
+    case "nonce_mismatch":
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "The OAuth verification cookie did not match this authorization request. Close any extra GitHub auth tabs and try connecting again."
+      };
+    case "malformed_state":
+    default:
+      return {
+        code: "INVALID_OAUTH_STATE",
+        message: "The OAuth state returned by GitHub was invalid. Start a fresh connection from PRISM AI."
+      };
+  }
+}
+var SECRET_PATTERNS2;
+var init_errorTypes = __esm({
+  "server/errorTypes.ts"() {
+    SECRET_PATTERNS2 = [
+      /\b(gh[pousr]_[A-Za-z0-9_]{16,})\b/g,
+      /\b(github_pat_[A-Za-z0-9_]{20,})\b/g,
+      /\b(AIza[0-9A-Za-z\-_]{20,})\b/g,
+      /\b(sk-[A-Za-z0-9\-_]{16,})\b/g,
+      /\b(gsk_[A-Za-z0-9\-_]{16,})\b/g,
+      /\b(Bearer\s+)[A-Za-z0-9\-._~+/]+=*/gi,
+      /(client_secret|access_token|refresh_token|id_token|api_key|password|authorization)=([^&\s]+)/gi
+    ];
   }
 });
 
@@ -15106,7 +15237,7 @@ async function githubRequest(token, apiPath, options) {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
-    "User-Agent": "PRISM-AI-Studio/2.0"
+    "User-Agent": "PRISM-AI/2.0"
   };
   let serializedBody;
   if (options?.body !== void 0) {
@@ -15366,7 +15497,7 @@ async function mintInstallationAccessToken(installationId, fetchImpl, forceRefre
       Authorization: `Bearer ${jwt}`,
       Accept: "application/vnd.github+json",
       "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "PRISM-AI-Studio/2.0"
+      "User-Agent": "PRISM-AI/2.0"
     },
     signal: AbortSignal.timeout(12e3)
   });
@@ -15387,8 +15518,11 @@ async function resolveVerifiedInstallationTokenForOwner(userToken, owner, fetchI
   if (!installations || installations.length === 0) {
     return { token: null, installationId: null, suspended: false };
   }
-  const lowerOwner = owner.toLowerCase();
-  const match = installations.find((inst) => inst.login.toLowerCase() === lowerOwner) || installations[0];
+  const lowerOwner = owner.trim().toLowerCase();
+  if (!lowerOwner) {
+    return { token: null, installationId: null, suspended: false };
+  }
+  const match = installations.find((inst) => inst.login.toLowerCase() === lowerOwner);
   if (!match) return { token: null, installationId: null, suspended: false };
   if (match.suspended) {
     return { token: null, installationId: match.id, suspended: true };
@@ -15623,22 +15757,41 @@ async function listAccessibleRepositories(userId, filters, reqForConfig, fetchIm
   for (const r of rawRepos) {
     repoById.set(r.id, mapRepoItem(r));
   }
+  let accessWarning = null;
   if (needsClientSearch && meta.hasNextPage) {
-    const qs2 = new URLSearchParams(qs);
-    qs2.set("page", "2");
-    try {
-      const page2 = await githubRequest(token, `/user/repos?${qs2.toString()}`, {
-        fetchImpl,
-        grantAccessUrl,
-        context: "repo"
-      });
-      for (const r of page2.data) {
-        repoById.set(r.id, mapRepoItem(r));
+    let nextPageNum = 2;
+    let keepPaging = true;
+    const maxSearchPages = 5;
+    while (keepPaging && nextPageNum <= maxSearchPages) {
+      const qsNext = new URLSearchParams(qs);
+      qsNext.set("page", String(nextPageNum));
+      try {
+        const pageResp = await githubRequest(
+          token,
+          `/user/repos?${qsNext.toString()}`,
+          {
+            fetchImpl,
+            grantAccessUrl,
+            context: "repo"
+          }
+        );
+        for (const r of pageResp.data) {
+          repoById.set(r.id, mapRepoItem(r));
+        }
+        keepPaging = pageResp.meta.hasNextPage && pageResp.data.length > 0;
+        nextPageNum += 1;
+      } catch (err) {
+        if (err instanceof GitHubServiceError && err.code === "GITHUB_RATE_LIMIT") {
+          accessWarning = {
+            code: "GITHUB_RATE_LIMIT",
+            message: "GitHub rate limit reached while loading additional repository pages. Showing partial results.",
+            actionUrl: null
+          };
+        }
+        break;
       }
-    } catch {
     }
   }
-  let accessWarning = null;
   const installations = await listUserGitHubInstallations(token, fetchImpl);
   if (installations && installations.length > 0 && page === 1) {
     const suspendedInstalls = installations.filter((inst) => inst.suspended);
@@ -15655,17 +15808,32 @@ async function listAccessibleRepositories(userId, filters, reqForConfig, fetchIm
             repoById.set(r.id, mapRepoItem(r));
           }
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof GitHubServiceError && err.code === "GITHUB_RATE_LIMIT") {
+          accessWarning = {
+            code: "GITHUB_RATE_LIMIT",
+            message: "GitHub API rate limit reached while loading GitHub App installation repositories. Wait briefly and refresh.",
+            actionUrl: null
+          };
+          break;
+        }
+        if (!accessWarning && err instanceof GitHubServiceError && (err.code === "GITHUB_ORG_APPROVAL_REQUIRED" || err.code === "GITHUB_REPO_ACCESS_REQUIRED")) {
+          accessWarning = {
+            code: err.code,
+            message: err.message,
+            actionUrl: err.actionUrl || installUrl || grantAccessUrl
+          };
+        }
       }
     }
-    if (suspendedInstalls.length > 0 && activeInstalls.length === 0) {
+    if (!accessWarning && suspendedInstalls.length > 0 && activeInstalls.length === 0) {
       accessWarning = {
         code: "GITHUB_INSTALL_SUSPENDED",
         message: `GitHub App installation for ${suspendedInstalls.map((s) => s.login).join(", ")} is suspended.`,
         actionUrl: installUrl || grantAccessUrl
       };
     }
-  } else if (installations && installations.length === 0 && repoById.size === 0) {
+  } else if (!accessWarning && installations && installations.length === 0 && repoById.size === 0) {
     accessWarning = {
       code: "GITHUB_REPO_ACCESS_REQUIRED",
       message: "No GitHub App repository installation was found for this account yet. Install PRISMAI001 on your account or repositories to access private projects.",
@@ -17495,6 +17663,11 @@ function isHttpsRequest(req) {
   const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader;
   if (req.secure || proto === "https") return true;
   if (process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"])) return true;
+  const hostHeader = String(req.headers.host || "").toLowerCase();
+  const isLocalHttpHost = hostHeader.startsWith("localhost:") || hostHeader === "localhost" || hostHeader.startsWith("127.0.0.1:") || hostHeader === "127.0.0.1" || hostHeader.startsWith("[::1]:") || hostHeader === "[::1]";
+  if (isLocalHttpHost && proto !== "https" && !req.secure) {
+    return false;
+  }
   if ((process.env["APP_URL"] || "").startsWith("https://")) return true;
   return false;
 }
@@ -17597,7 +17770,11 @@ function createAuthApp() {
       }
     }
     if (!user) {
-      res.status(401).json({ error: "Authentication required." });
+      const hadCredential = Boolean(sid || req.headers.authorization?.startsWith("Bearer "));
+      res.status(401).json({
+        code: hadCredential ? "SESSION_EXPIRED" : "AUTHENTICATION_FAILED",
+        error: hadCredential ? "Your session has expired. Please sign in again." : "Authentication required."
+      });
       return;
     }
     if (isCloudSqlConfigured()) {
@@ -17821,16 +17998,34 @@ function createAuthApp() {
     const stateNonce = req.cookies?.[GITHUB_CONNECT_STATE_COOKIE];
     res.clearCookie(GITHUB_CONNECT_STATE_COOKIE, getCookieOptions(req, "/"));
     if (error) {
-      const friendly = error === "access_denied" || error === "user_cancelled_authorize" ? "GitHub authorization was cancelled." : errorDesc || `GitHub returned error: ${error}`;
-      res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, friendly));
-      return;
-    }
-    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
-    if (!code || !stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      const isCancelled = error === "access_denied" || error === "user_cancelled_authorize";
+      const friendly = isCancelled ? "GitHub authorization was cancelled before completing." : errorDesc || `GitHub returned error: ${error}`;
       res.status(400).type("html").send(
         renderGitHubConnectCallbackHtml(
           false,
-          "Security verification failed (invalid or expired OAuth state). Please try connecting again."
+          friendly,
+          isCancelled ? "OAUTH_CANCELLED" : "OAUTH_CALLBACK_FAILED"
+        )
+      );
+      return;
+    }
+    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
+    if (!stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      const failure = describeOAuthStateFailure(stateCheck.reason || "malformed_state");
+      console.warn("GitHub OAuth state validation failed:", {
+        reason: stateCheck.reason || "malformed_state",
+        hasState: Boolean(state),
+        hasNonceCookie: Boolean(stateNonce)
+      });
+      res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, failure.message, failure.code));
+      return;
+    }
+    if (!code) {
+      res.status(400).type("html").send(
+        renderGitHubConnectCallbackHtml(
+          false,
+          "GitHub did not return an authorization code. Please try connecting again.",
+          "OAUTH_CALLBACK_FAILED"
         )
       );
       return;
@@ -17842,7 +18037,8 @@ function createAuthApp() {
         res.status(400).type("html").send(
           renderGitHubConnectCallbackHtml(
             false,
-            "Active session mismatch. Please try connecting GitHub again."
+            "Active PRISM AI session does not match the account that initiated GitHub authorization. Please reconnect.",
+            "INVALID_OAUTH_STATE"
           )
         );
         return;
@@ -17850,7 +18046,13 @@ function createAuthApp() {
     }
     const config = getGitHubConnectConfig(req);
     if (!config.oauthConfigured) {
-      res.status(500).type("html").send(renderGitHubConnectCallbackHtml(false, "GitHub OAuth credentials are not configured."));
+      res.status(500).type("html").send(
+        renderGitHubConnectCallbackHtml(
+          false,
+          "GitHub OAuth credentials are not configured on the server.",
+          "PROVIDER_NOT_CONFIGURED"
+        )
+      );
       return;
     }
     try {
@@ -17859,7 +18061,7 @@ function createAuthApp() {
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
-          "User-Agent": "PRISM-AI-Studio/2.0"
+          "User-Agent": "PRISM-AI/2.0"
         },
         body: JSON.stringify({
           client_id: config.clientId,
@@ -17871,8 +18073,14 @@ function createAuthApp() {
       });
       const tokenJson = await tokenResp.json().catch(() => ({}));
       if (!tokenResp.ok || !tokenJson.access_token) {
-        const errMsg = tokenJson.error_description || tokenJson.error || "GitHub did not issue an access token.";
-        res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, errMsg));
+        const errMsg = redactSensitiveText(
+          tokenJson.error_description || tokenJson.error || "GitHub did not issue an access token."
+        );
+        console.warn("GitHub token exchange failed:", {
+          status: tokenResp.status,
+          error: tokenJson.error || "missing_access_token"
+        });
+        res.status(400).type("html").send(renderGitHubConnectCallbackHtml(false, errMsg, "OAUTH_CALLBACK_FAILED"));
         return;
       }
       const verified = await verifyGitHubAccountWithToken(tokenJson.access_token);
@@ -17887,9 +18095,11 @@ function createAuthApp() {
       });
       res.status(200).type("html").send(renderGitHubConnectCallbackHtml(true, verified.account.login));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Unable to complete GitHub connection right now.";
+      const msg = redactSensitiveText(
+        err instanceof Error ? err.message : "Unable to complete GitHub connection right now."
+      );
       console.error("GitHub connect callback error:", msg);
-      res.status(500).type("html").send(renderGitHubConnectCallbackHtml(false, msg));
+      res.status(500).type("html").send(renderGitHubConnectCallbackHtml(false, msg, "OAUTH_CALLBACK_FAILED"));
     }
   }
   app.get(
@@ -17900,6 +18110,30 @@ function createAuthApp() {
       "/auth/callback/github-connect/"
     ],
     handleGitHubConnectCallback
+  );
+  app.get(
+    ["/api/integrations/github/setup", "/api/integrations/github/setup/"],
+    (req, res) => {
+      const installationId = typeof req.query["installation_id"] === "string" ? req.query["installation_id"].trim() : "";
+      const setupAction = typeof req.query["setup_action"] === "string" ? req.query["setup_action"].trim().toLowerCase() : "install";
+      if (!installationId || !/^\d+$/.test(installationId)) {
+        res.status(400).type("html").send(
+          renderGitHubSetupCallbackHtml(
+            false,
+            "Missing or invalid GitHub App installation ID. Return to PRISM AI and refresh your connection."
+          )
+        );
+        return;
+      }
+      const actionLabel = setupAction === "update" ? "updated" : "installed";
+      res.status(200).type("html").send(
+        renderGitHubSetupCallbackHtml(
+          true,
+          `GitHub App installation ${actionLabel} successfully.`,
+          installationId
+        )
+      );
+    }
   );
   app.post("/api/github/disconnect", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
@@ -18417,10 +18651,10 @@ This link expires in 30 minutes.`,
       if (role && content) history.push({ role, content: content.slice(0, 12e3) });
     }
     const codeContext = typeof req.body?.codeContext === "string" ? req.body.codeContext.trim().slice(0, 48e3) : "";
-    const systemPrompt = codeContext ? `You are PRISM AI inside an integrated code review and software engineering studio.
+    const systemPrompt = codeContext ? `You are PRISM AI inside an integrated code review and software engineering workspace.
 
 Active Workspace Code Context:
-${codeContext}` : "You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.";
+${codeContext}` : "You are PRISM AI inside an integrated software engineering workspace. Provide accurate, grounded engineering answers.";
     const conversationId = typeof req.body?.conversationId === "string" && req.body.conversationId.trim() ? req.body.conversationId.trim() : null;
     const projectId = typeof req.body?.projectId === "string" && req.body.projectId.trim() ? req.body.projectId.trim() : null;
     const taskId = typeof req.body?.taskId === "string" && req.body.taskId.trim() ? req.body.taskId.trim().slice(0, 80) : null;
@@ -20360,6 +20594,7 @@ var init_createAuthApp = __esm({
     init_teamService();
     init_agentDiagnosticsStore();
     init_githubConnectionStore();
+    init_errorTypes();
     init_githubService();
     init_n8nService();
     sqlRepoPromise = null;

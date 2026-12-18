@@ -131,8 +131,10 @@ import {
   getGitHubConnectConfig,
   getUserGitHubConnection,
   renderGitHubConnectCallbackHtml,
+  renderGitHubSetupCallbackHtml,
   saveUserGitHubConnection,
 } from './githubConnectionStore.ts';
+import { describeOAuthStateFailure, redactSensitiveText } from './errorTypes.ts';
 import {
   GitHubServiceError,
   checkGitHubSyncStatus,
@@ -162,6 +164,17 @@ function isHttpsRequest(req: Request): boolean {
   const proto = Array.isArray(protoHeader) ? protoHeader[0] : protoHeader;
   if (req.secure || proto === 'https') return true;
   if (process.env['VERCEL'] === '1' || Boolean(process.env['VERCEL_ENV'])) return true;
+  const hostHeader = String(req.headers.host || '').toLowerCase();
+  const isLocalHttpHost =
+    hostHeader.startsWith('localhost:') ||
+    hostHeader === 'localhost' ||
+    hostHeader.startsWith('127.0.0.1:') ||
+    hostHeader === '127.0.0.1' ||
+    hostHeader.startsWith('[::1]:') ||
+    hostHeader === '[::1]';
+  if (isLocalHttpHost && proto !== 'https' && !req.secure) {
+    return false;
+  }
   if ((process.env['APP_URL'] || '').startsWith('https://')) return true;
   return false;
 }
@@ -317,7 +330,13 @@ export function createAuthApp(): Express {
     }
 
     if (!user) {
-      res.status(401).json({ error: 'Authentication required.' });
+      const hadCredential = Boolean(sid || req.headers.authorization?.startsWith('Bearer '));
+      res.status(401).json({
+        code: hadCredential ? 'SESSION_EXPIRED' : 'AUTHENTICATION_FAILED',
+        error: hadCredential
+          ? 'Your session has expired. Please sign in again.'
+          : 'Authentication required.',
+      });
       return;
     }
 
@@ -606,23 +625,47 @@ export function createAuthApp(): Express {
     res.clearCookie(GITHUB_CONNECT_STATE_COOKIE, getCookieOptions(req, '/'));
 
     if (error) {
-      const friendly =
-        error === 'access_denied' || error === 'user_cancelled_authorize'
-          ? 'GitHub authorization was cancelled.'
-          : errorDesc || `GitHub returned error: ${error}`;
-      res.status(400).type('html').send(renderGitHubConnectCallbackHtml(false, friendly));
-      return;
-    }
-
-    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
-    if (!code || !stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      const isCancelled = error === 'access_denied' || error === 'user_cancelled_authorize';
+      const friendly = isCancelled
+        ? 'GitHub authorization was cancelled before completing.'
+        : errorDesc || `GitHub returned error: ${error}`;
       res
         .status(400)
         .type('html')
         .send(
           renderGitHubConnectCallbackHtml(
             false,
-            'Security verification failed (invalid or expired OAuth state). Please try connecting again.',
+            friendly,
+            isCancelled ? 'OAUTH_CANCELLED' : 'OAUTH_CALLBACK_FAILED',
+          ),
+        );
+      return;
+    }
+
+    const stateCheck = await consumeGitHubConnectState(state, stateNonce);
+    if (!stateCheck.valid || !stateCheck.prismUserId || !stateCheck.redirectUri) {
+      const failure = describeOAuthStateFailure(stateCheck.reason || 'malformed_state');
+      console.warn('GitHub OAuth state validation failed:', {
+        reason: stateCheck.reason || 'malformed_state',
+        hasState: Boolean(state),
+        hasNonceCookie: Boolean(stateNonce),
+      });
+      res
+        .status(400)
+        .type('html')
+        .send(renderGitHubConnectCallbackHtml(false, failure.message, failure.code));
+      return;
+    }
+
+    if (!code) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderGitHubConnectCallbackHtml(
+            false,
+            'GitHub did not return an authorization code. Please try connecting again.',
+            'OAUTH_CALLBACK_FAILED',
           ),
         );
       return;
@@ -639,7 +682,8 @@ export function createAuthApp(): Express {
           .send(
             renderGitHubConnectCallbackHtml(
               false,
-              'Active session mismatch. Please try connecting GitHub again.',
+              'Active PRISM AI session does not match the account that initiated GitHub authorization. Please reconnect.',
+              'INVALID_OAUTH_STATE',
             ),
           );
         return;
@@ -651,7 +695,13 @@ export function createAuthApp(): Express {
       res
         .status(500)
         .type('html')
-        .send(renderGitHubConnectCallbackHtml(false, 'GitHub OAuth credentials are not configured.'));
+        .send(
+          renderGitHubConnectCallbackHtml(
+            false,
+            'GitHub OAuth credentials are not configured on the server.',
+            'PROVIDER_NOT_CONFIGURED',
+          ),
+        );
       return;
     }
 
@@ -661,7 +711,7 @@ export function createAuthApp(): Express {
         headers: {
           Accept: 'application/json',
           'Content-Type': 'application/json',
-          'User-Agent': 'PRISM-AI-Studio/2.0',
+          'User-Agent': 'PRISM-AI/2.0',
         },
         body: JSON.stringify({
           client_id: config.clientId,
@@ -682,9 +732,17 @@ export function createAuthApp(): Express {
       };
 
       if (!tokenResp.ok || !tokenJson.access_token) {
-        const errMsg =
-          tokenJson.error_description || tokenJson.error || 'GitHub did not issue an access token.';
-        res.status(400).type('html').send(renderGitHubConnectCallbackHtml(false, errMsg));
+        const errMsg = redactSensitiveText(
+          tokenJson.error_description || tokenJson.error || 'GitHub did not issue an access token.',
+        );
+        console.warn('GitHub token exchange failed:', {
+          status: tokenResp.status,
+          error: tokenJson.error || 'missing_access_token',
+        });
+        res
+          .status(400)
+          .type('html')
+          .send(renderGitHubConnectCallbackHtml(false, errMsg, 'OAUTH_CALLBACK_FAILED'));
         return;
       }
 
@@ -711,10 +769,14 @@ export function createAuthApp(): Express {
 
       res.status(200).type('html').send(renderGitHubConnectCallbackHtml(true, verified.account.login));
     } catch (err) {
-      const msg =
-        err instanceof Error ? err.message : 'Unable to complete GitHub connection right now.';
+      const msg = redactSensitiveText(
+        err instanceof Error ? err.message : 'Unable to complete GitHub connection right now.',
+      );
       console.error('GitHub connect callback error:', msg);
-      res.status(500).type('html').send(renderGitHubConnectCallbackHtml(false, msg));
+      res
+        .status(500)
+        .type('html')
+        .send(renderGitHubConnectCallbackHtml(false, msg, 'OAUTH_CALLBACK_FAILED'));
     }
   }
 
@@ -726,6 +788,46 @@ export function createAuthApp(): Express {
       '/auth/callback/github-connect/',
     ],
     handleGitHubConnectCallback,
+  );
+
+  // Separate GitHub App post-installation setup_url callback (distinct from OAuth code exchange)
+  app.get(
+    ['/api/integrations/github/setup', '/api/integrations/github/setup/'],
+    (req, res) => {
+      const installationId =
+        typeof req.query['installation_id'] === 'string'
+          ? req.query['installation_id'].trim()
+          : '';
+      const setupAction =
+        typeof req.query['setup_action'] === 'string'
+          ? req.query['setup_action'].trim().toLowerCase()
+          : 'install';
+
+      if (!installationId || !/^\d+$/.test(installationId)) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderGitHubSetupCallbackHtml(
+              false,
+              'Missing or invalid GitHub App installation ID. Return to PRISM AI and refresh your connection.',
+            ),
+          );
+        return;
+      }
+
+      const actionLabel = setupAction === 'update' ? 'updated' : 'installed';
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderGitHubSetupCallbackHtml(
+            true,
+            `GitHub App installation ${actionLabel} successfully.`,
+            installationId,
+          ),
+        );
+    },
   );
 
   app.post('/api/github/disconnect', requireSameOrigin, requireAuth, async (req, res) => {
@@ -1339,8 +1441,8 @@ export function createAuthApp(): Express {
     const codeContext =
       typeof req.body?.codeContext === 'string' ? req.body.codeContext.trim().slice(0, 48000) : '';
     const systemPrompt = codeContext
-      ? `You are PRISM AI inside an integrated code review and software engineering studio.\n\nActive Workspace Code Context:\n${codeContext}`
-      : 'You are PRISM AI inside an integrated software engineering studio. Provide accurate, grounded engineering answers.';
+      ? `You are PRISM AI inside an integrated code review and software engineering workspace.\n\nActive Workspace Code Context:\n${codeContext}`
+      : 'You are PRISM AI inside an integrated software engineering workspace. Provide accurate, grounded engineering answers.';
 
     const conversationId =
       typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()

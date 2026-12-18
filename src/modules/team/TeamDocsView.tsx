@@ -332,7 +332,7 @@ export const TeamDocsView: React.FC<TeamDocsViewProps> = ({
         content: editContent,
         sharedWithTeam: editShared,
         linkedPrUrl: editPrUrl.trim() || null,
-        changeSummary: 'Edited in PRISM Team Docs Studio',
+        changeSummary: 'Edited in PRISM AI Team Docs',
       });
       setActiveDoc(updated);
       setEditingDoc(false);

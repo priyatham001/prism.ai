@@ -171,7 +171,11 @@ function getCipherKey(): Buffer {
     fs.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 0o600 });
     return crypto.createHash('sha256').update(seed).digest();
   } catch {
-    return crypto.createHash('sha256').update('prism-prov-ephemeral').digest();
+    const g = globalThis as typeof globalThis & { __prismProvFallbackKey?: Buffer };
+    if (!g.__prismProvFallbackKey) {
+      g.__prismProvFallbackKey = crypto.randomBytes(32);
+    }
+    return g.__prismProvFallbackKey;
   }
 }
 

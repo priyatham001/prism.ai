@@ -53,6 +53,7 @@ interface GitHubImportModalProps {
   open: boolean;
   defaultTab?: 'browser' | 'pull_request';
   initialConnectError?: string | null;
+  initialConnectErrorCode?: string | null;
   onClearInitialConnectError?: () => void;
   onClose: () => void;
   onImported: (result: {
@@ -91,6 +92,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
   open,
   defaultTab = 'browser',
   initialConnectError = null,
+  initialConnectErrorCode = null,
   onClearInitialConnectError,
   onClose,
   onImported,
@@ -159,16 +161,20 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
   const popupRef = useRef<Window | null>(null);
   const pollTimerRef = useRef<number | null>(null);
   const connectInFlightRef = useRef<boolean>(false);
+  const oauthMessageReceivedRef = useRef<boolean>(false);
 
   useEffect(() => {
     if (open) {
       setActiveTab(defaultTab);
       if (initialConnectError) {
-        setConnError({ message: initialConnectError });
+        setConnError({
+          message: initialConnectError,
+          ...(initialConnectErrorCode ? { code: initialConnectErrorCode } : {}),
+        });
         onClearInitialConnectError?.();
       }
     }
-  }, [open, defaultTab, initialConnectError, onClearInitialConnectError]);
+  }, [open, defaultTab, initialConnectError, initialConnectErrorCode, onClearInitialConnectError]);
 
   useEffect(() => {
     const t = window.setTimeout(() => {
@@ -264,10 +270,11 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
     const handleMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
       if (popupRef.current && event.source !== popupRef.current) return;
-      const data = event.data as { type?: string; login?: string; error?: string } | null;
+      const data = event.data as { type?: string; login?: string; error?: string; code?: string } | null;
       if (!data || typeof data.type !== 'string') return;
 
-      if (data.type === 'GITHUB_CONNECT_SUCCESS') {
+      if (data.type === 'GITHUB_CONNECT_SUCCESS' || data.type === 'GITHUB_APP_INSTALL_UPDATED') {
+        oauthMessageReceivedRef.current = true;
         if (pollTimerRef.current) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
@@ -279,6 +286,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
         setReposError(null);
         void loadConnection();
       } else if (data.type === 'GITHUB_CONNECT_ERROR') {
+        oauthMessageReceivedRef.current = true;
         if (pollTimerRef.current) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
@@ -287,19 +295,30 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
         connectInFlightRef.current = false;
         setConnectingOAuth(false);
         setConnError({
-          message: data.error || 'GitHub authorization did not complete.',
+          message: data.error || 'GitHub authorization could not be completed.',
+          code: data.code || 'OAUTH_CALLBACK_FAILED',
+          callbackUrl: connection?.callbackUrl,
         });
       }
     };
     window.addEventListener('message', handleMessage);
     return () => window.removeEventListener('message', handleMessage);
-  }, [open, loadConnection]);
+  }, [open, loadConnection, connection?.callbackUrl]);
 
   const handleConnectGitHub = async () => {
     if (connectInFlightRef.current || connectingOAuth) return;
     connectInFlightRef.current = true;
+    oauthMessageReceivedRef.current = false;
     setConnError(null);
     setConnectingOAuth(true);
+
+    const isEmbedded = (() => {
+      try {
+        return typeof window !== 'undefined' && window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
 
     // Open blank popup synchronously on the user's click gesture BEFORE awaiting /api/github/connect/url
     const popup = openPendingOAuthPopup(
@@ -311,8 +330,19 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
     try {
       const { url } = await getGitHubConnectUrl();
 
-      // If browser blocked the popup, fall back cleanly to same-tab navigation
+      // If browser blocked the popup, never navigate an iframe directly to GitHub (blocked by X-Frame-Options)
       if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        if (isEmbedded) {
+          connectInFlightRef.current = false;
+          setConnectingOAuth(false);
+          setConnError({
+            code: 'OAUTH_CALLBACK_FAILED',
+            message:
+              'Popup window was blocked by your browser. Allow pop-ups for this site or open PRISM AI in a new tab, then click Connect GitHub again.',
+            callbackUrl: connection?.callbackUrl,
+          });
+          return;
+        }
         try {
           window.sessionStorage.setItem('prism_github_connect_return', 'modal');
         } catch {
@@ -327,6 +357,17 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
         popup.location.replace(url);
         popup.focus?.();
       } catch {
+        if (isEmbedded) {
+          connectInFlightRef.current = false;
+          setConnectingOAuth(false);
+          setConnError({
+            code: 'OAUTH_CALLBACK_FAILED',
+            message:
+              'Unable to redirect the GitHub authorization popup. Allow pop-ups for this site and retry.',
+            callbackUrl: connection?.callbackUrl,
+          });
+          return;
+        }
         try {
           window.sessionStorage.setItem('prism_github_connect_return', 'modal');
         } catch {
@@ -337,23 +378,30 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
       }
 
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = window.setInterval(async () => {
+      pollTimerRef.current = window.setInterval(() => {
         if (!popup.closed) return;
         if (pollTimerRef.current) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
         }
         popupRef.current = null;
-        connectInFlightRef.current = false;
-        setConnectingOAuth(false);
-        const updated = await loadConnection();
-        if (!updated?.connected || !updated.tokenValid) {
-          setConnError((prev) =>
-            prev ?? {
-              message: 'GitHub authorization was cancelled before completing.',
-            },
-          );
-        }
+        // Brief grace window so a final postMessage error/success arrives before fallback check
+        window.setTimeout(async () => {
+          connectInFlightRef.current = false;
+          setConnectingOAuth(false);
+          if (oauthMessageReceivedRef.current) return;
+          const updated = await loadConnection();
+          if (!updated?.connected || !updated.tokenValid) {
+            setConnError((prev) =>
+              prev ?? {
+                code: 'OAUTH_CALLBACK_FAILED',
+                message:
+                  'GitHub authorization did not finish before the window closed. If you did not cancel, verify that pop-ups and cookies are allowed and that the GitHub Callback URL matches below.',
+                callbackUrl: updated?.callbackUrl || connection?.callbackUrl,
+              },
+            );
+          }
+        }, 250);
       }, 450);
     } catch (err) {
       if (popup && !popup.closed) {
@@ -943,19 +991,37 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <span className="inline-flex items-center px-2.5 py-0.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                <span
+                  className={`inline-flex items-center px-2.5 py-0.5 rounded-md border text-[11px] font-medium ${
+                    connectingOAuth
+                      ? 'border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300'
+                      : connection?.statusState === 'expired' ||
+                          connError?.code === 'GITHUB_TOKEN_EXPIRED' ||
+                          connError?.code === 'SESSION_EXPIRED'
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : connError
+                          ? 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                          : 'border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] text-zinc-600 dark:text-zinc-300'
+                  }`}
+                >
                   {connectingOAuth
                     ? 'Connecting'
                     : connection?.statusState === 'expired' ||
-                        connError?.code === 'GITHUB_TOKEN_EXPIRED'
-                      ? 'Connection expired'
-                      : 'Not connected'}
+                        connError?.code === 'GITHUB_TOKEN_EXPIRED' ||
+                        connError?.code === 'SESSION_EXPIRED'
+                      ? 'Reconnect required'
+                      : connError
+                        ? 'Authorization failed'
+                        : 'Not connected'}
                 </span>
                 <h3 className="text-base font-semibold text-zinc-950 dark:text-white">
                   {connection?.statusState === 'expired' ||
-                  connError?.code === 'GITHUB_TOKEN_EXPIRED'
+                  connError?.code === 'GITHUB_TOKEN_EXPIRED' ||
+                  connError?.code === 'SESSION_EXPIRED'
                     ? 'Your GitHub authorization expired. Reconnect to continue.'
-                    : 'Connect your GitHub account to import repositories.'}
+                    : connError
+                      ? 'GitHub authorization could not be completed.'
+                      : 'Connect your GitHub account to import repositories.'}
                 </h3>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
                   Authorize PRISM AI separately from your PRISM AI login session. You will return directly to this dialog to browse public & private repositories, choose branches, and import full source trees.

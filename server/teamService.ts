@@ -675,7 +675,7 @@ export async function syncVerifiedRepoDocsIfNeeded(): Promise<void> {
       relPath: 'PRISM_AI_AI_RELIABILITY_REPORT.md',
       memberKey: 'priyatham',
       subfolder: 'Implementation_Reports',
-      title: 'PRISM AI Reliability & Code Studio Report (Imported)',
+      title: 'PRISM AI Reliability & Code Analysis Report (Imported)',
     },
     {
       id: 'imp_repo_auth_fix_report',

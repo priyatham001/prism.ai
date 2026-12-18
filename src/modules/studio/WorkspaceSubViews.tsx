@@ -471,7 +471,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
       if (event.origin !== window.location.origin) return;
       if (popupRef.current && event.source !== popupRef.current) return;
       const data = event.data as { type?: string; error?: string } | null;
-      if (data?.type === 'GITHUB_CONNECT_SUCCESS') {
+      if (data?.type === 'GITHUB_CONNECT_SUCCESS' || data?.type === 'GITHUB_APP_INSTALL_UPDATED') {
         if (pollTimerRef.current) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
@@ -489,7 +489,7 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
         popupRef.current = null;
         connectLockRef.current = false;
         setConnecting(false);
-        setConnError(data.error || 'GitHub authorization did not complete.');
+        setConnError(data.error || 'GitHub authorization could not be completed.');
       }
     };
     window.addEventListener('message', onMessage);
@@ -503,6 +503,14 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
     setConnError(null);
     onClearConnectNotice?.();
 
+    const isEmbedded = (() => {
+      try {
+        return typeof window !== 'undefined' && window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
     const popup = openPendingOAuthPopup(
       'prism-github-connect',
       'Connect GitHub to PRISM AI',
@@ -512,6 +520,14 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
     try {
       const { url } = await getGitHubConnectUrl();
       if (!popup || popup.closed || typeof popup.closed === 'undefined') {
+        if (isEmbedded) {
+          connectLockRef.current = false;
+          setConnecting(false);
+          setConnError(
+            'Popup window was blocked by your browser. Allow pop-ups for this site or open PRISM AI in a new tab, then retry.',
+          );
+          return;
+        }
         try {
           window.sessionStorage.setItem('prism_github_connect_return', 'integration');
         } catch {
@@ -526,6 +542,14 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
         popup.location.replace(url);
         popup.focus?.();
       } catch {
+        if (isEmbedded) {
+          connectLockRef.current = false;
+          setConnecting(false);
+          setConnError(
+            'Unable to redirect the GitHub authorization popup. Allow pop-ups for this site and retry.',
+          );
+          return;
+        }
         try {
           window.sessionStorage.setItem('prism_github_connect_return', 'integration');
         } catch {
@@ -536,19 +560,24 @@ export const RepositoryHubView: React.FC<RepositoryHubViewProps> = ({
       }
 
       if (pollTimerRef.current) window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = window.setInterval(async () => {
+      pollTimerRef.current = window.setInterval(() => {
         if (!popup.closed) return;
         if (pollTimerRef.current) {
           window.clearInterval(pollTimerRef.current);
           pollTimerRef.current = null;
         }
         popupRef.current = null;
-        connectLockRef.current = false;
-        setConnecting(false);
-        const status = await loadGitHubStatus();
-        if (!status?.connected || !status.tokenValid) {
-          setConnError('GitHub authorization was cancelled before completing.');
-        }
+        window.setTimeout(async () => {
+          connectLockRef.current = false;
+          setConnecting(false);
+          const status = await loadGitHubStatus();
+          if (!status?.connected || !status.tokenValid) {
+            setConnError((prev) =>
+              prev ??
+              'GitHub authorization did not finish before the window closed. Verify that pop-ups and cookies are allowed and that the GitHub Callback URL matches.',
+            );
+          }
+        }, 250);
       }, 450);
     } catch (err) {
       if (popup && !popup.closed) {

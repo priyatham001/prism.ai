@@ -288,7 +288,7 @@ export function registerGroqRoutes(app: Express, deps: RouteDeps): void {
             .join('\n\n')}`
         : '';
 
-    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering studio.${projectNote}${attachmentContext}`;
+    const systemPrompt = `You are PRISM AI powered by Groq high-speed inference inside an integrated software engineering workspace.${projectNote}${attachmentContext}`;
     const initialModel = requestedModel || cfg.stored.defaultModel;
 
     // Auto-archive verbatim redacted prompt into member's Prompts/ folder

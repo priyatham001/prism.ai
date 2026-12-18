@@ -467,7 +467,7 @@ async function githubRequest<T>(
     Authorization: `Bearer ${token}`,
     Accept: 'application/vnd.github+json',
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'PRISM-AI-Studio/2.0',
+    'User-Agent': 'PRISM-AI/2.0',
   };
   let serializedBody: string | undefined;
   if (options?.body !== undefined) {
@@ -918,7 +918,7 @@ export async function mintInstallationAccessToken(
       Authorization: `Bearer ${jwt}`,
       Accept: 'application/vnd.github+json',
       'X-GitHub-Api-Version': '2022-11-28',
-      'User-Agent': 'PRISM-AI-Studio/2.0',
+      'User-Agent': 'PRISM-AI/2.0',
     },
     signal: AbortSignal.timeout(12000),
   });
@@ -941,7 +941,7 @@ export async function mintInstallationAccessToken(
   return json.token;
 }
 
-async function resolveVerifiedInstallationTokenForOwner(
+export async function resolveVerifiedInstallationTokenForOwner(
   userToken: string,
   owner: string,
   fetchImpl?: FetchLike,
@@ -951,11 +951,13 @@ async function resolveVerifiedInstallationTokenForOwner(
     return { token: null, installationId: null, suspended: false };
   }
 
-  const lowerOwner = owner.toLowerCase();
-  const match =
-    installations.find((inst) => inst.login.toLowerCase() === lowerOwner) ||
-    installations[0];
+  const lowerOwner = owner.trim().toLowerCase();
+  if (!lowerOwner) {
+    return { token: null, installationId: null, suspended: false };
+  }
 
+  // Strictly match the target account/organization login — never fall back to another account's installation.
+  const match = installations.find((inst) => inst.login.toLowerCase() === lowerOwner);
   if (!match) return { token: null, installationId: null, suspended: false };
   if (match.suspended) {
     return { token: null, installationId: match.id, suspended: true };
@@ -1280,25 +1282,44 @@ export async function listAccessibleRepositories(
     repoById.set(r.id, mapRepoItem(r));
   }
 
+  let accessWarning: GitHubRepoListResponse['accessWarning'] = null;
+
   if (needsClientSearch && meta.hasNextPage) {
-    const qs2 = new URLSearchParams(qs);
-    qs2.set('page', '2');
-    try {
-      const page2 = await githubRequest<GitHubRepoApi[]>(token, `/user/repos?${qs2.toString()}`, {
-        fetchImpl,
-        grantAccessUrl,
-        context: 'repo',
-      });
-      for (const r of page2.data) {
-        repoById.set(r.id, mapRepoItem(r));
+    let nextPageNum = 2;
+    let keepPaging = true;
+    const maxSearchPages = 5; // Up to 500 repositories without hitting rate limits
+    while (keepPaging && nextPageNum <= maxSearchPages) {
+      const qsNext = new URLSearchParams(qs);
+      qsNext.set('page', String(nextPageNum));
+      try {
+        const pageResp = await githubRequest<GitHubRepoApi[]>(
+          token,
+          `/user/repos?${qsNext.toString()}`,
+          {
+            fetchImpl,
+            grantAccessUrl,
+            context: 'repo',
+          },
+        );
+        for (const r of pageResp.data) {
+          repoById.set(r.id, mapRepoItem(r));
+        }
+        keepPaging = pageResp.meta.hasNextPage && pageResp.data.length > 0;
+        nextPageNum += 1;
+      } catch (err) {
+        if (err instanceof GitHubServiceError && err.code === 'GITHUB_RATE_LIMIT') {
+          accessWarning = {
+            code: 'GITHUB_RATE_LIMIT',
+            message: 'GitHub rate limit reached while loading additional repository pages. Showing partial results.',
+            actionUrl: null,
+          };
+        }
+        break;
       }
-    } catch {
-      // Partial second page failure should not break page 1
     }
   }
 
   // Merge repositories authorized via the user's active GitHub App installations
-  let accessWarning: GitHubRepoListResponse['accessWarning'] = null;
   const installations = await listUserGitHubInstallations(token, fetchImpl);
   if (installations && installations.length > 0 && page === 1) {
     const suspendedInstalls = installations.filter((inst) => inst.suspended);
@@ -1315,18 +1336,38 @@ export async function listAccessibleRepositories(
             repoById.set(r.id, mapRepoItem(r));
           }
         }
-      } catch {
-        // Non-fatal: continue with /user/repos results
+      } catch (err) {
+        if (err instanceof GitHubServiceError && err.code === 'GITHUB_RATE_LIMIT') {
+          accessWarning = {
+            code: 'GITHUB_RATE_LIMIT',
+            message:
+              'GitHub API rate limit reached while loading GitHub App installation repositories. Wait briefly and refresh.',
+            actionUrl: null,
+          };
+          break;
+        }
+        if (
+          !accessWarning &&
+          err instanceof GitHubServiceError &&
+          (err.code === 'GITHUB_ORG_APPROVAL_REQUIRED' ||
+            err.code === 'GITHUB_REPO_ACCESS_REQUIRED')
+        ) {
+          accessWarning = {
+            code: err.code,
+            message: err.message,
+            actionUrl: err.actionUrl || installUrl || grantAccessUrl,
+          };
+        }
       }
     }
-    if (suspendedInstalls.length > 0 && activeInstalls.length === 0) {
+    if (!accessWarning && suspendedInstalls.length > 0 && activeInstalls.length === 0) {
       accessWarning = {
         code: 'GITHUB_INSTALL_SUSPENDED',
         message: `GitHub App installation for ${suspendedInstalls.map((s) => s.login).join(', ')} is suspended.`,
         actionUrl: installUrl || grantAccessUrl,
       };
     }
-  } else if (installations && installations.length === 0 && repoById.size === 0) {
+  } else if (!accessWarning && installations && installations.length === 0 && repoById.size === 0) {
     accessWarning = {
       code: 'GITHUB_REPO_ACCESS_REQUIRED',
       message:

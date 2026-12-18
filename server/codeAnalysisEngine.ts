@@ -2734,7 +2734,7 @@ export async function importGitHubRepository(params: {
 
   const ghHeaders: Record<string, string> = {
     Accept: 'application/vnd.github+json',
-    'User-Agent': 'PRISM-AI-Code-Studio',
+    'User-Agent': 'PRISM-AI',
     'X-GitHub-Api-Version': '2022-11-28',
   };
   if (authToken) {
@@ -3132,7 +3132,7 @@ export async function publishGitHubPrReview(params: {
   const ghHeaders: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${authToken}`,
-    'User-Agent': 'PRISM-AI-Code-Studio',
+    'User-Agent': 'PRISM-AI',
     'X-GitHub-Api-Version': '2022-11-28',
     'Content-Type': 'application/json',
   };

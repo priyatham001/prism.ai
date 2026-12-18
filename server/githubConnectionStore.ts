@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { GitHubAccountSummary } from '../src/types/contracts';
 import { getAppUrl } from './authStore';
+import type { OAuthStateFailureReason } from './errorTypes';
 
 const isVercel = process.env['VERCEL'] === '1' || Boolean(process.env['VERCEL_ENV']);
 const DEFAULT_DATA_DIR = isVercel ? '/tmp/prism-ai-data' : path.resolve(process.cwd(), '.data');
@@ -426,9 +427,17 @@ export function createGitHubConnectState(
 export async function consumeGitHubConnectState(
   incomingState: string | undefined,
   cookieNonce: string | undefined,
-): Promise<{ valid: boolean; prismUserId: string | null; redirectUri: string | null }> {
-  if (!incomingState || !cookieNonce) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+): Promise<{
+  valid: boolean;
+  prismUserId: string | null;
+  redirectUri: string | null;
+  reason?: OAuthStateFailureReason;
+}> {
+  if (!incomingState) {
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'missing_state' };
+  }
+  if (!cookieNonce) {
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'missing_nonce_cookie' };
   }
 
   const store = getStore();
@@ -441,14 +450,14 @@ export async function consumeGitHubConnectState(
 
   const decryptedJson = decryptSecretToken(incomingState);
   if (!decryptedJson) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'decrypt_failed' };
   }
 
   let parsed: EncryptedGitHubStatePayload;
   try {
     parsed = JSON.parse(decryptedJson) as EncryptedGitHubStatePayload;
   } catch {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'malformed_state' };
   }
 
   if (
@@ -460,24 +469,24 @@ export async function consumeGitHubConnectState(
     !parsed.redirectUri ||
     typeof parsed.exp !== 'number'
   ) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'malformed_state' };
   }
 
   if (store.consumedJtis.has(parsed.jti)) {
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'replayed_state' };
   }
 
   store.consumedJtis.set(parsed.jti, parsed.exp);
 
   if (parsed.exp <= now) {
     await flushStore(store);
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'expired_state' };
   }
 
   const actualNonceHash = sha256Hex(cookieNonce);
   if (!constantTimeEqualHex(parsed.nonceHash, actualNonceHash)) {
     await flushStore(store);
-    return { valid: false, prismUserId: null, redirectUri: null };
+    return { valid: false, prismUserId: null, redirectUri: null, reason: 'nonce_mismatch' };
   }
 
   await flushStore(store);
@@ -674,10 +683,15 @@ export function getGitHubConnectConfig(req?: Parameters<typeof getAppUrl>[0]): {
 export function renderGitHubConnectCallbackHtml(
   success: boolean,
   loginOrError: string,
+  errorCode?: string,
 ): string {
   const payload = success
     ? { type: 'GITHUB_CONNECT_SUCCESS', login: loginOrError }
-    : { type: 'GITHUB_CONNECT_ERROR', error: loginOrError || 'GitHub authorization failed.' };
+    : {
+        type: 'GITHUB_CONNECT_ERROR',
+        error: loginOrError || 'GitHub authorization failed.',
+        ...(errorCode ? { code: errorCode } : {}),
+      };
 
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
   const statusText = success
@@ -720,11 +734,73 @@ export function renderGitHubConnectCallbackHtml(
         if (msg.type === 'GITHUB_CONNECT_SUCCESS') {
           window.location.href = '/?github_connect=success&github_login=' + encodeURIComponent(msg.login || '') + '#/app';
         } else {
-          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + '#/app';
+          var codeParam = msg.code ? '&github_error_code=' + encodeURIComponent(msg.code) : '';
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub authorization failed.') + codeParam + '#/app';
         }
       })();
     </script>
     <p>${statusText}</p>
+  </body>
+</html>`;
+}
+
+export function renderGitHubSetupCallbackHtml(
+  success: boolean,
+  message: string,
+  installationId?: string,
+): string {
+  const payload = {
+    type: success ? 'GITHUB_APP_INSTALL_UPDATED' : 'GITHUB_CONNECT_ERROR',
+    ...(success
+      ? { installationId: installationId || null, message }
+      : { error: message, code: 'OAUTH_CALLBACK_FAILED' }),
+  };
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+  const safeHeading = success
+    ? 'GitHub App installation updated. Returning to PRISM AI...'
+    : 'Unable to verify GitHub App installation. You may close this window.';
+
+  return `<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PRISM AI — GitHub App Setup</title>
+    <style>
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #060708;
+        color: #e4e4e7;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        text-align: center;
+        padding: 24px;
+      }
+      p { font-size: 14px; opacity: 0.85; max-width: 380px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <script>
+      (function () {
+        var msg = ${safeJson};
+        try {
+          if (window.opener) {
+            window.opener.postMessage(msg, window.location.origin);
+            window.close();
+            return;
+          }
+        } catch (e) {}
+        if (msg.type === 'GITHUB_APP_INSTALL_UPDATED') {
+          window.location.href = '/?github_connect=installed&installation_id=' + encodeURIComponent(msg.installationId || '') + '#/app';
+        } else {
+          window.location.href = '/?github_connect=error&github_error=' + encodeURIComponent(msg.error || 'GitHub App setup failed.') + '&github_error_code=OAUTH_CALLBACK_FAILED#/app';
+        }
+      })();
+    </script>
+    <p>${safeHeading}</p>
   </body>
 </html>`;
 }
