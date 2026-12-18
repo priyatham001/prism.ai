@@ -6,10 +6,17 @@ import type {
   GitHubChangedFileDiff,
   GitHubCommitItem,
   GitHubConnectionStatus,
+  GitHubCreatePullRequestInput,
+  GitHubCreatePullRequestResult,
   GitHubErrorCode,
   GitHubImportMetadata,
   GitHubImportProgressEvent,
   GitHubInstallationSummary,
+  GitHubPushCommitRequest,
+  GitHubPushCommitResult,
+  GitHubPushFileChange,
+  GitHubPushPreflightRequest,
+  GitHubPushPreflightResponse,
   GitHubRepoDetails,
   GitHubRepoItem,
   GitHubRepoListResponse,
@@ -24,6 +31,7 @@ import {
   setResolvedGitHubAppSlug,
   touchUserGitHubVerification,
 } from './githubConnectionStore';
+import { scanOutgoingChangesForSecrets } from './githubPushSecurity';
 
 const GITHUB_API_BASE = 'https://api.github.com';
 const MAX_SINGLE_FILE_BYTES = 512 * 1024;
@@ -439,10 +447,12 @@ async function githubRequest<T>(
   token: string,
   apiPath: string,
   options?: {
+    method?: 'GET' | 'POST' | 'PATCH' | 'PUT';
+    body?: unknown;
     signal?: AbortSignal;
     fetchImpl?: FetchLike;
     grantAccessUrl?: string | null;
-    context?: 'repo' | 'branch' | 'user' | 'tree' | 'compare';
+    context?: 'repo' | 'branch' | 'user' | 'tree' | 'compare' | 'git' | 'pull';
   },
 ): Promise<{ data: T; meta: GitHubResponseMeta }> {
   const url = apiPath.startsWith('https://') ? apiPath : `${GITHUB_API_BASE}${apiPath}`;
@@ -453,16 +463,24 @@ async function githubRequest<T>(
     ? AbortSignal.any([options.signal, timeoutSignal])
     : timeoutSignal;
 
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.github+json',
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'PRISM-AI-Studio/2.0',
+  };
+  let serializedBody: string | undefined;
+  if (options?.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    serializedBody = JSON.stringify(options.body);
+  }
+
   let resp: Response;
   try {
     resp = await fetcher(safeUrl.toString(), {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: 'application/vnd.github+json',
-        'X-GitHub-Api-Version': '2022-11-28',
-        'User-Agent': 'PRISM-AI-Studio/2.0',
-      },
+      method: options?.method || 'GET',
+      headers,
+      body: serializedBody,
       signal,
     });
   } catch (err) {
@@ -541,6 +559,16 @@ async function githubRequest<T>(
       );
     }
 
+    if (resp.status === 403 && (options?.context === 'git' || options?.context === 'pull')) {
+      throw new GitHubServiceError(
+        rawMsg ||
+          'GitHub write permission is required to push commits or create pull requests on this repository.',
+        403,
+        'GITHUB_WRITE_PERMISSION_REQUIRED',
+        buildActionUrlForError(options?.grantAccessUrl || null),
+      );
+    }
+
     if (resp.status === 403) {
       throw new GitHubServiceError(
         rawMsg ||
@@ -556,6 +584,21 @@ async function githubRequest<T>(
         'This repository is empty and has no commits or files yet.',
         409,
         'GITHUB_EMPTY_REPO',
+      );
+    }
+
+    if (
+      (resp.status === 409 || resp.status === 422) &&
+      options?.context === 'git' &&
+      (lowerMsg.includes('fast forward') ||
+        lowerMsg.includes('already exists') ||
+        lowerMsg.includes('conflict') ||
+        lowerMsg.includes('reference update failed'))
+    ) {
+      throw new GitHubServiceError(
+        rawMsg || 'Remote branch changed on GitHub. Sync changes before pushing.',
+        409,
+        'GITHUB_PUSH_CONFLICT',
       );
     }
 
@@ -580,6 +623,10 @@ async function githubRequest<T>(
       resp.status >= 400 && resp.status < 500 ? resp.status : 502,
       'GITHUB_NETWORK_ERROR',
     );
+  }
+
+  if (resp.status === 204) {
+    return { data: undefined as T, meta };
   }
 
   const data = (await resp.json()) as T;
@@ -921,14 +968,19 @@ async function githubRequestWithInstallationFallback<T>(params: {
   userToken: string;
   owner: string;
   apiPath: string;
+  method?: 'GET' | 'POST' | 'PATCH' | 'PUT';
+  body?: unknown;
   signal?: AbortSignal;
   fetchImpl?: FetchLike;
   grantAccessUrl?: string | null;
-  context?: 'repo' | 'branch' | 'user' | 'tree' | 'compare';
+  context?: 'repo' | 'branch' | 'user' | 'tree' | 'compare' | 'git' | 'pull';
 }): Promise<{ data: T; meta: GitHubResponseMeta; activeToken: string }> {
-  const { userToken, owner, apiPath, signal, fetchImpl, grantAccessUrl, context } = params;
+  const { userToken, owner, apiPath, method, body, signal, fetchImpl, grantAccessUrl, context } =
+    params;
   try {
     const resp = await githubRequest<T>(userToken, apiPath, {
+      method,
+      body,
       signal,
       fetchImpl,
       grantAccessUrl,
@@ -939,6 +991,7 @@ async function githubRequestWithInstallationFallback<T>(params: {
     if (
       err instanceof GitHubServiceError &&
       (err.code === 'GITHUB_REPO_ACCESS_REQUIRED' ||
+        err.code === 'GITHUB_WRITE_PERMISSION_REQUIRED' ||
         err.code === 'GITHUB_NOT_FOUND' ||
         err.code === 'GITHUB_BRANCH_NOT_FOUND')
     ) {
@@ -953,6 +1006,8 @@ async function githubRequestWithInstallationFallback<T>(params: {
       }
       if (inst.token) {
         const retry = await githubRequest<T>(inst.token, apiPath, {
+          method,
+          body,
           signal,
           fetchImpl,
           grantAccessUrl,
@@ -2033,3 +2088,600 @@ export async function checkGitHubSyncStatus(params: {
     truncatedCompare,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Direct GitHub Commit, Push, Preflight, and Pull Request Creation
+// ---------------------------------------------------------------------------
+
+const MAX_PUSH_FILES_PER_COMMIT = 120;
+
+function encodeGitHubBranchPath(branch: string): string {
+  return branch
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
+}
+
+function normalizeAndValidatePushFiles(rawFiles: GitHubPushFileChange[]): GitHubPushFileChange[] {
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    throw new GitHubServiceError(
+      'Select or modify at least one file before pushing to GitHub.',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+  if (rawFiles.length > MAX_PUSH_FILES_PER_COMMIT) {
+    throw new GitHubServiceError(
+      `Too many changed files in a single commit (maximum ${MAX_PUSH_FILES_PER_COMMIT}).`,
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+
+  const byPath = new Map<string, GitHubPushFileChange>();
+  for (const raw of rawFiles) {
+    if (!raw || typeof raw.path !== 'string') {
+      throw new GitHubServiceError('Invalid file change entry.', 400, 'GITHUB_VALIDATION_ERROR');
+    }
+    const normalizedPath = raw.path.trim().replace(/\\/g, '/').replace(/^\/+/, '');
+    if (
+      !normalizedPath ||
+      normalizedPath.includes('\0') ||
+      normalizedPath.split('/').some((seg) => !seg || seg === '.' || seg === '..' || seg.toLowerCase() === '.git')
+    ) {
+      throw new GitHubServiceError(
+        `Unsafe repository file path "${raw.path}" rejected.`,
+        400,
+        'GITHUB_VALIDATION_ERROR',
+      );
+    }
+
+    const status: GitHubPushFileChange['status'] =
+      raw.status === 'added' || raw.status === 'deleted' ? raw.status : 'modified';
+    const content = status === 'deleted' ? undefined : typeof raw.content === 'string' ? raw.content : '';
+    if (typeof content === 'string' && Buffer.byteLength(content, 'utf8') > MAX_SINGLE_FILE_BYTES) {
+      throw new GitHubServiceError(
+        `File "${normalizedPath}" exceeds the ${Math.round(MAX_SINGLE_FILE_BYTES / 1024)} KB single-file limit.`,
+        400,
+        'GITHUB_VALIDATION_ERROR',
+      );
+    }
+
+    byPath.set(normalizedPath, {
+      path: normalizedPath,
+      status,
+      content,
+      additions: Number.isFinite(raw.additions) ? Math.max(0, Math.floor(raw.additions)) : 0,
+      deletions: Number.isFinite(raw.deletions) ? Math.max(0, Math.floor(raw.deletions)) : 0,
+    });
+  }
+
+  return Array.from(byPath.values());
+}
+
+interface GitHubGitCommitApi {
+  sha: string;
+  html_url?: string;
+  tree: { sha: string };
+}
+
+interface GitHubGitBlobCreateApi {
+  sha: string;
+}
+
+interface GitHubGitTreeCreateApi {
+  sha: string;
+}
+
+interface GitHubPullRequestApi {
+  number: number;
+  title: string;
+  html_url: string;
+}
+
+async function resolveBranchInfoSafe(params: {
+  token: string;
+  owner: string;
+  repo: string;
+  branch: string;
+  grantAccessUrl: string | null;
+  fetchImpl?: FetchLike;
+}): Promise<{ exists: boolean; protected: boolean; headSha: string | null }> {
+  try {
+    const resp = await githubRequest<GitHubBranchApi>(
+      params.token,
+      `/repos/${encodeURIComponent(params.owner)}/${encodeURIComponent(params.repo)}/branches/${encodeGitHubBranchPath(params.branch)}`,
+      { fetchImpl: params.fetchImpl, grantAccessUrl: params.grantAccessUrl, context: 'branch' },
+    );
+    return {
+      exists: true,
+      protected: Boolean(resp.data.protected),
+      headSha: resp.data.commit?.sha || null,
+    };
+  } catch (err) {
+    if (err instanceof GitHubServiceError && err.code === 'GITHUB_BRANCH_NOT_FOUND') {
+      return { exists: false, protected: false, headSha: null };
+    }
+    throw err;
+  }
+}
+
+export async function preflightGitHubPush(params: {
+  userId: string;
+  request: GitHubPushPreflightRequest;
+  reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0];
+  fetchImpl?: FetchLike;
+}): Promise<GitHubPushPreflightResponse> {
+  const { userId, request, reqForConfig, fetchImpl } = params;
+  const owner = validateOwnerOrRepoSlug(request.owner, 'owner');
+  const repo = validateOwnerOrRepoSlug(request.repo, 'repo');
+  const targetBranch = validateBranchRef(request.targetBranch);
+  const createBranch = Boolean(request.createBranch);
+  const requestedBaseSha = request.baseCommitSha ? validateCommitSha(request.baseCommitSha) : null;
+  const validatedFiles = normalizeAndValidatePushFiles(request.files);
+
+  const secretScan = scanOutgoingChangesForSecrets(validatedFiles);
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+
+  const { data: rawRepo, activeToken } = await githubRequestWithInstallationFallback<GitHubRepoApi>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'repo',
+  });
+
+  const repoItem = mapRepoItem(rawRepo);
+  const defaultBranch = repoItem.defaultBranch || 'main';
+  const baseBranch = request.baseBranch ? validateBranchRef(request.baseBranch) : defaultBranch;
+
+  let canPush = true;
+  let pushPermissionReason: string | undefined;
+  if (rawRepo.archived) {
+    canPush = false;
+    pushPermissionReason = 'This GitHub repository is archived and read-only.';
+  } else if (
+    rawRepo.permissions &&
+    !rawRepo.permissions.push &&
+    !rawRepo.permissions.admin &&
+    !rawRepo.permissions.maintain
+  ) {
+    canPush = false;
+    pushPermissionReason =
+      'Your GitHub connection has read-only access to this repository. Push access is required.';
+  }
+
+  const targetInfo = await resolveBranchInfoSafe({
+    token: activeToken,
+    owner,
+    repo,
+    branch: targetBranch,
+    grantAccessUrl,
+    fetchImpl,
+  });
+
+  let resolvedBaseSha = requestedBaseSha;
+  let baseBranchHeadSha: string | null = null;
+  if (createBranch) {
+    if (baseBranch === targetBranch && targetInfo.exists) {
+      baseBranchHeadSha = targetInfo.headSha;
+    } else {
+      const baseInfo = await resolveBranchInfoSafe({
+        token: activeToken,
+        owner,
+        repo,
+        branch: baseBranch,
+        grantAccessUrl,
+        fetchImpl,
+      });
+      baseBranchHeadSha = baseInfo.headSha;
+    }
+    if (!resolvedBaseSha) {
+      resolvedBaseSha = baseBranchHeadSha;
+    }
+  } else if (!resolvedBaseSha) {
+    resolvedBaseSha = targetInfo.headSha;
+  }
+
+  let conflictDetected = false;
+  let conflictMessage: string | undefined;
+
+  if (createBranch) {
+    if (targetInfo.exists) {
+      conflictDetected = true;
+      conflictMessage = `Branch "${targetBranch}" already exists on GitHub. Choose a unique branch name or switch to "Push to existing branch".`;
+    } else if (!resolvedBaseSha) {
+      conflictDetected = true;
+      conflictMessage = `Base branch "${baseBranch}" was not found or has no commits yet.`;
+    }
+  } else {
+    if (!targetInfo.exists) {
+      conflictDetected = true;
+      conflictMessage = `Branch "${targetBranch}" does not exist on GitHub. Choose "Create new branch" instead.`;
+    } else if (targetInfo.protected) {
+      canPush = false;
+      pushPermissionReason = `Branch "${targetBranch}" is protected on GitHub. Create a new branch and open a Pull Request instead.`;
+    } else if (requestedBaseSha && targetInfo.headSha && requestedBaseSha !== targetInfo.headSha) {
+      conflictDetected = true;
+      conflictMessage = `Remote branch "${targetBranch}" moved to ${targetInfo.headSha.slice(0, 7)} after your import (${requestedBaseSha.slice(0, 7)}). Sync remote changes or push to a new branch.`;
+    }
+  }
+
+  return {
+    ok: canPush && !conflictDetected && secretScan.clean,
+    repoFullName: repoItem.fullName,
+    defaultBranch,
+    canPush,
+    pushPermissionReason,
+    targetBranchExists: targetInfo.exists,
+    targetBranchProtected: targetInfo.protected,
+    remoteHeadSha: targetInfo.headSha ?? baseBranchHeadSha,
+    baseCommitSha: resolvedBaseSha,
+    conflictDetected,
+    conflictMessage,
+    secretScan,
+  };
+}
+
+export async function pushChangesToGitHub(params: {
+  userId: string;
+  request: GitHubPushCommitRequest;
+  reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0];
+  fetchImpl?: FetchLike;
+}): Promise<GitHubPushCommitResult> {
+  const { userId, request, reqForConfig, fetchImpl } = params;
+  if (request.confirmed !== true) {
+    throw new GitHubServiceError(
+      'Explicit confirmation is required before pushing commits to GitHub.',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+
+  const commitMessage = (request.commitMessage || '').trim();
+  if (!commitMessage) {
+    throw new GitHubServiceError(
+      'A commit message is required.',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+  if (commitMessage.length > 500) {
+    throw new GitHubServiceError(
+      'Commit message cannot exceed 500 characters.',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+
+  const owner = validateOwnerOrRepoSlug(request.owner, 'owner');
+  const repo = validateOwnerOrRepoSlug(request.repo, 'repo');
+  const targetBranch = validateBranchRef(request.targetBranch);
+  const createBranch = Boolean(request.createBranch);
+  const requestedBaseSha = request.baseCommitSha ? validateCommitSha(request.baseCommitSha) : null;
+  const validatedFiles = normalizeAndValidatePushFiles(request.files);
+
+  // Mandatory outgoing secret & credential file block gate
+  const secretScan = scanOutgoingChangesForSecrets(validatedFiles);
+  if (!secretScan.clean) {
+    throw new GitHubServiceError(
+      `${secretScan.summary} Remove or redact sensitive values before pushing.`,
+      422,
+      'GITHUB_SECRET_DETECTED',
+    );
+  }
+
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+
+  const { data: rawRepo, activeToken } = await githubRequestWithInstallationFallback<GitHubRepoApi>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+    fetchImpl,
+    grantAccessUrl,
+    context: 'repo',
+  });
+
+  const repoItem = mapRepoItem(rawRepo);
+  const defaultBranch = repoItem.defaultBranch || 'main';
+  const baseBranch = request.baseBranch ? validateBranchRef(request.baseBranch) : defaultBranch;
+
+  if (rawRepo.archived) {
+    throw new GitHubServiceError(
+      'Cannot push commits to an archived GitHub repository.',
+      403,
+      'GITHUB_WRITE_PERMISSION_REQUIRED',
+      grantAccessUrl,
+    );
+  }
+
+  if (
+    rawRepo.permissions &&
+    !rawRepo.permissions.push &&
+    !rawRepo.permissions.admin &&
+    !rawRepo.permissions.maintain
+  ) {
+    throw new GitHubServiceError(
+      'You do not have write/push permissions for this repository on GitHub.',
+      403,
+      'GITHUB_WRITE_PERMISSION_REQUIRED',
+      grantAccessUrl,
+    );
+  }
+
+  const targetInfo = await resolveBranchInfoSafe({
+    token: activeToken,
+    owner,
+    repo,
+    branch: targetBranch,
+    grantAccessUrl,
+    fetchImpl,
+  });
+
+  let parentCommitSha: string;
+  if (createBranch) {
+    if (targetInfo.exists) {
+      throw new GitHubServiceError(
+        `Branch "${targetBranch}" already exists on GitHub. Choose a unique branch name.`,
+        409,
+        'GITHUB_PUSH_CONFLICT',
+      );
+    }
+    if (requestedBaseSha) {
+      parentCommitSha = requestedBaseSha;
+    } else {
+      const baseInfo = await resolveBranchInfoSafe({
+        token: activeToken,
+        owner,
+        repo,
+        branch: baseBranch,
+        grantAccessUrl,
+        fetchImpl,
+      });
+      if (!baseInfo.headSha) {
+        throw new GitHubServiceError(
+          `Base branch "${baseBranch}" was not found or has no commits.`,
+          404,
+          'GITHUB_BRANCH_NOT_FOUND',
+        );
+      }
+      parentCommitSha = baseInfo.headSha;
+    }
+  } else {
+    if (!targetInfo.exists || !targetInfo.headSha) {
+      throw new GitHubServiceError(
+        `Branch "${targetBranch}" does not exist on GitHub. Select "Create new branch" instead.`,
+        404,
+        'GITHUB_BRANCH_NOT_FOUND',
+      );
+    }
+    if (targetInfo.protected) {
+      throw new GitHubServiceError(
+        `Branch "${targetBranch}" is protected on GitHub. Push to a new branch and open a Pull Request instead.`,
+        403,
+        'GITHUB_WRITE_PERMISSION_REQUIRED',
+        grantAccessUrl,
+      );
+    }
+    if (requestedBaseSha && targetInfo.headSha !== requestedBaseSha) {
+      throw new GitHubServiceError(
+        `Remote branch "${targetBranch}" changed on GitHub (${targetInfo.headSha.slice(0, 7)} vs imported ${requestedBaseSha.slice(0, 7)}). Sync first or push to a new branch.`,
+        409,
+        'GITHUB_PUSH_CONFLICT',
+      );
+    }
+    parentCommitSha = targetInfo.headSha;
+  }
+
+  // Step 1: Read parent commit to obtain its base tree SHA
+  const parentCommitResp = await githubRequest<GitHubGitCommitApi>(
+    activeToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits/${encodeURIComponent(parentCommitSha)}`,
+    { fetchImpl, grantAccessUrl, context: 'git' },
+  );
+  const baseTreeSha = parentCommitResp.data.tree?.sha;
+  if (!baseTreeSha) {
+    throw new GitHubServiceError(
+      'Unable to resolve base Git tree for parent commit.',
+      502,
+      'GITHUB_NETWORK_ERROR',
+    );
+  }
+
+  // Step 2: Create blobs for added / modified files
+  const treeEntries: Array<{
+    path: string;
+    mode: '100644';
+    type: 'blob';
+    sha: string | null;
+  }> = [];
+
+  const nonDeleted = validatedFiles.filter((f) => f.status !== 'deleted');
+  const deleted = validatedFiles.filter((f) => f.status === 'deleted');
+  for (const d of deleted) {
+    treeEntries.push({
+      path: d.path,
+      mode: '100644',
+      type: 'blob',
+      sha: null,
+    });
+  }
+
+  const BLOB_WRITE_CONCURRENCY = 5;
+  for (let i = 0; i < nonDeleted.length; i += BLOB_WRITE_CONCURRENCY) {
+    const batch = nonDeleted.slice(i, i + BLOB_WRITE_CONCURRENCY);
+    const created = await Promise.all(
+      batch.map(async (file) => {
+        const blobResp = await githubRequest<GitHubGitBlobCreateApi>(
+          activeToken,
+          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/blobs`,
+          {
+            method: 'POST',
+            body: {
+              content: file.content ?? '',
+              encoding: 'utf-8',
+            },
+            fetchImpl,
+            grantAccessUrl,
+            context: 'git',
+          },
+        );
+        return { path: file.path, sha: blobResp.data.sha };
+      }),
+    );
+    for (const item of created) {
+      treeEntries.push({
+        path: item.path,
+        mode: '100644',
+        type: 'blob',
+        sha: item.sha,
+      });
+    }
+  }
+
+  // Step 3: Create tree
+  const treeResp = await githubRequest<GitHubGitTreeCreateApi>(
+    activeToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/trees`,
+    {
+      method: 'POST',
+      body: {
+        base_tree: baseTreeSha,
+        tree: treeEntries,
+      },
+      fetchImpl,
+      grantAccessUrl,
+      context: 'git',
+    },
+  );
+
+  // Step 4: Create commit
+  const commitResp = await githubRequest<GitHubGitCommitApi>(
+    activeToken,
+    `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/commits`,
+    {
+      method: 'POST',
+      body: {
+        message: commitMessage,
+        tree: treeResp.data.sha,
+        parents: [parentCommitSha],
+      },
+      fetchImpl,
+      grantAccessUrl,
+      context: 'git',
+    },
+  );
+
+  const newCommitSha = commitResp.data.sha;
+
+  // Step 5: Create branch ref or fast-forward existing ref (NEVER force push)
+  if (createBranch) {
+    await githubRequest(
+      activeToken,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs`,
+      {
+        method: 'POST',
+        body: {
+          ref: `refs/heads/${targetBranch}`,
+          sha: newCommitSha,
+        },
+        fetchImpl,
+        grantAccessUrl,
+        context: 'git',
+      },
+    );
+  } else {
+    await githubRequest(
+      activeToken,
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodeGitHubBranchPath(targetBranch)}`,
+      {
+        method: 'PATCH',
+        body: {
+          sha: newCommitSha,
+          force: false,
+        },
+        fetchImpl,
+        grantAccessUrl,
+        context: 'git',
+      },
+    );
+  }
+
+  const commitUrl =
+    commitResp.data.html_url ||
+    `${repoItem.htmlUrl}/commit/${encodeURIComponent(newCommitSha)}`;
+  const compareUrl = `${repoItem.htmlUrl}/compare/${encodeURIComponent(baseBranch)}...${encodeURIComponent(targetBranch)}`;
+
+  return {
+    ok: true,
+    owner: repoItem.ownerLogin || owner,
+    repo: repoItem.name || repo,
+    branch: targetBranch,
+    createdBranch: createBranch,
+    commitSha: newCommitSha,
+    shortSha: newCommitSha.slice(0, 7),
+    commitUrl,
+    compareUrl,
+    filesCommittedCount: validatedFiles.length,
+    defaultBranch,
+  };
+}
+
+export async function createGitHubPullRequest(params: {
+  userId: string;
+  request: GitHubCreatePullRequestInput;
+  reqForConfig?: Parameters<typeof getGitHubConnectConfig>[0];
+  fetchImpl?: FetchLike;
+}): Promise<GitHubCreatePullRequestResult> {
+  const { userId, request, reqForConfig, fetchImpl } = params;
+  const owner = validateOwnerOrRepoSlug(request.owner, 'owner');
+  const repo = validateOwnerOrRepoSlug(request.repo, 'repo');
+  const headBranch = validateBranchRef(request.headBranch);
+  const baseBranch = validateBranchRef(request.baseBranch);
+  const title = (request.title || '').trim();
+  const body = (request.body || '').trim();
+
+  if (!title || title.length > 200) {
+    throw new GitHubServiceError(
+      'Pull Request title is required (up to 200 characters).',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+  if (headBranch === baseBranch) {
+    throw new GitHubServiceError(
+      'Head branch and base branch must be different to open a Pull Request.',
+      400,
+      'GITHUB_VALIDATION_ERROR',
+    );
+  }
+
+  const { token: userToken, grantAccessUrl } = await requireUserGitHubToken(userId, reqForConfig);
+
+  const resp = await githubRequestWithInstallationFallback<GitHubPullRequestApi>({
+    userToken,
+    owner,
+    apiPath: `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls`,
+    method: 'POST',
+    body: {
+      title,
+      body: body.slice(0, 10000),
+      head: headBranch,
+      base: baseBranch,
+    },
+    fetchImpl,
+    grantAccessUrl,
+    context: 'pull',
+  });
+
+  return {
+    ok: true,
+    number: resp.data.number,
+    title: resp.data.title,
+    url: resp.data.html_url,
+    headBranch,
+    baseBranch,
+  };
+}
+

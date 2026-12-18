@@ -132,11 +132,14 @@ import {
 import {
   GitHubServiceError,
   checkGitHubSyncStatus,
+  createGitHubPullRequest,
   getGitHubConnectionStatus,
   getRepositoryDetails,
   listAccessibleRepositories,
   listRepositoryBranches,
   listRepositoryCommits,
+  preflightGitHubPush,
+  pushChangesToGitHub,
   streamImportGitHubRepository,
   verifyGitHubAccountWithToken,
 } from './githubService.ts';
@@ -1719,6 +1722,175 @@ export function createAuthApp(): Express {
         return;
       }
       res.status(502).json({ error: 'Unable to check GitHub sync status right now.' });
+    }
+  });
+
+  app.post('/api/github/push/preflight', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_push_preflight:${user.id}`, 45, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many GitHub preflight checks. Please wait a moment.',
+        code: 'GITHUB_RATE_LIMIT',
+      });
+      return;
+    }
+
+    const owner = typeof req.body?.owner === 'string' ? req.body.owner.trim() : '';
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const targetBranch =
+      typeof req.body?.targetBranch === 'string' ? req.body.targetBranch.trim() : '';
+    const baseBranch =
+      typeof req.body?.baseBranch === 'string' ? req.body.baseBranch.trim() : undefined;
+    const baseCommitSha =
+      typeof req.body?.baseCommitSha === 'string' ? req.body.baseCommitSha.trim() : undefined;
+    const createBranch = Boolean(req.body?.createBranch);
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+
+    if (!owner || !repo || !targetBranch) {
+      res.status(400).json({
+        error: 'Repository owner, name, and target branch are required.',
+        code: 'GITHUB_VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    try {
+      const preflight = await preflightGitHubPush({
+        userId: user.id,
+        request: {
+          owner,
+          repo,
+          targetBranch,
+          baseBranch,
+          baseCommitSha,
+          createBranch,
+          files,
+        },
+        reqForConfig: req,
+      });
+      res.json({ ok: true, preflight });
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({
+        error: 'Unable to validate GitHub push preflight right now.',
+        code: 'GITHUB_NETWORK_ERROR',
+      });
+    }
+  });
+
+  app.post('/api/github/push', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_push_commit:${user.id}`, 15, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many GitHub push attempts. Please wait a few minutes.',
+        code: 'GITHUB_RATE_LIMIT',
+      });
+      return;
+    }
+
+    const owner = typeof req.body?.owner === 'string' ? req.body.owner.trim() : '';
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const targetBranch =
+      typeof req.body?.targetBranch === 'string' ? req.body.targetBranch.trim() : '';
+    const baseBranch =
+      typeof req.body?.baseBranch === 'string' ? req.body.baseBranch.trim() : undefined;
+    const baseCommitSha =
+      typeof req.body?.baseCommitSha === 'string' ? req.body.baseCommitSha.trim() : undefined;
+    const createBranch = Boolean(req.body?.createBranch);
+    const commitMessage =
+      typeof req.body?.commitMessage === 'string' ? req.body.commitMessage.trim() : '';
+    const confirmed = req.body?.confirmed === true;
+    const files = Array.isArray(req.body?.files) ? req.body.files : [];
+
+    if (!owner || !repo || !targetBranch || !commitMessage) {
+      res.status(400).json({
+        error: 'Repository owner, name, target branch, and commit message are required.',
+        code: 'GITHUB_VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    try {
+      const result = await pushChangesToGitHub({
+        userId: user.id,
+        request: {
+          owner,
+          repo,
+          targetBranch,
+          baseBranch,
+          baseCommitSha,
+          createBranch,
+          commitMessage,
+          files,
+          confirmed,
+        },
+        reqForConfig: req,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({
+        error: 'Unable to commit and push changes to GitHub right now.',
+        code: 'GITHUB_NETWORK_ERROR',
+      });
+    }
+  });
+
+  app.post('/api/github/pulls', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`gh_create_pr:${user.id}`, 15, 5 * 60 * 1000)) {
+      res.status(429).json({
+        error: 'Too many Pull Request creation attempts. Please pause a moment.',
+        code: 'GITHUB_RATE_LIMIT',
+      });
+      return;
+    }
+
+    const owner = typeof req.body?.owner === 'string' ? req.body.owner.trim() : '';
+    const repo = typeof req.body?.repo === 'string' ? req.body.repo.trim() : '';
+    const headBranch =
+      typeof req.body?.headBranch === 'string' ? req.body.headBranch.trim() : '';
+    const baseBranch =
+      typeof req.body?.baseBranch === 'string' ? req.body.baseBranch.trim() : '';
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    const body = typeof req.body?.body === 'string' ? req.body.body : '';
+
+    if (!owner || !repo || !headBranch || !baseBranch || !title) {
+      res.status(400).json({
+        error: 'Owner, repo, head branch, base branch, and PR title are required.',
+        code: 'GITHUB_VALIDATION_ERROR',
+      });
+      return;
+    }
+
+    try {
+      const pr = await createGitHubPullRequest({
+        userId: user.id,
+        request: { owner, repo, headBranch, baseBranch, title, body },
+        reqForConfig: req,
+      });
+      res.json(pr);
+    } catch (err) {
+      if (err instanceof GitHubServiceError) {
+        res
+          .status(err.status)
+          .json({ error: err.message, code: err.code, actionUrl: err.actionUrl });
+        return;
+      }
+      res.status(502).json({
+        error: 'Unable to create Pull Request on GitHub right now.',
+        code: 'GITHUB_NETWORK_ERROR',
+      });
     }
   });
 

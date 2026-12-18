@@ -21,10 +21,16 @@ import type {
   GitHubBranchItem,
   GitHubCommitItem,
   GitHubConnectionStatus,
+  GitHubCreatePullRequestInput,
+  GitHubCreatePullRequestResult,
   GitHubImportMetadata,
   GitHubImportProgressEvent,
   GitHubPrPublishCommentInput,
   GitHubPrPublishResult,
+  GitHubPushCommitRequest,
+  GitHubPushCommitResult,
+  GitHubPushPreflightRequest,
+  GitHubPushPreflightResponse,
   GitHubRepoDetails,
   GitHubRepoListResponse,
   GitHubSyncStatusResponse,
@@ -1961,4 +1967,48 @@ export async function checkGitHubSyncStatus(params: {
   );
   return data.sync;
 }
+
+export async function preflightGitHubPush(
+  payload: GitHubPushPreflightRequest,
+): Promise<GitHubPushPreflightResponse> {
+  const data = await requestWorkspaceApi<{ ok: boolean; preflight: GitHubPushPreflightResponse }>(
+    '/api/github/push/preflight',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+  return data.preflight;
+}
+
+export async function pushChangesToGitHub(
+  payload: GitHubPushCommitRequest,
+): Promise<GitHubPushCommitResult> {
+  return requestWorkspaceApi<GitHubPushCommitResult & Record<string, unknown>>(
+    '/api/github/push',
+    {
+      method: 'POST',
+      timeoutMs: 45_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function createGitHubPullRequest(
+  payload: GitHubCreatePullRequestInput,
+): Promise<GitHubCreatePullRequestResult> {
+  return requestWorkspaceApi<GitHubCreatePullRequestResult & Record<string, unknown>>(
+    '/api/github/pulls',
+    {
+      method: 'POST',
+      timeoutMs: 25_000,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
 

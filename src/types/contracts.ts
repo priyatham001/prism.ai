@@ -494,6 +494,9 @@ export type GitHubErrorCode =
   | 'GITHUB_EMPTY_REPO'
   | 'GITHUB_NOT_FOUND'
   | 'GITHUB_BRANCH_NOT_FOUND'
+  | 'GITHUB_PUSH_CONFLICT'
+  | 'GITHUB_SECRET_DETECTED'
+  | 'GITHUB_WRITE_PERMISSION_REQUIRED'
   | 'GITHUB_NETWORK_ERROR'
   | 'GITHUB_VALIDATION_ERROR';
 
@@ -664,6 +667,98 @@ export interface GitHubSyncStatusResponse {
   compareUrl: string | null;
   changedFiles: GitHubChangedFileDiff[];
   truncatedCompare: boolean;
+}
+
+export interface GitHubPushFileChange {
+  path: string;
+  status: 'added' | 'modified' | 'deleted';
+  content?: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface GitHubPushSecretFinding {
+  path: string;
+  ruleName: string;
+  line: number;
+  redactedPreview: string;
+  reason: string;
+}
+
+export interface GitHubPushScanResult {
+  clean: boolean;
+  blockedFiles: string[];
+  findings: GitHubPushSecretFinding[];
+  summary: string;
+}
+
+export interface GitHubPushPreflightRequest {
+  owner: string;
+  repo: string;
+  targetBranch: string;
+  baseBranch?: string;
+  baseCommitSha?: string;
+  createBranch?: boolean;
+  files: GitHubPushFileChange[];
+}
+
+export interface GitHubPushPreflightResponse {
+  ok: boolean;
+  repoFullName: string;
+  defaultBranch: string;
+  canPush: boolean;
+  pushPermissionReason?: string;
+  targetBranchExists: boolean;
+  targetBranchProtected: boolean;
+  remoteHeadSha: string | null;
+  baseCommitSha: string | null;
+  conflictDetected: boolean;
+  conflictMessage?: string;
+  secretScan: GitHubPushScanResult;
+}
+
+export interface GitHubPushCommitRequest {
+  owner: string;
+  repo: string;
+  targetBranch: string;
+  baseBranch?: string;
+  baseCommitSha?: string;
+  createBranch?: boolean;
+  commitMessage: string;
+  files: GitHubPushFileChange[];
+  confirmed: boolean;
+}
+
+export interface GitHubPushCommitResult {
+  ok: true;
+  owner: string;
+  repo: string;
+  branch: string;
+  createdBranch: boolean;
+  commitSha: string;
+  shortSha: string;
+  commitUrl: string;
+  compareUrl: string | null;
+  filesCommittedCount: number;
+  defaultBranch: string;
+}
+
+export interface GitHubCreatePullRequestInput {
+  owner: string;
+  repo: string;
+  headBranch: string;
+  baseBranch: string;
+  title: string;
+  body: string;
+}
+
+export interface GitHubCreatePullRequestResult {
+  ok: true;
+  number: number;
+  title: string;
+  url: string;
+  headBranch: string;
+  baseBranch: string;
 }
 
 export type ManagedAiProviderId =

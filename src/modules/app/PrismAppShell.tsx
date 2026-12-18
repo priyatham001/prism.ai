@@ -60,6 +60,7 @@ import type {
   DashboardSummary,
   GitHubChangedFileDiff,
   GitHubImportMetadata,
+  GitHubPushCommitResult,
   GroqSettingsPublic,
   ManagedAiProviderId,
   ManagedProviderPublic,
@@ -122,6 +123,7 @@ import {
 } from '../studio/uploadMetadata';
 import { FileExplorerTree } from '../studio/FileExplorerTree';
 import { GitHubImportModal } from '../studio/GitHubImportModal';
+import { GitHubPushModal } from '../studio/GitHubPushModal';
 import { GitHubSyncModal } from '../studio/GitHubSyncModal';
 import {
   AnalysisHistoryView,
@@ -358,6 +360,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [githubModalOpen, setGithubModalOpen] = useState(false);
   const [githubModalPrMode, setGithubModalPrMode] = useState(false);
   const [githubSyncModalOpen, setGithubSyncModalOpen] = useState(false);
+  const [githubPushModalOpen, setGithubPushModalOpen] = useState(false);
   const [dirtyPaths, setDirtyPaths] = useState<string[]>([]);
   const [pasteModalOpen, setPasteModalOpen] = useState(false);
   const [diffModalOpen, setDiffModalOpen] = useState(false);
@@ -885,7 +888,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       activeOperationIdRef.current = opId;
       setVisualSession({
         operationId: opId,
-        active: false,
+        active: true,
         uploadKind: classified.uploadKind,
         objectTitle: classified.objectTitle,
         objectSubtitle: classified.objectSubtitle,
@@ -1466,6 +1469,56 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       );
     },
     [loadCodeSetIntoWorkspace],
+  );
+
+  const handleGitHubPushCompleted = useCallback(
+    (result: GitHubPushCommitResult, pushedPaths: string[]) => {
+      const pushedSet = new Set(pushedPaths);
+      const committedContentByPath = new Map(
+        codeFiles.filter((f) => pushedSet.has(f.path)).map((f) => [f.path, f]),
+      );
+
+      setCodeFiles((prev) =>
+        prev.map((f) => (pushedSet.has(f.path) ? { ...f, changed: false } : f)),
+      );
+      setOriginalCodeFiles((prev) => {
+        const next: CodeProjectFile[] = [];
+        const seen = new Set<string>();
+        for (const orig of prev) {
+          const updated = committedContentByPath.get(orig.path);
+          if (updated) {
+            next.push({ ...updated, changed: false });
+          } else {
+            next.push(orig);
+          }
+          seen.add(orig.path);
+        }
+        for (const [p, addedFile] of committedContentByPath.entries()) {
+          if (!seen.has(p)) {
+            next.push({ ...addedFile, changed: false });
+          }
+        }
+        return next;
+      });
+      setDirtyPaths((prev) => prev.filter((p) => !pushedSet.has(p)));
+      setGithubMeta((prev) =>
+        prev
+          ? {
+              ...prev,
+              branch: result.branch,
+              importedCommitSha: result.commitSha,
+              lastSyncedCommitSha: result.commitSha,
+              sourceUrl: `https://github.com/${result.owner}/${result.repo}/tree/${encodeURIComponent(result.branch)}`,
+            }
+          : prev,
+      );
+      setUploadNotice({
+        tone: 'success',
+        title: `Pushed ${result.filesCommittedCount} file(s) to ${result.owner}/${result.repo}@${result.branch}`,
+        detail: `Commit ${result.shortSha} created on GitHub.`,
+      });
+    },
+    [codeFiles],
   );
 
   const handleParseDiffSubmit = async (diffText: string) => {
@@ -3925,6 +3978,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   visualSession={visualSession}
                   onCancelVisualSession={handleCancelVisualSession}
                   onEnterWorkspaceFromVisual={handleEnterWorkspaceFromVisual}
+                  onDismissVisualSession={handleEnterWorkspaceFromVisual}
                   sourceLabel={sourceLabel}
                   githubMeta={githubMeta}
                   files={codeFiles}
@@ -3964,6 +4018,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onSaveFile={handleSaveFile}
                   onSaveAllFiles={handleSaveAllFiles}
                   onOpenGitHubSync={() => setGithubSyncModalOpen(true)}
+                  onOpenGitHubPush={() => setGithubPushModalOpen(true)}
                   onTriggerImport={handleTriggerImport}
                   onUploadFiles={(fl) => void handleUploadFileList(fl)}
                   uploadProgress={uploadProgress}
@@ -4312,6 +4367,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         onClose={() => setGithubSyncModalOpen(false)}
         onApplySyncUpdates={handleApplyGitHubSyncUpdates}
         onBranchSwitched={handleGitHubBranchSwitched}
+      />
+
+      <GitHubPushModal
+        open={githubPushModalOpen}
+        metadata={githubMeta}
+        files={codeFiles}
+        originalFiles={originalCodeFiles}
+        report={codeReport}
+        onClose={() => setGithubPushModalOpen(false)}
+        onOpenGitHubImport={() => {
+          setGithubModalPrMode(false);
+          setGithubModalOpen(true);
+        }}
+        onPushCompleted={handleGitHubPushCompleted}
       />
 
       <PasteCodeModal

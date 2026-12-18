@@ -1,10 +1,9 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
-  ArrowLeft,
   Check,
-  ChevronLeft,
-  ChevronRight,
+  ChevronDown,
+  ChevronUp,
   Eye,
   FileCode2,
   History,
@@ -38,7 +37,6 @@ import type {
   RepairBatchProgress,
 } from '../../types/contracts';
 import { LineDiffViewer } from './codeSyntax';
-import { ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import {
   type RepairDashboardMetrics,
   classifyFindingForRepair,
@@ -210,7 +208,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   const [fileFilter, setFileFilter] = useState<string>('all');
   const [statusFilter, setStatusFilter] = useState<RepairStatusFilter>('all');
   const [sortBy, setSortBy] = useState<FindingSortField>('severity');
-  const [inspectOpen, setInspectOpen] = useState(false);
+  const [expandedFindingId, setExpandedFindingId] = useState<string | null>(
+    selectedFinding?.id ?? null,
+  );
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
   const [showInlineDiff, setShowInlineDiff] = useState(true);
   const [prDrawerOpen, setPrDrawerOpen] = useState(false);
@@ -218,6 +218,18 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   const [prPublishing, setPrPublishing] = useState(false);
   const [prPublishError, setPrPublishError] = useState<string | null>(null);
   const [prPublishResult, setPrPublishResult] = useState<GitHubPrPublishResult | null>(null);
+  const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  useEffect(() => {
+    if (selectedFinding?.id) {
+      setExpandedFindingId(selectedFinding.id);
+      setShowInlineDiff(true);
+      const el = cardRefs.current[selectedFinding.id];
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
+    }
+  }, [selectedFinding?.id]);
 
   const uniqueFindingFiles = useMemo(() => {
     const set = new Set<string>();
@@ -305,19 +317,13 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
     return groups;
   }, [filteredFindings]);
 
-  const inspectedFinding = useMemo(() => {
-    if (!inspectOpen || !selectedFinding || !report) return null;
-    return report.findings.find((f) => f.id === selectedFinding.id) || null;
-  }, [inspectOpen, report, selectedFinding]);
-
-  const inspectedIndex = useMemo(() => {
-    if (!inspectedFinding) return -1;
-    return filteredFindings.findIndex((f) => f.id === inspectedFinding.id);
-  }, [filteredFindings, inspectedFinding]);
-
-  const handleOpenFindingDetail = (finding: CodeFinding) => {
+  const handleToggleFindingRow = (finding: CodeFinding) => {
+    if (expandedFindingId === finding.id) {
+      setExpandedFindingId(null);
+      return;
+    }
     onSelectFinding(finding);
-    setInspectOpen(true);
+    setExpandedFindingId(finding.id);
     setShowInlineDiff(true);
   };
 
@@ -409,29 +415,31 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
           )}
         </div>
 
-        {/* Dedicated Repair Summary Strip */}
+        {/* Concise inline repair summary strip (no duplicate KPI card grid) */}
         {report && report.findings.length > 0 && (
-          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 text-[10.5px]">
-            {[
-              { label: 'Total', val: metrics.totalFindings, tone: 'text-zinc-950 dark:text-white' },
-              { label: 'Eligible', val: metrics.eligibleCount, tone: 'text-zinc-900 dark:text-[#F4F6F8]' },
-              { label: 'Generated', val: metrics.generatedCount, tone: 'text-sky-600 dark:text-sky-400' },
-              { label: 'Approved', val: metrics.approvedCount, tone: 'text-indigo-600 dark:text-indigo-300' },
-              { label: 'Applied', val: metrics.appliedCount, tone: 'text-amber-700 dark:text-amber-300' },
-              { label: 'Verified', val: metrics.verifiedFixedCount, tone: 'text-emerald-600 dark:text-emerald-400' },
-              { label: 'Failed', val: metrics.failedCount + metrics.conflictCount, tone: 'text-rose-600 dark:text-rose-400' },
-              { label: 'Manual', val: metrics.manualReviewCount, tone: 'text-zinc-500 dark:text-[#9BA4B0]' },
-            ].map((item) => (
-              <div
-                key={item.label}
-                className="rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] px-2 py-1"
-              >
-                <p className="text-[9.5px] uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8] truncate">
-                  {item.label}
-                </p>
-                <p className={`text-xs font-semibold tabular-nums ${item.tone}`}>{item.val}</p>
-              </div>
-            ))}
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-600 dark:text-[#9BA4B0] tabular-nums">
+            <span>
+              Eligible: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{metrics.eligibleCount}</strong>
+            </span>
+            <span>
+              Generated: <strong className="text-sky-600 dark:text-sky-400">{metrics.generatedCount}</strong>
+            </span>
+            <span>
+              Verified: <strong className="text-emerald-600 dark:text-emerald-400">{metrics.verifiedFixedCount}</strong>
+            </span>
+            {metrics.failedCount + metrics.conflictCount > 0 && (
+              <span>
+                Conflicts/Failed:{' '}
+                <strong className="text-rose-600 dark:text-rose-400">
+                  {metrics.failedCount + metrics.conflictCount}
+                </strong>
+              </span>
+            )}
+            {metrics.manualReviewCount > 0 && (
+              <span>
+                Manual: <strong className="text-zinc-800 dark:text-[#E5E9F0]">{metrics.manualReviewCount}</strong>
+              </span>
+            )}
           </div>
         )}
 
@@ -487,17 +495,20 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
         </div>
       )}
 
-      {analyzing ? (
+      {analyzing && !report ? (
         <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
-          <ProjectAnalysisPipeline
-            uploadProgress={uploadProgress}
-            fileCount={files.length}
-            analyzing
-            demoLoading={demoLoading}
-            report={report}
-            analysisError={analysisError}
-            liveStream={liveStream}
-          />
+          <div className="rounded-xl border border-sky-500/25 bg-sky-500/[0.05] px-3.5 py-3 flex items-center gap-2.5 text-xs text-sky-900 dark:text-sky-100">
+            <Loader2 className="w-4 h-4 text-sky-500 animate-spin shrink-0" />
+            <div className="min-w-0">
+              <p className="font-semibold">
+                {demoLoading ? 'Preparing demo codebase review...' : 'Multi-agent review running'}
+              </p>
+              <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] mt-0.5">
+                Inspect files in the editor while findings stream in below.
+              </p>
+            </div>
+          </div>
+
           {liveStream && liveStream.liveFindings.length > 0 && (
             <div className="space-y-1.5">
               <p className="text-[11px] font-medium text-zinc-500 dark:text-[#9BA4B0]">
@@ -508,7 +519,10 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                   <button
                     key={f.id}
                     type="button"
-                    onClick={() => handleOpenFindingDetail(f)}
+                    onClick={() => {
+                      onSelectFinding(f);
+                      setExpandedFindingId(f.id);
+                    }}
                     className="w-full text-left px-3 py-2 hover:bg-zinc-50 dark:hover:bg-[#141923] transition-colors cursor-pointer"
                   >
                     <div className="flex items-center gap-1.5">
@@ -533,435 +547,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
             No analysis report loaded for this workspace
           </p>
           <p className="max-w-xs text-[11px] leading-relaxed">
-            Click <strong>Run Code Review</strong> in the top toolbar to inspect security, secret, performance, quality, and dependency vulnerabilities.
+            Click <strong>Run Review</strong> in the top toolbar to inspect security, secret, performance, quality, and dependency vulnerabilities.
           </p>
         </div>
-      ) : inspectedFinding ? (
-        /* DETAILED ISSUE INSPECTION + INDIVIDUAL REPAIR VIEW */
-        (() => {
-          const finding = inspectedFinding;
-          const entry = fixLedger[finding.id];
-          const readyFix = entry?.fix || null;
-          const decision = decisions[finding.id] || 'pending';
-          const effectiveStatus = getEffectiveRepairStatus(finding, entry);
-          const classification = entry?.eligibility
-            ? {
-                eligibility: entry.eligibility,
-                reason: entry.eligibilityReason || 'Evaluated for repair eligibility.',
-              }
-            : classifyFindingForRepair(finding, files, report?.dependencyAdvisories);
-          const confidencePct = normalizeConfidencePct(finding.confidenceScore, finding.confidence);
-          const isGenerating = generatingFixId === finding.id;
-          const isVerifying = verifyingFindingId === finding.id;
-          const isFileModified = repairedFilePaths.has(finding.filePath);
-          const isVerifiedFixed = effectiveStatus === 'verified_fixed';
-          const isManual =
-            classification.eligibility === 'manual_review' ||
-            effectiveStatus === 'manual_review_required';
-
-          return (
-            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
-              {/* Inspection Breadcrumb Header */}
-              <div className="px-3.5 py-2 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#10141B] flex items-center justify-between gap-2 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setInspectOpen(false)}
-                  className="inline-flex items-center gap-1 text-xs font-medium text-zinc-700 dark:text-[#F4F6F8] hover:text-sky-600 dark:hover:text-sky-400 cursor-pointer"
-                >
-                  <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>All Findings ({filteredFindings.length})</span>
-                </button>
-
-                <div className="flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={inspectedIndex <= 0}
-                    onClick={() => {
-                      if (inspectedIndex > 0) {
-                        handleOpenFindingDetail(filteredFindings[inspectedIndex - 1]);
-                      }
-                    }}
-                    aria-label="Previous finding"
-                    className="p-1 rounded border border-zinc-200 dark:border-[#242A34] text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-100 dark:hover:bg-[#181E29] disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3.5 h-3.5" />
-                  </button>
-                  <span className="text-[11px] font-mono-dev text-zinc-500 dark:text-[#9BA4B0] tabular-nums px-1">
-                    {inspectedIndex >= 0 ? `${inspectedIndex + 1}/${filteredFindings.length}` : ''}
-                  </span>
-                  <button
-                    type="button"
-                    disabled={inspectedIndex < 0 || inspectedIndex >= filteredFindings.length - 1}
-                    onClick={() => {
-                      if (inspectedIndex >= 0 && inspectedIndex < filteredFindings.length - 1) {
-                        handleOpenFindingDetail(filteredFindings[inspectedIndex + 1]);
-                      }
-                    }}
-                    aria-label="Next finding"
-                    className="p-1 rounded border border-zinc-200 dark:border-[#242A34] text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-100 dark:hover:bg-[#181E29] disabled:opacity-35 cursor-pointer"
-                  >
-                    <ChevronRight className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-
-              {/* Scrollable Issue Detail Body */}
-              <div className="flex-1 overflow-y-auto p-3.5 space-y-3.5 text-xs">
-                {/* 1-4: Title, Severity, Confidence, Agent & Verification Outcome */}
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[finding.severity]}`}
-                    >
-                      {finding.severity}
-                    </span>
-                    <span
-                      className={`px-2 py-0.5 rounded-md border text-[10px] font-semibold tracking-wide ${outcomeBadgeClass(effectiveStatus)}`}
-                    >
-                      {formatRepairOutcomeLabel(effectiveStatus)}
-                    </span>
-                    <span className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
-                      Confidence: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{confidencePct}%</strong>
-                    </span>
-                  </div>
-
-                  <h3 className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8] leading-snug">
-                    {finding.title}
-                  </h3>
-
-                  {/* 5-6: File Path, Line Range, Responsible Agent */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] p-2.5 text-[11px]">
-                    <div className="min-w-0">
-                      <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px] uppercase tracking-wider">
-                        File &amp; Exact Lines
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => onSelectFinding(finding)}
-                        className="inline-flex items-center gap-1 font-mono-dev text-sky-700 dark:text-sky-400 hover:underline truncate max-w-full cursor-pointer"
-                      >
-                        <FileCode2 className="w-3 h-3 shrink-0" />
-                        <span className="truncate">
-                          {finding.filePath}:{finding.startLine}
-                          {finding.endLine > finding.startLine ? `–${finding.endLine}` : ''}
-                        </span>
-                      </button>
-                    </div>
-                    <div className="min-w-0">
-                      <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px] uppercase tracking-wider">
-                        Responsible Agent
-                      </span>
-                      <span className="text-zinc-900 dark:text-[#F4F6F8] font-medium truncate block">
-                        {finding.agent.toUpperCase()} · {finding.source || finding.tool} ({finding.ruleId})
-                      </span>
-                    </div>
-                  </div>
-                </div>
-
-                {/* 7: Vulnerable Code Evidence */}
-                {(finding.evidence || finding.snippet) && (
-                  <div className="space-y-1">
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                      Vulnerable Code Evidence
-                    </p>
-                    <pre className="rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-950 text-zinc-100 p-2.5 font-mono-dev text-[11px] overflow-x-auto leading-relaxed">
-                      <code>{finding.evidence || finding.snippet}</code>
-                    </pre>
-                  </div>
-                )}
-
-                {/* 8-10: Explanation, Impact, Remediation */}
-                <div className="space-y-2.5 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#11151C] p-3">
-                  <div>
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                      Technical Explanation
-                    </p>
-                    <p className="mt-0.5 text-xs text-zinc-800 dark:text-[#E5E9F0] leading-relaxed">
-                      {finding.explanation || finding.description}
-                    </p>
-                  </div>
-                  {finding.impact && (
-                    <div>
-                      <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                        Potential Impact
-                      </p>
-                      <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
-                        {finding.impact}
-                      </p>
-                    </div>
-                  )}
-                  <div>
-                    <p className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                      Recommended Remediation
-                    </p>
-                    <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
-                      {finding.recommendation}
-                    </p>
-                  </div>
-                </div>
-
-                {/* Eligibility & Verification Feedback */}
-                {isManual && (
-                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.08] p-2.5 text-[11px] text-amber-800 dark:text-amber-200 space-y-1">
-                    <p className="font-semibold">Manual Review Required</p>
-                    <p>{classification.reason}</p>
-                  </div>
-                )}
-
-                {entry?.error && (
-                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-700 dark:text-rose-200 space-y-1">
-                    <p className="font-semibold">Repair Issue / Conflict</p>
-                    <p>{entry.error}</p>
-                  </div>
-                )}
-
-                {entry?.verification && (
-                  <div
-                    className={`rounded-lg border p-2.5 text-[11px] space-y-1.5 ${
-                      entry.verification.outcome === 'verified_fixed'
-                        ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-800 dark:text-emerald-200'
-                        : entry.verification.outcome === 'applied_not_verified'
-                          ? 'border-amber-500/30 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
-                          : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-200'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2 font-semibold">
-                      <span>Post-Repair Verification: {formatRepairOutcomeLabel(entry.verification.outcome)}</span>
-                      <span className="text-[10px] font-normal opacity-80">
-                        {new Date(entry.verification.verifiedAt).toLocaleTimeString()}
-                      </span>
-                    </div>
-                    <p>{entry.verification.summary}</p>
-                    {entry.verification.checks.length > 0 && (
-                      <ul className="list-disc pl-4 space-y-0.5 text-[10.5px] opacity-90">
-                        {entry.verification.checks.map((chk, idx) => (
-                          <li key={idx}>{chk}</li>
-                        ))}
-                      </ul>
-                    )}
-                    {entry.verification.warnings.length > 0 && (
-                      <p className="text-[10.5px] font-medium">
-                        Notes: {entry.verification.warnings.join(' · ')}
-                      </p>
-                    )}
-                  </div>
-                )}
-
-                {/* Individual Action Toolbar */}
-                <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                  {!isManual && !isVerifiedFixed && (
-                    <button
-                      type="button"
-                      disabled={isGenerating || Boolean(repairBatchProgress?.active)}
-                      onClick={() =>
-                        onRequestFix(finding, {
-                          regenerate: Boolean(readyFix) || entry?.status === 'rejected',
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
-                    >
-                      {isGenerating ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : readyFix ? (
-                        <RefreshCw className="w-3.5 h-3.5" />
-                      ) : (
-                        <Wrench className="w-3.5 h-3.5" />
-                      )}
-                      <span>
-                        {isGenerating
-                          ? 'Generating Patch...'
-                          : readyFix
-                            ? 'Regenerate Patch'
-                            : 'Preview Fix / Generate'}
-                      </span>
-                    </button>
-                  )}
-
-                  {readyFix && entry?.status === 'ready' && (
-                    <>
-                      <button
-                        type="button"
-                        disabled={readyFix.validation?.valid === false || isGenerating}
-                        onClick={() => onConfirmApplyFix(readyFix)}
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-45 cursor-pointer"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                        <span>Apply Fix</span>
-                      </button>
-
-                      {onPreviewStoredFix && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowInlineDiff((v) => !v);
-                            onPreviewStoredFix(readyFix);
-                          }}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141821] text-zinc-700 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#1B202C] cursor-pointer"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          <span>{showInlineDiff ? 'Diff Below' : 'Show Diff'}</span>
-                        </button>
-                      )}
-
-                      {onRejectFix && (
-                        <button
-                          type="button"
-                          onClick={() => onRejectFix(finding)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/10 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          <span>Reject Suggestion</span>
-                        </button>
-                      )}
-                    </>
-                  )}
-
-                  {onVerifyFix &&
-                    (effectiveStatus === 'applied_not_verified' ||
-                      entry?.status === 'applied' ||
-                      isFileModified) && (
-                      <button
-                        type="button"
-                        disabled={isVerifying}
-                        onClick={() => onVerifyFix(finding)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 disabled:opacity-45 cursor-pointer"
-                      >
-                        {isVerifying ? (
-                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                        ) : (
-                          <ShieldCheck className="w-3.5 h-3.5" />
-                        )}
-                        <span>{isVerifying ? 'Verifying...' : 'Verify Fix'}</span>
-                      </button>
-                    )}
-
-                  {onRevertFileToOriginal && isFileModified && (
-                    <button
-                      type="button"
-                      onClick={() => onRevertFileToOriginal(finding.filePath)}
-                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-[11px] font-medium hover:bg-amber-500/20 cursor-pointer"
-                    >
-                      <RotateCcw className="w-3.5 h-3.5" />
-                      <span>Revert File</span>
-                    </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => onSetDecision(finding.id, 'accepted')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                      decision === 'accepted'
-                        ? 'border-emerald-500 bg-emerald-600 text-white'
-                        : 'border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#9BA4B0] hover:border-emerald-500/40'
-                    }`}
-                  >
-                    <ThumbsUp className="w-3 h-3" />
-                    <span>{decision === 'accepted' ? 'Accepted' : 'Mark as Accepted'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onSetDecision(finding.id, 'rejected')}
-                    className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
-                      decision === 'rejected'
-                        ? 'border-rose-500 bg-rose-600 text-white'
-                        : 'border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#9BA4B0] hover:border-rose-500/40'
-                    }`}
-                  >
-                    <ThumbsDown className="w-3 h-3" />
-                    <span>{decision === 'rejected' ? 'Dismissed' : 'Dismiss'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => onAskAiAboutFinding(finding)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
-                  >
-                    <MessageSquareCode className="w-3 h-3" />
-                    <span>Ask AI</span>
-                  </button>
-                </div>
-
-                {/* Inline Proposed Fix Diff Viewer (Red removed vs Green added) */}
-                {readyFix && showInlineDiff && (
-                  <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#11151C] p-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-                          Proposed Code Patch ({readyFix.model})
-                        </p>
-                        <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] mt-0.5">
-                          {readyFix.explanation}
-                        </p>
-                      </div>
-                      <div className="inline-flex rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] p-0.5 text-[10.5px]">
-                        <button
-                          type="button"
-                          onClick={() => setDiffViewMode('unified')}
-                          className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
-                            diffViewMode === 'unified'
-                              ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
-                              : 'text-zinc-500 dark:text-[#9BA4B0]'
-                          }`}
-                        >
-                          Unified
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDiffViewMode('split')}
-                          className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
-                            diffViewMode === 'split'
-                              ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
-                              : 'text-zinc-500 dark:text-[#9BA4B0]'
-                          }`}
-                        >
-                          Side-by-Side
-                        </button>
-                      </div>
-                    </div>
-
-                    {readyFix.validation && readyFix.validation.errors.length > 0 && (
-                      <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-200">
-                        Syntax check errors: {readyFix.validation.errors.join(' · ')}
-                      </div>
-                    )}
-
-                    <LineDiffViewer
-                      originalSnippet={readyFix.originalSnippet}
-                      fixedSnippet={readyFix.fixedSnippet}
-                      startLine={readyFix.startLine}
-                      endLine={readyFix.endLine}
-                      mode={diffViewMode}
-                    />
-                  </div>
-                )}
-
-                {/* Repair History Timeline (preserved even after VERIFIED FIXED) */}
-                {entry?.history && entry.history.length > 0 && (
-                  <div className="space-y-1.5 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/60 dark:bg-[#11151C] p-2.5">
-                    <div className="flex items-center gap-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
-                      <History className="w-3 h-3" />
-                      <span>Repair History ({entry.history.length})</span>
-                    </div>
-                    <div className="space-y-1">
-                      {entry.history.map((h) => (
-                        <div
-                          key={h.id}
-                          className="flex items-start justify-between gap-2 text-[11px] text-zinc-700 dark:text-[#C8D0DC]"
-                        >
-                          <span className="leading-snug">{h.summary}</span>
-                          <span className="text-[10px] font-mono-dev text-zinc-400 shrink-0 tabular-nums">
-                            {new Date(h.timestamp).toLocaleTimeString()}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          );
-        })()
       ) : (
         /* FINDINGS LIST VIEW (GROUPED BY SEVERITY + FILTERS + SORTING) */
         <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -1229,8 +817,10 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
 
                     <div className="divide-y divide-zinc-200/70 dark:divide-[#202631]">
                       {groupItems.map((finding) => {
+                        const isExpanded = expandedFindingId === finding.id;
                         const isSelected = selectedFinding?.id === finding.id;
                         const entry = fixLedger[finding.id];
+                        const readyFix = entry?.fix || null;
                         const decision = decisions[finding.id] || 'pending';
                         const repairStatus = getEffectiveRepairStatus(finding, entry);
                         const confidencePct = normalizeConfidencePct(
@@ -1238,74 +828,382 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                           finding.confidence,
                         );
                         const classification = entry?.eligibility
-                          ? entry.eligibility
-                          : classifyFindingForRepair(finding, files, report?.dependencyAdvisories).eligibility;
+                          ? {
+                              eligibility: entry.eligibility,
+                              reason: entry.eligibilityReason || 'Evaluated for repair eligibility.',
+                            }
+                          : classifyFindingForRepair(finding, files, report?.dependencyAdvisories);
+                        const isGenerating = generatingFixId === finding.id;
+                        const isVerifying = verifyingFindingId === finding.id;
+                        const isFileModified = repairedFilePaths.has(finding.filePath);
+                        const isVerifiedFixed = repairStatus === 'verified_fixed';
+                        const isManual =
+                          classification.eligibility === 'manual_review' ||
+                          repairStatus === 'manual_review_required';
 
                         return (
                           <div
                             key={finding.id}
-                            role="button"
-                            tabIndex={0}
-                            onClick={() => handleOpenFindingDetail(finding)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' || e.key === ' ') {
-                                e.preventDefault();
-                                handleOpenFindingDetail(finding);
-                              }
+                            ref={(el) => {
+                              cardRefs.current[finding.id] = el;
                             }}
-                            className={`px-3.5 py-2.5 cursor-pointer transition-colors ${
-                              isSelected
-                                ? 'bg-sky-500/[0.08] dark:bg-sky-500/[0.11]'
-                                : 'hover:bg-zinc-50 dark:hover:bg-[#141923]'
+                            className={`transition-colors ${
+                              isExpanded
+                                ? 'bg-sky-500/[0.05] dark:bg-sky-500/[0.07]'
+                                : isSelected
+                                  ? 'bg-sky-500/[0.04]'
+                                  : ''
                             }`}
                           >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <p className="text-xs font-medium text-zinc-950 dark:text-[#F4F6F8] leading-snug">
-                                  {finding.title}
-                                </p>
-                                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
-                                  <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[200px]">
-                                    {finding.filePath}:{finding.startLine}
-                                  </span>
-                                  <span className="uppercase">{finding.agent}</span>
-                                  <span className="tabular-nums">{confidencePct}% conf</span>
-                                  {decision !== 'pending' && (
-                                    <span
-                                      className={
-                                        decision === 'accepted'
-                                          ? 'text-emerald-600 dark:text-emerald-400 font-medium'
-                                          : 'text-rose-600 dark:text-rose-400 font-medium'
-                                      }
-                                    >
-                                      {decision === 'accepted' ? 'Accepted' : 'Dismissed'}
+                            {/* Compact Row Trigger (always visible, toggles inline expansion + jumps to editor line) */}
+                            <button
+                              type="button"
+                              aria-expanded={isExpanded}
+                              onClick={() => handleToggleFindingRow(finding)}
+                              className="w-full text-left px-3.5 py-2.5 hover:bg-zinc-50 dark:hover:bg-[#141923] transition-colors cursor-pointer"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <p className="text-xs font-medium text-zinc-950 dark:text-[#F4F6F8] leading-snug">
+                                    {finding.title}
+                                  </p>
+                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
+                                    <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[200px]">
+                                      {finding.filePath}:{finding.startLine}
                                     </span>
+                                    <span className="uppercase">{finding.agent}</span>
+                                    <span className="tabular-nums">{confidencePct}% conf</span>
+                                    {decision !== 'pending' && (
+                                      <span
+                                        className={
+                                          decision === 'accepted'
+                                            ? 'text-emerald-600 dark:text-emerald-400 font-medium'
+                                            : 'text-rose-600 dark:text-rose-400 font-medium'
+                                        }
+                                      >
+                                        {decision === 'accepted' ? 'Accepted' : 'Dismissed'}
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                  {repairStatus !== 'unverified' ? (
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold tracking-wide ${outcomeBadgeClass(repairStatus)}`}
+                                    >
+                                      {formatRepairOutcomeLabel(repairStatus)}
+                                    </span>
+                                  ) : entry?.status === 'ready' ? (
+                                    <span className="px-1.5 py-0.5 rounded border border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[9.5px] font-semibold">
+                                      PATCH READY
+                                    </span>
+                                  ) : classification.eligibility === 'manual_review' ? (
+                                    <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] text-zinc-500 dark:text-[#8E98A8] text-[9.5px] font-medium">
+                                      Manual
+                                    </span>
+                                  ) : null}
+                                  {isExpanded ? (
+                                    <ChevronUp className="w-3.5 h-3.5 text-zinc-400" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 text-zinc-400" />
                                   )}
                                 </div>
                               </div>
+                            </button>
 
-                              <div className="flex flex-col items-end gap-1 shrink-0">
-                                {repairStatus !== 'unverified' ? (
-                                  <span
-                                    className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold tracking-wide ${outcomeBadgeClass(repairStatus)}`}
+                            {/* Inline Expanded Details & Actions */}
+                            {isExpanded && (
+                              <div className="px-3.5 pb-3.5 pt-1 space-y-3 text-xs border-t border-zinc-200/60 dark:border-[#242A34]/80">
+                                {/* Quick Metadata & Jump-to-Line */}
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-[#8E98A8]">
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectFinding(finding)}
+                                    className="inline-flex items-center gap-1 font-mono-dev text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
                                   >
-                                    {formatRepairOutcomeLabel(repairStatus)}
+                                    <FileCode2 className="w-3 h-3 shrink-0" />
+                                    <span>
+                                      {finding.filePath}:{finding.startLine}
+                                      {finding.endLine > finding.startLine ? `–${finding.endLine}` : ''}
+                                    </span>
+                                  </button>
+                                  <span className="font-mono-dev text-[10.5px]">
+                                    {finding.source || finding.tool} · {finding.ruleId}
                                   </span>
-                                ) : entry?.status === 'ready' ? (
-                                  <span className="px-1.5 py-0.5 rounded border border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[9.5px] font-semibold">
-                                    PATCH READY
-                                  </span>
-                                ) : classification === 'manual_review' ? (
-                                  <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] text-zinc-500 dark:text-[#8E98A8] text-[9.5px] font-medium">
-                                    Manual
-                                  </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] text-zinc-600 dark:text-[#B9C2D0] text-[9.5px] font-medium">
-                                    Inspect
-                                  </span>
+                                </div>
+
+                                {/* Technical Explanation, Impact & Recommendation */}
+                                <div className="space-y-2 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#11151C] p-2.5">
+                                  <div>
+                                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                      Explanation
+                                    </p>
+                                    <p className="mt-0.5 text-xs text-zinc-800 dark:text-[#E5E9F0] leading-relaxed">
+                                      {finding.explanation || finding.description}
+                                    </p>
+                                  </div>
+                                  {finding.impact && (
+                                    <div>
+                                      <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                        Impact
+                                      </p>
+                                      <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
+                                        {finding.impact}
+                                      </p>
+                                    </div>
+                                  )}
+                                  <div>
+                                    <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                      Suggested Fix
+                                    </p>
+                                    <p className="mt-0.5 text-xs text-zinc-700 dark:text-[#C8D0DC] leading-relaxed">
+                                      {finding.recommendation}
+                                    </p>
+                                  </div>
+                                </div>
+
+                                {/* Vulnerable Evidence */}
+                                {(finding.evidence || finding.snippet) && (
+                                  <pre className="rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-950 text-zinc-100 p-2.5 font-mono-dev text-[11px] overflow-x-auto leading-relaxed">
+                                    <code>{finding.evidence || finding.snippet}</code>
+                                  </pre>
+                                )}
+
+                                {isManual && (
+                                  <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">
+                                    <strong>Manual Review:</strong> {classification.reason}
+                                  </div>
+                                )}
+
+                                {entry?.error && (
+                                  <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-700 dark:text-rose-200">
+                                    <strong>Repair Issue:</strong> {entry.error}
+                                  </div>
+                                )}
+
+                                {entry?.verification && (
+                                  <div
+                                    className={`rounded-lg border p-2.5 text-[11px] space-y-1 ${
+                                      entry.verification.outcome === 'verified_fixed'
+                                        ? 'border-emerald-500/30 bg-emerald-500/[0.08] text-emerald-800 dark:text-emerald-200'
+                                        : entry.verification.outcome === 'applied_not_verified'
+                                          ? 'border-amber-500/30 bg-amber-500/[0.08] text-amber-800 dark:text-amber-200'
+                                          : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-200'
+                                    }`}
+                                  >
+                                    <div className="flex items-center justify-between gap-2 font-semibold">
+                                      <span>
+                                        Verification: {formatRepairOutcomeLabel(entry.verification.outcome)}
+                                      </span>
+                                      <span className="text-[10px] font-normal opacity-80">
+                                        {new Date(entry.verification.verifiedAt).toLocaleTimeString()}
+                                      </span>
+                                    </div>
+                                    <p>{entry.verification.summary}</p>
+                                  </div>
+                                )}
+
+                                {/* Action Buttons */}
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  {!isManual && !isVerifiedFixed && (
+                                    <button
+                                      type="button"
+                                      disabled={isGenerating || Boolean(repairBatchProgress?.active)}
+                                      onClick={() =>
+                                        onRequestFix(finding, {
+                                          regenerate:
+                                            Boolean(readyFix) || entry?.status === 'rejected',
+                                        })
+                                      }
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
+                                    >
+                                      {isGenerating ? (
+                                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      ) : readyFix ? (
+                                        <RefreshCw className="w-3.5 h-3.5" />
+                                      ) : (
+                                        <Wrench className="w-3.5 h-3.5" />
+                                      )}
+                                      <span>
+                                        {isGenerating
+                                          ? 'Generating...'
+                                          : readyFix
+                                            ? 'Regenerate'
+                                            : 'Preview Fix'}
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {readyFix && entry?.status === 'ready' && (
+                                    <>
+                                      <button
+                                        type="button"
+                                        disabled={readyFix.validation?.valid === false || isGenerating}
+                                        onClick={() => onConfirmApplyFix(readyFix)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[11px] font-semibold disabled:opacity-45 cursor-pointer"
+                                      >
+                                        <Check className="w-3.5 h-3.5" />
+                                        <span>Approve &amp; Apply</span>
+                                      </button>
+
+                                      {onPreviewStoredFix && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setShowInlineDiff((v) => !v);
+                                            onPreviewStoredFix(readyFix);
+                                          }}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141821] text-zinc-700 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#1B202C] cursor-pointer"
+                                        >
+                                          <Eye className="w-3.5 h-3.5" />
+                                          <span>{showInlineDiff ? 'Hide Diff' : 'Show Diff'}</span>
+                                        </button>
+                                      )}
+
+                                      {onRejectFix && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onRejectFix(finding)}
+                                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-500/30 text-rose-700 dark:text-rose-300 text-[11px] font-medium hover:bg-rose-500/10 cursor-pointer"
+                                        >
+                                          <X className="w-3.5 h-3.5" />
+                                          <span>Reject</span>
+                                        </button>
+                                      )}
+                                    </>
+                                  )}
+
+                                  {onVerifyFix &&
+                                    (repairStatus === 'applied_not_verified' ||
+                                      entry?.status === 'applied' ||
+                                      isFileModified) && (
+                                      <button
+                                        type="button"
+                                        disabled={isVerifying}
+                                        onClick={() => onVerifyFix(finding)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-sky-500/35 bg-sky-500/10 text-sky-700 dark:text-sky-300 text-[11px] font-medium hover:bg-sky-500/20 disabled:opacity-45 cursor-pointer"
+                                      >
+                                        {isVerifying ? (
+                                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                        ) : (
+                                          <ShieldCheck className="w-3.5 h-3.5" />
+                                        )}
+                                        <span>{isVerifying ? 'Verifying...' : 'Verify Fix'}</span>
+                                      </button>
+                                    )}
+
+                                  {onRevertFileToOriginal && isFileModified && (
+                                    <button
+                                      type="button"
+                                      onClick={() => onRevertFileToOriginal(finding.filePath)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-[11px] font-medium hover:bg-amber-500/20 cursor-pointer"
+                                    >
+                                      <RotateCcw className="w-3.5 h-3.5" />
+                                      <span>Revert</span>
+                                    </button>
+                                  )}
+
+                                  <button
+                                    type="button"
+                                    onClick={() => onSetDecision(finding.id, 'accepted')}
+                                    className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                      decision === 'accepted'
+                                        ? 'border-emerald-500 bg-emerald-600 text-white'
+                                        : 'border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#9BA4B0] hover:border-emerald-500/40'
+                                    }`}
+                                  >
+                                    <ThumbsUp className="w-3 h-3" />
+                                    <span>{decision === 'accepted' ? 'Accepted' : 'Accept'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => onSetDecision(finding.id, 'rejected')}
+                                    className={`inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border text-[11px] font-medium cursor-pointer ${
+                                      decision === 'rejected'
+                                        ? 'border-rose-500 bg-rose-600 text-white'
+                                        : 'border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#9BA4B0] hover:border-rose-500/40'
+                                    }`}
+                                  >
+                                    <ThumbsDown className="w-3 h-3" />
+                                    <span>{decision === 'rejected' ? 'Dismissed' : 'Dismiss'}</span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => onAskAiAboutFinding(finding)}
+                                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] text-zinc-700 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#171B22] cursor-pointer"
+                                  >
+                                    <MessageSquareCode className="w-3 h-3" />
+                                    <span>Ask AI</span>
+                                  </button>
+                                </div>
+
+                                {/* Inline Diff Preview */}
+                                {readyFix && showInlineDiff && (
+                                  <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] p-2.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <p className="text-[11px] font-semibold text-zinc-900 dark:text-[#F4F6F8]">
+                                        Proposed Patch ({readyFix.model})
+                                      </p>
+                                      <div className="inline-flex rounded-lg border border-zinc-200 dark:border-[#242A34] p-0.5 text-[10px]">
+                                        <button
+                                          type="button"
+                                          onClick={() => setDiffViewMode('unified')}
+                                          className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                                            diffViewMode === 'unified'
+                                              ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
+                                              : 'text-zinc-500 dark:text-[#9BA4B0]'
+                                          }`}
+                                        >
+                                          Unified
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setDiffViewMode('split')}
+                                          className={`px-2 py-0.5 rounded font-medium cursor-pointer ${
+                                            diffViewMode === 'split'
+                                              ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
+                                              : 'text-zinc-500 dark:text-[#9BA4B0]'
+                                          }`}
+                                        >
+                                          Split
+                                        </button>
+                                      </div>
+                                    </div>
+                                    <LineDiffViewer
+                                      originalSnippet={readyFix.originalSnippet}
+                                      fixedSnippet={readyFix.fixedSnippet}
+                                      startLine={readyFix.startLine}
+                                      endLine={readyFix.endLine}
+                                      mode={diffViewMode}
+                                    />
+                                  </div>
+                                )}
+
+                                {/* History */}
+                                {entry?.history && entry.history.length > 0 && (
+                                  <div className="space-y-1 rounded-lg border border-zinc-200/70 dark:border-[#242A34] bg-white/70 dark:bg-[#11151C] p-2">
+                                    <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                                      <History className="w-3 h-3" />
+                                      <span>History ({entry.history.length})</span>
+                                    </div>
+                                    {entry.history.slice(0, 5).map((h) => (
+                                      <div
+                                        key={h.id}
+                                        className="flex items-start justify-between gap-2 text-[10.5px] text-zinc-600 dark:text-[#C8D0DC]"
+                                      >
+                                        <span className="leading-snug">{h.summary}</span>
+                                        <span className="text-[10px] font-mono-dev text-zinc-400 shrink-0 tabular-nums">
+                                          {new Date(h.timestamp).toLocaleTimeString()}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
                                 )}
                               </div>
-                            </div>
+                            )}
                           </div>
                         );
                       })}

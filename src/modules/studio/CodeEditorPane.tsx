@@ -25,6 +25,7 @@ import {
   ShieldAlert,
   Sparkles,
   Upload,
+  UploadCloud,
   X,
 } from 'lucide-react';
 import type {
@@ -42,12 +43,12 @@ import type {
   GitHubPrPublishResult,
   RepairBatchProgress,
 } from '../../types/contracts';
+import { AnalysisProgressWidget } from './AnalysisProgressWidget';
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { FindingsRepairPanel } from './FindingsRepairPanel';
 import { FixAllPreviewModal } from './FixAllPreviewModal';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
-import { FileConstellationPanel, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
-import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
+import { FileConstellationPanel } from './ProjectUploadVisuals';
 import {
   computeRepairDashboardMetrics,
   formatRepairOutcomeLabel,
@@ -76,6 +77,7 @@ interface CodeEditorPaneProps {
   visualSession?: EndgameVisualSession | null;
   onCancelVisualSession?: () => void;
   onEnterWorkspaceFromVisual?: () => void;
+  onDismissVisualSession?: () => void;
   sourceLabel: string;
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
@@ -106,6 +108,7 @@ interface CodeEditorPaneProps {
   onSaveFile?: (path: string) => void;
   onSaveAllFiles?: () => void;
   onOpenGitHubSync?: () => void;
+  onOpenGitHubPush?: () => void;
   onTriggerImport: (action: ImportMenuAction) => void;
   onUploadFiles?: (files: FileList | File[] | UploadedFileEntry[]) => void;
   uploadProgress?: UploadProgressState | null;
@@ -262,6 +265,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   visualSession = null,
   onCancelVisualSession,
   onEnterWorkspaceFromVisual,
+  onDismissVisualSession,
   sourceLabel,
   githubMeta,
   files,
@@ -292,6 +296,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   onSaveFile,
   onSaveAllFiles,
   onOpenGitHubSync,
+  onOpenGitHubPush,
   onTriggerImport,
   onUploadFiles,
   uploadProgress = null,
@@ -322,6 +327,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [plusMenuOpen, setPlusMenuOpen] = useState(false);
   const [reportMenuOpen, setReportMenuOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [tabSwitcherOpen, setTabSwitcherOpen] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [agentFilter, setAgentFilter] = useState<'all' | CodeFindingAgent>('all');
   const [severityFilter, setSeverityFilter] = useState<'all' | CodeFindingSeverity>('all');
@@ -332,12 +338,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [constellationOpen, setConstellationOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'editor' | 'findings'>('editor');
-  const [editorSplitPct, setEditorSplitPct] = useState(55);
+  const [editorSplitPct, setEditorSplitPct] = useState(60);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
 
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const reportMenuRef = useRef<HTMLDivElement | null>(null);
   const moreMenuRef = useRef<HTMLDivElement | null>(null);
+  const tabSwitcherRef = useRef<HTMLDivElement | null>(null);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
 
   const dirtySet = useMemo(() => new Set(dirtyPaths), [dirtyPaths]);
@@ -368,16 +375,19 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   }, [preferredAgentFilter]);
 
   useEffect(() => {
-    if (!plusMenuOpen && !reportMenuOpen && !moreMenuOpen) return;
+    if (!plusMenuOpen && !reportMenuOpen && !moreMenuOpen && !tabSwitcherOpen) return;
     const handleOutside = (e: MouseEvent) => {
       const target = e.target as Node;
       if (plusMenuRef.current && !plusMenuRef.current.contains(target)) setPlusMenuOpen(false);
       if (reportMenuRef.current && !reportMenuRef.current.contains(target)) setReportMenuOpen(false);
       if (moreMenuRef.current && !moreMenuRef.current.contains(target)) setMoreMenuOpen(false);
+      if (tabSwitcherRef.current && !tabSwitcherRef.current.contains(target)) {
+        setTabSwitcherOpen(false);
+      }
     };
     window.addEventListener('mousedown', handleOutside);
     return () => window.removeEventListener('mousedown', handleOutside);
-  }, [plusMenuOpen, reportMenuOpen, moreMenuOpen]);
+  }, [plusMenuOpen, reportMenuOpen, moreMenuOpen, tabSwitcherOpen]);
 
   useEffect(() => {
     if (report) {
@@ -397,6 +407,18 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
       }
     }
     return modified;
+  }, [files, originalFiles]);
+
+  const pushableChangesCount = useMemo(() => {
+    const originalByPath = new Map(originalFiles.map((f) => [f.path, f.content]));
+    let count = 0;
+    for (const f of files) {
+      const orig = originalByPath.get(f.path);
+      if (orig !== undefined ? orig !== f.content : Boolean(f.changed)) {
+        count += 1;
+      }
+    }
+    return count;
   }, [files, originalFiles]);
 
   const verifiedFixedIds = useMemo(() => {
@@ -473,7 +495,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     const onMove = (moveEv: PointerEvent) => {
       const relX = moveEv.clientX - rect.left;
       const pct = (relX / rect.width) * 100;
-      setEditorSplitPct(Math.min(72, Math.max(34, Math.round(pct * 10) / 10)));
+      setEditorSplitPct(Math.min(74, Math.max(40, Math.round(pct * 10) / 10)));
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
@@ -543,13 +565,23 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           ? { label: 'Completed', tone: 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10' }
           : { label: 'Ready', tone: 'text-zinc-600 dark:text-[#9BA4B0] border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141821]' };
 
-  const visualOverlay = visualSession?.active ? (
-    <EndgameDisintegrationOverlay
-      session={visualSession}
+  const progressWidget = (
+    <AnalysisProgressWidget
+      visualSession={visualSession}
+      uploadProgress={uploadProgress}
+      analyzing={analyzing}
+      demoLoading={demoLoading}
+      analysisError={analysisError}
+      report={report}
+      fileCount={files.length}
+      sourceLabel={sourceLabel}
       onCancel={() => onCancelVisualSession?.()}
-      onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
+      onDismiss={() => {
+        if (onDismissVisualSession) onDismissVisualSession();
+        else onEnterWorkspaceFromVisual?.();
+      }}
     />
-  ) : null;
+  );
 
   if (files.length === 0) {
     return (
@@ -571,7 +603,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
           />
         </section>
-        {visualOverlay}
+        {progressWidget}
       </div>
     );
   }
@@ -679,7 +711,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               ) : (
                 <Play className="w-3.5 h-3.5 fill-current" />
               )}
-              <span>{analyzing ? 'Analyzing...' : 'Run Code Review'}</span>
+              <span>{analyzing ? 'Analyzing...' : 'Run Review'}</span>
             </button>
 
             {report && (
@@ -750,27 +782,30 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               </button>
             )}
 
-            {(onResetRepairWorkspace && repairedFilePaths.size > 0) || onResetWorkspace ? (
+            {onOpenGitHubPush && (
               <button
                 type="button"
-                onClick={
-                  onResetRepairWorkspace && repairedFilePaths.size > 0
-                    ? onResetRepairWorkspace
-                    : onResetWorkspace
-                }
+                data-testid="github-push-toolbar-btn"
+                onClick={onOpenGitHubPush}
+                disabled={Boolean(githubMeta) && pushableChangesCount === 0}
                 title={
-                  repairedFilePaths.size > 0
-                    ? 'Restore repaired files back to original imported snapshot'
-                    : 'Reset workspace'
+                  !githubMeta
+                    ? 'Connect or import a GitHub repository to push changes'
+                    : pushableChangesCount === 0
+                      ? 'Apply approved repairs or edit files to enable GitHub push'
+                      : `Review & push ${pushableChangesCount} modified file(s) to ${githubMeta.owner}/${githubMeta.repo}`
                 }
-                className="inline-flex items-center gap-1 min-h-[32px] px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] hover:bg-zinc-100 dark:hover:bg-[#1B212E] text-xs font-medium text-zinc-700 dark:text-[#C8D0DC] cursor-pointer"
+                className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-medium text-sky-700 dark:text-sky-300 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span className="hidden xl:inline">
-                  {repairedFilePaths.size > 0 ? 'Reset Repairs' : 'Reset'}
-                </span>
+                <UploadCloud className="w-3.5 h-3.5" />
+                <span className="hidden md:inline">GitHub Push</span>
+                {githubMeta && pushableChangesCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-[10px] font-mono-dev tabular-nums">
+                    {pushableChangesCount}
+                  </span>
+                )}
               </button>
-            ) : null}
+            )}
 
             {/* Compact More Actions Dropdown */}
             <div className="relative" ref={moreMenuRef}>
@@ -890,6 +925,20 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                     </button>
                   )}
 
+                  {onResetRepairWorkspace && repairedFilePaths.size > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        onResetRepairWorkspace();
+                      }}
+                      className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-amber-500/10 text-left text-amber-700 dark:text-amber-300 cursor-pointer"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset Repairs to Original</span>
+                    </button>
+                  )}
+
                   {onResetWorkspace && (
                     <button
                       type="button"
@@ -952,9 +1001,9 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         )}
 
-        {/* Optional File Constellation Drawer */}
-        {(constellationOpen || uploadProgress?.active || demoLoading) && (
-          <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0B0E14] space-y-2 max-h-[380px] overflow-y-auto shrink-0">
+        {/* Optional File Constellation Drawer (manual toggle only — never auto-expands) */}
+        {constellationOpen && (
+          <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0B0E14] space-y-2 max-h-[340px] overflow-y-auto shrink-0">
             <FileConstellationPanel
               sourceLabel={sourceLabel}
               files={files}
@@ -966,17 +1015,6 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                 setConstellationOpen(false);
               }}
             />
-            {(uploadProgress?.active || demoLoading) && (
-              <ProjectAnalysisPipeline
-                uploadProgress={uploadProgress}
-                fileCount={files.length}
-                analyzing={analyzing}
-                demoLoading={demoLoading}
-                report={report}
-                analysisError={analysisError}
-                liveStream={liveStream}
-              />
-            )}
           </div>
         )}
 
@@ -995,8 +1033,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                       : report
                         ? `${report.filesScanned} files scanned`
                         : 'Run review',
-                  tone: 'border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#11151C] text-zinc-950 dark:text-[#F4F6F8]',
-                  activeRing: 'ring-1 ring-inset ring-sky-500/70 border-sky-500/50',
+                  tone: 'border-cyan-500/25 bg-cyan-500/[0.06] text-cyan-700 dark:text-cyan-300',
+                  activeRing: 'ring-1 ring-inset ring-cyan-500/75 border-cyan-500/55',
                 },
                 {
                   id: 'critical' as const,
@@ -1027,8 +1065,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   label: 'Low',
                   count: metrics.unresolvedCounts.low,
                   subtext: 'Hardening',
-                  tone: 'border-sky-500/25 bg-sky-500/[0.07] text-sky-600 dark:text-sky-400',
-                  activeRing: 'ring-1 ring-inset ring-sky-500/80 border-sky-500/60',
+                  tone: 'border-blue-500/25 bg-blue-500/[0.07] text-blue-600 dark:text-blue-400',
+                  activeRing: 'ring-1 ring-inset ring-blue-500/80 border-blue-500/60',
                 },
               ]
             ).map((card) => {
@@ -1104,61 +1142,112 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               mobilePane === 'editor' ? 'flex' : 'hidden lg:flex'
             } lg:w-[var(--split-w)] min-w-0 min-h-0 flex-1 lg:flex-none flex-col overflow-hidden bg-white dark:bg-[#080B10]`}
           >
-            {/* Open File Tabs */}
+            {/* Open File Tabs + Overflow File Switcher */}
             {openTabs.length > 0 && (
-              <div
-                role="tablist"
-                aria-label="Open files"
-                className="flex items-center gap-0.5 overflow-x-auto border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-100/75 dark:bg-[#0F131A] px-2 pt-1.5 shrink-0"
-              >
-                {openTabs.map((tabPath) => {
-                  const tabFile = files.find((f) => f.path === tabPath);
-                  if (!tabFile) return null;
-                  const active = tabPath === activeFilePath;
-                  const activeIssueCount =
-                    report?.findings.filter(
-                      (f) => f.filePath === tabPath && !verifiedFixedIds.has(f.id),
-                    ).length || 0;
+              <div className="flex items-center border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-100/75 dark:bg-[#0F131A] shrink-0">
+                <div
+                  role="tablist"
+                  aria-label="Open files"
+                  className="flex-1 min-w-0 flex items-center gap-0.5 overflow-x-auto px-2 pt-1.5"
+                >
+                  {openTabs.map((tabPath) => {
+                    const tabFile = files.find((f) => f.path === tabPath);
+                    if (!tabFile) return null;
+                    const active = tabPath === activeFilePath;
+                    const activeIssueCount =
+                      report?.findings.filter(
+                        (f) => f.filePath === tabPath && !verifiedFixedIds.has(f.id),
+                      ).length || 0;
 
-                  return (
-                    <div
-                      key={tabPath}
-                      role="tab"
-                      aria-selected={active}
-                      onClick={() => onSelectTab(tabPath)}
-                      className={`group flex items-center gap-1.5 px-2.5 py-1.5 rounded-t-lg text-xs cursor-pointer border-x border-t transition-colors shrink-0 max-w-[200px] ${
-                        active
-                          ? 'bg-white dark:bg-[#0B0D10] border-zinc-200/80 dark:border-[#242A34] text-zinc-950 dark:text-[#F4F6F8] font-medium'
-                          : 'bg-transparent border-transparent text-zinc-500 dark:text-[#8E98A8] hover:text-zinc-800 dark:hover:text-[#F4F6F8]'
-                      }`}
-                    >
-                      <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
-                      <span className="truncate">{tabFile.name}</span>
-                      {(dirtySet.has(tabPath) || tabFile.changed) && (
-                        <span
-                          className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
-                          title="Unsaved or modified changes"
-                        />
-                      )}
-                      {activeIssueCount > 0 && (
-                        <span className="text-[10px] font-mono-dev px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 tabular-nums">
-                          {activeIssueCount}
-                        </span>
-                      )}
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onCloseTab(tabPath);
-                        }}
-                        aria-label={`Close ${tabFile.name}`}
-                        className="p-0.5 rounded opacity-60 hover:opacity-100 hover:bg-zinc-200/70 dark:hover:bg-[#171B22] cursor-pointer"
+                    return (
+                      <div
+                        key={tabPath}
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => onSelectTab(tabPath)}
+                        className={`group flex items-center gap-1.5 px-2.5 py-1.5 rounded-t-lg text-xs cursor-pointer border-x border-t transition-colors shrink-0 max-w-[200px] ${
+                          active
+                            ? 'bg-white dark:bg-[#0B0D10] border-zinc-200/80 dark:border-[#242A34] text-zinc-950 dark:text-[#F4F6F8] font-medium'
+                            : 'bg-transparent border-transparent text-zinc-500 dark:text-[#8E98A8] hover:text-zinc-800 dark:hover:text-[#F4F6F8]'
+                        }`}
                       >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-                  );
-                })}
+                        <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                        <span className="truncate">{tabFile.name}</span>
+                        {(dirtySet.has(tabPath) || tabFile.changed) && (
+                          <span
+                            className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0"
+                            title="Unsaved or modified changes"
+                          />
+                        )}
+                        {activeIssueCount > 0 && (
+                          <span className="text-[10px] font-mono-dev px-1 rounded bg-rose-500/15 text-rose-600 dark:text-rose-400 tabular-nums">
+                            {activeIssueCount}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCloseTab(tabPath);
+                          }}
+                          aria-label={`Close ${tabFile.name}`}
+                          className="p-0.5 rounded opacity-60 hover:opacity-100 hover:bg-zinc-200/70 dark:hover:bg-[#171B22] cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {openTabs.length > 1 && (
+                  <div className="relative px-1.5 shrink-0" ref={tabSwitcherRef}>
+                    <button
+                      type="button"
+                      onClick={() => setTabSwitcherOpen((v) => !v)}
+                      aria-expanded={tabSwitcherOpen}
+                      aria-label="Open tabs switcher"
+                      title="Jump to any open file"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-mono-dev text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] cursor-pointer"
+                    >
+                      <span>{openTabs.length}</span>
+                      <ChevronDown className="w-3 h-3" />
+                    </button>
+
+                    {tabSwitcherOpen && (
+                      <div
+                        role="menu"
+                        className="absolute right-1 top-8 z-40 w-64 max-h-64 overflow-y-auto rounded-xl border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] shadow-2xl p-1 text-xs space-y-0.5"
+                      >
+                        {openTabs.map((tabPath) => {
+                          const tabFile = files.find((f) => f.path === tabPath);
+                          if (!tabFile) return null;
+                          const active = tabPath === activeFilePath;
+                          return (
+                            <button
+                              key={tabPath}
+                              type="button"
+                              onClick={() => {
+                                onSelectTab(tabPath);
+                                setTabSwitcherOpen(false);
+                              }}
+                              className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-left cursor-pointer ${
+                                active
+                                  ? 'bg-sky-500/12 text-sky-700 dark:text-sky-300 font-medium'
+                                  : 'text-zinc-700 dark:text-[#D5DCE6] hover:bg-zinc-100 dark:hover:bg-[#1B212E]'
+                              }`}
+                            >
+                              <span className="truncate font-mono-dev text-[11px]">{tabPath}</span>
+                              {(dirtySet.has(tabPath) || tabFile.changed) && (
+                                <span className="w-1.5 h-1.5 rounded-full bg-amber-400 shrink-0" />
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
@@ -1493,7 +1582,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         )}
       </section>
-      {visualOverlay}
+      {progressWidget}
     </div>
   );
 };

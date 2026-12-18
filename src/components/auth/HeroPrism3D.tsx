@@ -43,9 +43,9 @@ function createSoftParticleTexture(): THREE.CanvasTexture | null {
 
   const half = size * 0.5;
   const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
-  grad.addColorStop(0, 'rgba(255, 255, 255, 1)');
-  grad.addColorStop(0.28, 'rgba(186, 230, 253, 0.85)');
-  grad.addColorStop(0.62, 'rgba(139, 92, 246, 0.35)');
+  grad.addColorStop(0, 'rgba(255, 255, 255, 0.95)');
+  grad.addColorStop(0.32, 'rgba(165, 243, 252, 0.72)');
+  grad.addColorStop(0.68, 'rgba(139, 92, 246, 0.25)');
   grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
@@ -56,32 +56,31 @@ function createSoftParticleTexture(): THREE.CanvasTexture | null {
 }
 
 /**
- * Generates an optical equilateral crystal triangular prism standing upright
- * with clean chamfered bevels so refractive highlights catch every crystal ridge.
+ * Builds a mathematically symmetrical, sharp-faceted equilateral triangular optical crystal prism.
+ * Using non-indexed geometry guarantees crisp flat optical crystal surfaces rather than smoothed
+ * slab-like extrusions.
  */
-function createCrystalPrismGeometry(): THREE.BufferGeometry {
-  const shape = new THREE.Shape();
-  const radius = 0.86;
-  const topY = radius * 1.08;
-  const botY = -radius * 0.62;
-  const sideX = radius * 0.96;
+function createSymmetricalOpticalPrismGeometry(
+  radius = 0.88,
+  height = 1.56,
+): THREE.BufferGeometry {
+  const indexed = new THREE.CylinderGeometry(radius, radius, height, 3, 1, false);
+  const faceted = indexed.toNonIndexed();
+  indexed.dispose();
+  faceted.computeVertexNormals();
+  return faceted;
+}
 
-  shape.moveTo(0, topY);
-  shape.lineTo(-sideX, botY);
-  shape.lineTo(sideX, botY);
-  shape.closePath();
-
-  const geom = new THREE.ExtrudeGeometry(shape, {
-    depth: 0.72,
-    bevelEnabled: true,
-    bevelThickness: 0.065,
-    bevelSize: 0.055,
-    bevelSegments: 3,
-    curveSegments: 1,
-  });
-  geom.center();
-  geom.computeVertexNormals();
-  return geom;
+/**
+ * Builds a subtly tapered equilateral crystal apex prism for the inner spectral core
+ * so internal refraction reveals layered geometric depth inside the glass body.
+ */
+function createSpectralCoreGeometry(): THREE.BufferGeometry {
+  const indexed = new THREE.CylinderGeometry(0.34, 0.56, 1.08, 3, 1, false);
+  const faceted = indexed.toNonIndexed();
+  indexed.dispose();
+  faceted.computeVertexNormals();
+  return faceted;
 }
 
 export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
@@ -94,7 +93,6 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState(false);
 
-  // Live reactive refs so React state changes update the 3D crystal smoothly without recreating WebGLRenderer
   const reduceMotionRef = useRef(reduceMotion);
   const focusZoneRef = useRef<PrismFocusZone>(focusZone);
   const authStateRef = useRef<PrismAuthFeedback>(authState);
@@ -140,13 +138,13 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
 
     const width = Math.max(200, container.clientWidth || 360);
     const height = Math.max(200, container.clientHeight || 340);
-    const pixelRatio = Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1.1 : 2);
+    const pixelRatio = Math.min(window.devicePixelRatio || 1, isSoftwareGl ? 1.25 : 2);
 
     renderer.setPixelRatio(pixelRatio);
     renderer.setSize(width, height, false);
     renderer.setClearColor(0x000000, 0);
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.2;
+    renderer.toneMappingExposure = 1.15;
 
     const canvas = renderer.domElement;
     canvas.style.width = '100%';
@@ -157,10 +155,10 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     container.appendChild(canvas);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(34, width / height, 0.1, 40);
-    camera.position.set(0, 0.12, 5.4);
+    const camera = new THREE.PerspectiveCamera(32, width / height, 0.1, 40);
+    camera.position.set(0, 0.34, 5.7);
+    camera.lookAt(0, 0, 0);
 
-    // Environment map for authentic glass Fresnel & internal crystal reflections
     const pmremGenerator = new THREE.PMREMGenerator(renderer);
     let envRT: THREE.WebGLRenderTarget | null = null;
     let roomEnv: RoomEnvironment | null = null;
@@ -169,105 +167,133 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       envRT = pmremGenerator.fromScene(roomEnv, 0.04);
       scene.environment = envRT.texture;
     } catch {
-      // Fallback to directional/point lighting if PMREM unavailable
+      // Fallback gracefully to key + spectral point lights
     }
 
-    // Studio & spectral prism lights
-    const ambientLight = new THREE.AmbientLight(0xdbeafe, 0.55);
+    // Controlled studio optical lighting for deep sapphire crystal contrast & rainbow edge glints
+    const ambientLight = new THREE.AmbientLight(0x93c5fd, 0.38);
     scene.add(ambientLight);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 2.2);
-    keyLight.position.set(3.2, 4.4, 4.5);
+    const keyLight = new THREE.DirectionalLight(0xe0f2fe, 1.9);
+    keyLight.position.set(2.8, 4.2, 4.2);
     scene.add(keyLight);
 
-    const cyanLight = new THREE.PointLight(0x00e5ff, 6.2, 14, 1.5);
-    cyanLight.position.set(-2.5, 1.2, 2.4);
+    const cyanLight = new THREE.PointLight(0x00e5ff, 5.2, 14, 1.5);
+    cyanLight.position.set(-2.3, 0.9, 2.5);
     scene.add(cyanLight);
 
-    const violetLight = new THREE.PointLight(0x8b35ff, 6.4, 14, 1.5);
-    violetLight.position.set(2.4, -0.9, 2.1);
+    const violetLight = new THREE.PointLight(0x8b35ff, 5.4, 14, 1.5);
+    violetLight.position.set(2.3, -0.8, 2.2);
     scene.add(violetLight);
 
-    const magentaRimLight = new THREE.PointLight(0xb44cff, 4.2, 12, 1.5);
-    magentaRimLight.position.set(0.1, 2.5, -2.4);
-    scene.add(magentaRimLight);
+    const refractionWarmRim = new THREE.PointLight(0x38bdf8, 3.6, 12, 1.5);
+    refractionWarmRim.position.set(0, 2.6, -2.5);
+    scene.add(refractionWarmRim);
 
-    // Root hero assembly (float + mouse parallax)
     const rootGroup = new THREE.Group();
     scene.add(rootGroup);
 
-    // Prism spinning group (360° vertical Y spin + subtle crystal tilt)
     const prismGroup = new THREE.Group();
-    prismGroup.rotation.x = 0.18;
-    prismGroup.rotation.z = -0.07;
+    prismGroup.rotation.x = 0.24;
+    prismGroup.rotation.z = -0.04;
     rootGroup.add(prismGroup);
 
-    // Outer optical crystal triangular prism
-    const outerGeom = createCrystalPrismGeometry();
+    // Outer symmetrical equilateral optical crystal prism (deep ocean/cyan refractive glass, never white slab)
+    const outerGeom = createSymmetricalOpticalPrismGeometry(0.88, 1.54);
     const outerMat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color('#c7eeff'),
-      emissive: new THREE.Color('#1d4ed8'),
-      emissiveIntensity: 0.22,
-      transmission: 0.88,
+      color: new THREE.Color('#0f2c59'),
+      emissive: new THREE.Color('#0a1936'),
+      emissiveIntensity: 0.26,
+      transmission: 0.86,
       opacity: 0.92,
       transparent: true,
-      roughness: 0.06,
-      metalness: 0.04,
-      ior: 1.56,
-      thickness: 1.35,
+      roughness: 0.05,
+      metalness: 0.06,
+      ior: 1.58,
+      thickness: 1.25,
+      attenuationColor: new THREE.Color('#1e40af'),
+      attenuationDistance: 1.6,
       iridescence: 1.0,
-      iridescenceIOR: 1.42,
-      iridescenceThicknessRange: [180, 620],
+      iridescenceIOR: 1.48,
+      iridescenceThicknessRange: [220, 660],
       clearcoat: 1.0,
-      clearcoatRoughness: 0.05,
-      envMapIntensity: 1.65,
+      clearcoatRoughness: 0.04,
+      envMapIntensity: 1.55,
+      flatShading: true,
       side: THREE.DoubleSide,
     });
     const outerPrism = new THREE.Mesh(outerGeom, outerMat);
-    outerPrism.scale.setScalar(1.12);
     prismGroup.add(outerPrism);
 
-    // Inner glowing spectral core crystal
-    const innerGeom = createCrystalPrismGeometry();
+    // Inner spectral core crystal for layered 3D optical refraction
+    const innerGeom = createSpectralCoreGeometry();
     const innerMat = new THREE.MeshPhysicalMaterial({
-      color: new THREE.Color('#7dd3fc'),
+      color: new THREE.Color('#22d3ee'),
       emissive: new THREE.Color('#6d28d9'),
-      emissiveIntensity: 0.95,
-      roughness: 0.14,
-      metalness: 0.12,
+      emissiveIntensity: 0.72,
+      roughness: 0.12,
+      metalness: 0.1,
       transparent: true,
-      opacity: 0.42,
-      transmission: 0.45,
-      iridescence: 0.85,
+      opacity: 0.34,
+      transmission: 0.5,
+      iridescence: 0.9,
+      flatShading: true,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const innerPrism = new THREE.Mesh(innerGeom, innerMat);
-    innerPrism.scale.setScalar(0.58);
     prismGroup.add(innerPrism);
 
-    // Crisp luminous crystal edge highlights
-    const edgesGeom = new THREE.EdgesGeometry(outerGeom, 16);
+    // Crisp luminous cyan edge frame along the 9 sharp triangular crystal edges
+    const edgesGeom = new THREE.EdgesGeometry(outerGeom, 24);
     const edgesMat = new THREE.LineBasicMaterial({
-      color: new THREE.Color('#67e8f9'),
+      color: new THREE.Color('#38bdf8'),
       transparent: true,
-      opacity: 0.62,
+      opacity: 0.72,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
     });
     const edgeWire = new THREE.LineSegments(edgesGeom, edgesMat);
-    edgeWire.scale.setScalar(1.124);
+    edgeWire.scale.setScalar(1.003);
     prismGroup.add(edgeWire);
 
-    // Concentric 3D orbital energy rings around crystal
-    const ringSpecs = [
-      { radius: 1.46, tube: 0.0085, color: '#00E5FF', tiltX: 1.18, tiltY: 0.42, speed: 0.42, opacity: 0.56 },
-      { radius: 1.68, tube: 0.007, color: '#8B35FF', tiltX: -1.04, tiltY: -0.58, speed: -0.34, opacity: 0.48 },
-      { radius: 1.88, tube: 0.006, color: '#38BDF8', tiltX: 0.84, tiltY: 1.12, speed: 0.25, opacity: 0.34 },
-    ];
+    // Secondary violet inner refraction wireframe around the inner crystal core
+    const innerEdgesGeom = new THREE.EdgesGeometry(innerGeom, 24);
+    const innerEdgesMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color('#a855f7'),
+      transparent: true,
+      opacity: 0.48,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const innerEdgeWire = new THREE.LineSegments(innerEdgesGeom, innerEdgesMat);
+    prismGroup.add(innerEdgeWire);
 
+    // Subtle background halo rings (max 2 clean arcs, placed spaciously behind/outside the crystal)
     const ringPivot = new THREE.Group();
+    ringPivot.position.z = -0.55;
     rootGroup.add(ringPivot);
+
+    const ringSpecs = [
+      {
+        radius: 1.72,
+        tube: 0.0045,
+        color: '#22D3EE',
+        tiltX: 1.32,
+        tiltY: 0.24,
+        speed: 0.18,
+        opacity: 0.28,
+      },
+      {
+        radius: 1.98,
+        tube: 0.004,
+        color: '#8B5CF6',
+        tiltX: -1.28,
+        tiltY: -0.22,
+        speed: -0.14,
+        opacity: 0.22,
+      },
+    ];
 
     const ringMeshes: Array<{
       mesh: THREE.Mesh;
@@ -278,7 +304,7 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     }> = [];
 
     for (const spec of ringSpecs) {
-      const rGeom = new THREE.TorusGeometry(spec.radius, spec.tube, 10, 96);
+      const rGeom = new THREE.TorusGeometry(spec.radius, spec.tube, 8, 96);
       const rMat = new THREE.MeshBasicMaterial({
         color: new THREE.Color(spec.color),
         transparent: true,
@@ -298,8 +324,8 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       });
     }
 
-    // Orbiting luminous particle constellation around the crystal
-    const orbitCount = isSoftwareGl ? 28 : 48;
+    // Restrained star/photon motes orbiting cleanly outside the crystal silhouette
+    const orbitCount = isSoftwareGl ? 16 : 24;
     const orbitPositions = new Float32Array(orbitCount * 3);
     const orbitSeeds: Array<{
       radius: number;
@@ -310,26 +336,26 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     }> = [];
 
     for (let i = 0; i < orbitCount; i++) {
-      const radius = 1.28 + ((i * 37) % 100) / 100 * 0.85;
+      const radius = 1.62 + ((i * 37) % 100) / 100 * 0.72;
       const theta = (i / orbitCount) * Math.PI * 2;
-      const phi = (((i * 73) % 100) / 100 - 0.5) * 1.1;
-      const speed = (i % 2 === 0 ? 1 : -1) * (0.22 + ((i * 19) % 100) / 420);
-      orbitSeeds.push({ radius, theta, phi, speed, yAmp: 0.14 + (i % 5) * 0.04 });
+      const phi = (((i * 73) % 100) / 100 - 0.5) * 0.9;
+      const speed = (i % 2 === 0 ? 1 : -1) * (0.14 + ((i * 19) % 100) / 620);
+      orbitSeeds.push({ radius, theta, phi, speed, yAmp: 0.08 + (i % 4) * 0.03 });
 
       orbitPositions[i * 3] = Math.cos(theta) * radius;
-      orbitPositions[i * 3 + 1] = Math.sin(phi) * 0.72;
-      orbitPositions[i * 3 + 2] = Math.sin(theta) * radius;
+      orbitPositions[i * 3 + 1] = Math.sin(phi) * 0.65;
+      orbitPositions[i * 3 + 2] = Math.sin(theta) * radius - 0.25;
     }
 
     const particleGeom = new THREE.BufferGeometry();
     particleGeom.setAttribute('position', new THREE.BufferAttribute(orbitPositions, 3));
     const particleTex = createSoftParticleTexture();
     const particleMat = new THREE.PointsMaterial({
-      size: 0.13,
+      size: 0.095,
       map: particleTex ?? undefined,
       color: new THREE.Color('#a5f3fc'),
       transparent: true,
-      opacity: 0.82,
+      opacity: 0.65,
       blending: THREE.AdditiveBlending,
       depthWrite: false,
       sizeAttenuation: true,
@@ -337,7 +363,6 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     const orbitPoints = new THREE.Points(particleGeom, particleMat);
     rootGroup.add(orbitPoints);
 
-    // Pre-compile outside animation loop on capable hardware
     if (!isSoftwareGl) {
       try {
         renderer.compile(scene, camera);
@@ -346,13 +371,12 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       }
     }
 
-    // Pointer interactivity state
     let pointerNormX = 0;
     let pointerNormY = 0;
-    let smoothRotX = 0.18;
-    let smoothRotZ = -0.07;
+    let smoothRotX = 0.24;
+    let smoothRotZ = -0.04;
     let smoothScale = 1.0;
-    let spinAccum = 0.45;
+    let spinAccum = 0.52;
     let speedFactor = 1.0;
     let lightIntensityBoost = 1.0;
 
@@ -422,11 +446,11 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     window.addEventListener('resize', handleResize, { passive: true });
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const targetCyanColor = new THREE.Color('#00E5FF');
-    const targetVioletColor = new THREE.Color('#8B35FF');
-    const edgeCyanColor = new THREE.Color('#67E8F9');
+    const targetCyanColor = new THREE.Color('#22D3EE');
+    const targetVioletColor = new THREE.Color('#8B5CF6');
+    const edgeCyanColor = new THREE.Color('#38BDF8');
     const edgeVioletColor = new THREE.Color('#C084FC');
-    const edgeLightModeColor = new THREE.Color('#4F46E5');
+    const edgeLightModeColor = new THREE.Color('#2563EB');
 
     const animate = (now: number) => {
       if (isDisposed || isPaused || reduceMotionRef.current) {
@@ -443,99 +467,89 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       const auth = authStateRef.current;
       const isLight = themeRef.current === 'light';
 
-      // Target spin speed & glow boost from real UI auth state
       const targetSpeed =
-        auth === 'loading' ? 2.15 : auth === 'success' ? 2.8 : focus !== 'idle' ? 1.25 : 1.0;
+        auth === 'loading' ? 1.85 : auth === 'success' ? 2.4 : focus !== 'idle' ? 1.18 : 1.0;
       const targetBoost =
-        auth === 'loading' ? 1.55 : auth === 'success' ? 1.85 : focus !== 'idle' ? 1.25 : 1.0;
+        auth === 'loading' ? 1.45 : auth === 'success' ? 1.7 : focus !== 'idle' ? 1.18 : 1.0;
 
-      speedFactor = THREE.MathUtils.damp(speedFactor, targetSpeed, 4.2, dt);
-      lightIntensityBoost = THREE.MathUtils.damp(lightIntensityBoost, targetBoost, 4.5, dt);
+      speedFactor = THREE.MathUtils.damp(speedFactor, targetSpeed, 4.0, dt);
+      lightIntensityBoost = THREE.MathUtils.damp(lightIntensityBoost, targetBoost, 4.2, dt);
 
-      // Smooth 360-degree vertical rotation (~1 revolution every 15s at idle speed)
-      const baseOmega = (Math.PI * 2) / 15;
+      // Calm, regal ~20s per revolution vertical rotation
+      const baseOmega = (Math.PI * 2) / 20;
       spinAccum += baseOmega * speedFactor * dt;
       prismGroup.rotation.y = spinAccum;
 
-      // Gentle floating levitation + damped mouse/focus tilt
-      rootGroup.position.y = Math.sin(elapsed * 1.15) * 0.125;
+      // Subtle floating levitation (~6px equivalent) + damped cursor tilt
+      rootGroup.position.y = Math.sin(elapsed * 0.95) * 0.08;
 
-      const focusTiltOffset = focus === 'email' ? 0.11 : focus === 'password' ? -0.09 : 0;
-      const desiredRotX = 0.18 + Math.sin(elapsed * 0.65) * 0.05 + pointerNormY * 0.18;
-      const desiredRotZ = -0.06 + Math.cos(elapsed * 0.5) * 0.04 - pointerNormX * 0.14 + focusTiltOffset;
+      const focusTiltOffset = focus === 'email' ? 0.08 : focus === 'password' ? -0.07 : 0;
+      const desiredRotX = 0.24 + Math.sin(elapsed * 0.5) * 0.03 + pointerNormY * 0.14;
+      const desiredRotZ = -0.04 + Math.cos(elapsed * 0.42) * 0.025 - pointerNormX * 0.1 + focusTiltOffset;
 
-      smoothRotX = THREE.MathUtils.damp(smoothRotX, desiredRotX, 5.0, dt);
-      smoothRotZ = THREE.MathUtils.damp(smoothRotZ, desiredRotZ, 5.0, dt);
+      smoothRotX = THREE.MathUtils.damp(smoothRotX, desiredRotX, 4.8, dt);
+      smoothRotZ = THREE.MathUtils.damp(smoothRotZ, desiredRotZ, 4.8, dt);
       prismGroup.rotation.x = smoothRotX;
       prismGroup.rotation.z = smoothRotZ;
 
-      const desiredScale = auth === 'success' ? 1.08 : auth === 'loading' ? 1.04 : 1.0;
+      const desiredScale = auth === 'success' ? 1.06 : auth === 'loading' ? 1.02 : 1.0;
       smoothScale = THREE.MathUtils.damp(smoothScale, desiredScale, 4.5, dt);
       rootGroup.scale.setScalar(smoothScale);
 
-      // Shift refraction lighting dynamically across crystal faces
-      cyanLight.position.x = -2.4 * Math.cos(elapsed * 0.55) + pointerNormX * 0.9;
-      cyanLight.position.y = 1.1 + Math.sin(elapsed * 0.7) * 0.7;
-      violetLight.position.x = 2.4 * Math.cos(elapsed * 0.48) - pointerNormX * 0.8;
-      violetLight.position.y = -0.9 + Math.cos(elapsed * 0.62) * 0.65;
+      // Subtle spectral light shifts
+      cyanLight.position.x = -2.3 * Math.cos(elapsed * 0.45) + pointerNormX * 0.7;
+      cyanLight.position.y = 0.95 + Math.sin(elapsed * 0.55) * 0.5;
+      violetLight.position.x = 2.3 * Math.cos(elapsed * 0.4) - pointerNormX * 0.65;
+      violetLight.position.y = -0.8 + Math.cos(elapsed * 0.5) * 0.45;
 
-      const cyanFocusBias = focus === 'email' ? 1.45 : focus === 'password' ? 0.75 : 1.0;
-      const violetFocusBias = focus === 'password' ? 1.5 : focus === 'email' ? 0.82 : 1.0;
-      cyanLight.intensity = (isLight ? 4.8 : 6.2) * lightIntensityBoost * cyanFocusBias;
-      violetLight.intensity = (isLight ? 5.2 : 6.5) * lightIntensityBoost * violetFocusBias;
-      magentaRimLight.intensity = (isLight ? 3.5 : 4.4) * lightIntensityBoost;
+      const cyanFocusBias = focus === 'email' ? 1.38 : focus === 'password' ? 0.8 : 1.0;
+      const violetFocusBias = focus === 'password' ? 1.42 : focus === 'email' ? 0.85 : 1.0;
+      cyanLight.intensity = (isLight ? 4.2 : 5.4) * lightIntensityBoost * cyanFocusBias;
+      violetLight.intensity = (isLight ? 4.6 : 5.6) * lightIntensityBoost * violetFocusBias;
+      refractionWarmRim.intensity = (isLight ? 2.8 : 3.8) * lightIntensityBoost;
 
-      // Soft pulsing glow on crystal inner core and bevel edges
-      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 1.9);
-      innerMat.emissiveIntensity = (0.75 + pulse * 0.35) * lightIntensityBoost;
-      outerMat.emissiveIntensity = isLight ? 0.14 : 0.2 + pulse * 0.08 * lightIntensityBoost;
+      const pulse = 0.5 + 0.5 * Math.sin(elapsed * 1.45);
+      innerMat.emissiveIntensity = (0.58 + pulse * 0.25) * lightIntensityBoost;
+      outerMat.emissiveIntensity = isLight ? 0.16 : 0.22 + pulse * 0.06 * lightIntensityBoost;
 
       if (isLight) {
+        outerMat.color.set('#1d4ed8');
         edgesMat.color.lerp(edgeLightModeColor, 0.08);
         edgesMat.blending = THREE.NormalBlending;
-        edgesMat.opacity = 0.52 + pulse * 0.16;
+        edgesMat.opacity = 0.64 + pulse * 0.12;
       } else {
+        outerMat.color.set('#0f2c59');
         const desiredEdge = focus === 'password' ? edgeVioletColor : edgeCyanColor;
         edgesMat.color.lerp(desiredEdge, 0.06);
         edgesMat.blending = THREE.AdditiveBlending;
-        edgesMat.opacity = (0.48 + pulse * 0.22) * Math.min(1.3, lightIntensityBoost);
+        edgesMat.opacity = (0.62 + pulse * 0.16) * Math.min(1.25, lightIntensityBoost);
       }
 
-      // Independent orbital ring rotation
+      innerEdgeWire.rotation.y = -spinAccum * 0.15;
+
       for (let i = 0; i < ringMeshes.length; i++) {
         const r = ringMeshes[i];
         r.mesh.rotation.z += r.speed * speedFactor * dt;
-        r.mesh.rotation.y += r.speed * 0.35 * speedFactor * dt;
         r.mat.opacity = isLight
-          ? r.baseOpacity * 0.85
-          : Math.min(0.9, r.baseOpacity * (0.88 + pulse * 0.2) * lightIntensityBoost);
-        r.mat.color.lerp(
-          focus === 'password' && i === 0
-            ? targetVioletColor
-            : focus === 'email' && i === 1
-              ? targetCyanColor
-              : i % 2 === 0
-                ? targetCyanColor
-                : targetVioletColor,
-          0.04,
-        );
+          ? r.baseOpacity * 0.72
+          : Math.min(0.45, r.baseOpacity * (0.9 + pulse * 0.15) * lightIntensityBoost);
+        r.mat.color.lerp(i === 0 ? targetCyanColor : targetVioletColor, 0.04);
       }
 
-      // Orbiting particles around crystal
       const posAttr = particleGeom.attributes.position as THREE.BufferAttribute;
       for (let i = 0; i < orbitCount; i++) {
         const seed = orbitSeeds[i];
         const ang = seed.theta + elapsed * seed.speed * speedFactor;
-        const rDyn = seed.radius * (1 + Math.sin(elapsed * 0.8 + i) * 0.045);
+        const rDyn = seed.radius * (1 + Math.sin(elapsed * 0.65 + i) * 0.035);
         posAttr.setXYZ(
           i,
           Math.cos(ang) * rDyn,
-          Math.sin(seed.phi + elapsed * 0.65 + i * 0.4) * 0.65 + Math.sin(ang * 2) * seed.yAmp,
-          Math.sin(ang) * rDyn,
+          Math.sin(seed.phi + elapsed * 0.5 + i * 0.4) * 0.58 + Math.sin(ang * 2) * seed.yAmp,
+          Math.sin(ang) * rDyn - 0.25,
         );
       }
       posAttr.needsUpdate = true;
-      particleMat.opacity = (isLight ? 0.52 : 0.78) * Math.min(1.2, lightIntensityBoost);
+      particleMat.opacity = (isLight ? 0.42 : 0.6) * Math.min(1.15, lightIntensityBoost);
 
       renderer?.render(scene, camera);
       rafId = requestAnimationFrame(animate);
@@ -563,6 +577,8 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       innerMat.dispose();
       edgesGeom.dispose();
       edgesMat.dispose();
+      innerEdgesGeom.dispose();
+      innerEdgesMat.dispose();
       for (const r of ringMeshes) {
         r.geom.dispose();
         r.mat.dispose();
@@ -580,7 +596,7 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
     };
   }, [reduceMotion]);
 
-  // Clean, luminous static fallback when Reduce Motion is active or WebGL is unavailable
+  // Crisp static optical crystal SVG fallback (Reduce Motion or WebGL unavailable)
   if (reduceMotion || webglUnavailable) {
     return (
       <div
@@ -592,58 +608,63 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
           style={{
             filter:
               theme === 'light'
-                ? 'drop-shadow(0 18px 34px rgba(59, 130, 246, 0.22))'
-                : 'drop-shadow(0 0 38px rgba(0, 207, 255, 0.34)) drop-shadow(0 0 56px rgba(139, 53, 255, 0.28))',
+                ? 'drop-shadow(0 18px 34px rgba(37, 99, 235, 0.24))'
+                : 'drop-shadow(0 0 34px rgba(34, 211, 238, 0.28)) drop-shadow(0 0 52px rgba(139, 92, 246, 0.24))',
           }}
         >
           <svg viewBox="0 0 220 220" className="w-full h-full" fill="none">
             <defs>
-              <linearGradient id="staticPrismLeft" x1="110" y1="22" x2="36" y2="178" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#E0F7FF" stopOpacity="0.9" />
-                <stop offset="50%" stopColor="#00CFFF" stopOpacity="0.65" />
-                <stop offset="100%" stopColor="#8B35FF" stopOpacity="0.72" />
+              <linearGradient id="staticPrismLeft" x1="110" y1="24" x2="48" y2="176" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#38BDF8" stopOpacity="0.62" />
+                <stop offset="55%" stopColor="#1E3A8A" stopOpacity="0.72" />
+                <stop offset="100%" stopColor="#6D28D9" stopOpacity="0.66" />
               </linearGradient>
-              <linearGradient id="staticPrismRight" x1="110" y1="22" x2="184" y2="178" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.88" />
-                <stop offset="52%" stopColor="#8B35FF" stopOpacity="0.64" />
-                <stop offset="100%" stopColor="#00E5FF" stopOpacity="0.72" />
+              <linearGradient id="staticPrismRight" x1="110" y1="24" x2="172" y2="176" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#A5F3FC" stopOpacity="0.54" />
+                <stop offset="50%" stopColor="#1D4ED8" stopOpacity="0.58" />
+                <stop offset="100%" stopColor="#8B5CF6" stopOpacity="0.7" />
               </linearGradient>
-              <linearGradient id="staticPrismBase" x1="36" y1="178" x2="184" y2="178" gradientUnits="userSpaceOnUse">
-                <stop offset="0%" stopColor="#6366F1" stopOpacity="0.72" />
-                <stop offset="50%" stopColor="#00E5FF" stopOpacity="0.58" />
-                <stop offset="100%" stopColor="#B44CFF" stopOpacity="0.75" />
+              <linearGradient id="staticPrismBase" x1="48" y1="176" x2="172" y2="176" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stopColor="#0EA5E9" stopOpacity="0.5" />
+                <stop offset="50%" stopColor="#312E81" stopOpacity="0.75" />
+                <stop offset="100%" stopColor="#A855F7" stopOpacity="0.56" />
               </linearGradient>
             </defs>
+            {/* Outer clean halo arcs behind prism */}
             <ellipse
               cx="110"
               cy="116"
-              rx="88"
-              ry="34"
-              transform="rotate(-18 110 116)"
-              stroke="#00CFFF"
-              strokeOpacity="0.45"
-              strokeWidth="1.2"
+              rx="94"
+              ry="28"
+              transform="rotate(-14 110 116)"
+              stroke="#22D3EE"
+              strokeOpacity="0.28"
+              strokeWidth="1"
             />
             <ellipse
               cx="110"
               cy="116"
-              rx="92"
-              ry="36"
-              transform="rotate(24 110 116)"
-              stroke="#8B35FF"
-              strokeOpacity="0.4"
-              strokeWidth="1.2"
+              rx="96"
+              ry="30"
+              transform="rotate(14 110 116)"
+              stroke="#8B5CF6"
+              strokeOpacity="0.24"
+              strokeWidth="1"
             />
-            <path d="M110 24L36 176L110 132V24Z" fill="url(#staticPrismLeft)" />
-            <path d="M110 24L184 176L110 132V24Z" fill="url(#staticPrismRight)" />
-            <path d="M36 176H184L110 132L36 176Z" fill="url(#staticPrismBase)" />
+            {/* Three faceted optical glass faces */}
+            <path d="M110 26L48 176L110 144V26Z" fill="url(#staticPrismLeft)" />
+            <path d="M110 26L172 176L110 144V26Z" fill="url(#staticPrismRight)" />
+            <path d="M48 176H172L110 144L48 176Z" fill="url(#staticPrismBase)" />
+            {/* Crisp luminous crystal edges */}
             <path
-              d="M110 24L36 176H184L110 24Z"
-              stroke="rgba(255,255,255,0.68)"
-              strokeWidth="1.5"
+              d="M110 26L48 176H172L110 26Z"
+              stroke="rgba(103, 232, 249, 0.78)"
+              strokeWidth="1.4"
               strokeLinejoin="round"
             />
-            <line x1="110" y1="24" x2="110" y2="132" stroke="rgba(255,255,255,0.58)" strokeWidth="1.2" />
+            <line x1="110" y1="26" x2="110" y2="144" stroke="rgba(196, 181, 253, 0.78)" strokeWidth="1.2" />
+            <line x1="48" y1="176" x2="110" y2="144" stroke="rgba(56, 189, 248, 0.6)" strokeWidth="1" />
+            <line x1="172" y1="176" x2="110" y2="144" stroke="rgba(167, 139, 250, 0.6)" strokeWidth="1" />
           </svg>
         </div>
       </div>
@@ -655,15 +676,14 @@ export const HeroPrism3D: React.FC<HeroPrism3DProps> = ({
       className={`relative flex items-center justify-center select-none ${className}`}
       aria-hidden="true"
     >
-      {/* Soft ambient radial prism aura behind the 3D WebGL stage (never overlays canvas with backdrop-blur) */}
       <div
-        className="pointer-events-none absolute inset-4 rounded-full blur-3xl transition-opacity duration-500"
+        className="pointer-events-none absolute inset-6 rounded-full blur-3xl transition-opacity duration-500"
         style={{
           background:
             theme === 'light'
-              ? 'radial-gradient(circle, rgba(56,189,248,0.2) 0%, rgba(139,92,246,0.16) 45%, transparent 74%)'
-              : 'radial-gradient(circle, rgba(0,207,255,0.22) 0%, rgba(139,53,255,0.2) 48%, transparent 74%)',
-          opacity: authState === 'loading' ? 0.95 : 0.72,
+              ? 'radial-gradient(circle, rgba(37,99,235,0.18) 0%, rgba(139,92,246,0.14) 48%, transparent 74%)'
+              : 'radial-gradient(circle, rgba(14,165,233,0.18) 0%, rgba(109,40,217,0.18) 48%, transparent 74%)',
+          opacity: authState === 'loading' ? 0.9 : 0.68,
         }}
       />
       <div ref={containerRef} className="relative z-10 w-full h-full" />
