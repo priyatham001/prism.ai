@@ -693,6 +693,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           setLastMultiProviderRuns(orch.result.providers);
           onConversationUpdated(orch.conversation);
           if (activeConvIdRef.current === convId) {
+            activeConvIdRef.current = orch.conversation.id;
             onSelectConversation(orch.conversation.id);
           }
           onWorkspaceMutated();
@@ -777,6 +778,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             }));
             onConversationUpdated(result.conversation);
             if (activeConvIdRef.current === convId) {
+              activeConvIdRef.current = result.conversation.id;
               onSelectConversation(result.conversation.id);
             }
             onWorkspaceMutated();
@@ -881,7 +883,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
         inFlightRef.current = false;
         abortControllerRef.current = null;
         setStreaming(null);
-        textareaRef.current?.focus();
+        window.requestAnimationFrame(() => {
+          textareaRef.current?.focus();
+        });
       }
     },
     [

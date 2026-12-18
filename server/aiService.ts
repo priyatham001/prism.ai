@@ -145,11 +145,12 @@ function extractGeminiUsage(meta: unknown): AiTokenUsageSummary {
   return { inputTokens, outputTokens, totalTokens };
 }
 
-// Safe context & timeout limits bounded within 30s single-provider / 90s chain budget
-const MAX_TOTAL_REQUEST_BUDGET_MS = 28_000;
-const FAST_ATTEMPT_TIMEOUT_MS = 14_000;
-const DEEP_ATTEMPT_TIMEOUT_MS = 20_000;
-const STREAM_CHUNK_IDLE_TIMEOUT_MS = 14_000;
+// Safe context & timeout limits bounded within 30s single-provider / 90s chain budget (tighter on Vercel 60s maxDuration)
+const IS_VERCEL_SERVERLESS = process.env['VERCEL'] === '1';
+const MAX_TOTAL_REQUEST_BUDGET_MS = IS_VERCEL_SERVERLESS ? 20_000 : 28_000;
+const FAST_ATTEMPT_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 11_000 : 14_000;
+const DEEP_ATTEMPT_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 16_000 : 20_000;
+const STREAM_CHUNK_IDLE_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 11_000 : 14_000;
 const HEALTH_CHECK_TIMEOUT_MS = 6_000;
 const HEALTH_CACHE_TTL_MS = 60_000;
 const HEALTH_UNAVAILABLE_TTL_MS = 20_000;
@@ -1499,6 +1500,7 @@ export async function streamPrismReply(params: {
     let emittedAnyOutput = false;
     let streamStart = 0;
     let aborted = false;
+    let activeGeminiModel = PRISM_AI_MODEL;
 
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (params.signal?.aborted) {
@@ -1537,7 +1539,7 @@ export async function streamPrismReply(params: {
       try {
         const useThinking = isDeep && attempt < MAX_RETRIES;
         const stream = await ai.models.generateContentStream({
-          model: PRISM_AI_MODEL,
+          model: activeGeminiModel,
           contents,
           config: {
             systemInstruction,
@@ -1697,7 +1699,7 @@ export async function streamPrismReply(params: {
         return {
           text: trimmedText,
           thoughts: fullThoughts.trim(),
-          model: PRISM_AI_MODEL,
+          model: activeGeminiModel,
           processSteps: steps,
           durationMs: totalMs,
           aborted,
@@ -1751,9 +1753,21 @@ export async function streamPrismReply(params: {
           : mapProviderError(err);
 
         // Retry ONLY when no output tokens/thoughts have been emitted to client yet
-        const canRetry = !emittedAnyOutput && mapped.retryable && attempt < MAX_RETRIES;
+        const fallbackGeminiModel = getGeminiReasoningModel();
+        const canSwitchGeminiModel =
+          !emittedAnyOutput &&
+          mapped.code === 'MODEL_UNAVAILABLE' &&
+          activeGeminiModel !== fallbackGeminiModel &&
+          attempt < MAX_RETRIES;
+        if (canSwitchGeminiModel) {
+          activeGeminiModel = fallbackGeminiModel;
+        }
+        const canRetry =
+          !emittedAnyOutput &&
+          (mapped.retryable || canSwitchGeminiModel) &&
+          attempt < MAX_RETRIES;
         if (canRetry) {
-          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const delayMs = canSwitchGeminiModel ? 100 : computeRetryDelayMs(attempt, mapped.retryAfterMs);
           const budgetLeft = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
           if (budgetLeft >= 4_000) {
             retryAttempts += 1;

@@ -101,10 +101,20 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
     setSelectedMap(next);
   }, [open, readyItems]);
 
+  const isItemSelected = (it: { finding: CodeFinding; fix: CodeFixSuggestion; entry: CodeFixItemState }) => {
+    const explicit = selectedMap[it.finding.id];
+    if (explicit !== undefined) return explicit;
+    return it.entry.approved !== false && it.fix.validation?.valid !== false;
+  };
+
   const selectedFixes = useMemo(
     () =>
       readyItems
-        .filter((it) => selectedMap[it.finding.id])
+        .filter((it) => {
+          const explicit = selectedMap[it.finding.id];
+          if (explicit !== undefined) return explicit;
+          return it.entry.approved !== false && it.fix.validation?.valid !== false;
+        })
         .map((it) => it.fix),
     [readyItems, selectedMap],
   );
@@ -281,8 +291,9 @@ export const FixAllPreviewModal: React.FC<FixAllPreviewModalProps> = ({
               </div>
             ) : (
               <div className="divide-y divide-zinc-200 dark:divide-[#242A34] rounded-xl border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] overflow-hidden">
-                {readyItems.map(({ finding, fix }) => {
-                  const checked = Boolean(selectedMap[finding.id]);
+                {readyItems.map((item) => {
+                  const { finding, fix } = item;
+                  const checked = isItemSelected(item);
                   const conflictReason = conflictInfo.byFindingId[finding.id];
                   const syntaxInvalid = fix.validation?.valid === false;
                   const isExpanded = Boolean(expandedIds[finding.id]);

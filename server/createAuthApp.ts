@@ -1965,7 +1965,7 @@ export function createAuthApp(): Express {
 
   app.post('/api/code/fix', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
-    if (!checkRateLimit(`code_fix:${user.id}`, 60, 5 * 60 * 1000)) {
+    if (!checkRateLimit(`code_fix:${user.id}`, 250, 5 * 60 * 1000)) {
       res.status(429).json({ error: 'Too many fix generation requests. Please pause a moment.' });
       return;
     }
@@ -2043,7 +2043,7 @@ export function createAuthApp(): Express {
 
   app.post('/api/code/repair/verify', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
-    if (!checkRateLimit(`code_verify:${user.id}`, 120, 5 * 60 * 1000)) {
+    if (!checkRateLimit(`code_verify:${user.id}`, 250, 5 * 60 * 1000)) {
       res.status(429).json({ error: 'Too many repair verification requests. Please pause a moment.' });
       return;
     }
@@ -2084,6 +2084,7 @@ export function createAuthApp(): Express {
           startLine: Math.max(1, Number(finding['startLine']) || 1),
           endLine: Math.max(1, Number(finding['endLine']) || Number(finding['startLine']) || 1),
           snippet: typeof finding['snippet'] === 'string' ? finding['snippet'] : '',
+          recommendation: typeof finding['recommendation'] === 'string' ? finding['recommendation'] : '',
         },
         signal: abortController.signal,
       });
@@ -2192,7 +2193,7 @@ export function createAuthApp(): Express {
         existingConv = useSql
           ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
-        if (!existingConv && useSql) {
+        if (!existingConv && useSql && clientHistory.length === 0) {
           res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND', requestId });
           return;
         }
@@ -2476,7 +2477,7 @@ export function createAuthApp(): Express {
         existingConv = useSql
           ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId)
           : getUserConversation(user.id, conversationId);
-        if (!existingConv && useSql) {
+        if (!existingConv && useSql && clientHistory.length === 0) {
           res.status(404).json({ error: 'Conversation not found.', code: 'CONVERSATION_NOT_FOUND', requestId });
           return;
         }
@@ -2680,7 +2681,8 @@ export function createAuthApp(): Express {
       }
 
       if (!resolvedText && !resolvedAborted) {
-        const remainingMs = Math.max(15_000, 90_000 - (Date.now() - streamStartedAt));
+        const totalStreamBudget = process.env['VERCEL'] === '1' ? 48_000 : 90_000;
+        const remainingMs = Math.max(12_000, totalStreamBudget - (Date.now() - streamStartedAt));
         if (geminiStreamFailedPreOutput) {
           sendSse({
             type: 'status',

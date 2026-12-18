@@ -801,6 +801,10 @@ export async function streamAiChatMessage(
   }
 
   const reader = resp.body.getReader();
+  const cancelReaderOnAbort = () => {
+    void reader.cancel().catch(() => {});
+  };
+  linkedController.signal.addEventListener('abort', cancelReaderOnAbort, { once: true });
   const decoder = new TextDecoder();
   let buffer = '';
   let receivedDelta = false;
@@ -924,6 +928,7 @@ export async function streamAiChatMessage(
       },
     );
   } finally {
+    linkedController.signal.removeEventListener('abort', cancelReaderOnAbort);
     cleanupWatchdogs();
     reader.releaseLock();
   }

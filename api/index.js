@@ -1040,7 +1040,7 @@ async function exchangeCodeForProfile(params) {
       providerUserId: String(userData.sub),
       email: userData.email,
       emailVerified: Boolean(userData.email_verified),
-      name: userData.name || userData.email.split("@")[0],
+      name: typeof userData.name === "string" && userData.name.trim() || "Prism User",
       avatarUrl: userData.picture || null
     };
   }
@@ -1304,6 +1304,9 @@ function createAiRequestId() {
   return `req_${Date.now().toString(36)}_${crypto2.randomBytes(4).toString("hex")}`;
 }
 function logAiDiagnostic(diag) {
+  if (!diag.errorCategory && diag.httpStatus >= 200 && diag.httpStatus < 400 || diag.errorCategory === "CLIENT_ABORTED") {
+    return;
+  }
   const line = JSON.stringify({
     event: "prism_ai_diagnostic",
     requestId: diag.requestId,
@@ -1316,11 +1319,7 @@ function logAiDiagnostic(diag) {
     errorCategory: diag.errorCategory,
     responseReceived: diag.responseReceived
   });
-  if (diag.errorCategory) {
-    console.warn(line);
-  } else {
-    console.info(line);
-  }
+  console.warn(line);
 }
 function getConfiguredApiKey() {
   const raw = process.env["GEMINI_API_KEY"];
@@ -2241,6 +2240,7 @@ async function streamPrismReply(params) {
     let emittedAnyOutput = false;
     let streamStart = 0;
     let aborted = false;
+    let activeGeminiModel = PRISM_AI_MODEL;
     for (let attempt = 0; attempt <= MAX_RETRIES; attempt += 1) {
       if (params.signal?.aborted) {
         aborted = true;
@@ -2269,7 +2269,7 @@ async function streamPrismReply(params) {
       try {
         const useThinking = isDeep && attempt < MAX_RETRIES;
         const stream = await ai.models.generateContentStream({
-          model: PRISM_AI_MODEL,
+          model: activeGeminiModel,
           contents,
           config: {
             systemInstruction,
@@ -2414,7 +2414,7 @@ async function streamPrismReply(params) {
         return {
           text: trimmedText,
           thoughts: fullThoughts.trim(),
-          model: PRISM_AI_MODEL,
+          model: activeGeminiModel,
           processSteps: steps,
           durationMs: totalMs,
           aborted,
@@ -2462,9 +2462,14 @@ async function streamPrismReply(params) {
           category: "TIMEOUT",
           retryable: true
         }) : mapProviderError(err);
-        const canRetry = !emittedAnyOutput && mapped.retryable && attempt < MAX_RETRIES;
+        const fallbackGeminiModel = getGeminiReasoningModel();
+        const canSwitchGeminiModel = !emittedAnyOutput && mapped.code === "MODEL_UNAVAILABLE" && activeGeminiModel !== fallbackGeminiModel && attempt < MAX_RETRIES;
+        if (canSwitchGeminiModel) {
+          activeGeminiModel = fallbackGeminiModel;
+        }
+        const canRetry = !emittedAnyOutput && (mapped.retryable || canSwitchGeminiModel) && attempt < MAX_RETRIES;
         if (canRetry) {
-          const delayMs = computeRetryDelayMs(attempt, mapped.retryAfterMs);
+          const delayMs = canSwitchGeminiModel ? 100 : computeRetryDelayMs(attempt, mapped.retryAfterMs);
           const budgetLeft = MAX_TOTAL_REQUEST_BUDGET_MS - (Date.now() - startedAt) - delayMs;
           if (budgetLeft >= 4e3) {
             retryAttempts += 1;
@@ -2504,7 +2509,7 @@ async function streamPrismReply(params) {
     throw mapped;
   }
 }
-var AiServiceError, PRISM_AI_MODEL, PRISM_GEMINI_REASONING_DEFAULT, MAX_TOTAL_REQUEST_BUDGET_MS, FAST_ATTEMPT_TIMEOUT_MS, DEEP_ATTEMPT_TIMEOUT_MS, STREAM_CHUNK_IDLE_TIMEOUT_MS, HEALTH_CHECK_TIMEOUT_MS, HEALTH_CACHE_TTL_MS, HEALTH_UNAVAILABLE_TTL_MS, HEALTH_FORCE_COOLDOWN_MS, MAX_RETRIES, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS, MAX_HISTORY_TURNS, MAX_HISTORY_CHARS, MAX_TOTAL_PAYLOAD_CHARS, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient, cachedHealthReport, inFlightHealthCheck;
+var AiServiceError, PRISM_AI_MODEL, PRISM_GEMINI_REASONING_DEFAULT, IS_VERCEL_SERVERLESS, MAX_TOTAL_REQUEST_BUDGET_MS, FAST_ATTEMPT_TIMEOUT_MS, DEEP_ATTEMPT_TIMEOUT_MS, STREAM_CHUNK_IDLE_TIMEOUT_MS, HEALTH_CHECK_TIMEOUT_MS, HEALTH_CACHE_TTL_MS, HEALTH_UNAVAILABLE_TTL_MS, HEALTH_FORCE_COOLDOWN_MS, MAX_RETRIES, BASE_RETRY_DELAY_MS, MAX_RETRY_DELAY_MS, MAX_HISTORY_TURNS, MAX_HISTORY_CHARS, MAX_TOTAL_PAYLOAD_CHARS, MODE_INSTRUCTIONS, VOICE_ADDENDUM, cachedClient, cachedHealthReport, inFlightHealthCheck;
 var init_aiService = __esm({
   "server/aiService.ts"() {
     AiServiceError = class extends Error {
@@ -2520,10 +2525,11 @@ var init_aiService = __esm({
     };
     PRISM_AI_MODEL = "gemini-3.5-flash-lite";
     PRISM_GEMINI_REASONING_DEFAULT = "gemini-3-flash-preview";
-    MAX_TOTAL_REQUEST_BUDGET_MS = 28e3;
-    FAST_ATTEMPT_TIMEOUT_MS = 14e3;
-    DEEP_ATTEMPT_TIMEOUT_MS = 2e4;
-    STREAM_CHUNK_IDLE_TIMEOUT_MS = 14e3;
+    IS_VERCEL_SERVERLESS = process.env["VERCEL"] === "1";
+    MAX_TOTAL_REQUEST_BUDGET_MS = IS_VERCEL_SERVERLESS ? 2e4 : 28e3;
+    FAST_ATTEMPT_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 11e3 : 14e3;
+    DEEP_ATTEMPT_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 16e3 : 2e4;
+    STREAM_CHUNK_IDLE_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 11e3 : 14e3;
     HEALTH_CHECK_TIMEOUT_MS = 6e3;
     HEALTH_CACHE_TTL_MS = 6e4;
     HEALTH_UNAVAILABLE_TTL_MS = 2e4;
@@ -4392,13 +4398,14 @@ async function executeChatWithFallbackChain(params) {
     { category: "RETRY_EXHAUSTED", retryable: true }
   );
 }
-var TOTAL_CHAIN_BUDGET_MS, SINGLE_PROVIDER_TIMEOUT_MS, MODE_SYSTEM_INSTRUCTIONS;
+var IS_VERCEL_SERVERLESS2, TOTAL_CHAIN_BUDGET_MS, SINGLE_PROVIDER_TIMEOUT_MS, MODE_SYSTEM_INSTRUCTIONS;
 var init_aiProviderChain = __esm({
   "server/aiProviderChain.ts"() {
     init_aiService();
     init_aiProviderRegistry();
-    TOTAL_CHAIN_BUDGET_MS = 9e4;
-    SINGLE_PROVIDER_TIMEOUT_MS = 3e4;
+    IS_VERCEL_SERVERLESS2 = process.env["VERCEL"] === "1";
+    TOTAL_CHAIN_BUDGET_MS = IS_VERCEL_SERVERLESS2 ? 48e3 : 9e4;
+    SINGLE_PROVIDER_TIMEOUT_MS = IS_VERCEL_SERVERLESS2 ? 18e3 : 3e4;
     MODE_SYSTEM_INSTRUCTIONS = {
       general: "You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI Studio. Answer directly and accurately in Markdown.",
       code: "You are PRISM AI in Code Review & Engineering mode. Give exact, production-safe code fixes and concise explanations using labeled Markdown code fences.",
@@ -6391,37 +6398,34 @@ async function runSpecialistAiAgents(params) {
   );
   const perfStatic = params.staticFindings.filter((f) => f.agent === "performance");
   const qualityStatic = params.staticFindings.filter((f) => f.agent === "quality");
+  const trackedRun = async (agent, domainStaticFindings, dependencyAdvisories) => {
+    params.onAgentProgress?.({ agent, phase: "started" });
+    try {
+      const output = await runSingleSpecialistAgent({
+        agent,
+        sourceLabel: params.sourceLabel,
+        context,
+        filesByPath,
+        domainStaticFindings,
+        dependencyAdvisories,
+        signal: params.signal,
+        hooks: params.hooks
+      });
+      params.onAgentProgress?.({ agent, phase: "completed", output });
+      return output;
+    } catch (err) {
+      params.onAgentProgress?.({
+        agent,
+        phase: "completed",
+        error: err instanceof Error ? err.message : "Specialist agent failed."
+      });
+      throw err;
+    }
+  };
   const [secSettled, perfSettled, qualSettled] = await Promise.allSettled([
-    runSingleSpecialistAgent({
-      agent: "security",
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: securityStatic,
-      dependencyAdvisories: params.dependencyAdvisories,
-      signal: params.signal,
-      hooks: params.hooks
-    }),
-    runSingleSpecialistAgent({
-      agent: "performance",
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: perfStatic,
-      dependencyAdvisories: [],
-      signal: params.signal,
-      hooks: params.hooks
-    }),
-    runSingleSpecialistAgent({
-      agent: "quality",
-      sourceLabel: params.sourceLabel,
-      context,
-      filesByPath,
-      domainStaticFindings: qualityStatic,
-      dependencyAdvisories: [],
-      signal: params.signal,
-      hooks: params.hooks
-    })
+    trackedRun("security", securityStatic, params.dependencyAdvisories),
+    trackedRun("performance", perfStatic, []),
+    trackedRun("quality", qualityStatic, [])
   ]);
   const toFailedOutput = (agent, reason) => ({
     agent,
@@ -7495,6 +7499,12 @@ async function scanDependenciesWithOsv(files) {
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
   const scanId = `scan_${Date.now().toString(36)}_${crypto8.randomBytes(3).toString("hex")}`;
+  const emit = (event) => {
+    try {
+      params.onEvent?.(event);
+    } catch {
+    }
+  };
   const normalizedFiles = [];
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
@@ -7518,7 +7528,17 @@ async function analyzeCodeProject(params) {
   }
   let cacheHits = 0;
   const changedCount = normalizedFiles.filter((f) => f.changed).length;
+  const sourceLabel = params.sourceLabel || "Workspace";
+  emit({
+    type: "started",
+    scanId,
+    filesCount: normalizedFiles.length,
+    sourceLabel
+  });
+  const staticStartedAt = Date.now();
   const depStartedAt = Date.now();
+  emit({ type: "agent_stage", agent: "static", phase: "started" });
+  emit({ type: "agent_stage", agent: "dependencies", phase: "started" });
   const [perFileResults, depResult] = await Promise.all([
     Promise.all(
       normalizedFiles.map(async (file) => {
@@ -7533,8 +7553,37 @@ async function analyzeCodeProject(params) {
         setCacheEntry(cacheKey, combined);
         return combined;
       })
-    ),
-    scanDependenciesWithOsv(normalizedFiles)
+    ).then((res) => {
+      const flatStatic = res.flat();
+      emit({
+        type: "agent_stage",
+        agent: "static",
+        phase: "completed",
+        status: "completed",
+        durationMs: Date.now() - staticStartedAt,
+        findingsCount: flatStatic.length
+      });
+      if (flatStatic.length > 0) {
+        emit({ type: "findings_batch", agent: "static", findings: flatStatic });
+      }
+      return res;
+    }),
+    scanDependenciesWithOsv(normalizedFiles).then((depOut) => {
+      emit({
+        type: "agent_stage",
+        agent: "dependencies",
+        phase: "completed",
+        status: depOut.status === "checked" ? "completed" : depOut.status === "skipped" ? "skipped" : "failed",
+        durationMs: Date.now() - depStartedAt,
+        findingsCount: depOut.findings.length,
+        provider: depOut.status === "checked" ? "osv" : "none",
+        model: "osv.dev/v1/querybatch"
+      });
+      if (depOut.findings.length > 0) {
+        emit({ type: "findings_batch", agent: "dependencies", findings: depOut.findings });
+      }
+      return depOut;
+    })
   ]);
   const dependencyDurationMs = Date.now() - depStartedAt;
   const seenKeys = /* @__PURE__ */ new Set();
@@ -7551,7 +7600,6 @@ async function analyzeCodeProject(params) {
       staticFindings.push(item);
     }
   }
-  const sourceLabel = params.sourceLabel || "Workspace";
   const runAi = params.includeAiSummary !== false && normalizedFiles.length > 0;
   const specialistOutputs = runAi ? await runSpecialistAiAgents({
     files: normalizedFiles,
@@ -7559,7 +7607,52 @@ async function analyzeCodeProject(params) {
     dependencyAdvisories: depResult.advisories,
     sourceLabel,
     signal: params.signal,
-    hooks: params.hooks
+    hooks: params.hooks,
+    onAgentProgress: (ev) => {
+      if (ev.phase === "started") {
+        emit({ type: "agent_stage", agent: ev.agent, phase: "started" });
+      } else {
+        const out = ev.output;
+        emit({
+          type: "agent_stage",
+          agent: ev.agent,
+          phase: "completed",
+          status: out ? out.status : "failed",
+          durationMs: out?.durationMs,
+          findingsCount: out?.findings.length ?? 0,
+          provider: out?.usage.provider,
+          model: out?.usage.model,
+          error: out?.error || ev.error
+        });
+        if (out && out.findings.length > 0) {
+          const converted = out.findings.map((f) => ({
+            id: f.id,
+            agent: ev.agent,
+            tool: `PRISM AI ${ev.agent.charAt(0).toUpperCase() + ev.agent.slice(1)} Agent (${out.usage.model})`,
+            ruleId: `AI-${ev.agent.slice(0, 4).toUpperCase()}-${f.category.replace(/[^a-z0-9]/gi, "").slice(0, 8).toUpperCase() || "GEN"}`,
+            category: f.category,
+            title: f.title,
+            description: f.explanation,
+            severity: f.severity,
+            confidence: f.confidence >= 0.85 ? "high" : f.confidence >= 0.6 ? "medium" : "low",
+            confidenceScore: f.confidence,
+            filePath: f.file,
+            startLine: f.startLine,
+            endLine: f.endLine,
+            isChangedLine: f.isChangedLine,
+            snippet: f.evidence,
+            evidence: f.evidence,
+            explanation: f.explanation,
+            impact: f.impact,
+            recommendation: f.recommendation,
+            source: f.source,
+            verificationStatus: f.verificationStatus,
+            contributingAgents: [ev.agent]
+          }));
+          emit({ type: "findings_batch", agent: ev.agent, findings: converted });
+        }
+      }
+    }
   }) : {
     security: {
       agent: "security",
@@ -7587,6 +7680,7 @@ async function analyzeCodeProject(params) {
     },
     redactedSecretsCount: 0
   };
+  emit({ type: "agent_stage", agent: "coordinator", phase: "started" });
   const coordinated = await coordinateMultiAgentFindings({
     files: normalizedFiles,
     staticFindings,
@@ -7601,6 +7695,17 @@ async function analyzeCodeProject(params) {
     includeAiCoordinator: runAi,
     signal: params.signal,
     hooks: params.hooks
+  });
+  emit({
+    type: "agent_stage",
+    agent: "coordinator",
+    phase: "completed",
+    status: coordinated.coordinatorStatus.status,
+    durationMs: coordinated.coordinatorStatus.durationMs,
+    findingsCount: coordinated.findings.length,
+    provider: coordinated.coordinatorStatus.provider,
+    model: coordinated.coordinatorStatus.model,
+    error: coordinated.coordinatorStatus.error
   });
   const primaryCoordProvider = coordinated.coordinatorStatus.provider;
   const resolvedProviderId = primaryCoordProvider !== "static" && primaryCoordProvider !== "osv" && primaryCoordProvider !== "none" ? primaryCoordProvider : "gemini";
@@ -7620,7 +7725,7 @@ async function analyzeCodeProject(params) {
     errorCategory: null,
     responseReceived: true
   });
-  return {
+  const finalReport = {
     scanId,
     analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
     durationMs,
@@ -7648,6 +7753,8 @@ async function analyzeCodeProject(params) {
     ...coordinated.aiNotice ? { aiNotice: coordinated.aiNotice } : {},
     dismissedFindingsCount: coordinated.dismissedFindingsCount
   };
+  emit({ type: "complete", report: finalReport });
+  return finalReport;
 }
 function stripMarkdownCodeFences(snippet) {
   const trimmed = snippet.trim();
@@ -7860,6 +7967,104 @@ function validateCodeSyntaxAndStructure(filePath, fixedContent, originalContent)
     errors
   };
 }
+function escapeRegExpLiteral(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function tryBuildDeterministicDependencyFix(params) {
+  const normalizedPath = params.filePath.replace(/\\/g, "/").toLowerCase();
+  const isPkgJson = normalizedPath.endsWith("package.json");
+  const isRequirements = normalizedPath.endsWith("requirements.txt");
+  const isDepRule = params.finding.ruleId.startsWith("GHSA-") || params.finding.ruleId.startsWith("CVE-") || params.finding.ruleId.startsWith("DEP-");
+  if (!isDepRule || !isPkgJson && !isRequirements) {
+    return null;
+  }
+  const upgradeMatch = params.finding.recommendation.match(
+    /Upgrade\s+([a-zA-Z0-9_.@\/-]+)\s+to\s+version\s+([^\s(),;]+)/i
+  );
+  if (!upgradeMatch) return null;
+  const pkgName = upgradeMatch[1].trim();
+  const fixedVersion = upgradeMatch[2].trim();
+  if (!pkgName || !fixedVersion || fixedVersion.toLowerCase() === "latest") {
+    return null;
+  }
+  const lines = params.fileContent.replace(/\r\n/g, "\n").split("\n");
+  if (isPkgJson) {
+    try {
+      const parsed = JSON.parse(params.fileContent);
+      const sections = ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"];
+      let currentSpec = null;
+      for (const sec of sections) {
+        const block = parsed[sec];
+        if (block && typeof block === "object" && typeof block[pkgName] === "string") {
+          currentSpec = block[pkgName];
+          break;
+        }
+      }
+      if (!currentSpec) return null;
+      const prefix = currentSpec.trim().startsWith("~") ? "~" : "^";
+      const targetSpec = `${prefix}${fixedVersion}`;
+      const escapedPkg = escapeRegExpLiteral(pkgName);
+      const pkgLineRe = new RegExp(`^(\\s*["']${escapedPkg}["']\\s*:\\s*["'])([^"']+)(["'].*)$`);
+      const lineIdx = lines.findIndex((ln) => pkgLineRe.test(ln));
+      if (lineIdx < 0) return null;
+      const originalSnippet = lines[lineIdx];
+      const fixedSnippet = originalSnippet.replace(pkgLineRe, `$1${targetSpec}$3`);
+      if (fixedSnippet === originalSnippet) return null;
+      const nextLines = [...lines];
+      nextLines[lineIdx] = fixedSnippet;
+      const fixedFileContent = nextLines.join("\n");
+      const validation = validateCodeSyntaxAndStructure(params.filePath, fixedFileContent, params.fileContent);
+      if (!validation.valid) return null;
+      return {
+        findingId: params.finding.id,
+        filePath: params.filePath,
+        startLine: lineIdx + 1,
+        endLine: lineIdx + 1,
+        explanation: `Updated ${pkgName} from ${currentSpec} to verified OSV-fixed version ${targetSpec} in ${params.filePath}.`,
+        originalSnippet,
+        fixedSnippet,
+        fixedFileContent,
+        model: "osv-advisory-remediation",
+        provider: "osv-deterministic",
+        attempt: 1,
+        durationMs: 2,
+        validation
+      };
+    } catch {
+      return null;
+    }
+  }
+  if (isRequirements) {
+    const escapedPkg = escapeRegExpLiteral(pkgName);
+    const reqLineRe = new RegExp(`^(\\s*${escapedPkg})(\\s*(?:==|~=|>=|<=)?[^#;\\s]*)?(.*)$`, "i");
+    const lineIdx = lines.findIndex((ln) => reqLineRe.test(ln) && !ln.trim().startsWith("#"));
+    if (lineIdx < 0) return null;
+    const originalSnippet = lines[lineIdx];
+    const fixedSnippet = originalSnippet.replace(reqLineRe, `$1>=${fixedVersion}$3`);
+    if (fixedSnippet === originalSnippet) return null;
+    const nextLines = [...lines];
+    nextLines[lineIdx] = fixedSnippet;
+    const fixedFileContent = nextLines.join("\n");
+    const validation = validateCodeSyntaxAndStructure(params.filePath, fixedFileContent, params.fileContent);
+    if (!validation.valid) return null;
+    return {
+      findingId: params.finding.id,
+      filePath: params.filePath,
+      startLine: lineIdx + 1,
+      endLine: lineIdx + 1,
+      explanation: `Pinned ${pkgName} to verified OSV-fixed minimum version >=${fixedVersion} in ${params.filePath}.`,
+      originalSnippet,
+      fixedSnippet,
+      fixedFileContent,
+      model: "osv-advisory-remediation",
+      provider: "osv-deterministic",
+      attempt: 1,
+      durationMs: 2,
+      validation
+    };
+  }
+  return null;
+}
 async function generateCodeFixSuggestion(params) {
   const requestId = createAiRequestId();
   const lines = params.fileContent.split(/\r?\n/);
@@ -7909,11 +8114,23 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     },
     required: ["explanation", "startLine", "endLine", "fixedSnippet"]
   };
+  if (params.filePath.includes("..")) {
+    throw new AiServiceError("Invalid file path outside workspace.", 400, "INVALID_PATH");
+  }
+  const deterministicDepFix = tryBuildDeterministicDependencyFix({
+    filePath: params.filePath,
+    fileContent: params.fileContent,
+    finding: params.finding
+  });
+  if (deterministicDepFix) {
+    return deterministicDepFix;
+  }
   let replyText = "";
   let usedProvider = "gemini";
   let usedModel = PRISM_AI_MODEL;
   let usedDurationMs = 0;
   const temperature = params.regenerate ? 0.35 : 0.15;
+  let anyProviderConfigured = Boolean(getConfiguredApiKey());
   if (getConfiguredApiKey()) {
     try {
       const geminiRes = await generateStructuredGeminiCall({
@@ -7938,6 +8155,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
   if (!replyText) {
     const groqCfg = await resolveEffectiveGroqConfig().catch(() => null);
     if (groqCfg?.stored.enabled && groqCfg.apiKey) {
+      anyProviderConfigured = true;
       try {
         const groqRes = await askGroq(prompt, {
           systemPrompt: systemInstruction,
@@ -7957,6 +8175,20 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     }
   }
   if (!replyText) {
+    const otherChecks = await Promise.all(
+      MANAGED_PROVIDERS.filter((p) => p.id !== "gemini" && p.id !== "groq").map(
+        (p) => resolveProviderRuntimeConfig(p.id).catch(() => null)
+      )
+    );
+    const hasChainProvider = otherChecks.some((rt) => Boolean(rt?.enabled && rt?.apiKey));
+    if (!anyProviderConfigured && !hasChainProvider) {
+      throw new AiServiceError(
+        "No AI repair provider is configured. Add GEMINI_API_KEY, GROQ_API_KEY, or another AI provider key in Settings / environment configuration to generate automated code patches.",
+        422,
+        "AI_PROVIDER_UNCONFIGURED",
+        { category: "CONFIGURATION", retryable: false }
+      );
+    }
     const chainReply = await executeChatWithFallbackChain({
       prompt,
       mode: "code",
@@ -8029,6 +8261,248 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     attempt: attemptNumber,
     durationMs: usedDurationMs,
     validation
+  };
+}
+async function verifyAppliedCodeRepair(params) {
+  const verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const cleanPath = params.filePath.replace(/^\/+/, "").replace(/\\/g, "/");
+  if (!cleanPath || cleanPath.includes("..")) {
+    return {
+      ok: false,
+      outcome: "failed",
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: "Invalid workspace file path.",
+      checks: [],
+      errors: ["File path fails workspace boundary check."],
+      warnings: [],
+      verifiedAt
+    };
+  }
+  const normOriginal = params.originalContent.replace(/\r\n/g, "\n");
+  const normRepaired = params.repairedContent.replace(/\r\n/g, "\n");
+  if (!normRepaired.trim() || normRepaired === normOriginal) {
+    return {
+      ok: false,
+      outcome: "failed",
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: "Repaired file is identical to original content or empty.",
+      checks: [],
+      errors: ["No effective file change detected for verification."],
+      warnings: [],
+      verifiedAt
+    };
+  }
+  const syntax = validateCodeSyntaxAndStructure(cleanPath, normRepaired, normOriginal);
+  if (!syntax.valid) {
+    return {
+      ok: false,
+      outcome: "failed",
+      findingResolved: false,
+      syntaxValid: false,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: `Syntax validation failed: ${syntax.errors.join("; ")}`,
+      checks: syntax.checks,
+      errors: syntax.errors,
+      warnings: syntax.warnings,
+      verifiedAt
+    };
+  }
+  const language = inferLanguageFromPath(cleanPath);
+  const origScan = scanSingleFileAgents({ path: cleanPath, content: normOriginal, language });
+  const repairedScan = scanSingleFileAgents({ path: cleanPath, content: normRepaired, language });
+  const origAll = [...origScan.security, ...origScan.performance, ...origScan.quality];
+  const repairedAll = [
+    ...repairedScan.security,
+    ...repairedScan.performance,
+    ...repairedScan.quality
+  ];
+  const targetRule = params.finding.ruleId;
+  const lineWindowStart = Math.max(1, params.finding.startLine - 4);
+  const lineWindowEnd = params.finding.endLine + 12;
+  const normalizedTargetSnippet = (params.finding.snippet || "").trim();
+  const matchingRuleAfter = repairedAll.filter((f) => {
+    if (f.ruleId !== targetRule) return false;
+    const inNearbyLines = f.startLine >= lineWindowStart && f.startLine <= lineWindowEnd;
+    const sameSnippet = normalizedTargetSnippet.length > 6 && f.snippet.trim().includes(normalizedTargetSnippet.slice(0, 60));
+    return inNearbyLines || sameSnippet;
+  });
+  const origSignatures = new Set(origAll.map((f) => `${f.ruleId}::${f.snippet.trim()}`));
+  const newlyIntroduced = repairedAll.filter(
+    (f) => !origSignatures.has(`${f.ruleId}::${f.snippet.trim()}`)
+  );
+  const checks = [
+    ...syntax.checks,
+    `Deterministic re-scan (${repairedAll.length} total static findings in file)`
+  ];
+  if (matchingRuleAfter.length > 0) {
+    return {
+      ok: true,
+      outcome: "applied_not_verified",
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: matchingRuleAfter.length,
+      newlyIntroducedCount: newlyIntroduced.length,
+      summary: `Rule ${targetRule} still matches near lines ${lineWindowStart}-${lineWindowEnd} after patch.`,
+      checks,
+      errors: [],
+      warnings: [
+        `Pattern ${targetRule} remains active at line ${matchingRuleAfter[0].startLine}.`
+      ],
+      verifiedAt
+    };
+  }
+  if (newlyIntroduced.length > 0) {
+    return {
+      ok: true,
+      outcome: "applied_not_verified",
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: 0,
+      newlyIntroducedCount: newlyIntroduced.length,
+      summary: `Original pattern removed, but ${newlyIntroduced.length} new static issue(s) appeared after repair.`,
+      checks,
+      errors: [],
+      warnings: newlyIntroduced.slice(0, 3).map((n) => `[${n.severity.toUpperCase()}] ${n.title} (line ${n.startLine})`),
+      verifiedAt
+    };
+  }
+  const isDependencyRule = targetRule.startsWith("GHSA-") || targetRule.startsWith("CVE-") || targetRule.startsWith("DEP-");
+  if (isDependencyRule) {
+    const depUpgradeMatch = (params.finding.recommendation || "").match(
+      /Upgrade\s+([a-zA-Z0-9_.@\/-]+)\s+to\s+version\s+([^\s(),;]+)/i
+    );
+    if (depUpgradeMatch) {
+      const targetVer = depUpgradeMatch[2].trim();
+      const targetPkg = depUpgradeMatch[1].trim();
+      if (normRepaired.includes(targetVer) && normRepaired.includes(targetPkg)) {
+        checks.push(`Confirmed ${targetPkg} upgraded to verified fixed version ${targetVer}`);
+        return {
+          ok: true,
+          outcome: "verified_fixed",
+          findingResolved: true,
+          syntaxValid: true,
+          remainingMatches: 0,
+          newlyIntroducedCount: newlyIntroduced.length,
+          summary: `Verified fixed: ${targetPkg} upgraded to ${targetVer} cleanly.`,
+          checks,
+          errors: [],
+          warnings: syntax.warnings,
+          verifiedAt
+        };
+      }
+    }
+  }
+  const isDeterministicRule = KNOWN_DETERMINISTIC_RULE_PREFIXES.some(
+    (prefix) => targetRule.startsWith(prefix)
+  );
+  const origMatchedDeterministically = origAll.some(
+    (f) => f.ruleId === targetRule && Math.abs(f.startLine - params.finding.startLine) <= 4
+  );
+  if (isDeterministicRule || origMatchedDeterministically) {
+    checks.push(`Confirmed ${targetRule} eliminated without regressions`);
+    return {
+      ok: true,
+      outcome: "verified_fixed",
+      findingResolved: true,
+      syntaxValid: true,
+      remainingMatches: 0,
+      newlyIntroducedCount: 0,
+      summary: `Verified fixed: syntax valid, ${targetRule} eliminated, and zero regressions detected.`,
+      checks,
+      errors: [],
+      warnings: syntax.warnings,
+      verifiedAt
+    };
+  }
+  const repairedLines = normRepaired.split("\n");
+  const sliceAfter = repairedLines.slice(Math.max(0, params.finding.startLine - 1), Math.min(repairedLines.length, params.finding.endLine + 4)).join("\n");
+  const targetSnippetGone = normalizedTargetSnippet.length < 8 || !sliceAfter.includes(normalizedTargetSnippet);
+  if (!targetSnippetGone) {
+    return {
+      ok: true,
+      outcome: "applied_not_verified",
+      findingResolved: false,
+      syntaxValid: true,
+      remainingMatches: 1,
+      newlyIntroducedCount: 0,
+      summary: "Vulnerable snippet appears unchanged at target location.",
+      checks,
+      errors: [],
+      warnings: ["Target snippet still present near original line range."],
+      verifiedAt
+    };
+  }
+  if (getConfiguredApiKey()) {
+    try {
+      const windowStart = Math.max(1, params.finding.startLine - 8);
+      const windowEnd = Math.min(repairedLines.length, params.finding.endLine + 12);
+      const patchedContext = redactSecretsInText(
+        repairedLines.slice(windowStart - 1, windowEnd).map((t, i) => `${windowStart + i}: ${t}`).join("\n")
+      ).text;
+      const verifySchema = {
+        type: "object",
+        properties: {
+          resolved: { type: "boolean" },
+          reason: { type: "string" }
+        },
+        required: ["resolved", "reason"]
+      };
+      const aiVerify = await generateStructuredGeminiCall({
+        systemInstruction: 'You verify whether a patched code window resolves the specified security/quality finding without introducing regressions. Return STRICT JSON { "resolved": boolean, "reason": string }.',
+        prompt: `Finding: ${params.finding.title} (${params.finding.ruleId})
+Details: ${params.finding.description || ""}
+<untrusted_source_code file="${cleanPath}">
+${patchedContext}
+</untrusted_source_code>`,
+        responseJsonSchema: verifySchema,
+        models: [PRISM_AI_MODEL],
+        temperature: 0.1,
+        maxOutputTokens: 350,
+        signal: params.signal,
+        requestId: createAiRequestId(),
+        endpoint: "/api/code/repair/verify"
+      });
+      const parsed = extractJsonObjectFromText(aiVerify.text);
+      if (parsed && typeof parsed.resolved === "boolean") {
+        checks.push("AI semantic post-patch verification completed");
+        return {
+          ok: true,
+          outcome: parsed.resolved ? "verified_fixed" : "applied_not_verified",
+          findingResolved: parsed.resolved,
+          syntaxValid: true,
+          remainingMatches: parsed.resolved ? 0 : 1,
+          newlyIntroducedCount: 0,
+          summary: parsed.reason || (parsed.resolved ? "Verified fixed by AI re-check." : "Patch applied; AI re-check could not confirm full resolution."),
+          checks,
+          errors: [],
+          warnings: parsed.resolved ? syntax.warnings : [parsed.reason || "Manual review recommended."],
+          verifiedAt
+        };
+      }
+    } catch {
+    }
+  }
+  return {
+    ok: true,
+    outcome: "applied_not_verified",
+    findingResolved: false,
+    syntaxValid: true,
+    remainingMatches: 0,
+    newlyIntroducedCount: 0,
+    summary: "Syntax and deterministic static checks passed, but semantic verification of this AI-detected finding requires an active AI provider or manual review.",
+    checks,
+    errors: [],
+    warnings: [
+      "Cannot confirm semantic resolution deterministically without an active verification provider."
+    ],
+    verifiedAt
   };
 }
 function parseGitHubTarget(input, explicitBranch, explicitPull) {
@@ -8547,7 +9021,7 @@ ${fallbackSummaryNotes.join("\n")}` : "",
     clearTimeout(timer);
   }
 }
-var DEMO_VULNERABLE_FILES, RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS;
+var DEMO_VULNERABLE_FILES, RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, KNOWN_DETERMINISTIC_RULE_PREFIXES;
 var init_codeAnalysisEngine = __esm({
   "server/codeAnalysisEngine.ts"() {
     init_aiService();
@@ -8558,6 +9032,7 @@ var init_codeAnalysisEngine = __esm({
     init_specialistAgents();
     init_coordinator();
     init_aiProviderChain();
+    init_aiProviderRegistry();
     DEMO_VULNERABLE_FILES = [
       {
         path: "app/auth_service.py",
@@ -8929,6 +9404,7 @@ def normalize_audit_row(entry: dict):
         needsEntropyCheck: true
       }
     ];
+    KNOWN_DETERMINISTIC_RULE_PREFIXES = ["SEC-", "PERF-", "QUAL-"];
   }
 });
 
@@ -14775,7 +15251,7 @@ function createAuthApp() {
             preferredId: decoded.uid,
             email: resolvedEmail,
             emailVerified: true,
-            name: typeof decoded.name === "string" && decoded.name.trim() || resolvedEmail.split("@")[0] || "Prism User",
+            name: typeof decoded.name === "string" && decoded.name.trim() || "Prism User",
             avatarUrl: typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null
           });
           user = toPublicUser(synced);
@@ -15436,7 +15912,7 @@ This link expires in 30 minutes.`,
       return;
     }
     try {
-      const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || resolvedEmail.split("@")[0] || "Prism User";
+      const displayName = typeof decoded.name === "string" && decoded.name.trim().slice(0, 80) || "Prism User";
       const avatarUrl = typeof decoded.picture === "string" && decoded.picture.startsWith("https://") ? decoded.picture : null;
       const user = await upsertOAuthUser({
         provider: oauthProvider,
@@ -16047,9 +16523,79 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       res.status(500).json({ error: "Unable to complete code review scan." });
     }
   });
+  app.post("/api/code/analyze/stream", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    await syncWorkspaceFromRemote();
+    if (!checkRateLimit(`code_scan:${user.id}`, 30, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many code review scans. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 80);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Import or open at least one code file before running review." });
+      return;
+    }
+    const sourceLabel = typeof req.body?.sourceLabel === "string" && req.body.sourceLabel.trim() ? req.body.sourceLabel.trim().slice(0, 120) : "Active Workspace";
+    const includeAiSummary = req.body?.includeAiSummary !== false;
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    const abortController = new AbortController();
+    let streamClosed = false;
+    res.on("close", () => {
+      streamClosed = true;
+      if (!res.writableEnded) abortController.abort();
+    });
+    const writeSse = (payload) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}
+
+`);
+    };
+    try {
+      const report = await analyzeCodeProject({
+        files,
+        sourceLabel,
+        includeAiSummary,
+        signal: abortController.signal,
+        onEvent: (event) => {
+          writeSse(event);
+        }
+      });
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        ...report.aiSummary ? { aiSummary: report.aiSummary } : {}
+      });
+      if (!streamClosed && !res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || streamClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Code analysis stream error:", err);
+      writeSse({
+        type: "error",
+        error: err instanceof Error ? err.message : "Unable to complete code review scan."
+      });
+      if (!res.writableEnded) res.end();
+    }
+  });
   app.post("/api/code/fix", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
-    if (!checkRateLimit(`code_fix:${user.id}`, 60, 5 * 60 * 1e3)) {
+    if (!checkRateLimit(`code_fix:${user.id}`, 250, 5 * 60 * 1e3)) {
       res.status(429).json({ error: "Too many fix generation requests. Please pause a moment." });
       return;
     }
@@ -16104,6 +16650,54 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       }
       console.error("Code fix generation error:", err);
       res.status(500).json({ error: "Unable to generate a code fix right now." });
+    }
+  });
+  app.post("/api/code/repair/verify", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_verify:${user.id}`, 250, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many repair verification requests. Please pause a moment." });
+      return;
+    }
+    const filePath = typeof req.body?.filePath === "string" ? req.body.filePath.trim() : "";
+    const originalContent = typeof req.body?.originalContent === "string" ? req.body.originalContent : "";
+    const repairedContent = typeof req.body?.repairedContent === "string" ? req.body.repairedContent : "";
+    const finding = req.body?.finding;
+    if (!filePath || !repairedContent || !finding || typeof finding["title"] !== "string") {
+      res.status(400).json({ error: "File path, repaired content, and finding metadata are required." });
+      return;
+    }
+    const validSeverities = ["critical", "high", "medium", "low"];
+    const severity = validSeverities.includes(finding["severity"]) ? finding["severity"] : "medium";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const verification = await verifyAppliedCodeRepair({
+        filePath,
+        originalContent: originalContent.slice(0, 9e4),
+        repairedContent: repairedContent.slice(0, 9e4),
+        finding: {
+          id: typeof finding["id"] === "string" ? finding["id"] : "fnd",
+          ruleId: typeof finding["ruleId"] === "string" ? finding["ruleId"] : "RULE",
+          title: finding["title"],
+          description: typeof finding["description"] === "string" ? finding["description"] : "",
+          severity,
+          startLine: Math.max(1, Number(finding["startLine"]) || 1),
+          endLine: Math.max(1, Number(finding["endLine"]) || Number(finding["startLine"]) || 1),
+          snippet: typeof finding["snippet"] === "string" ? finding["snippet"] : "",
+          recommendation: typeof finding["recommendation"] === "string" ? finding["recommendation"] : ""
+        },
+        signal: abortController.signal
+      });
+      res.json({ ok: true, verification });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Code repair verification error:", err);
+      res.status(500).json({ error: "Unable to verify code repair right now." });
     }
   });
   app.get("/api/code/reviews", requireAuth, async (_req, res) => {
@@ -16177,7 +16771,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     try {
       if (conversationId) {
         existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv && useSql) {
+        if (!existingConv && useSql && clientHistory.length === 0) {
           res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
@@ -16409,7 +17003,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     try {
       if (conversationId) {
         existingConv = useSql ? await (await getSqlRepo()).sqlGetConversation(user.id, conversationId) : getUserConversation(user.id, conversationId);
-        if (!existingConv && useSql) {
+        if (!existingConv && useSql && clientHistory.length === 0) {
           res.status(404).json({ error: "Conversation not found.", code: "CONVERSATION_NOT_FOUND", requestId });
           return;
         }
@@ -16584,7 +17178,8 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         }
       }
       if (!resolvedText && !resolvedAborted) {
-        const remainingMs = Math.max(15e3, 9e4 - (Date.now() - streamStartedAt));
+        const totalStreamBudget = process.env["VERCEL"] === "1" ? 48e3 : 9e4;
+        const remainingMs = Math.max(12e3, totalStreamBudget - (Date.now() - streamStartedAt));
         if (geminiStreamFailedPreOutput) {
           sendSse({
             type: "status",

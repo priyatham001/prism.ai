@@ -1747,6 +1747,135 @@ export function validateCodeSyntaxAndStructure(
   };
 }
 
+function escapeRegExpLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function tryBuildDeterministicDependencyFix(params: {
+  filePath: string;
+  fileContent: string;
+  finding: {
+    id: string;
+    ruleId: string;
+    title: string;
+    description: string;
+    severity: CodeFindingSeverity;
+    startLine: number;
+    endLine: number;
+    recommendation: string;
+  };
+}): CodeFixSuggestion | null {
+  const normalizedPath = params.filePath.replace(/\\/g, '/').toLowerCase();
+  const isPkgJson = normalizedPath.endsWith('package.json');
+  const isRequirements = normalizedPath.endsWith('requirements.txt');
+  const isDepRule =
+    params.finding.ruleId.startsWith('GHSA-') ||
+    params.finding.ruleId.startsWith('CVE-') ||
+    params.finding.ruleId.startsWith('DEP-');
+  if (!isDepRule || (!isPkgJson && !isRequirements)) {
+    return null;
+  }
+
+  // Extract verified fixed version exclusively from advisory recommendation (never invent versions)
+  const upgradeMatch = params.finding.recommendation.match(
+    /Upgrade\s+([a-zA-Z0-9_.@\/-]+)\s+to\s+version\s+([^\s(),;]+)/i,
+  );
+  if (!upgradeMatch) return null;
+  const pkgName = upgradeMatch[1].trim();
+  const fixedVersion = upgradeMatch[2].trim();
+  if (!pkgName || !fixedVersion || fixedVersion.toLowerCase() === 'latest') {
+    return null;
+  }
+
+  const lines = params.fileContent.replace(/\r\n/g, '\n').split('\n');
+
+  if (isPkgJson) {
+    try {
+      const parsed = JSON.parse(params.fileContent) as Record<string, unknown>;
+      const sections = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+      let currentSpec: string | null = null;
+      for (const sec of sections) {
+        const block = parsed[sec];
+        if (block && typeof block === 'object' && typeof (block as Record<string, unknown>)[pkgName] === 'string') {
+          currentSpec = (block as Record<string, string>)[pkgName];
+          break;
+        }
+      }
+      if (!currentSpec) return null;
+
+      const prefix = currentSpec.trim().startsWith('~') ? '~' : '^';
+      const targetSpec = `${prefix}${fixedVersion}`;
+      const escapedPkg = escapeRegExpLiteral(pkgName);
+      const pkgLineRe = new RegExp(`^(\\s*["']${escapedPkg}["']\\s*:\\s*["'])([^"']+)(["'].*)$`);
+      const lineIdx = lines.findIndex((ln) => pkgLineRe.test(ln));
+      if (lineIdx < 0) return null;
+
+      const originalSnippet = lines[lineIdx];
+      const fixedSnippet = originalSnippet.replace(pkgLineRe, `$1${targetSpec}$3`);
+      if (fixedSnippet === originalSnippet) return null;
+
+      const nextLines = [...lines];
+      nextLines[lineIdx] = fixedSnippet;
+      const fixedFileContent = nextLines.join('\n');
+      const validation = validateCodeSyntaxAndStructure(params.filePath, fixedFileContent, params.fileContent);
+      if (!validation.valid) return null;
+
+      return {
+        findingId: params.finding.id,
+        filePath: params.filePath,
+        startLine: lineIdx + 1,
+        endLine: lineIdx + 1,
+        explanation: `Updated ${pkgName} from ${currentSpec} to verified OSV-fixed version ${targetSpec} in ${params.filePath}.`,
+        originalSnippet,
+        fixedSnippet,
+        fixedFileContent,
+        model: 'osv-advisory-remediation',
+        provider: 'osv-deterministic',
+        attempt: 1,
+        durationMs: 2,
+        validation,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  if (isRequirements) {
+    const escapedPkg = escapeRegExpLiteral(pkgName);
+    const reqLineRe = new RegExp(`^(\\s*${escapedPkg})(\\s*(?:==|~=|>=|<=)?[^#;\\s]*)?(.*)$`, 'i');
+    const lineIdx = lines.findIndex((ln) => reqLineRe.test(ln) && !ln.trim().startsWith('#'));
+    if (lineIdx < 0) return null;
+
+    const originalSnippet = lines[lineIdx];
+    const fixedSnippet = originalSnippet.replace(reqLineRe, `$1>=${fixedVersion}$3`);
+    if (fixedSnippet === originalSnippet) return null;
+
+    const nextLines = [...lines];
+    nextLines[lineIdx] = fixedSnippet;
+    const fixedFileContent = nextLines.join('\n');
+    const validation = validateCodeSyntaxAndStructure(params.filePath, fixedFileContent, params.fileContent);
+    if (!validation.valid) return null;
+
+    return {
+      findingId: params.finding.id,
+      filePath: params.filePath,
+      startLine: lineIdx + 1,
+      endLine: lineIdx + 1,
+      explanation: `Pinned ${pkgName} to verified OSV-fixed minimum version >=${fixedVersion} in ${params.filePath}.`,
+      originalSnippet,
+      fixedSnippet,
+      fixedFileContent,
+      model: 'osv-advisory-remediation',
+      provider: 'osv-deterministic',
+      attempt: 1,
+      durationMs: 2,
+      validation,
+    };
+  }
+
+  return null;
+}
+
 export async function generateCodeFixSuggestion(params: {
   filePath: string;
   fileContent: string;
@@ -1830,6 +1959,15 @@ Return STRICT JSON only (no markdown fences) with exact keys:
 
   if (params.filePath.includes('..')) {
     throw new AiServiceError('Invalid file path outside workspace.', 400, 'INVALID_PATH');
+  }
+
+  const deterministicDepFix = tryBuildDeterministicDependencyFix({
+    filePath: params.filePath,
+    fileContent: params.fileContent,
+    finding: params.finding,
+  });
+  if (deterministicDepFix) {
+    return deterministicDepFix;
   }
 
   let replyText = '';
@@ -2009,6 +2147,7 @@ export async function verifyAppliedCodeRepair(params: {
     startLine: number;
     endLine: number;
     snippet?: string;
+    recommendation?: string;
   };
   signal?: AbortSignal;
 }): Promise<RepairVerificationResult> {
@@ -2134,6 +2273,36 @@ export async function verifyAppliedCodeRepair(params: {
         .map((n) => `[${n.severity.toUpperCase()}] ${n.title} (line ${n.startLine})`),
       verifiedAt,
     };
+  }
+
+  const isDependencyRule =
+    targetRule.startsWith('GHSA-') ||
+    targetRule.startsWith('CVE-') ||
+    targetRule.startsWith('DEP-');
+  if (isDependencyRule) {
+    const depUpgradeMatch = (params.finding.recommendation || '').match(
+      /Upgrade\s+([a-zA-Z0-9_.@\/-]+)\s+to\s+version\s+([^\s(),;]+)/i,
+    );
+    if (depUpgradeMatch) {
+      const targetVer = depUpgradeMatch[2].trim();
+      const targetPkg = depUpgradeMatch[1].trim();
+      if (normRepaired.includes(targetVer) && normRepaired.includes(targetPkg)) {
+        checks.push(`Confirmed ${targetPkg} upgraded to verified fixed version ${targetVer}`);
+        return {
+          ok: true,
+          outcome: 'verified_fixed',
+          findingResolved: true,
+          syntaxValid: true,
+          remainingMatches: 0,
+          newlyIntroducedCount: newlyIntroduced.length,
+          summary: `Verified fixed: ${targetPkg} upgraded to ${targetVer} cleanly.`,
+          checks,
+          errors: [],
+          warnings: syntax.warnings,
+          verifiedAt,
+        };
+      }
+    }
   }
 
   const isDeterministicRule = KNOWN_DETERMINISTIC_RULE_PREFIXES.some((prefix) =>

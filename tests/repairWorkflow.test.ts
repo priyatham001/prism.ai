@@ -132,13 +132,13 @@ describe('Repair Eligibility, Conflict Detection & Metrics Accounting', () => {
         id: 'qual_dup',
         agent: 'quality',
         ruleId: 'QUAL-DUP-005',
-        filePath: 'src/service.ts',
+        filePath: './src/service.ts',
         startLine: 1,
         endLine: 3,
       }),
       files,
     );
-    assert.equal(dupBlock.eligibility, 'manual_review');
+    assert.equal(dupBlock.eligibility, 'auto_fixable');
 
     const dismissed = classifyFindingForRepair(
       makeFinding({
@@ -152,7 +152,7 @@ describe('Repair Eligibility, Conflict Detection & Metrics Accounting', () => {
     );
     assert.equal(dismissed.eligibility, 'manual_review');
 
-    const missingSnippet = classifyFindingForRepair(
+    const missingSnippetValidLine = classifyFindingForRepair(
       makeFinding({
         id: 'no_ev',
         filePath: 'src/service.ts',
@@ -163,7 +163,19 @@ describe('Repair Eligibility, Conflict Detection & Metrics Accounting', () => {
       }),
       files,
     );
-    assert.equal(missingSnippet.eligibility, 'manual_review');
+    assert.equal(missingSnippetValidLine.eligibility, 'auto_fixable');
+
+    const outOfBounds = classifyFindingForRepair(
+      makeFinding({
+        id: 'oob_line',
+        filePath: 'src/service.ts',
+        startLine: 999,
+        endLine: 999,
+        snippet: '',
+      }),
+      files,
+    );
+    assert.equal(outOfBounds.eligibility, 'manual_review');
   });
 
   it('detects dirty-file conflicts and overlapping line ranges, applying non-overlapping patches cleanly bottom-to-top', () => {
@@ -581,5 +593,66 @@ describe('Backend Post-Repair Verification & AI Unconfigured Guard', () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+
+  it('deterministically generates and verifies manifest upgrades only when OSV provides an explicit fixedVersion', async () => {
+    const pkgJson = JSON.stringify(
+      {
+        name: 'vuln-sample',
+        version: '1.0.0',
+        dependencies: {
+          lodash: '^4.17.15',
+          express: '^4.18.2',
+        },
+      },
+      null,
+      2,
+    );
+    const pkgFile = makeSampleFile('package.json', pkgJson);
+    const depFinding = makeFinding({
+      id: 'dep_lodash',
+      agent: 'dependencies',
+      ruleId: 'GHSA-jf85-cpcp-j695',
+      title: 'Prototype Pollution in lodash@4.17.15',
+      severity: 'high',
+      filePath: 'package.json',
+      startLine: 5,
+      endLine: 5,
+      snippet: '"lodash": "^4.17.15"',
+      recommendation: 'Upgrade lodash to version 4.17.21 (or later).',
+    });
+
+    const clsFixable = classifyFindingForRepair(depFinding, [pkgFile]);
+    assert.equal(clsFixable.eligibility, 'auto_fixable');
+
+    const fix = await generateCodeFixSuggestion({
+      filePath: 'package.json',
+      fileContent: pkgJson,
+      finding: depFinding,
+    });
+    assert.equal(fix.provider, 'osv-deterministic');
+    assert.equal(fix.validation?.valid, true);
+    assert.ok(fix.fixedFileContent.includes('^4.17.21'));
+
+    const verify = await verifyAppliedCodeRepair({
+      filePath: 'package.json',
+      originalContent: pkgJson,
+      repairedContent: fix.fixedFileContent,
+      finding: depFinding,
+    });
+    assert.equal(verify.outcome, 'verified_fixed');
+    assert.equal(verify.findingResolved, true);
+
+    const noFixedVersionFinding = makeFinding({
+      id: 'dep_unfixed',
+      agent: 'dependencies',
+      ruleId: 'GHSA-0000-0000-0000',
+      filePath: 'package.json',
+      startLine: 5,
+      endLine: 5,
+      recommendation: 'Monitor advisory for an upcoming release.',
+    });
+    const clsManual = classifyFindingForRepair(noFixedVersionFinding, [pkgFile]);
+    assert.equal(clsManual.eligibility, 'manual_review');
   });
 });

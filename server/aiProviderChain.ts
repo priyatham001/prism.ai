@@ -31,8 +31,9 @@ export interface FallbackChatResult {
   requestId: string;
 }
 
-const TOTAL_CHAIN_BUDGET_MS = 90_000;
-const SINGLE_PROVIDER_TIMEOUT_MS = 30_000;
+const IS_VERCEL_SERVERLESS = process.env['VERCEL'] === '1';
+const TOTAL_CHAIN_BUDGET_MS = IS_VERCEL_SERVERLESS ? 48_000 : 90_000;
+const SINGLE_PROVIDER_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 18_000 : 30_000;
 
 const MODE_SYSTEM_INSTRUCTIONS: Record<AiWorkspaceMode, string> = {
   general:

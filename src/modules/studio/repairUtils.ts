@@ -5,9 +5,28 @@ import type {
   CodeFixSuggestion,
   CodeProjectFile,
   CodeReviewReport,
+  DependencyAdvisory,
   RepairEligibility,
   RepairVerificationOutcome,
 } from '../../types/contracts';
+
+export function normalizeWorkspacePath(filePath: string): string {
+  return filePath
+    .trim()
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '');
+}
+
+export function findWorkspaceFile(
+  files: CodeProjectFile[],
+  targetPath: string,
+): CodeProjectFile | undefined {
+  const exact = files.find((f) => f.path === targetPath);
+  if (exact) return exact;
+  const normalizedTarget = normalizeWorkspacePath(targetPath);
+  return files.find((f) => normalizeWorkspacePath(f.path) === normalizedTarget);
+}
 
 export function computeContentDigest(content: string): string {
   // Fast deterministic 64-bit hex digest (two 32-bit FNV-1a lanes) for synchronous UI conflict detection
@@ -27,6 +46,7 @@ export function computeContentDigest(content: string): string {
 export function classifyFindingForRepair(
   finding: CodeFinding,
   files: CodeProjectFile[],
+  advisories?: DependencyAdvisory[],
 ): { eligibility: RepairEligibility; reason: string } {
   if (finding.verificationStatus === 'false_positive') {
     return {
@@ -35,7 +55,7 @@ export function classifyFindingForRepair(
     };
   }
 
-  const targetFile = files.find((f) => f.path === finding.filePath);
+  const targetFile = findWorkspaceFile(files, finding.filePath);
   if (!targetFile) {
     return {
       eligibility: 'manual_review',
@@ -43,15 +63,41 @@ export function classifyFindingForRepair(
     };
   }
 
-  if (
+  const normPath = normalizeWorkspacePath(targetFile.path).toLowerCase();
+  const isDependencyFinding =
     finding.agent === 'dependencies' ||
     finding.ruleId.startsWith('GHSA-') ||
     finding.ruleId.startsWith('CVE-') ||
-    finding.ruleId.startsWith('DEP-')
-  ) {
+    finding.ruleId.startsWith('DEP-');
+
+  if (isDependencyFinding) {
+    const isManifest = normPath.endsWith('package.json') || normPath.endsWith('requirements.txt');
+    const upgradeMatch = (finding.recommendation || '').match(
+      /Upgrade\s+([a-zA-Z0-9_.@\/-]+)\s+to\s+version\s+([^\s(),;]+)/i,
+    );
+    const matchingAdvisory = advisories?.find(
+      (adv) =>
+        Boolean(adv.fixedVersion?.trim()) &&
+        (adv.advisoryId === finding.ruleId ||
+          (finding.title || '').toLowerCase().includes(adv.packageName.toLowerCase())),
+    );
+    const fixedPkg = upgradeMatch?.[1]?.trim() || matchingAdvisory?.packageName || '';
+    const fixedVer = upgradeMatch?.[2]?.trim() || matchingAdvisory?.fixedVersion?.trim() || '';
+    if (
+      isManifest &&
+      fixedPkg &&
+      fixedVer &&
+      fixedVer.toLowerCase() !== 'latest' &&
+      targetFile.content.toLowerCase().includes(fixedPkg.toLowerCase())
+    ) {
+      return {
+        eligibility: 'auto_fixable',
+        reason: `Verified safe dependency upgrade (${fixedPkg} -> ${fixedVer}) on manifest.`,
+      };
+    }
     return {
       eligibility: 'manual_review',
-      reason: 'Dependency vulnerability requires package version resolution and compatibility testing.',
+      reason: 'No verified non-breaking fixed version on manifest; requires manual compatibility review.',
     };
   }
 
@@ -62,33 +108,35 @@ export function classifyFindingForRepair(
     };
   }
 
-  if (finding.ruleId === 'QUAL-DUP-005') {
+  if (!Number.isFinite(finding.startLine) || finding.startLine < 1) {
     return {
       eligibility: 'manual_review',
-      reason: 'Cross-block deduplication requires extracting shared utilities safely across call sites.',
+      reason: 'Finding lacks valid starting source line number for safe automated patching.',
     };
   }
 
-  const hasSourceEvidence =
-    Boolean((finding.snippet || '').trim()) || Boolean((finding.evidence || '').trim());
-  if (!Number.isFinite(finding.startLine) || finding.startLine < 1 || !hasSourceEvidence) {
+  const lines = targetFile.content.split(/\r?\n/);
+  if (finding.startLine > lines.length) {
     return {
       eligibility: 'manual_review',
-      reason: 'Finding lacks exact source line range or code evidence for safe automated patching.',
+      reason: `Line ${finding.startLine} exceeds current file length (${lines.length} lines).`,
     };
   }
 
-  const lineCount = targetFile.content.split(/\r?\n/).length;
-  if (finding.startLine > lineCount) {
+  const targetLine = lines[finding.startLine - 1] || '';
+  if (targetLine.length > 15_000) {
     return {
       eligibility: 'manual_review',
-      reason: `Line ${finding.startLine} exceeds current file length (${lineCount} lines).`,
+      reason: 'Target appears minified or excessively long on a single line; requires manual inspection.',
     };
   }
 
   return {
     eligibility: 'auto_fixable',
-    reason: 'Bounded single-file finding with verifiable line evidence.',
+    reason:
+      finding.ruleId === 'QUAL-DUP-005'
+        ? 'Single-file duplicated block eligible for safe helper extraction and syntax verification.'
+        : 'Bounded single-file finding with verifiable workspace source lines.',
   };
 }
 
@@ -122,12 +170,16 @@ export function detectPatchConflicts(
 ): PatchConflictMap {
   const byFindingId: Record<string, string> = {};
   const conflictingIds = new Set<string>();
-  const fileMap = new Map(currentFiles.map((f) => [f.path, f]));
-  const dirtySet = new Set(dirtyPaths);
+  const fileMap = new Map<string, CodeProjectFile>();
+  for (const f of currentFiles) {
+    fileMap.set(f.path, f);
+    fileMap.set(normalizeWorkspacePath(f.path), f);
+  }
+  const dirtySet = new Set(dirtyPaths.map((p) => normalizeWorkspacePath(p)));
   const byFile = new Map<string, CodeFixSuggestion[]>();
 
   for (const fix of fixes) {
-    const file = fileMap.get(fix.filePath);
+    const file = fileMap.get(fix.filePath) || fileMap.get(normalizeWorkspacePath(fix.filePath));
     if (!file) {
       byFindingId[fix.findingId] = 'Target file no longer exists in workspace.';
       conflictingIds.add(fix.findingId);
@@ -143,7 +195,7 @@ export function detectPatchConflicts(
         .join('\n')
         .trim();
       if (sliceAtRange !== fix.originalSnippet.replace(/\r\n/g, '\n').trim()) {
-        byFindingId[fix.findingId] = dirtySet.has(fix.filePath)
+        byFindingId[fix.findingId] = dirtySet.has(normalizeWorkspacePath(fix.filePath))
           ? 'File has unsaved user edits that alter the target line range.'
           : 'File content changed since this patch was generated.';
         conflictingIds.add(fix.findingId);
@@ -159,7 +211,7 @@ export function detectPatchConflicts(
         fix.originalSnippet.trim().length > 0 &&
         sliceAtRange !== fix.originalSnippet.replace(/\r\n/g, '\n').trim()
       ) {
-        byFindingId[fix.findingId] = dirtySet.has(fix.filePath)
+        byFindingId[fix.findingId] = dirtySet.has(normalizeWorkspacePath(fix.filePath))
           ? 'Target lines no longer match due to local editor modifications.'
           : 'Target lines shifted or were modified externally.';
         conflictingIds.add(fix.findingId);
@@ -167,9 +219,10 @@ export function detectPatchConflicts(
       }
     }
 
-    const list = byFile.get(fix.filePath) || [];
+    const canonicalKey = normalizeWorkspacePath(file.path);
+    const list = byFile.get(canonicalKey) || [];
     list.push(fix);
-    byFile.set(fix.filePath, list);
+    byFile.set(canonicalKey, list);
   }
 
   for (const [, fileFixes] of byFile.entries()) {
@@ -223,16 +276,17 @@ export function applyNonConflictingPatches(params: {
 
   const byFile = new Map<string, CodeFixSuggestion[]>();
   for (const f of nonConflicting) {
-    const list = byFile.get(f.filePath) || [];
+    const canonicalKey = normalizeWorkspacePath(f.filePath);
+    const list = byFile.get(canonicalKey) || [];
     list.push(f);
-    byFile.set(f.filePath, list);
+    byFile.set(canonicalKey, list);
   }
 
   const appliedIds: string[] = [];
   const modifiedFilePaths: string[] = [];
 
   const nextFiles = params.currentFiles.map((file) => {
-    const fileFixes = byFile.get(file.path);
+    const fileFixes = byFile.get(normalizeWorkspacePath(file.path));
     if (!fileFixes || fileFixes.length === 0) return file;
 
     // Sort bottom-to-top so line numbers remain invariant for earlier lines
@@ -317,7 +371,7 @@ export function computeRepairDashboardMetrics(
     const entry = fixLedger[finding.id];
     const classification = entry?.eligibility
       ? { eligibility: entry.eligibility }
-      : classifyFindingForRepair(finding, files);
+      : classifyFindingForRepair(finding, files, report?.dependencyAdvisories);
 
     if (classification.eligibility === 'manual_review' || entry?.status === 'manual_review') {
       manualReviewCount += 1;

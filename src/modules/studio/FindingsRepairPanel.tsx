@@ -239,7 +239,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
       const repairStatus = getEffectiveRepairStatus(f, ledger);
       const classification = ledger?.eligibility
         ? { eligibility: ledger.eligibility }
-        : classifyFindingForRepair(f, files);
+        : classifyFindingForRepair(f, files, report?.dependencyAdvisories);
 
       if (statusFilter !== 'all') {
         if (statusFilter === 'pending' && decision !== 'pending') return false;
@@ -400,7 +400,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                       className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold hover:opacity-90 disabled:opacity-45 cursor-pointer"
                     >
                       <Wrench className="w-3 h-3" />
-                      <span>Fix All ({metrics.eligibleCount})</span>
+                      <span>FIX ALL ERRORS ({metrics.eligibleCount})</span>
                     </button>
                   )}
                 </>
@@ -411,8 +411,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
 
         {/* Dedicated Repair Summary Strip */}
         {report && report.findings.length > 0 && (
-          <div className="grid grid-cols-4 sm:grid-cols-7 gap-1.5 text-[10.5px]">
+          <div className="grid grid-cols-4 sm:grid-cols-8 gap-1.5 text-[10.5px]">
             {[
+              { label: 'Total', val: metrics.totalFindings, tone: 'text-zinc-950 dark:text-white' },
               { label: 'Eligible', val: metrics.eligibleCount, tone: 'text-zinc-900 dark:text-[#F4F6F8]' },
               { label: 'Generated', val: metrics.generatedCount, tone: 'text-sky-600 dark:text-sky-400' },
               { label: 'Approved', val: metrics.approvedCount, tone: 'text-indigo-600 dark:text-indigo-300' },
@@ -548,7 +549,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                 eligibility: entry.eligibility,
                 reason: entry.eligibilityReason || 'Evaluated for repair eligibility.',
               }
-            : classifyFindingForRepair(finding, files);
+            : classifyFindingForRepair(finding, files, report?.dependencyAdvisories);
           const confidencePct = normalizeConfidencePct(finding.confidenceScore, finding.confidence);
           const isGenerating = generatingFixId === finding.id;
           const isVerifying = verifyingFindingId === finding.id;
@@ -1238,7 +1239,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                         );
                         const classification = entry?.eligibility
                           ? entry.eligibility
-                          : classifyFindingForRepair(finding, files).eligibility;
+                          : classifyFindingForRepair(finding, files, report?.dependencyAdvisories).eligibility;
 
                         return (
                           <div

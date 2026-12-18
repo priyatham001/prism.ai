@@ -464,6 +464,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const guestRecoveryAttemptedRef = useRef(false);
   const repairBatchAbortRef = useRef<AbortController | null>(null);
   const scanAbortRef = useRef<AbortController | null>(null);
+  const deletedConversationIdsRef = useRef<Set<string>>(new Set());
   const activeOperationIdRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -587,7 +588,29 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       .then(([sum, proj, convs, saved, reviews]) => {
         setSummary(sum);
         setProjects(proj);
-        setConversations(convs);
+        setConversations((prev) => {
+          const merged = new Map<string, AiConversation>();
+          for (const existing of prev) {
+            if (!deletedConversationIdsRef.current.has(existing.id)) {
+              merged.set(existing.id, existing);
+            }
+          }
+          for (const incoming of convs) {
+            if (deletedConversationIdsRef.current.has(incoming.id)) continue;
+            const prior = merged.get(incoming.id);
+            if (
+              !prior ||
+              incoming.messages.length > prior.messages.length ||
+              (incoming.messages.length === prior.messages.length &&
+                incoming.updatedAt >= prior.updatedAt)
+            ) {
+              merged.set(incoming.id, incoming);
+            }
+          }
+          return Array.from(merged.values()).sort((a, b) =>
+            b.updatedAt.localeCompare(a.updatedAt),
+          );
+        });
         setSavedItems(saved);
         setReviewHistory(reviews);
       })
@@ -1521,7 +1544,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     openFileTab(finding.filePath, finding.startLine);
     setSelectedFinding(finding);
 
-    const classification = classifyFindingForRepair(finding, codeFiles);
+    const classification = classifyFindingForRepair(finding, codeFiles, codeReport?.dependencyAdvisories);
     if (classification.eligibility === 'manual_review') {
       setFixError(`Manual Review Required: ${classification.reason}`);
       setFixLedger((prev) => {
@@ -1892,7 +1915,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         continue;
       }
 
-      const cls = classifyFindingForRepair(f, codeFiles);
+      const cls = classifyFindingForRepair(f, codeFiles, codeReport.dependencyAdvisories);
       if (cls.eligibility === 'manual_review') {
         manualCount += 1;
         manualUpdates[f.id] = {
@@ -1950,26 +1973,26 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     });
 
     try {
-      for (const finding of candidates) {
-        if (controller.signal.aborted) break;
-        const file = codeFiles.find((f) => f.path === finding.filePath);
+      const CONCURRENCY = 3;
+      let cursor = 0;
+
+      const processCandidate = async (finding: CodeFinding) => {
+        if (controller.signal.aborted || providerUnconfiguredMsg) return;
+        const normFindingPath = finding.filePath.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+        const file =
+          codeFiles.find((f) => f.path === finding.filePath) ||
+          codeFiles.find(
+            (f) =>
+              f.path.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '') ===
+              normFindingPath,
+          );
         if (!file) {
           completed += 1;
           failed += 1;
-          continue;
+          return;
         }
         const baseSha = computeContentDigest(file.content);
 
-        setRepairBatchProgress({
-          active: true,
-          phase: 'generating',
-          total: candidates.length,
-          completed,
-          succeeded,
-          failed,
-          manualReviewCount: manualCount,
-          currentFindingTitle: `${finding.filePath}:${finding.startLine} — ${finding.title}`,
-        });
         setGeneratingFixId(finding.id);
         setFixLedger((prev) => ({
           ...prev,
@@ -2025,7 +2048,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             },
           }));
         } catch (err) {
-          if (controller.signal.aborted) break;
+          if (controller.signal.aborted) return;
           failed += 1;
           const msg = err instanceof Error ? err.message : 'Unable to generate fix.';
           const isConfigErr =
@@ -2055,13 +2078,30 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           if (isConfigErr) {
             providerUnconfiguredMsg = msg;
             setFixError(msg);
-            break; // Don't repeat identical unconfigured calls for remaining items
           }
         } finally {
           completed += 1;
-          setGeneratingFixId(null);
+          setRepairBatchProgress({
+            active: true,
+            phase: 'generating',
+            total: candidates.length,
+            completed,
+            succeeded,
+            failed,
+            manualReviewCount: manualCount,
+            currentFindingTitle: `${finding.filePath}:${finding.startLine} — ${finding.title}`,
+          });
         }
-      }
+      };
+
+      const workers = Array.from({ length: Math.min(CONCURRENCY, candidates.length) }, async () => {
+        while (cursor < candidates.length && !controller.signal.aborted && !providerUnconfiguredMsg) {
+          const nextIdx = cursor;
+          cursor += 1;
+          await processCandidate(candidates[nextIdx]);
+        }
+      });
+      await Promise.all(workers);
     } finally {
       repairBatchAbortRef.current = null;
       setRepairBatchProgress(null);
@@ -2207,34 +2247,43 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     });
 
     try {
-      for (const fId of appliedIds) {
-        if (controller.signal.aborted) break;
-        const finding = codeReport?.findings.find((f) => f.id === fId);
-        if (!finding) {
+      const VERIFY_CONCURRENCY = 4;
+      let vCursor = 0;
+      const verifyWorker = async () => {
+        while (vCursor < appliedIds.length && !controller.signal.aborted) {
+          const idx = vCursor;
+          vCursor += 1;
+          const fId = appliedIds[idx];
+          const finding = codeReport?.findings.find((f) => f.id === fId);
+          if (!finding) {
+            doneCount += 1;
+            continue;
+          }
+          const verification = await handleVerifyFix(
+            finding,
+            nextFiles,
+            originalByPath.get(finding.filePath),
+          );
+          if (verification?.outcome === 'verified_fixed') verifiedCount += 1;
+          else if (verification?.outcome === 'failed') failedCount += 1;
+          else unverifiedCount += 1;
           doneCount += 1;
-          continue;
+          setRepairBatchProgress({
+            active: true,
+            phase: 'verifying',
+            total: appliedIds.length,
+            completed: doneCount,
+            succeeded: verifiedCount,
+            failed: failedCount,
+            verifiedCount,
+            conflictCount: Object.keys(conflictReasons).length,
+            currentFindingTitle: `Verified ${finding.filePath}:${finding.startLine} — ${finding.title}`,
+          });
         }
-        setRepairBatchProgress({
-          active: true,
-          phase: 'verifying',
-          total: appliedIds.length,
-          completed: doneCount,
-          succeeded: verifiedCount,
-          failed: failedCount,
-          verifiedCount,
-          conflictCount: Object.keys(conflictReasons).length,
-          currentFindingTitle: `Verifying ${finding.filePath}:${finding.startLine} — ${finding.title}`,
-        });
-        const verification = await handleVerifyFix(
-          finding,
-          nextFiles,
-          originalByPath.get(finding.filePath),
-        );
-        if (verification?.outcome === 'verified_fixed') verifiedCount += 1;
-        else if (verification?.outcome === 'failed') failedCount += 1;
-        else unverifiedCount += 1;
-        doneCount += 1;
-      }
+      };
+      await Promise.all(
+        Array.from({ length: Math.min(VERIFY_CONCURRENCY, appliedIds.length) }, () => verifyWorker()),
+      );
     } finally {
       repairBatchAbortRef.current = null;
       setRepairBatchProgress(null);
@@ -2440,6 +2489,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   };
 
   const handleConversationUpdated = (updated: AiConversation) => {
+    deletedConversationIdsRef.current.delete(updated.id);
     setConversations((prev) => {
       const rest = prev.filter((c) => c.id !== updated.id);
       return [updated, ...rest];
@@ -2447,6 +2497,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   };
 
   const handleConversationDeleted = (conversationId: string) => {
+    deletedConversationIdsRef.current.add(conversationId);
     setConversations((prev) => prev.filter((c) => c.id !== conversationId));
     if (activeConversationId === conversationId) {
       setActiveConversationId(null);
