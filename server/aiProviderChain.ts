@@ -14,6 +14,10 @@ import {
   recordProviderRuntimeOutcome,
   resolveProviderRuntimeConfig,
 } from './aiProviderRegistry.ts';
+import {
+  recordFallbackDiagnosticEvent,
+  recordProviderDiagnosticAttempt,
+} from './adminDiagnostics.ts';
 
 export type ChatProviderChoice = 'auto' | ManagedProviderId;
 
@@ -382,6 +386,22 @@ export async function executeChatWithFallbackChain(params: {
       const switchedFromProvider =
         initialTarget && initialTarget !== providerId ? initialTarget : null;
 
+      recordProviderDiagnosticAttempt({
+        providerId,
+        ok: true,
+        latencyMs: res.durationMs,
+        tokensUsed: res.tokensUsed,
+      });
+
+      if (switchedFromProvider) {
+        recordFallbackDiagnosticEvent({
+          fromProvider: switchedFromProvider,
+          toProvider: providerId,
+          reason: fallbackEvents[fallbackEvents.length - 1] || 'Primary provider unavailable',
+          purpose: endpoint,
+        });
+      }
+
       console.info(
         JSON.stringify({
           event: 'prism_provider_chain_success',
@@ -423,6 +443,15 @@ export async function executeChatWithFallbackChain(params: {
         throw err;
       }
       lastError = err instanceof Error ? err.message : `${staticCfg.shortLabel} failed`;
+      const isRateLimited =
+        (err instanceof AiServiceError && (err.status === 429 || err.code === 'RATE_LIMITED')) ||
+        /429|rate limit/i.test(lastError);
+      recordProviderDiagnosticAttempt({
+        providerId,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        rateLimited: isRateLimited,
+      });
       const nextId = order[i + 1];
       if (nextId) {
         const nextLabel = MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel || nextId;

@@ -74,7 +74,7 @@ export const DocumentAnalyzerModal: React.FC<DocumentAnalyzerModalProps> = ({
     if (!result) return;
     const textPayload = [
       `Document: ${result.fileName} (${result.docKind.toUpperCase()})`,
-      result.aiSummary ? `### Gemini Summary\n${result.aiSummary}` : '',
+      result.aiSummary ? `### PRISM AI Summary\n${result.aiSummary}` : '',
       result.extractedText ? `### Extracted Content\n${result.extractedText.slice(0, 75_000)}` : '',
     ]
       .filter(Boolean)
@@ -109,7 +109,7 @@ export const DocumentAnalyzerModal: React.FC<DocumentAnalyzerModalProps> = ({
                 Analyze Docs &amp; Files (PDF, Word, Excel, Slides)
               </h2>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                Extract structured content and summarize with Gemini multimodal &amp; OpenXML analysis.
+                Extract structured content and summarize with PRISM AI multimodal &amp; OpenXML analysis.
               </p>
             </div>
           </div>
@@ -246,7 +246,7 @@ export const DocumentAnalyzerModal: React.FC<DocumentAnalyzerModalProps> = ({
                   ) : (
                     <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-3 text-amber-800 dark:text-amber-200">
                       {result.aiNotice ||
-                        'Gemini summary is unavailable without GEMINI_API_KEY. Switch to Extracted Content to view parsed document text.'}
+                        'AI-assisted summary is currently unavailable. Switch to Extracted Content to view parsed document text.'}
                     </div>
                   )
                 ) : (
@@ -286,7 +286,7 @@ export const DocumentAnalyzerModal: React.FC<DocumentAnalyzerModalProps> = ({
               className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-zinc-900 text-white dark:bg-white dark:text-zinc-950 font-semibold disabled:opacity-45 cursor-pointer"
             >
               <Paperclip className="w-3.5 h-3.5" />
-              <span>Attach Document to Gemini Chat</span>
+              <span>Attach Document to PRISM AI</span>
             </button>
           </div>
         </div>

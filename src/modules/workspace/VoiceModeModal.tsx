@@ -666,7 +666,7 @@ export const VoiceModeModal: React.FC<VoiceModeModalProps> = ({
               }`}
             >
               <Radio className="w-3 h-3" />
-              <span>Gemini Live API</span>
+              <span>PRISM Live Voice</span>
             </button>
           </div>
 

@@ -813,9 +813,79 @@ export interface ReviewFinding {
   updatedAt: string;
 }
 
+export type AgentExecutionPhaseState =
+  | 'idle'
+  | 'initializing'
+  | 'analyzing'
+  | 'investigating_context'
+  | 'validating_findings'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export type ReviewNodeId = ReviewAgentId | 'coordinator';
+
+export interface AgentCollaborationEvent {
+  id: string;
+  from: ReviewNodeId;
+  to: ReviewNodeId;
+  reason: string;
+  targetFiles: string[];
+  timestamp: string;
+}
+
+export interface AgentTaskDetails {
+  agent: ReviewNodeId;
+  displayName: string;
+  subtitle: string;
+  status: AgentExecutionPhaseState;
+  assignedTask: string;
+  filesInspected: string[];
+  analysisCategories: string[];
+  findingsCount: number;
+  evidenceCollected: string[];
+  completionSummary: string;
+  durationMs: number;
+  staticFindingsCount: number;
+  aiFindingsCount: number;
+  collaborationNotes?: string[];
+}
+
+export interface AgentRunProgressEvent {
+  id: string;
+  timestamp: string;
+  agent: ReviewNodeId;
+  state: AgentExecutionPhaseState;
+  message: string;
+}
+
+export interface AgentContextSummary {
+  detectedLanguages: string[];
+  totalFiles: number;
+  selectedFiles: number;
+  dependencyEdges: number;
+  testFilesCount: number;
+  modules: string[];
+}
+
+export interface AgentExecutionRunSnapshot {
+  runId: string;
+  importId: string;
+  sourceLabel: string;
+  status: 'running' | 'completed' | 'failed' | 'cancelled';
+  startedAt: string;
+  completedAt?: string;
+  contextSummary: AgentContextSummary;
+  agents: Record<ReviewNodeId, AgentTaskDetails>;
+  events: AgentRunProgressEvent[];
+  collaborationEvents: AgentCollaborationEvent[];
+  reportId?: string;
+  error?: string;
+}
+
 export interface ReviewAgentRunStatus {
   agent: ReviewAgentId;
-  status: 'completed' | 'partial' | 'failed';
+  status: 'completed' | 'partial' | 'failed' | 'skipped';
   staticFindingsCount: number;
   aiFindingsCount: number;
   durationMs: number;
@@ -856,14 +926,78 @@ export interface ReviewReport {
   prNumber?: number;
   analyzedFilesCount: number;
   analyzedFilePaths: string[];
-  engineMode: 'static+gemini' | 'static-only';
+  engineMode: 'static+ai' | 'static+gemini' | 'static-only';
   diagnosticNote?: string;
+  runId?: string;
+  detectedLanguages?: string[];
+  overallAssessment?: string;
+  contextSummary?: AgentContextSummary;
+  agentDetails?: Record<ReviewNodeId, AgentTaskDetails>;
+  collaborationEvents?: AgentCollaborationEvent[];
   agentStatuses: ReviewAgentRunStatus[];
   summary: ReviewReportSummary;
   findings: ReviewFinding[];
   publishedComments: PublishedPrCommentRecord[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AdminProviderDiagnosticItem {
+  id: ManagedAiProviderId;
+  name: string;
+  roleLabel: string;
+  model: string;
+  enabled: boolean;
+  configured: boolean;
+  status: 'connected' | 'ready' | 'failed' | 'not_configured' | 'disabled';
+  requestCount: number;
+  failureCount: number;
+  rateLimitCount: number;
+  tokensUsed: number;
+  lastLatencyMs: number | null;
+  avgLatencyMs: number | null;
+  lastError: string | null;
+  updatedAt: string | null;
+}
+
+export interface AdminFallbackEventRecord {
+  id: string;
+  timestamp: string;
+  fromProvider: string;
+  toProvider: string;
+  reason: string;
+  purpose: string;
+}
+
+export interface AdminAgentExecutionLogRecord {
+  id: string;
+  runId: string;
+  timestamp: string;
+  agent: ReviewNodeId;
+  status: AgentExecutionPhaseState;
+  durationMs: number;
+  providerUsed: string;
+  modelUsed: string;
+  tokensUsed: number;
+  findingsCount: number;
+  fallbackUsed: boolean;
+  note: string;
+}
+
+export interface AdminDiagnosticsSnapshot {
+  generatedAt: string;
+  summary: {
+    totalRequests: number;
+    totalFailures: number;
+    totalRateLimits: number;
+    totalFallbacks: number;
+    totalTokens: number;
+    configuredProviders: number;
+    healthyProviders: number;
+  };
+  providers: AdminProviderDiagnosticItem[];
+  fallbackHistory: AdminFallbackEventRecord[];
+  agentExecutionLogs: AdminAgentExecutionLogRecord[];
 }
 
 export interface TeamDocumentVersionRecord {

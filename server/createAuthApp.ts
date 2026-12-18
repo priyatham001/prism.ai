@@ -83,7 +83,14 @@ import {
   toImportSummary,
   updateReviewFindingDecision,
 } from './importStore.ts';
-import { runMultiAgentCoordinator } from './reviewCoordinator.ts';
+import {
+  cancelReviewRun,
+  getReviewRunSnapshot,
+  runMultiAgentCoordinator,
+  startAsyncMultiAgentReview,
+  subscribeToReviewRun,
+} from './reviewCoordinator.ts';
+import { getAdminDiagnosticsSnapshot } from './adminDiagnostics.ts';
 import {
   ImportValidationError,
   buildIndividualFilesImport,
@@ -3032,6 +3039,101 @@ export function createAuthApp(): Express {
     }
   });
 
+  app.post('/api/reviews/run-async', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_review:${user.id}`, 25, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many review runs in a short window. Please wait a moment.' });
+      return;
+    }
+    const importId = typeof req.body?.importId === 'string' ? req.body.importId.trim() : '';
+    if (!importId) {
+      res.status(400).json({ error: 'importId is required to run multi-agent code review.' });
+      return;
+    }
+    const importDetail = await getUserImport(user.id, importId);
+    if (!importDetail) {
+      res.status(404).json({ error: 'Imported codebase not found.' });
+      return;
+    }
+    const selectedPaths = Array.isArray(req.body?.selectedPaths)
+      ? req.body.selectedPaths.filter((p: unknown): p is string => typeof p === 'string')
+      : undefined;
+    const requestedAgents = Array.isArray(req.body?.agents)
+      ? req.body.agents.filter(
+          (a: unknown): a is 'security' | 'performance' | 'quality' =>
+            a === 'security' || a === 'performance' || a === 'quality',
+        )
+      : undefined;
+
+    const { runId, snapshot } = startAsyncMultiAgentReview({
+      userId: user.id,
+      importDetail,
+      selectedPaths,
+      requestedAgents,
+      onCompleted: async (report) => {
+        await saveReviewReport(report);
+      },
+    });
+    res.status(202).json({ ok: true, runId, snapshot });
+  });
+
+  app.get('/api/reviews/runs/:runId', requireAuth, async (req, res) => {
+    const runId = String(req.params['runId'] || '');
+    const state = getReviewRunSnapshot(runId);
+    if (!state) {
+      res.status(404).json({ error: 'Review run not found.' });
+      return;
+    }
+    res.json({ ok: true, snapshot: state.snapshot, report: state.report ?? null });
+  });
+
+  app.get('/api/reviews/runs/:runId/events', requireAuth, async (req, res) => {
+    const runId = String(req.params['runId'] || '');
+    const initial = getReviewRunSnapshot(runId);
+    if (!initial) {
+      res.status(404).json({ error: 'Review run not found.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    const sendFrame = (snapshot: unknown, report?: unknown) => {
+      res.write(`data: ${JSON.stringify({ snapshot, report: report ?? null })}\n\n`);
+    };
+
+    sendFrame(initial.snapshot, initial.report);
+    if (initial.snapshot.status !== 'running') {
+      res.end();
+      return;
+    }
+
+    const unsubscribe = subscribeToReviewRun(runId, (snap, rep) => {
+      sendFrame(snap, rep);
+      if (snap.status !== 'running') {
+        unsubscribe?.();
+        res.end();
+      }
+    });
+
+    req.on('close', () => {
+      unsubscribe?.();
+    });
+  });
+
+  app.post('/api/reviews/runs/:runId/cancel', requireSameOrigin, requireAuth, async (req, res) => {
+    const runId = String(req.params['runId'] || '');
+    const cancelled = cancelReviewRun(runId);
+    if (!cancelled) {
+      res.status(404).json({ error: 'Active review run not found or already finished.' });
+      return;
+    }
+    const state = getReviewRunSnapshot(runId);
+    res.json({ ok: true, snapshot: state?.snapshot ?? null });
+  });
+
   app.get('/api/reviews', requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
     const reviews = await listUserReviews(user.id);
@@ -3136,6 +3238,26 @@ export function createAuthApp(): Express {
       }
       console.error('Finding explanation error:', err);
       res.status(500).json({ error: 'Unable to generate AI finding explanation.' });
+    }
+  });
+
+  // Super Admin Technical Diagnostics (Priyatham only — verified server-side)
+  app.get('/api/admin/diagnostics', requireAuth, async (_req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Administrator authorization required for technical diagnostics.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
+    try {
+      const diagnostics = await getAdminDiagnosticsSnapshot();
+      res.json({ ok: true, diagnostics });
+    } catch (err) {
+      console.error('Admin diagnostics error:', err);
+      res.status(500).json({ error: 'Unable to load technical diagnostics.' });
     }
   });
 

@@ -15,6 +15,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { VoiceSettingsSection } from './VoiceSettingsSection';
+import { AdminDiagnosticsView } from '../admin/AdminDiagnosticsView';
 import type {
   AuthUser,
   GroqModelId,
@@ -375,7 +376,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {/* Voice Capabilities & Speech Settings */}
       <VoiceSettingsSection />
 
-      {/* 7-Provider Silent Fallback Chain Management (Priyatham Admin) */}
+      {isSuperAdmin && <AdminDiagnosticsView />}
+
+      {/* 7-Provider Silent Fallback Chain Management (Super Admin Only) */}
+      {isSuperAdmin && (
+      <>
       <section className="rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#111419] p-5 sm:p-6 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
@@ -756,6 +761,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           </form>
         )}
       </section>
+      </>
+      )}
+
+      {/* Account / Guest Profile */}
 
       {/* Account / Guest Profile */}
       <section className="rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#111419] p-5 sm:p-6 space-y-4">

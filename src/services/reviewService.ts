@@ -1,4 +1,6 @@
 import type {
+  AdminDiagnosticsSnapshot,
+  AgentExecutionRunSnapshot,
   DocumentAnalysisResult,
   FrameworkAnalysisResult,
   GeminiLiveTokenResponse,
@@ -200,6 +202,89 @@ export function runMultiAgentReview(payload: {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+}
+
+export function startAsyncMultiAgentReview(payload: {
+  importId: string;
+  selectedPaths?: string[];
+  agents?: ReviewAgentId[];
+}): Promise<{ ok: boolean; runId: string; snapshot: AgentExecutionRunSnapshot }> {
+  return apiRequest('/api/reviews/run-async', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export function getReviewRunSnapshot(runId: string): Promise<{
+  ok: boolean;
+  snapshot: AgentExecutionRunSnapshot;
+  report: ReviewReport | null;
+}> {
+  return apiRequest(`/api/reviews/runs/${encodeURIComponent(runId)}`);
+}
+
+export function cancelReviewRun(runId: string): Promise<{
+  ok: boolean;
+  snapshot: AgentExecutionRunSnapshot | null;
+}> {
+  return apiRequest(`/api/reviews/runs/${encodeURIComponent(runId)}/cancel`, {
+    method: 'POST',
+  });
+}
+
+export function subscribeToReviewRunEvents(
+  runId: string,
+  onUpdate: (snapshot: AgentExecutionRunSnapshot, report: ReviewReport | null) => void,
+  onError?: () => void,
+): () => void {
+  const controller = new AbortController();
+  void (async () => {
+    try {
+      const authHeader = await resolveAuthHeader();
+      const res = await fetch(apiUrl(`/api/reviews/runs/${encodeURIComponent(runId)}/events`), {
+        credentials: 'include',
+        headers: authHeader ? { Authorization: authHeader } : {},
+        signal: controller.signal,
+      });
+      if (!res.ok || !res.body) {
+        onError?.();
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const parts = buffer.split('\n\n');
+        buffer = parts.pop() || '';
+        for (const chunk of parts) {
+          const line = chunk.split('\n').find((l) => l.startsWith('data: '));
+          if (!line) continue;
+          try {
+            const payload = JSON.parse(line.slice(6)) as {
+              snapshot: AgentExecutionRunSnapshot;
+              report: ReviewReport | null;
+            };
+            onUpdate(payload.snapshot, payload.report);
+          } catch {
+            // ignore malformed frame
+          }
+        }
+      }
+    } catch {
+      if (!controller.signal.aborted) onError?.();
+    }
+  })();
+  return () => controller.abort();
+}
+
+export function fetchAdminDiagnostics(): Promise<{
+  ok: boolean;
+  diagnostics: AdminDiagnosticsSnapshot;
+}> {
+  return apiRequest('/api/admin/diagnostics');
 }
 
 export function listReviews(): Promise<{ reviews: ReviewReport[] }> {

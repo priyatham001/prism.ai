@@ -25,6 +25,7 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  AgentExecutionRunSnapshot,
   HumanDecisionStatus,
   ImportedFileEntry,
   ImportedWorkspaceDetail,
@@ -35,14 +36,18 @@ import type {
   ReviewSeverity,
 } from '../../types/contracts';
 import {
+  cancelReviewRun,
   getImportDetail,
+  getReviewRunSnapshot,
   listImports,
   listReviews,
   publishGitHubPrComment,
   requestFindingExplanation,
-  runMultiAgentReview,
+  startAsyncMultiAgentReview,
+  subscribeToReviewRunEvents,
   updateFindingDecision,
 } from '../../services/reviewService';
+import { AgentActivityPanel } from './AgentActivityPanel';
 import {
   downloadReportAsMarkdown,
   downloadReportAsPdf,
@@ -95,6 +100,8 @@ export const CodeReviewDashboard: React.FC<CodeReviewDashboardProps> = ({
 
   const [loading, setLoading] = useState(true);
   const [runningReview, setRunningReview] = useState(false);
+  const [activeRunSnapshot, setActiveRunSnapshot] = useState<AgentExecutionRunSnapshot | null>(null);
+  const [cancellingRun, setCancellingRun] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Filters & sorting
@@ -203,24 +210,87 @@ export const CodeReviewDashboard: React.FC<CodeReviewDashboardProps> = ({
       return;
     }
     setRunningReview(true);
+    setCancellingRun(false);
     setError(null);
     try {
-      const res = await runMultiAgentReview({ importId: selectedImportId });
-      setActiveReport(res.report);
-      setReviews((prev) => [res.report, ...prev.filter((r) => r.id !== res.report.id)]);
-      if (res.report.findings[0]) {
-        setExpandedIds(new Set([res.report.findings[0].id]));
-        setInspectedLocation({
-          file: res.report.findings[0].file,
-          lineStart: res.report.findings[0].lineStart,
-          lineEnd: res.report.findings[0].lineEnd,
-        });
-      }
+      const started = await startAsyncMultiAgentReview({ importId: selectedImportId });
+      setActiveRunSnapshot(started.snapshot);
+
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let pollTimer: number | null = null;
+        let unsubscribe: (() => void) | null = null;
+
+        const finish = (snap: AgentExecutionRunSnapshot, report: ReviewReport | null) => {
+          if (settled) return;
+          settled = true;
+          unsubscribe?.();
+          if (pollTimer !== null) window.clearInterval(pollTimer);
+          setActiveRunSnapshot(snap);
+          if (report) {
+            setActiveReport(report);
+            setReviews((prev) => [report, ...prev.filter((r) => r.id !== report.id)]);
+            if (report.findings[0]) {
+              setExpandedIds(new Set([report.findings[0].id]));
+              setInspectedLocation({
+                file: report.findings[0].file,
+                lineStart: report.findings[0].lineStart,
+                lineEnd: report.findings[0].lineEnd,
+              });
+            }
+          }
+          if (snap.status === 'failed') {
+            reject(new Error(snap.error || 'Multi-agent analysis failed.'));
+          } else {
+            resolve();
+          }
+        };
+
+        unsubscribe = subscribeToReviewRunEvents(
+          started.runId,
+          (snap, report) => {
+            setActiveRunSnapshot(snap);
+            if (snap.status !== 'running') {
+              finish(snap, report);
+            }
+          },
+          () => {
+            // Fallback to polling if SSE stream closes early
+            if (pollTimer !== null || settled) return;
+            pollTimer = window.setInterval(() => {
+              void getReviewRunSnapshot(started.runId)
+                .then((res) => {
+                  setActiveRunSnapshot(res.snapshot);
+                  if (res.snapshot.status !== 'running') {
+                    finish(res.snapshot, res.report);
+                  }
+                })
+                .catch(() => null);
+            }, 900);
+          },
+        );
+      });
+
       const detail = await getImportDetail(selectedImportId);
       setActiveImportDetail(detail.importDetail);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Multi-agent review run failed.');
     } finally {
+      setRunningReview(false);
+      setCancellingRun(false);
+    }
+  };
+
+  const handleCancelRun = async () => {
+    if (!activeRunSnapshot || activeRunSnapshot.status !== 'running') return;
+    setCancellingRun(true);
+    try {
+      const res = await cancelReviewRun(activeRunSnapshot.runId);
+      if (res.snapshot) setActiveRunSnapshot(res.snapshot);
+    } catch {
+      // ignore
+    } finally {
+      setCancellingRun(false);
       setRunningReview(false);
     }
   };
@@ -496,6 +566,14 @@ export const CodeReviewDashboard: React.FC<CodeReviewDashboardProps> = ({
         </div>
       )}
 
+      {activeRunSnapshot && (
+        <AgentActivityPanel
+          snapshot={activeRunSnapshot}
+          onCancel={() => void handleCancelRun()}
+          cancelling={cancellingRun}
+        />
+      )}
+
       {loading ? (
         <div className="py-16 flex flex-col items-center justify-center gap-2 text-xs text-zinc-500">
           <Loader2 className="w-5 h-5 animate-spin" />
@@ -519,6 +597,32 @@ export const CodeReviewDashboard: React.FC<CodeReviewDashboardProps> = ({
         </div>
       ) : (
         <div className="space-y-4">
+          {/* Overall Project Assessment */}
+          {activeReport.overallAssessment && (
+            <div className="rounded-2xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#222327] p-4 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                  Overall Project Assessment
+                </h2>
+                {activeReport.detectedLanguages && activeReport.detectedLanguages.length > 0 && (
+                  <div className="flex flex-wrap gap-1.5">
+                    {activeReport.detectedLanguages.map((lang) => (
+                      <span
+                        key={lang}
+                        className="px-2 py-0.5 rounded-md bg-zinc-100 dark:bg-white/[0.06] text-[11px] font-medium text-zinc-700 dark:text-zinc-300"
+                      >
+                        {lang}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <p className="text-xs text-zinc-700 dark:text-zinc-200 leading-relaxed">
+                {activeReport.overallAssessment}
+              </p>
+            </div>
+          )}
+
           {/* Diagnostic Notice when static-only */}
           {activeReport.diagnosticNote && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2">

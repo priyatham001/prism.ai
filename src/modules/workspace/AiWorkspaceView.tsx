@@ -27,6 +27,7 @@ import {
   RotateCcw,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Upload,
   Volume2,
@@ -292,9 +293,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const [aiHealth, setAiHealth] = useState<AiHealthReport>({
     state: 'connecting',
     configured: true,
-    provider: 'Google Gemini',
-    model: 'gemini-3.5-flash-lite',
-    message: 'Connecting to Gemini...',
+    provider: 'PRISM AI',
+    model: 'Multi-Agent',
+    message: 'Initializing PRISM AI agents...',
     checkedAt: new Date().toISOString(),
   });
   const [refreshingHealth, setRefreshingHealth] = useState(false);
@@ -815,7 +816,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               ...prev,
               state: 'connected',
               configured: true,
-              message: `Connected to ${prev.model}`,
+              message: 'PRISM AI agents ready',
               checkedAt: new Date().toISOString(),
             }));
             onConversationUpdated(result.conversation);
@@ -1652,43 +1653,17 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               textClass: 'text-amber-700 dark:text-amber-300',
             };
 
-  const providerModes: Array<{ id: ProviderExecutionMode; label: string }> = [
-    { id: 'auto', label: 'Auto (Gemini Primary)' },
-    { id: 'gemini', label: 'Gemini' },
-    { id: 'groq', label: 'Groq' },
-    { id: 'sambanova', label: 'SambaNova' },
-    { id: 'openrouter', label: 'OpenRouter' },
-    { id: 'mistral', label: 'Mistral' },
-    { id: 'cloudflare', label: 'Cloudflare' },
-    { id: 'nvidia', label: 'NVIDIA' },
-    { id: 'all', label: 'All' },
-  ];
-
   const studioProviderBar = (
-    <div className="border-b border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/85 dark:bg-[#111419] px-3 py-2 shrink-0 space-y-2">
+    <div className="border-b border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/85 dark:bg-[#111419] px-3 py-2 shrink-0 space-y-1.5">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-          {providerModes.map((pm) => {
-            const active = providerMode === pm.id;
-            const desc = providers.find((p) => p.id === pm.id);
-            const unconfigured = pm.id !== 'all' && pm.id !== 'auto' && desc && !desc.configured;
-            return (
-              <button
-                key={pm.id}
-                type="button"
-                onClick={() => setProviderMode(pm.id)}
-                title={desc ? desc.message : pm.label}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
-                  active
-                    ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
-                    : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] hover:text-zinc-950 dark:hover:text-[#F4F6F8]'
-                } ${unconfigured ? 'opacity-65' : ''}`}
-              >
-                {pm.id === 'all' && <Layers className="w-3 h-3" />}
-                <span>{pm.label}</span>
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-semibold shrink-0">
+            <Sparkles className="w-3 h-3" />
+            <span>PRISM AI Agents</span>
+          </span>
+          <span className="hidden sm:inline text-[11px] text-zinc-500 dark:text-[#9BA4B0] truncate">
+            Security · Performance · Code Quality · Coordinator
+          </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1717,16 +1692,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           )}
           <button
             type="button"
-            onClick={() => setProviderStatusOpen((prev) => !prev)}
+            onClick={() => void handleRefreshAiHealth()}
+            title="Refresh PRISM AI agent status"
             className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] ${healthMeta.textClass} hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer`}
           >
             <span className={`w-1.5 h-1.5 rounded-full ${healthMeta.dotClass}`} aria-hidden="true" />
-            <span>{healthMeta.label}</span>
-            {providerStatusOpen ? (
-              <ChevronUp className="w-3 h-3" />
-            ) : (
-              <ChevronDown className="w-3 h-3" />
-            )}
+            <span>{aiHealth.state === 'connected' ? 'Agents Ready' : healthMeta.label}</span>
+            <RefreshCw className={`w-3 h-3 ${refreshingHealth ? 'animate-spin' : ''}`} />
           </button>
         </div>
       </div>
@@ -1738,85 +1710,6 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             {studioContext.selectedFinding ? ` · Line ${studioContext.selectedFinding.startLine}` : ''}
           </span>
           <span className="shrink-0 tabular-nums">{studioContext.filesCount} files</span>
-        </div>
-      )}
-
-      {providerStatusOpen && (
-        <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] p-2.5 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
-              AI Provider Execution Status
-            </span>
-            <button
-              type="button"
-              onClick={() => void handleRefreshAiHealth()}
-              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
-            >
-              <RefreshCw className={`w-3 h-3 ${refreshingHealth ? 'animate-spin' : ''}`} />
-              <span>Verify</span>
-            </button>
-          </div>
-          <div className="space-y-1.5">
-            {providers.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
-              >
-                <div className="min-w-0">
-                  <span className="font-medium text-zinc-800 dark:text-zinc-200">{p.label}</span>
-                  <span className="ml-1.5 font-mono-dev text-[10px] text-zinc-400">{p.model}</span>
-                </div>
-                <span
-                  title={p.message}
-                  className={`shrink-0 font-medium ${
-                    p.status === 'connected' || p.status === 'ready'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : p.status === 'not_configured'
-                        ? 'text-zinc-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                  }`}
-                >
-                  {p.status === 'connected'
-                    ? `Connected${p.latencyMs ? ` (${p.latencyMs}ms)` : ''}`
-                    : p.status === 'ready'
-                      ? 'Ready'
-                      : p.status === 'not_configured'
-                        ? 'Key needed'
-                        : 'Unavailable'}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {lastMultiProviderRuns.length > 0 && (
-        <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141416] p-2 space-y-1">
-          <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 px-1">
-            Last Orchestrated Run
-          </p>
-          <div className="flex flex-wrap gap-1.5">
-            {lastMultiProviderRuns.map((run) => (
-              <span
-                key={run.providerId}
-                title={run.error || run.model}
-                className={`px-2 py-0.5 rounded text-[10.5px] font-medium ${
-                  run.status === 'completed'
-                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                    : run.status === 'not_configured'
-                      ? 'bg-zinc-200/70 dark:bg-white/[0.06] text-zinc-500'
-                      : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                {run.label}:{' '}
-                {run.status === 'completed'
-                  ? `${run.durationMs}ms`
-                  : run.status === 'not_configured'
-                    ? 'Not configured'
-                    : 'Failed'}
-              </span>
-            ))}
-          </div>
         </div>
       )}
     </div>
@@ -1848,12 +1741,10 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                 <button
                   type="button"
                   onClick={() => setFloatingToolsOpen((prev) => !prev)}
-                  title="Switch AI provider or view connection status"
+                  title="View PRISM AI agent status"
                   className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-900 dark:hover:text-[#F4F6F8] truncate max-w-[180px] text-left cursor-pointer"
                 >
-                  {providerMode === 'auto'
-                    ? `${aiHealth.provider} · ${aiHealth.model}`
-                    : `Provider: ${providerMode}`}
+                  Multi-Agent Intelligence
                 </button>
               </div>
             </div>
@@ -2013,17 +1904,6 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                         </div>
 
                         <div className="flex-1 min-w-0">
-                          {(msg.providerBadge || msg.model?.startsWith('groq:')) && (
-                            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-zinc-100 dark:bg-[#171B22] text-zinc-700 dark:text-[#F4F6F8] font-medium">
-                                <span>
-                                  {msg.providerBadge ||
-                                    `Answered by Groq - ${formatGroqModelLabel(msg.model || '')}`}
-                                </span>
-                              </span>
-                            </div>
-                          )}
-
                           {/* Collapsible Process & Reasoning Drawer */}
                           {(msg.processSteps?.length || msg.thoughts) && (
                             <ProcessStepsPanel
@@ -2124,24 +2004,12 @@ floating || embedded ? 'h-full' : 'h-[calc(100dvh-3.5rem)]'
                               <RotateCcw className="w-3.5 h-3.5" />
                             </button>
 
-                            {msg.model?.startsWith('groq:') ? (
-                              <span className="ml-1.5 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                                Answered by Groq - {msg.model.slice(5)}
-                                {typeof msg.durationMs === 'number' && msg.durationMs > 0
-                                  ? ` · Answered in ${(msg.durationMs / 1000).toFixed(1)}s`
-                                  : ''}
-                                {typeof msg.tokensUsed === 'number' && msg.tokensUsed > 0
-                                  ? ` · ${msg.tokensUsed} tokens`
-                                  : ''}
-                              </span>
-                            ) : (
-                              typeof msg.durationMs === 'number' &&
+                            {typeof msg.durationMs === 'number' &&
                               msg.durationMs > 0 && (
                                 <span className="ml-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
                                   {(msg.durationMs / 1000).toFixed(1)}s
                                 </span>
-                              )
-                            )}
+                              )}
                           </div>
                         </div>
                       </div>

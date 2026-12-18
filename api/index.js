@@ -4609,654 +4609,6 @@ var init_importStore = __esm({
   }
 });
 
-// server/staticAnalyzers.ts
-function redactSecretSnippet(line) {
-  return line.replace(
-    /(AIza|ghp_|github_pat_|sk-)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+/g,
-    "$1$2***REDACTED***"
-  );
-}
-function runStaticAnalyzers(files, agentFilter) {
-  const results = [];
-  for (const file of files) {
-    const lines = file.content.split("\n");
-    const isCodeLang = ["typescript", "javascript", "python", "go", "java", "php", "ruby", "csharp", "cpp", "sql"].includes(
-      file.language
-    );
-    for (let idx = 0; idx < lines.length; idx++) {
-      const rawLine = lines[idx];
-      const trimmed = rawLine.trim();
-      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("#")) {
-        continue;
-      }
-      for (const rule of REGEX_RULES) {
-        if (agentFilter && rule.agent !== agentFilter) continue;
-        if (rule.languages && !rule.languages.includes(file.language)) continue;
-        if (rule.excludeFiles && rule.excludeFiles.test(file.path)) continue;
-        if (rule.pattern.test(rawLine)) {
-          if (rule.ruleId === "QUAL-004" && /(?:==|!=)\s*null\b/.test(rawLine)) continue;
-          if (rule.ruleId === "QUAL-003" && /^\s*(?:declare\s+)?var\s+__[A-Za-z0-9_]+\s*:/.test(rawLine)) continue;
-          const evidenceLine = rule.redactMatch ? redactSecretSnippet(trimmed) : trimmed;
-          results.push({
-            agent: rule.agent,
-            ruleId: rule.ruleId,
-            category: rule.category,
-            title: rule.title,
-            file: file.path,
-            lineStart: idx + 1,
-            lineEnd: idx + 1,
-            evidence: evidenceLine.slice(0, 220),
-            explanation: rule.explanation,
-            severity: rule.severity,
-            confidence: rule.confidence,
-            suggestedFix: rule.suggestedFix
-          });
-        }
-      }
-    }
-    if (!isCodeLang) continue;
-    if (!agentFilter || agentFilter === "performance") {
-      const loopHeaderRe = /^\s*(?:for\s*\(|while\s*\(|[A-Za-z0-9_$.]+\.(?:forEach|map|filter)\s*\()/;
-      let braceDepth = 0;
-      const loopDepthStack = [];
-      for (let idx = 0; idx < lines.length; idx++) {
-        const line = lines[idx];
-        const opens = (line.match(/\{/g) || []).length;
-        const closes = (line.match(/\}/g) || []).length;
-        if (loopHeaderRe.test(line)) {
-          if (loopDepthStack.length >= 1) {
-            results.push({
-              agent: "performance",
-              ruleId: "PERF-005",
-              category: "Algorithmic Complexity",
-              title: "Nested iteration loop may degrade to quadratic time",
-              file: file.path,
-              lineStart: idx + 1,
-              lineEnd: Math.min(lines.length, idx + 4),
-              evidence: line.trim().slice(0, 220),
-              explanation: "An inner loop or `.forEach`/`.map` inside an outer loop scales quadratically O(n*m) as input collections grow.",
-              severity: "medium",
-              confidence: 0.78,
-              suggestedFix: "Pre-index the inner lookup array into a `Map` or `Set` to reduce lookup complexity to O(n + m)."
-            });
-          }
-          loopDepthStack.push(braceDepth + Math.max(1, opens));
-        } else if (loopDepthStack.length > 0 && /\bawait\s+[^;]*(?:fetch|axios|query|find|select|get|post)\b/i.test(line)) {
-          results.push({
-            agent: "performance",
-            ruleId: "PERF-006",
-            category: "Sequential Network / DB I/O",
-            title: "Awaited I/O call inside loop causes N+1 latency",
-            file: file.path,
-            lineStart: idx + 1,
-            lineEnd: idx + 1,
-            evidence: line.trim().slice(0, 220),
-            explanation: "Awaiting network or database calls sequentially inside a loop multiplies total response time by item count.",
-            severity: "high",
-            confidence: 0.84,
-            suggestedFix: "Batch items into a single query or execute bounded concurrent batches with `Promise.all`."
-          });
-        }
-        braceDepth += opens - closes;
-        while (loopDepthStack.length > 0 && braceDepth < loopDepthStack[loopDepthStack.length - 1]) {
-          loopDepthStack.pop();
-        }
-      }
-    }
-    if (!agentFilter || agentFilter === "quality") {
-      const fnStartRe = /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)|(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>\s*\{/;
-      let activeFn = null;
-      let depth = 0;
-      for (let idx = 0; idx < lines.length; idx++) {
-        const line = lines[idx];
-        const opens = (line.match(/\{/g) || []).length;
-        const closes = (line.match(/\}/g) || []).length;
-        const m = fnStartRe.exec(line);
-        if (m && !activeFn && opens > 0) {
-          activeFn = {
-            name: m[1] || m[2] || "anonymous",
-            startLine: idx + 1,
-            braceFloor: depth
-          };
-        }
-        depth += opens - closes;
-        if (activeFn && depth <= activeFn.braceFloor) {
-          const span = idx + 1 - activeFn.startLine;
-          if (span > 85) {
-            results.push({
-              agent: "quality",
-              ruleId: "QUAL-005",
-              category: "Function Complexity",
-              title: `Oversized function \`${activeFn.name}\` (${span} lines)`,
-              file: file.path,
-              lineStart: activeFn.startLine,
-              lineEnd: Math.min(lines.length, activeFn.startLine + 6),
-              evidence: lines[activeFn.startLine - 1]?.trim().slice(0, 220) || activeFn.name,
-              explanation: `Function \`${activeFn.name}\` spans ${span} lines, making control flow harder to test, review, and maintain.`,
-              severity: span > 150 ? "high" : "medium",
-              confidence: 0.81,
-              suggestedFix: "Decompose into cohesive single-purpose helpers with early returns."
-            });
-          }
-          activeFn = null;
-        }
-      }
-      const windowHashes = /* @__PURE__ */ new Map();
-      const normLines = lines.map((l) => l.trim().replace(/\s+/g, " "));
-      for (let idx = 0; idx <= normLines.length - 4; idx++) {
-        const chunk = normLines.slice(idx, idx + 4);
-        if (chunk.some((c) => c.length < 14 || c.startsWith("import ") || c === "{" || c === "}")) {
-          continue;
-        }
-        const key = chunk.join("\n");
-        const firstLine = windowHashes.get(key);
-        if (firstLine !== void 0 && idx + 1 - firstLine >= 5) {
-          results.push({
-            agent: "quality",
-            ruleId: "QUAL-006",
-            category: "Duplicate Logic",
-            title: "Repeated 4-line code block detected in file",
-            file: file.path,
-            lineStart: idx + 1,
-            lineEnd: idx + 4,
-            evidence: `${lines[idx].trim()} ... (mirrors lines ${firstLine}-${firstLine + 3})`.slice(0, 220),
-            explanation: `Lines ${idx + 1}-${idx + 4} duplicate the exact logic starting at line ${firstLine}, increasing drift risk when fixing bugs.`,
-            severity: "medium",
-            confidence: 0.83,
-            suggestedFix: "Extract a shared helper function or parameterize a shared loop."
-          });
-          idx += 3;
-        } else if (firstLine === void 0) {
-          windowHashes.set(key, idx + 1);
-        }
-      }
-    }
-  }
-  return results;
-}
-var REGEX_RULES;
-var init_staticAnalyzers = __esm({
-  "server/staticAnalyzers.ts"() {
-    REGEX_RULES = [
-      // ---------------------------- SECURITY AGENT ----------------------------
-      {
-        agent: "security",
-        ruleId: "SEC-001",
-        category: "Exposed Credentials",
-        title: "Potential hardcoded API key, token, or private key literal",
-        severity: "critical",
-        confidence: 0.94,
-        pattern: /(?:AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/,
-        redactMatch: true,
-        explanation: "A secret token or private key pattern appears verbatim in source code, which risks credential leakage across repositories and client bundles.",
-        suggestedFix: "Move secrets to server-side environment variables and revoke/rotate the exposed credential immediately."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-002",
-        category: "Credential Handling",
-        title: "Hardcoded password or secret assignment detected",
-        severity: "high",
-        confidence: 0.82,
-        pattern: /\b(?:password|passwd|apiSecret|clientSecret|jwtSecret|dbPassword)\s*[:=]\s*['"`][^'"`\s]{6,}['"`]/i,
-        excludeFiles: /(?:\.test\.|\.spec\.|mock|fixture|example)/i,
-        redactMatch: true,
-        explanation: "Hardcoding non-empty passwords or signing secrets in source files violates secret management best practices.",
-        suggestedFix: "Read secrets from process.env at runtime on the server and keep only placeholder names in config templates."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-003",
-        category: "Command Injection",
-        title: "Dynamic command or shell execution pattern",
-        severity: "critical",
-        confidence: 0.89,
-        pattern: /\b(?:execSync|exec|os\.system|subprocess\.(?:run|Popen|call))\s*\([^)]*(?:\$\{|\+|f['"]|shell\s*[:=]\s*true)/i,
-        explanation: "Constructing shell commands with interpolated input or `shell: true` allows attackers to inject arbitrary OS commands.",
-        suggestedFix: "Use parameterized argument arrays with `execFile`/`spawn` (`shell: false`) or strict allowlists instead of shell strings."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-004",
-        category: "SQL Injection",
-        title: "String-interpolated SQL query construction",
-        severity: "critical",
-        confidence: 0.87,
-        pattern: /(?:\.(?:query|execute|raw)\s*\(\s*(?:`[^`]*\$\{|['"][^'"]*['"]\s*\+)|(?:`[^`]*(?:SELECT\b[^;\n]+\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z_][A-Za-z0-9_]*\s+SET|DELETE\s+FROM)[^`]*\$\{))/i,
-        explanation: "Interpolating variables directly into SQL query strings enables SQL injection attacks and unauthorized data access.",
-        suggestedFix: "Use parameterized placeholders ($1, ?) or a query builder / ORM bound parameters."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-005",
-        category: "XSS Vulnerability",
-        title: "Unsafe raw HTML injection sink",
-        severity: "high",
-        confidence: 0.86,
-        pattern: /(?:dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\bdocument\.write\s*\()/,
-        explanation: "Writing unescaped HTML directly into the DOM opens Cross-Site Scripting (XSS) execution vectors if any user data reaches the sink.",
-        suggestedFix: "Render structured JSX/textContent or sanitize untrusted HTML strictly (e.g. DOMPurify) before mounting."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-006",
-        category: "Code Injection",
-        title: "Dynamic code evaluation (`eval` / `new Function`)",
-        severity: "high",
-        confidence: 0.9,
-        pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/,
-        explanation: "Evaluating dynamic strings as executable JavaScript bypasses CSP protections and creates remote code execution risk.",
-        suggestedFix: "Replace `eval`/`new Function` with safe JSON parsing, explicit lookup maps, or a sandboxed expression evaluator."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-007",
-        category: "Path Traversal",
-        title: "Filesystem read/path construction directly from request input",
-        severity: "high",
-        confidence: 0.82,
-        pattern: /(?:readFile|readFileSync|createReadStream|sendFile|path\.(?:join|resolve))\s*\([^)]*(?:req\.(?:params|query|body)|request\.|url\.searchParams)/,
-        explanation: "Passing unvalidated request values directly into filesystem paths allows `../` traversal outside the intended directory.",
-        suggestedFix: "Resolve the path and assert `resolved.startsWith(allowedBaseDir + path.sep)` after rejecting `..` and null bytes."
-      },
-      {
-        agent: "security",
-        ruleId: "SEC-008",
-        category: "Weak Cryptography",
-        title: "Insecure legacy hash or non-cryptographic randomness for security",
-        severity: "medium",
-        confidence: 0.78,
-        pattern: /(?:createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\()/,
-        explanation: "MD5 and SHA-1 are collision-vulnerable and unsuitable for password hashing, signatures, or security tokens.",
-        suggestedFix: "Use SHA-256/SHA-512 for integrity digests and scrypt/argon2/bcrypt for password derivation."
-      },
-      // -------------------------- PERFORMANCE AGENT ---------------------------
-      {
-        agent: "performance",
-        ruleId: "PERF-001",
-        category: "Blocking I/O",
-        title: "Synchronous filesystem or crypto call may block event loop",
-        severity: "high",
-        confidence: 0.85,
-        pattern: /\b(?:fs\.)?(?:readFileSync|writeFileSync|readdirSync|statSync|pbkdf2Sync|scryptSync)\s*\(/,
-        explanation: "Synchronous I/O or key derivation halts the Node.js event loop and stalls concurrent requests under load.",
-        suggestedFix: "Prefer async `fs/promises` or async crypto variants outside one-time startup paths."
-      },
-      {
-        agent: "performance",
-        ruleId: "PERF-002",
-        category: "Expensive Serialization",
-        title: "Deep clone via `JSON.parse(JSON.stringify(...))`",
-        severity: "medium",
-        confidence: 0.82,
-        pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
-        explanation: "Repeated full serialize+parse cloning blocks the main thread and allocates unnecessary intermediate strings/objects.",
-        suggestedFix: "Use `structuredClone(...)` or targeted immutable shallow updates."
-      },
-      {
-        agent: "performance",
-        ruleId: "PERF-003",
-        category: "Query Efficiency",
-        title: "Unbounded SQL `SELECT *` query detected",
-        severity: "medium",
-        confidence: 0.77,
-        pattern: /\bSELECT\s+\*\s+FROM\b(?![^;\n]*\bLIMIT\b)/i,
-        explanation: "Fetching all columns without explicit projection or `LIMIT` increases database I/O, network payload, and memory pressure.",
-        suggestedFix: "Select only required columns explicitly and apply `LIMIT` / cursor pagination."
-      },
-      {
-        agent: "performance",
-        ruleId: "PERF-004",
-        category: "Rendering / Layout",
-        title: "DOM layout measurement inside UI/animation code (`getBoundingClientRect` / `offsetWidth`)",
-        severity: "medium",
-        confidence: 0.74,
-        pattern: /\b(?:getBoundingClientRect|getComputedStyle|offsetWidth|offsetHeight|scrollHeight)\b/,
-        explanation: "Interleaving layout reads with style writes in render/animation callbacks causes forced synchronous reflows and frame drops.",
-        suggestedFix: "Cache element geometry on mount and update only in debounced `resize` observers or ResizeObserver."
-      },
-      // -------------------------- CODE QUALITY AGENT --------------------------
-      {
-        agent: "quality",
-        ruleId: "QUAL-001",
-        category: "Error Handling",
-        title: "Silent empty `catch` block swallows runtime exceptions",
-        severity: "medium",
-        confidence: 0.88,
-        pattern: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/[^\n]*)?\s*\}/,
-        explanation: "Swallowing exceptions silently hides bugs and makes failures impossible to diagnose in production.",
-        suggestedFix: "Log actionable context, handle the expected error explicitly, or rethrow if recovery is unsafe."
-      },
-      {
-        agent: "quality",
-        ruleId: "QUAL-002",
-        category: "Type Safety",
-        title: "Explicit `any` type weakens compile-time safety",
-        severity: "medium",
-        confidence: 0.76,
-        languages: ["typescript"],
-        pattern: /(?:[:<]\s*any\b|\bas\s+any\b)/,
-        explanation: "Using `any` disables TypeScript checks around the expression and lets shape mismatches pass silently into runtime.",
-        suggestedFix: "Replace `any` with `unknown` + type narrowing or a concrete shared interface."
-      },
-      {
-        agent: "quality",
-        ruleId: "QUAL-003",
-        category: "Code Hygiene",
-        title: "Leftover `console.log` debug call or `var` declaration",
-        severity: "low",
-        confidence: 0.75,
-        pattern: /(?:\bconsole\.log\s*\(|\bvar\s+[A-Za-z_$])/,
-        explanation: "Debug logging and function-scoped `var` clutter production output or risk subtle hoisting bugs.",
-        suggestedFix: "Use `const`/`let` cleanly and remove leftover `console.log` debugging or replace with structured logging."
-      },
-      {
-        agent: "quality",
-        ruleId: "QUAL-004",
-        category: "Maintainability",
-        title: "Loose equality (`==` / `!=`) instead of strict equality",
-        severity: "low",
-        confidence: 0.78,
-        languages: ["typescript", "javascript"],
-        pattern: /[^=!><](?:==|!=)[^=]/,
-        explanation: "Abstract equality performs implicit type coercion, which often causes surprising truthy/string comparisons.",
-        suggestedFix: "Use strict `===` or `!==` comparisons (except explicit `== null` when intentionally checking both null and undefined)."
-      }
-    ];
-  }
-});
-
-// server/reviewCoordinator.ts
-import crypto5 from "node:crypto";
-import { Type } from "@google/genai";
-function normalizeSeverity(raw) {
-  const s = (raw || "").trim().toLowerCase();
-  if (s === "critical" || s === "high" || s === "medium" || s === "low") return s;
-  if (s === "severe" || s === "blocker") return "critical";
-  if (s === "warning" || s === "moderate") return "medium";
-  if (s === "info" || s === "minor" || s === "nit") return "low";
-  return "medium";
-}
-function normalizeConfidence(raw) {
-  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : 0.72;
-  const scaled = n > 1 && n <= 100 ? n / 100 : n;
-  return Number(Math.max(0.15, Math.min(0.99, scaled)).toFixed(2));
-}
-function prepareAnalysisFiles(imp, selectedPaths) {
-  const pool = selectedPaths?.length ? imp.files.filter((f) => selectedPaths.includes(f.path)) : imp.files;
-  const statusWeight = (status) => status === "added" || status === "modified" ? 0 : 1;
-  return [...pool].sort((a, b) => statusWeight(a.status) - statusWeight(b.status)).slice(0, 24);
-}
-function buildCompactContextForAgents(files) {
-  const chunks = [];
-  let charBudget = 44e3;
-  for (const file of files) {
-    if (charBudget <= 600) break;
-    const numberedLines = file.content.split("\n").slice(0, 320).map((line, i) => `${i + 1}: ${line}`).join("\n");
-    const header = `=== FILE: ${file.path} (${file.language}, ${file.lines} lines, status=${file.status || "unchanged"}) ===`;
-    const patchNote = file.patch ? `--- Diff Patch ---
-${file.patch.slice(0, 3e3)}
---- Source ---` : "";
-    const block = [header, patchNote, numberedLines].filter(Boolean).join("\n");
-    const clipped = block.slice(0, Math.min(block.length, charBudget));
-    chunks.push(clipped);
-    charBudget -= clipped.length + 4;
-  }
-  return chunks.join("\n\n");
-}
-async function runSingleSpecializedAgent(params) {
-  const startedAt = Date.now();
-  const staticHits = runStaticAnalyzers(params.files, params.agent).map((item) => ({
-    ...item,
-    source: "static"
-  }));
-  if (!params.geminiConfigured) {
-    return {
-      candidates: staticHits,
-      status: {
-        agent: params.agent,
-        status: "partial",
-        staticFindingsCount: staticHits.length,
-        aiFindingsCount: 0,
-        durationMs: Math.max(1, Date.now() - startedAt),
-        message: "Static rules completed; Gemini deep reasoning skipped (GEMINI_API_KEY not configured)."
-      }
-    };
-  }
-  const promptSpec = AGENT_PROMPTS[params.agent];
-  const existingHints = staticHits.slice(0, 12).map((h) => `- ${h.file}:${h.lineStart} [${h.ruleId}] ${h.title}`).join("\n");
-  const prompt = [
-    `Inspect the following imported repository/diff files as the ${promptSpec.roleName}.`,
-    "Return ONLY verified findings supported directly by the numbered lines shown below. Never fabricate file names or findings if the code looks clean (return an empty array).",
-    existingHints ? `
-Static analyzer pre-hits already flagged (avoid duplicates unless adding deeper insight):
-${existingHints}` : "",
-    "\nCodebase context:\n",
-    params.numberedContext
-  ].filter(Boolean).join("\n");
-  try {
-    const aiResp = await generateStructuredAiJson({
-      systemInstruction: `You are PRISM AI ${promptSpec.roleName}. ${promptSpec.focus}`,
-      prompt,
-      responseSchema: AI_AGENT_SCHEMA
-    });
-    const validatedAiHits = [];
-    for (const raw of aiResp.findings || []) {
-      const targetFile = params.fileMap.get(raw.file);
-      if (!targetFile) continue;
-      const maxLine = Math.max(1, targetFile.lines);
-      const lineStart = Math.max(1, Math.min(maxLine, Math.floor(raw.lineStart || 1)));
-      const lineEnd = Math.max(lineStart, Math.min(maxLine, Math.floor(raw.lineEnd || lineStart)));
-      if (!raw.title?.trim() || !raw.explanation?.trim()) continue;
-      validatedAiHits.push({
-        agent: params.agent,
-        ruleId: `AI-${params.agent.toUpperCase()}`,
-        category: raw.category?.trim() || promptSpec.roleName,
-        title: raw.title.trim().slice(0, 160),
-        file: targetFile.path,
-        lineStart,
-        lineEnd,
-        evidence: (raw.evidence || "").trim().slice(0, 260) || targetFile.content.split("\n")[lineStart - 1]?.trim().slice(0, 220) || targetFile.path,
-        explanation: raw.explanation.trim().slice(0, 1200),
-        severity: normalizeSeverity(raw.severity),
-        confidence: normalizeConfidence(raw.confidence),
-        suggestedFix: (raw.suggestedFix || "Review and refactor this block cleanly.").trim().slice(0, 900),
-        source: "ai"
-      });
-    }
-    return {
-      candidates: [...staticHits, ...validatedAiHits],
-      status: {
-        agent: params.agent,
-        status: "completed",
-        staticFindingsCount: staticHits.length,
-        aiFindingsCount: validatedAiHits.length,
-        durationMs: Math.max(1, Date.now() - startedAt),
-        message: `Analyzed ${params.files.length} files (${staticHits.length} static + ${validatedAiHits.length} AI findings).`
-      }
-    };
-  } catch (err) {
-    const errMsg = err instanceof AiServiceError ? `${err.message} (${err.code})` : err instanceof Error ? err.message : "AI agent execution failed.";
-    return {
-      candidates: staticHits,
-      status: {
-        agent: params.agent,
-        status: staticHits.length > 0 ? "partial" : "failed",
-        staticFindingsCount: staticHits.length,
-        aiFindingsCount: 0,
-        durationMs: Math.max(1, Date.now() - startedAt),
-        message: `AI pass failed: ${errMsg}`
-      }
-    };
-  }
-}
-async function runMultiAgentCoordinator(params) {
-  const analysisFiles = prepareAnalysisFiles(params.importDetail, params.selectedPaths);
-  const fileMap = new Map(analysisFiles.map((f) => [f.path, f]));
-  const numberedContext = buildCompactContextForAgents(analysisFiles);
-  const geminiConfigured = Boolean(getConfiguredApiKey());
-  const activeAgents = params.requestedAgents && params.requestedAgents.length > 0 ? params.requestedAgents : ["security", "performance", "quality"];
-  const settled = await Promise.all(
-    activeAgents.map(
-      (agent) => runSingleSpecializedAgent({
-        agent,
-        files: analysisFiles,
-        numberedContext,
-        fileMap,
-        geminiConfigured
-      })
-    )
-  );
-  const agentStatuses = [];
-  const allCandidates = [];
-  for (const outcome of settled) {
-    agentStatuses.push(outcome.status);
-    allCandidates.push(...outcome.candidates);
-  }
-  const deduped = [];
-  const now = (/* @__PURE__ */ new Date()).toISOString();
-  for (const cand of allCandidates) {
-    const match = deduped.find((existing) => {
-      if (existing.file !== cand.file) return false;
-      const linesClose = Math.abs(existing.lineStart - cand.lineStart) <= 3 || cand.lineStart >= existing.lineStart && cand.lineStart <= existing.lineEnd;
-      if (!linesClose) return false;
-      const sameRuleOrCat = existing.ruleId && cand.ruleId && existing.ruleId === cand.ruleId || existing.category.toLowerCase() === cand.category.toLowerCase() || existing.title.toLowerCase() === cand.title.toLowerCase();
-      return sameRuleOrCat;
-    });
-    if (match) {
-      if (!match.contributingAgents.includes(cand.agent)) {
-        match.contributingAgents.push(cand.agent);
-      }
-      if (match.source !== cand.source) {
-        match.source = "hybrid";
-      }
-      if (SEVERITY_RANK[cand.severity] > SEVERITY_RANK[match.severity]) {
-        match.severity = cand.severity;
-        match.agent = cand.agent;
-      }
-      match.confidence = Number(Math.min(0.99, Math.max(match.confidence, cand.confidence) + 0.04).toFixed(2));
-      if (cand.explanation.length > match.explanation.length) {
-        match.explanation = cand.explanation;
-      }
-      if (cand.suggestedFix.length > match.suggestedFix.length) {
-        match.suggestedFix = cand.suggestedFix;
-      }
-      continue;
-    }
-    deduped.push({
-      id: `fnd_${crypto5.randomUUID().slice(0, 12)}`,
-      agent: cand.agent,
-      contributingAgents: [cand.agent],
-      title: cand.title,
-      category: cand.category,
-      file: cand.file,
-      lineStart: cand.lineStart,
-      lineEnd: cand.lineEnd,
-      evidence: cand.evidence,
-      explanation: cand.explanation,
-      severity: cand.severity,
-      confidence: normalizeConfidence(cand.confidence),
-      suggestedFix: cand.suggestedFix,
-      ruleId: cand.ruleId,
-      source: cand.source,
-      humanDecision: "pending",
-      reviewerNotes: "",
-      updatedAt: now
-    });
-  }
-  deduped.sort((a, b) => {
-    const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
-    if (sevDiff !== 0) return sevDiff;
-    if (b.confidence !== a.confidence) return b.confidence - a.confidence;
-    return a.file.localeCompare(b.file) || a.lineStart - b.lineStart;
-  });
-  return {
-    id: `rev_${crypto5.randomUUID()}`,
-    userId: params.userId,
-    importId: params.importDetail.id,
-    sourceLabel: params.importDetail.label,
-    sourceType: params.importDetail.sourceType,
-    repoFullName: params.importDetail.repoFullName,
-    branch: params.importDetail.branch,
-    commitSha: params.importDetail.commitSha,
-    prNumber: params.importDetail.prNumber,
-    analyzedFilesCount: analysisFiles.length,
-    analyzedFilePaths: analysisFiles.map((f) => f.path),
-    engineMode: geminiConfigured ? "static+gemini" : "static-only",
-    diagnosticNote: geminiConfigured ? void 0 : "GEMINI_API_KEY is not configured; report contains deterministic static-analysis findings only (no simulated AI results).",
-    agentStatuses,
-    summary: recalculateReviewSummary(deduped),
-    findings: deduped,
-    publishedComments: [],
-    createdAt: now,
-    updatedAt: now
-  };
-}
-var AI_AGENT_SCHEMA, AGENT_PROMPTS, SEVERITY_RANK;
-var init_reviewCoordinator = __esm({
-  "server/reviewCoordinator.ts"() {
-    init_aiService();
-    init_staticAnalyzers();
-    init_importStore();
-    AI_AGENT_SCHEMA = {
-      type: Type.OBJECT,
-      properties: {
-        findings: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              title: { type: Type.STRING },
-              category: { type: Type.STRING },
-              file: { type: Type.STRING },
-              lineStart: { type: Type.INTEGER },
-              lineEnd: { type: Type.INTEGER },
-              evidence: { type: Type.STRING },
-              explanation: { type: Type.STRING },
-              severity: { type: Type.STRING },
-              confidence: { type: Type.NUMBER },
-              suggestedFix: { type: Type.STRING }
-            },
-            required: [
-              "title",
-              "category",
-              "file",
-              "lineStart",
-              "lineEnd",
-              "evidence",
-              "explanation",
-              "severity",
-              "confidence",
-              "suggestedFix"
-            ]
-          }
-        }
-      },
-      required: ["findings"]
-    };
-    AGENT_PROMPTS = {
-      security: {
-        roleName: "Security Agent",
-        focus: "Focus strictly on real security defects: injection (SQL/command/XSS), authentication or session bypasses, missing authorization checks, exposed secrets, unsafe file operations/path traversal, SSRF, and insecure cryptography. Do not invent speculative warnings without exact code evidence."
-      },
-      performance: {
-        roleName: "Performance Agent",
-        focus: "Focus strictly on real performance bottlenecks: O(n^2) nested loops, N+1 awaited DB/API queries in loops, blocking synchronous I/O in handlers, unbounded memory growth, layout thrashing in rAF/scroll handlers, missing AbortController/pagination. Cite exact lines."
-      },
-      quality: {
-        roleName: "Code Quality Agent",
-        focus: "Focus strictly on real maintainability and reliability defects: duplicate logic, silent catch blocks, unhandled edge cases/nulls, overly complex functions, weak input validation, misleading error propagation, and race conditions. Cite exact lines."
-      }
-    };
-    SEVERITY_RANK = {
-      critical: 4,
-      high: 3,
-      medium: 2,
-      low: 1
-    };
-  }
-});
-
 // src/db/schema.ts
 var schema_exports = {};
 __export(schema_exports, {
@@ -5681,7 +5033,7 @@ var init_groq = __esm({
 });
 
 // server/groqService.ts
-import crypto6 from "node:crypto";
+import crypto5 from "node:crypto";
 import fs4 from "node:fs";
 import path4 from "node:path";
 import { eq } from "drizzle-orm";
@@ -5700,7 +5052,7 @@ function defaultStoredSettings() {
 function getCipherSecretKey(requireForWrite = false) {
   const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
   if (envSecret.length >= 16) {
-    return crypto6.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
+    return crypto5.createHash("sha256").update(`prism-groq:${envSecret}`).digest();
   }
   const isProductionRuntime = isVercel2 || process.env["NODE_ENV"] === "production";
   if (isProductionRuntime) {
@@ -5720,13 +5072,13 @@ function getCipherSecretKey(requireForWrite = false) {
     if (fs4.existsSync(CIPHER_SEED_FILE)) {
       const existing = fs4.readFileSync(CIPHER_SEED_FILE, "utf8").trim();
       if (existing.length >= 32) {
-        return crypto6.createHash("sha256").update(existing).digest();
+        return crypto5.createHash("sha256").update(existing).digest();
       }
     }
     if (!requireForWrite) return null;
-    const seed = crypto6.randomBytes(32).toString("hex");
+    const seed = crypto5.randomBytes(32).toString("hex");
     fs4.writeFileSync(CIPHER_SEED_FILE, seed, { mode: 384 });
-    return crypto6.createHash("sha256").update(seed).digest();
+    return crypto5.createHash("sha256").update(seed).digest();
   } catch {
     if (requireForWrite) {
       throw new GroqServiceError(
@@ -5747,8 +5099,8 @@ function encryptApiKey(plaintext) {
       "GROQ_CIPHER_SECRET_MISSING"
     );
   }
-  const iv = crypto6.randomBytes(12);
-  const cipher = crypto6.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto5.randomBytes(12);
+  const cipher = crypto5.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
@@ -5763,7 +5115,7 @@ function decryptApiKey(payload) {
     const iv = Buffer.from(parts[0], "base64url");
     const tag = Buffer.from(parts[1], "base64url");
     const ciphertext = Buffer.from(parts[2], "base64url");
-    const decipher = crypto6.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto5.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
     const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
     return isPlaceholderOrEmptyGroqKey(decrypted) ? null : decrypted.trim();
@@ -5804,7 +5156,7 @@ function persistSettingsToDisk(next) {
     if (!fs4.existsSync(DATA_DIR2)) {
       fs4.mkdirSync(DATA_DIR2, { recursive: true, mode: 448 });
     }
-    const tmp = `${SETTINGS_FILE}.${crypto6.randomBytes(4).toString("hex")}.tmp`;
+    const tmp = `${SETTINGS_FILE}.${crypto5.randomBytes(4).toString("hex")}.tmp`;
     fs4.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 384 });
     fs4.renameSync(tmp, SETTINGS_FILE);
   } catch {
@@ -6323,7 +5675,7 @@ var init_groqService = __esm({
 });
 
 // server/aiProviderRegistry.ts
-import crypto7 from "node:crypto";
+import crypto6 from "node:crypto";
 import fs5 from "node:fs";
 import path5 from "node:path";
 function defaultProviderMap() {
@@ -6340,7 +5692,7 @@ function defaultProviderMap() {
 function getCipherKey() {
   const envSecret = (process.env["AUTH_SECRET"] || process.env["GROQ_SETTINGS_SECRET"] || "").trim();
   if (envSecret.length >= 16) {
-    return crypto7.createHash("sha256").update(`prism-prov:${envSecret}`).digest();
+    return crypto6.createHash("sha256").update(`prism-prov:${envSecret}`).digest();
   }
   try {
     if (!fs5.existsSync(DATA_DIR3)) {
@@ -6349,20 +5701,20 @@ function getCipherKey() {
     if (fs5.existsSync(CIPHER_SEED_FILE2)) {
       const existing = fs5.readFileSync(CIPHER_SEED_FILE2, "utf8").trim();
       if (existing.length >= 32) {
-        return crypto7.createHash("sha256").update(existing).digest();
+        return crypto6.createHash("sha256").update(existing).digest();
       }
     }
-    const seed = crypto7.randomBytes(32).toString("hex");
+    const seed = crypto6.randomBytes(32).toString("hex");
     fs5.writeFileSync(CIPHER_SEED_FILE2, seed, { mode: 384 });
-    return crypto7.createHash("sha256").update(seed).digest();
+    return crypto6.createHash("sha256").update(seed).digest();
   } catch {
-    return crypto7.createHash("sha256").update("prism-prov-ephemeral").digest();
+    return crypto6.createHash("sha256").update("prism-prov-ephemeral").digest();
   }
 }
 function encryptSecret(plaintext) {
   const key = getCipherKey();
-  const iv = crypto7.randomBytes(12);
-  const cipher = crypto7.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto6.randomBytes(12);
+  const cipher = crypto6.createCipheriv("aes-256-gcm", key, iv);
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
   return `${iv.toString("base64url")}.${tag.toString("base64url")}.${encrypted.toString("base64url")}`;
@@ -6376,7 +5728,7 @@ function decryptSecret(payload) {
     const iv = Buffer.from(parts[0], "base64url");
     const tag = Buffer.from(parts[1], "base64url");
     const ct = Buffer.from(parts[2], "base64url");
-    const decipher = crypto7.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto6.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(tag);
     const out = Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8").trim();
     return out.length >= 8 ? out : null;
@@ -6774,6 +6126,1032 @@ var init_aiProviderRegistry = __esm({
   }
 });
 
+// server/adminDiagnostics.ts
+import crypto7 from "node:crypto";
+function getCounters() {
+  if (!globalDiag.__prismAdminCounters) {
+    const map = {};
+    for (const p of MANAGED_PROVIDERS) {
+      map[p.id] = {
+        requestCount: 0,
+        failureCount: 0,
+        rateLimitCount: 0,
+        tokensUsed: 0,
+        totalLatencyMs: 0,
+        latencySamples: 0
+      };
+    }
+    globalDiag.__prismAdminCounters = map;
+  }
+  return globalDiag.__prismAdminCounters;
+}
+function getFallbackHistory() {
+  if (!globalDiag.__prismFallbackHistory) {
+    globalDiag.__prismFallbackHistory = [];
+  }
+  return globalDiag.__prismFallbackHistory;
+}
+function getAgentExecutionLogs() {
+  if (!globalDiag.__prismAgentExecutionLogs) {
+    globalDiag.__prismAgentExecutionLogs = [];
+  }
+  return globalDiag.__prismAgentExecutionLogs;
+}
+function recordProviderDiagnosticAttempt(params) {
+  const counters = getCounters()[params.providerId];
+  if (!counters) return;
+  counters.requestCount += 1;
+  if (!params.ok) counters.failureCount += 1;
+  if (params.rateLimited) counters.rateLimitCount += 1;
+  if (typeof params.tokensUsed === "number" && params.tokensUsed > 0) {
+    counters.tokensUsed += params.tokensUsed;
+  }
+  if (typeof params.latencyMs === "number" && params.latencyMs >= 0) {
+    counters.totalLatencyMs += params.latencyMs;
+    counters.latencySamples += 1;
+  }
+}
+function recordFallbackDiagnosticEvent(params) {
+  const list = getFallbackHistory();
+  list.unshift({
+    id: `fb_${crypto7.randomUUID().slice(0, 10)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    fromProvider: params.fromProvider,
+    toProvider: params.toProvider,
+    reason: params.reason.slice(0, 180),
+    purpose: params.purpose.slice(0, 80)
+  });
+  if (list.length > 100) list.length = 100;
+}
+function recordAgentExecutionDiagnosticLog(params) {
+  const list = getAgentExecutionLogs();
+  list.unshift({
+    id: `alog_${crypto7.randomUUID().slice(0, 10)}`,
+    runId: params.runId,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    agent: params.agent,
+    status: params.status,
+    durationMs: params.durationMs,
+    providerUsed: params.providerUsed,
+    modelUsed: params.modelUsed,
+    tokensUsed: params.tokensUsed,
+    findingsCount: params.findingsCount,
+    fallbackUsed: params.fallbackUsed,
+    note: params.note.slice(0, 220)
+  });
+  if (list.length > 120) list.length = 120;
+}
+async function getAdminDiagnosticsSnapshot() {
+  const publicProviders = await listManagedProvidersPublic();
+  const counters = getCounters();
+  const providers = publicProviders.map((p) => {
+    const c = counters[p.id] || {
+      requestCount: 0,
+      failureCount: 0,
+      rateLimitCount: 0,
+      tokensUsed: 0,
+      totalLatencyMs: 0,
+      latencySamples: 0
+    };
+    return {
+      id: p.id,
+      name: p.name,
+      roleLabel: p.roleLabel,
+      model: p.model,
+      enabled: p.enabled,
+      configured: p.configured,
+      status: p.status,
+      requestCount: c.requestCount,
+      failureCount: c.failureCount,
+      rateLimitCount: c.rateLimitCount,
+      tokensUsed: c.tokensUsed,
+      lastLatencyMs: p.lastLatencyMs,
+      avgLatencyMs: c.latencySamples > 0 ? Math.round(c.totalLatencyMs / c.latencySamples) : p.lastLatencyMs,
+      lastError: p.lastError,
+      updatedAt: p.updatedAt
+    };
+  });
+  const fallbackHistory = [...getFallbackHistory()];
+  const agentExecutionLogs = [...getAgentExecutionLogs()];
+  const totalRequests = providers.reduce((sum, p) => sum + p.requestCount, 0);
+  const totalFailures = providers.reduce((sum, p) => sum + p.failureCount, 0);
+  const totalRateLimits = providers.reduce((sum, p) => sum + p.rateLimitCount, 0);
+  const totalTokens = providers.reduce((sum, p) => sum + p.tokensUsed, 0);
+  const configuredProviders = providers.filter((p) => p.configured && p.enabled).length;
+  const healthyProviders = providers.filter(
+    (p) => p.configured && p.enabled && (p.status === "connected" || p.status === "ready")
+  ).length;
+  return {
+    generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    summary: {
+      totalRequests,
+      totalFailures,
+      totalRateLimits,
+      totalFallbacks: fallbackHistory.length,
+      totalTokens,
+      configuredProviders,
+      healthyProviders
+    },
+    providers,
+    fallbackHistory,
+    agentExecutionLogs
+  };
+}
+var globalDiag;
+var init_adminDiagnostics = __esm({
+  "server/adminDiagnostics.ts"() {
+    init_aiProviderRegistry();
+    globalDiag = globalThis;
+  }
+});
+
+// server/teamUtils.ts
+import crypto8 from "node:crypto";
+import fs6 from "node:fs";
+import path6 from "node:path";
+import { unzipSync as unzipSync2 } from "fflate";
+function isValidTeamMemberKey(value) {
+  return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
+}
+function isValidTeamSubfolder(value) {
+  return typeof value === "string" && TEAM_SUBFOLDERS.includes(value);
+}
+function getMemberMeta(key) {
+  return TEAM_MEMBERS.find((m) => m.key === key) || TEAM_MEMBERS[0];
+}
+function buildMemberFolderPath(memberKey, subfolder) {
+  const meta = getMemberMeta(memberKey);
+  return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
+}
+function makeTeamId(prefix) {
+  return `${prefix}_${Date.now().toString(36)}_${crypto8.randomBytes(6).toString("hex")}`;
+}
+function sanitizeFileName(rawName, fallback = "document.md") {
+  const base = path6.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
+  return trimmed || fallback;
+}
+function sanitizePrUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+    if (!parsed.hostname.includes(".")) return null;
+    return parsed.toString().slice(0, 400);
+  } catch {
+    return null;
+  }
+}
+function redactSecretsInText(input) {
+  let redactedCount = 0;
+  let text2 = input;
+  const applyReplace = (regex, replacement) => {
+    text2 = text2.replace(regex, (...args) => {
+      redactedCount += 1;
+      if (typeof replacement === "function") {
+        return replacement(...args);
+      }
+      return replacement;
+    });
+  };
+  applyReplace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    "[REDACTED_PRIVATE_KEY]"
+  );
+  applyReplace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED_GOOGLE_API_KEY]");
+  applyReplace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
+  applyReplace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
+  applyReplace(
+    /\b(?:sk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9\-_]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
+    "[REDACTED_API_KEY]"
+  );
+  applyReplace(/\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*/gi, "Bearer [REDACTED_TOKEN]");
+  applyReplace(
+    /\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/([^:\s/]+):([^@\s]+)@/gi,
+    (_m, proto) => `${proto}://[REDACTED_CREDENTIALS]@`
+  );
+  applyReplace(
+    /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?secret|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(['"]?)([^\s'",;}{)\]]{6,})\3/gi,
+    (_m, keyName, sep, quote) => `${keyName}${sep}${quote}[REDACTED]${quote}`
+  );
+  return { text: text2, redactedCount };
+}
+function getTeamFilesystemBaseDir() {
+  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel6 ? path6.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path6.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+}
+function getTeamBlobDir() {
+  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
+  return isVercel6 ? "/tmp/prism-ai-data/team-blobs" : path6.resolve(process.cwd(), ".data", "prism-team-blobs");
+}
+function ensureTeamDirectoryStructure() {
+  const rootDir = getTeamFilesystemBaseDir();
+  try {
+    if (!fs6.existsSync(rootDir)) {
+      fs6.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    }
+    for (const member of TEAM_MEMBERS) {
+      const memberDir = path6.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path6.sep)) continue;
+      if (!fs6.existsSync(memberDir)) {
+        fs6.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      }
+      for (const sub of TEAM_SUBFOLDERS) {
+        const subDir = path6.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path6.sep)) continue;
+        if (!fs6.existsSync(subDir)) {
+          fs6.mkdirSync(subDir, { recursive: true, mode: 488 });
+        }
+      }
+    }
+  } catch {
+  }
+  return rootDir;
+}
+function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
+  try {
+    const rootDir = ensureTeamDirectoryStructure();
+    const meta = getMemberMeta(memberKey);
+    const targetDir = path6.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path6.sep)) return;
+    const safeFile = sanitizeFileName(fileName);
+    const targetPath = path6.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path6.sep)) return;
+    fs6.writeFileSync(targetPath, data, { mode: 416 });
+  } catch {
+  }
+}
+function mirrorPromptArchiveToDisk(record) {
+  const safeExcerpt = record.responseExcerpt ? redactSecretsInText(record.responseExcerpt).text : "";
+  const md = [
+    `# Prompt Archive: ${record.id}`,
+    "",
+    `- **Member:** ${record.userName}`,
+    `- **Folder:** \`${record.folderPath}\``,
+    `- **Timestamp:** ${record.createdAt}`,
+    `- **Provider / Model:** ${record.provider} \xB7 \`${record.model}\``,
+    ...record.switchedFromModel ? [`- **Fallback Switched From:** \`${record.switchedFromModel}\``] : [],
+    `- **Status:** ${record.executionStatus}`,
+    `- **Project ID:** ${record.projectId || "None"}`,
+    `- **Task ID:** ${record.taskId || "None"}`,
+    `- **Duration:** ${record.durationMs != null ? `${record.durationMs}ms` : "N/A"}`,
+    `- **Tokens Used:** ${record.tokensUsed != null ? record.tokensUsed : "N/A"}`,
+    `- **Origin:** ${record.origin}`,
+    "",
+    "## Submitted Prompt",
+    "",
+    record.promptText,
+    "",
+    ...safeExcerpt ? ["## Response Reference", "", safeExcerpt, ""] : [],
+    ...record.errorMessage ? ["## Error", "", record.errorMessage, ""] : []
+  ].join("\n");
+  mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
+}
+function detectAllowedDocType(fileName, buffer) {
+  const ext = path6.extname(fileName).toLowerCase();
+  if (ext === ".pdf") {
+    if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
+      return null;
+    }
+    return { docType: "pdf", mimeType: "application/pdf" };
+  }
+  if (ext === ".docx") {
+    if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
+      return null;
+    }
+    return {
+      docType: "docx",
+      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    };
+  }
+  if (ext === ".md" || ext === ".markdown") {
+    return { docType: "markdown", mimeType: "text/markdown; charset=utf-8" };
+  }
+  if (ext === ".txt") {
+    return { docType: "txt", mimeType: "text/plain; charset=utf-8" };
+  }
+  return null;
+}
+function extractPreviewTextFromUpload(docType, buffer) {
+  if (docType === "markdown" || docType === "txt") {
+    return buffer.toString("utf8").slice(0, 1e5);
+  }
+  if (docType === "docx") {
+    try {
+      const files = unzipSync2(new Uint8Array(buffer));
+      const docXml = files["word/document.xml"];
+      if (docXml) {
+        const xml = Buffer.from(docXml).toString("utf8");
+        const extracted = xml.replace(/<\/w:p>/g, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\n{3,}/g, "\n\n").trim();
+        if (extracted) return extracted.slice(0, 1e5);
+      }
+    } catch {
+    }
+    return "Binary DOCX document uploaded. Use Download to inspect formatted document.";
+  }
+  return "PDF document uploaded. Use Download to inspect original PDF.";
+}
+var TEAM_MEMBERS, TEAM_SUBFOLDERS, TEAM_DOCS_ROOT_NAME, MAX_UPLOAD_BYTES;
+var init_teamUtils = __esm({
+  "server/teamUtils.ts"() {
+    TEAM_MEMBERS = [
+      {
+        key: "priyatham",
+        folderName: "Priyatham",
+        displayName: "Priyatham",
+        code: "P4",
+        role: "super_admin",
+        scopeSummary: "Super Admin \xB7 Architecture, Backend, Database, Security & Final Approvals"
+      },
+      {
+        key: "sujith",
+        folderName: "Sujith",
+        displayName: "Sujith",
+        code: "P1",
+        role: "member",
+        scopeSummary: "Person 1 (P1) \xB7 Intro Experience & Authentication Frontend"
+      },
+      {
+        key: "avinash",
+        folderName: "Avinash",
+        displayName: "Avinash",
+        code: "P2",
+        role: "member",
+        scopeSummary: "Person 2 (P2) \xB7 Main Frontend & Application Interface"
+      },
+      {
+        key: "vikas",
+        folderName: "Vikas",
+        displayName: "Vikas",
+        code: "P3",
+        role: "member",
+        scopeSummary: "Person 3 (P3) \xB7 AI Engine, Code Tools & Backend Processing"
+      }
+    ];
+    TEAM_SUBFOLDERS = [
+      "Documentation",
+      "Prompts",
+      "Tasks",
+      "Progress_Reports",
+      "Implementation_Reports",
+      "Submissions",
+      "Meeting_Notes"
+    ];
+    TEAM_DOCS_ROOT_NAME = "PRISM_AI_TEAM_DOCUMENTATION";
+    MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
+  }
+});
+
+// server/staticAnalyzers.ts
+function redactSecretSnippet(line) {
+  return line.replace(
+    /(AIza|ghp_|github_pat_|sk-)([A-Za-z0-9_-]{6})[A-Za-z0-9_-]+/g,
+    "$1$2***REDACTED***"
+  );
+}
+function runStaticAnalyzers(files, agentFilter) {
+  const results = [];
+  for (const file of files) {
+    const lines = file.content.split("\n");
+    const isCodeLang = ["typescript", "javascript", "python", "go", "java", "php", "ruby", "csharp", "cpp", "sql"].includes(
+      file.language
+    );
+    for (let idx = 0; idx < lines.length; idx++) {
+      const rawLine = lines[idx];
+      const trimmed = rawLine.trim();
+      if (!trimmed || trimmed.startsWith("//") || trimmed.startsWith("*") || trimmed.startsWith("#")) {
+        continue;
+      }
+      for (const rule of REGEX_RULES) {
+        if (agentFilter && rule.agent !== agentFilter) continue;
+        if (rule.languages && !rule.languages.includes(file.language)) continue;
+        if (rule.excludeFiles && rule.excludeFiles.test(file.path)) continue;
+        if (rule.pattern.test(rawLine)) {
+          if (rule.ruleId === "QUAL-004" && /(?:==|!=)\s*null\b/.test(rawLine)) continue;
+          if (rule.ruleId === "QUAL-003" && /^\s*(?:declare\s+)?var\s+__[A-Za-z0-9_]+\s*:/.test(rawLine)) continue;
+          const evidenceLine = rule.redactMatch ? redactSecretSnippet(trimmed) : trimmed;
+          results.push({
+            agent: rule.agent,
+            ruleId: rule.ruleId,
+            category: rule.category,
+            title: rule.title,
+            file: file.path,
+            lineStart: idx + 1,
+            lineEnd: idx + 1,
+            evidence: evidenceLine.slice(0, 220),
+            explanation: rule.explanation,
+            severity: rule.severity,
+            confidence: rule.confidence,
+            suggestedFix: rule.suggestedFix
+          });
+        }
+      }
+    }
+    if (!isCodeLang) continue;
+    if (!agentFilter || agentFilter === "performance") {
+      const loopHeaderRe = /^\s*(?:for\s*\(|while\s*\(|[A-Za-z0-9_$.]+\.(?:forEach|map|filter)\s*\()/;
+      let braceDepth = 0;
+      const loopDepthStack = [];
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const opens = (line.match(/\{/g) || []).length;
+        const closes = (line.match(/\}/g) || []).length;
+        if (loopHeaderRe.test(line)) {
+          if (loopDepthStack.length >= 1) {
+            results.push({
+              agent: "performance",
+              ruleId: "PERF-005",
+              category: "Algorithmic Complexity",
+              title: "Nested iteration loop may degrade to quadratic time",
+              file: file.path,
+              lineStart: idx + 1,
+              lineEnd: Math.min(lines.length, idx + 4),
+              evidence: line.trim().slice(0, 220),
+              explanation: "An inner loop or `.forEach`/`.map` inside an outer loop scales quadratically O(n*m) as input collections grow.",
+              severity: "medium",
+              confidence: 0.78,
+              suggestedFix: "Pre-index the inner lookup array into a `Map` or `Set` to reduce lookup complexity to O(n + m)."
+            });
+          }
+          loopDepthStack.push(braceDepth + Math.max(1, opens));
+        } else if (loopDepthStack.length > 0 && /\bawait\s+[^;]*(?:fetch|axios|query|find|select|get|post)\b/i.test(line)) {
+          results.push({
+            agent: "performance",
+            ruleId: "PERF-006",
+            category: "Sequential Network / DB I/O",
+            title: "Awaited I/O call inside loop causes N+1 latency",
+            file: file.path,
+            lineStart: idx + 1,
+            lineEnd: idx + 1,
+            evidence: line.trim().slice(0, 220),
+            explanation: "Awaiting network or database calls sequentially inside a loop multiplies total response time by item count.",
+            severity: "high",
+            confidence: 0.84,
+            suggestedFix: "Batch items into a single query or execute bounded concurrent batches with `Promise.all`."
+          });
+        }
+        braceDepth += opens - closes;
+        while (loopDepthStack.length > 0 && braceDepth < loopDepthStack[loopDepthStack.length - 1]) {
+          loopDepthStack.pop();
+        }
+      }
+    }
+    if (!agentFilter || agentFilter === "quality") {
+      const fnStartRe = /^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z0-9_$]+)|(?:const|let)\s+([A-Za-z0-9_$]+)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>\s*\{/;
+      let activeFn = null;
+      let depth = 0;
+      for (let idx = 0; idx < lines.length; idx++) {
+        const line = lines[idx];
+        const opens = (line.match(/\{/g) || []).length;
+        const closes = (line.match(/\}/g) || []).length;
+        const m = fnStartRe.exec(line);
+        if (m && !activeFn && opens > 0) {
+          activeFn = {
+            name: m[1] || m[2] || "anonymous",
+            startLine: idx + 1,
+            braceFloor: depth
+          };
+        }
+        depth += opens - closes;
+        if (activeFn && depth <= activeFn.braceFloor) {
+          const span = idx + 1 - activeFn.startLine;
+          if (span > 85) {
+            results.push({
+              agent: "quality",
+              ruleId: "QUAL-005",
+              category: "Function Complexity",
+              title: `Oversized function \`${activeFn.name}\` (${span} lines)`,
+              file: file.path,
+              lineStart: activeFn.startLine,
+              lineEnd: Math.min(lines.length, activeFn.startLine + 6),
+              evidence: lines[activeFn.startLine - 1]?.trim().slice(0, 220) || activeFn.name,
+              explanation: `Function \`${activeFn.name}\` spans ${span} lines, making control flow harder to test, review, and maintain.`,
+              severity: span > 150 ? "high" : "medium",
+              confidence: 0.81,
+              suggestedFix: "Decompose into cohesive single-purpose helpers with early returns."
+            });
+          }
+          activeFn = null;
+        }
+      }
+      const windowHashes = /* @__PURE__ */ new Map();
+      const normLines = lines.map((l) => l.trim().replace(/\s+/g, " "));
+      for (let idx = 0; idx <= normLines.length - 4; idx++) {
+        const chunk = normLines.slice(idx, idx + 4);
+        if (chunk.some((c) => c.length < 14 || c.startsWith("import ") || c === "{" || c === "}")) {
+          continue;
+        }
+        const key = chunk.join("\n");
+        const firstLine = windowHashes.get(key);
+        if (firstLine !== void 0 && idx + 1 - firstLine >= 5) {
+          results.push({
+            agent: "quality",
+            ruleId: "QUAL-006",
+            category: "Duplicate Logic",
+            title: "Repeated 4-line code block detected in file",
+            file: file.path,
+            lineStart: idx + 1,
+            lineEnd: idx + 4,
+            evidence: `${lines[idx].trim()} ... (mirrors lines ${firstLine}-${firstLine + 3})`.slice(0, 220),
+            explanation: `Lines ${idx + 1}-${idx + 4} duplicate the exact logic starting at line ${firstLine}, increasing drift risk when fixing bugs.`,
+            severity: "medium",
+            confidence: 0.83,
+            suggestedFix: "Extract a shared helper function or parameterize a shared loop."
+          });
+          idx += 3;
+        } else if (firstLine === void 0) {
+          windowHashes.set(key, idx + 1);
+        }
+      }
+    }
+  }
+  return results;
+}
+var REGEX_RULES;
+var init_staticAnalyzers = __esm({
+  "server/staticAnalyzers.ts"() {
+    REGEX_RULES = [
+      // ---------------------------- SECURITY AGENT ----------------------------
+      {
+        agent: "security",
+        ruleId: "SEC-001",
+        category: "Exposed Credentials",
+        title: "Potential hardcoded API key, token, or private key literal",
+        severity: "critical",
+        confidence: 0.94,
+        pattern: /(?:AIza[0-9A-Za-z_-]{20,}|ghp_[0-9A-Za-z]{20,}|github_pat_[0-9A-Za-z_]{20,}|sk-[A-Za-z0-9]{20,}|-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----)/,
+        redactMatch: true,
+        explanation: "A secret token or private key pattern appears verbatim in source code, which risks credential leakage across repositories and client bundles.",
+        suggestedFix: "Move secrets to server-side environment variables and revoke/rotate the exposed credential immediately."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-002",
+        category: "Credential Handling",
+        title: "Hardcoded password or secret assignment detected",
+        severity: "high",
+        confidence: 0.82,
+        pattern: /\b(?:password|passwd|apiSecret|clientSecret|jwtSecret|dbPassword)\s*[:=]\s*['"`][^'"`\s]{6,}['"`]/i,
+        excludeFiles: /(?:\.test\.|\.spec\.|mock|fixture|example)/i,
+        redactMatch: true,
+        explanation: "Hardcoding non-empty passwords or signing secrets in source files violates secret management best practices.",
+        suggestedFix: "Read secrets from process.env at runtime on the server and keep only placeholder names in config templates."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-003",
+        category: "Command Injection",
+        title: "Dynamic command or shell execution pattern",
+        severity: "critical",
+        confidence: 0.89,
+        pattern: /\b(?:execSync|exec|os\.system|subprocess\.(?:run|Popen|call))\s*\([^)]*(?:\$\{|\+|f['"]|shell\s*[:=]\s*true)/i,
+        explanation: "Constructing shell commands with interpolated input or `shell: true` allows attackers to inject arbitrary OS commands.",
+        suggestedFix: "Use parameterized argument arrays with `execFile`/`spawn` (`shell: false`) or strict allowlists instead of shell strings."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-004",
+        category: "SQL Injection",
+        title: "String-interpolated SQL query construction",
+        severity: "critical",
+        confidence: 0.87,
+        pattern: /(?:\.(?:query|execute|raw)\s*\(\s*(?:`[^`]*\$\{|['"][^'"]*['"]\s*\+)|(?:`[^`]*(?:SELECT\b[^;\n]+\bFROM|INSERT\s+INTO|UPDATE\s+[A-Za-z_][A-Za-z0-9_]*\s+SET|DELETE\s+FROM)[^`]*\$\{))/i,
+        explanation: "Interpolating variables directly into SQL query strings enables SQL injection attacks and unauthorized data access.",
+        suggestedFix: "Use parameterized placeholders ($1, ?) or a query builder / ORM bound parameters."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-005",
+        category: "XSS Vulnerability",
+        title: "Unsafe raw HTML injection sink",
+        severity: "high",
+        confidence: 0.86,
+        pattern: /(?:dangerouslySetInnerHTML\s*=|\.innerHTML\s*=|\bdocument\.write\s*\()/,
+        explanation: "Writing unescaped HTML directly into the DOM opens Cross-Site Scripting (XSS) execution vectors if any user data reaches the sink.",
+        suggestedFix: "Render structured JSX/textContent or sanitize untrusted HTML strictly (e.g. DOMPurify) before mounting."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-006",
+        category: "Code Injection",
+        title: "Dynamic code evaluation (`eval` / `new Function`)",
+        severity: "high",
+        confidence: 0.9,
+        pattern: /\b(?:eval\s*\(|new\s+Function\s*\()/,
+        explanation: "Evaluating dynamic strings as executable JavaScript bypasses CSP protections and creates remote code execution risk.",
+        suggestedFix: "Replace `eval`/`new Function` with safe JSON parsing, explicit lookup maps, or a sandboxed expression evaluator."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-007",
+        category: "Path Traversal",
+        title: "Filesystem read/path construction directly from request input",
+        severity: "high",
+        confidence: 0.82,
+        pattern: /(?:readFile|readFileSync|createReadStream|sendFile|path\.(?:join|resolve))\s*\([^)]*(?:req\.(?:params|query|body)|request\.|url\.searchParams)/,
+        explanation: "Passing unvalidated request values directly into filesystem paths allows `../` traversal outside the intended directory.",
+        suggestedFix: "Resolve the path and assert `resolved.startsWith(allowedBaseDir + path.sep)` after rejecting `..` and null bytes."
+      },
+      {
+        agent: "security",
+        ruleId: "SEC-008",
+        category: "Weak Cryptography",
+        title: "Insecure legacy hash or non-cryptographic randomness for security",
+        severity: "medium",
+        confidence: 0.78,
+        pattern: /(?:createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)|hashlib\.(?:md5|sha1)\()/,
+        explanation: "MD5 and SHA-1 are collision-vulnerable and unsuitable for password hashing, signatures, or security tokens.",
+        suggestedFix: "Use SHA-256/SHA-512 for integrity digests and scrypt/argon2/bcrypt for password derivation."
+      },
+      // -------------------------- PERFORMANCE AGENT ---------------------------
+      {
+        agent: "performance",
+        ruleId: "PERF-001",
+        category: "Blocking I/O",
+        title: "Synchronous filesystem or crypto call may block event loop",
+        severity: "high",
+        confidence: 0.85,
+        pattern: /\b(?:fs\.)?(?:readFileSync|writeFileSync|readdirSync|statSync|pbkdf2Sync|scryptSync)\s*\(/,
+        explanation: "Synchronous I/O or key derivation halts the Node.js event loop and stalls concurrent requests under load.",
+        suggestedFix: "Prefer async `fs/promises` or async crypto variants outside one-time startup paths."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-002",
+        category: "Expensive Serialization",
+        title: "Deep clone via `JSON.parse(JSON.stringify(...))`",
+        severity: "medium",
+        confidence: 0.82,
+        pattern: /JSON\.parse\s*\(\s*JSON\.stringify\s*\(/,
+        explanation: "Repeated full serialize+parse cloning blocks the main thread and allocates unnecessary intermediate strings/objects.",
+        suggestedFix: "Use `structuredClone(...)` or targeted immutable shallow updates."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-003",
+        category: "Query Efficiency",
+        title: "Unbounded SQL `SELECT *` query detected",
+        severity: "medium",
+        confidence: 0.77,
+        pattern: /\bSELECT\s+\*\s+FROM\b(?![^;\n]*\bLIMIT\b)/i,
+        explanation: "Fetching all columns without explicit projection or `LIMIT` increases database I/O, network payload, and memory pressure.",
+        suggestedFix: "Select only required columns explicitly and apply `LIMIT` / cursor pagination."
+      },
+      {
+        agent: "performance",
+        ruleId: "PERF-004",
+        category: "Rendering / Layout",
+        title: "DOM layout measurement inside UI/animation code (`getBoundingClientRect` / `offsetWidth`)",
+        severity: "medium",
+        confidence: 0.74,
+        pattern: /\b(?:getBoundingClientRect|getComputedStyle|offsetWidth|offsetHeight|scrollHeight)\b/,
+        explanation: "Interleaving layout reads with style writes in render/animation callbacks causes forced synchronous reflows and frame drops.",
+        suggestedFix: "Cache element geometry on mount and update only in debounced `resize` observers or ResizeObserver."
+      },
+      // -------------------------- CODE QUALITY AGENT --------------------------
+      {
+        agent: "quality",
+        ruleId: "QUAL-001",
+        category: "Error Handling",
+        title: "Silent empty `catch` block swallows runtime exceptions",
+        severity: "medium",
+        confidence: 0.88,
+        pattern: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*(?:\/\/[^\n]*)?\s*\}/,
+        explanation: "Swallowing exceptions silently hides bugs and makes failures impossible to diagnose in production.",
+        suggestedFix: "Log actionable context, handle the expected error explicitly, or rethrow if recovery is unsafe."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-002",
+        category: "Type Safety",
+        title: "Explicit `any` type weakens compile-time safety",
+        severity: "medium",
+        confidence: 0.76,
+        languages: ["typescript"],
+        pattern: /(?:[:<]\s*any\b|\bas\s+any\b)/,
+        explanation: "Using `any` disables TypeScript checks around the expression and lets shape mismatches pass silently into runtime.",
+        suggestedFix: "Replace `any` with `unknown` + type narrowing or a concrete shared interface."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-003",
+        category: "Code Hygiene",
+        title: "Leftover `console.log` debug call or `var` declaration",
+        severity: "low",
+        confidence: 0.75,
+        pattern: /(?:\bconsole\.log\s*\(|\bvar\s+[A-Za-z_$])/,
+        explanation: "Debug logging and function-scoped `var` clutter production output or risk subtle hoisting bugs.",
+        suggestedFix: "Use `const`/`let` cleanly and remove leftover `console.log` debugging or replace with structured logging."
+      },
+      {
+        agent: "quality",
+        ruleId: "QUAL-004",
+        category: "Maintainability",
+        title: "Loose equality (`==` / `!=`) instead of strict equality",
+        severity: "low",
+        confidence: 0.78,
+        languages: ["typescript", "javascript"],
+        pattern: /[^=!><](?:==|!=)[^=]/,
+        explanation: "Abstract equality performs implicit type coercion, which often causes surprising truthy/string comparisons.",
+        suggestedFix: "Use strict `===` or `!==` comparisons (except explicit `== null` when intentionally checking both null and undefined)."
+      }
+    ];
+  }
+});
+
+// server/review/contextEngine.ts
+import path7 from "node:path";
+function normalizeRepoPath(p) {
+  return p.replace(/\\/g, "/").replace(/^\.\//, "");
+}
+function extractImports(content, language) {
+  const imports = /* @__PURE__ */ new Set();
+  const lang = language.toLowerCase();
+  if (lang === "typescript" || lang === "javascript" || lang === "tsx" || lang === "jsx") {
+    const esm = content.matchAll(/(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"]([^'"]+)['"]/g);
+    for (const m of esm) {
+      if (m[1]) imports.add(m[1]);
+    }
+    const req = content.matchAll(/\brequire\(\s*['"]([^'"]+)['"]\s*\)/g);
+    for (const m of req) {
+      if (m[1]) imports.add(m[1]);
+    }
+  } else if (lang === "python") {
+    const pyFrom = content.matchAll(/^\s*from\s+([a-zA-Z0-9_.]+)\s+import\b/gm);
+    for (const m of pyFrom) {
+      if (m[1]) imports.add(m[1]);
+    }
+    const pyImp = content.matchAll(/^\s*import\s+([a-zA-Z0-9_.]+)/gm);
+    for (const m of pyImp) {
+      if (m[1]) imports.add(m[1]);
+    }
+  } else if (lang === "go") {
+    const goImp = content.matchAll(/^\s*"([^"]+)"/gm);
+    for (const m of goImp) {
+      if (m[1]) imports.add(m[1]);
+    }
+  }
+  return Array.from(imports).slice(0, 30);
+}
+function resolveRelativeImport(fromPath, specifier, knownPaths) {
+  if (!specifier.startsWith(".")) return null;
+  const baseDir = path7.posix.dirname(normalizeRepoPath(fromPath));
+  const rawTarget = normalizeRepoPath(path7.posix.join(baseDir, specifier));
+  const candidates = [
+    rawTarget,
+    `${rawTarget}.ts`,
+    `${rawTarget}.tsx`,
+    `${rawTarget}.js`,
+    `${rawTarget}.jsx`,
+    `${rawTarget}.py`,
+    `${rawTarget}/index.ts`,
+    `${rawTarget}/index.tsx`,
+    `${rawTarget}/index.js`
+  ];
+  for (const cand of candidates) {
+    if (knownPaths.has(cand)) return cand;
+  }
+  const stripped = rawTarget.replace(/\.(js|jsx|mjs|cjs)$/, "");
+  for (const ext of [".ts", ".tsx", ".js", ".jsx"]) {
+    if (knownPaths.has(`${stripped}${ext}`)) return `${stripped}${ext}`;
+  }
+  return null;
+}
+function extractSymbols(content, language) {
+  const symbols = /* @__PURE__ */ new Set();
+  const lang = language.toLowerCase();
+  if (lang === "typescript" || lang === "javascript" || lang === "tsx" || lang === "jsx") {
+    const fnMatches = content.matchAll(
+      /\b(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)/g
+    );
+    for (const m of fnMatches) if (m[1]) symbols.add(m[1]);
+    const clsMatches = content.matchAll(/\b(?:export\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/g);
+    for (const m of clsMatches) if (m[1]) symbols.add(m[1]);
+    const arrowMatches = content.matchAll(
+      /\b(?:export\s+)?const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?\(/g
+    );
+    for (const m of arrowMatches) if (m[1]) symbols.add(m[1]);
+  } else if (lang === "python") {
+    const pyDef = content.matchAll(/^\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/gm);
+    for (const m of pyDef) if (m[1]) symbols.add(m[1]);
+    const pyCls = content.matchAll(/^\s*class\s+([A-Za-z_][A-Za-z0-9_]*)/gm);
+    for (const m of pyCls) if (m[1]) symbols.add(m[1]);
+  } else if (lang === "go") {
+    const goFn = content.matchAll(/^\s*func\s+(?:\([^)]+\)\s*)?([A-Za-z_][A-Za-z0-9_]*)/gm);
+    for (const m of goFn) if (m[1]) symbols.add(m[1]);
+  }
+  return Array.from(symbols).slice(0, 25);
+}
+function detectSignals(content) {
+  const securitySignals = [];
+  const performanceSignals = [];
+  const qualitySignals = [];
+  if (/\b(?:SELECT|INSERT|UPDATE|DELETE)\b|\bquery\s*\(|\bexecute\s*\(/i.test(content)) {
+    securitySignals.push("database_query");
+    performanceSignals.push("database_query");
+  }
+  if (/\b(?:auth|login|token|jwt|session|password|secret|cookie|rbac|admin|permission)\b/i.test(content)) {
+    securitySignals.push("auth_or_secrets");
+  }
+  if (/\b(?:exec|execSync|spawn|subprocess|eval|Function|innerHTML|dangerouslySetInnerHTML)\b/.test(content)) {
+    securitySignals.push("dynamic_execution_or_dom_sink");
+  }
+  if (/\b(?:req\.body|req\.query|req\.params|request\.json|fetch\(|axios\.)\b/.test(content)) {
+    securitySignals.push("external_input_or_network");
+    performanceSignals.push("network_io");
+  }
+  if (/\bfor\s*\(|\bwhile\s*\(|\.forEach\(|\.map\(|\.reduce\(/.test(content)) {
+    performanceSignals.push("iteration_or_loop");
+  }
+  if (/\b(?:addEventListener|setInterval|setTimeout|new\s+Map|new\s+Set|readFileSync|writeFileSync)\b/.test(content)) {
+    performanceSignals.push("resource_or_sync_io");
+  }
+  if (/\bcatch\s*\([^)]*\)\s*\{\s*\}|except\s*:\s*pass|\bany\b|TODO|FIXME/.test(content)) {
+    qualitySignals.push("error_handling_or_typing");
+  }
+  if (content.split("\n").length > 220) {
+    qualitySignals.push("large_module");
+  }
+  return { securitySignals, performanceSignals, qualitySignals };
+}
+function buildWorkspaceAnalysisContext(files, selectedPaths) {
+  const pool = selectedPaths?.length ? files.filter((f) => selectedPaths.includes(f.path)) : files;
+  const knownPaths = new Set(pool.map((f) => normalizeRepoPath(f.path)));
+  const fileMetadata = /* @__PURE__ */ new Map();
+  const dependencyGraph = [];
+  const reverseDependencyMap = /* @__PURE__ */ new Map();
+  const languageSet = /* @__PURE__ */ new Set();
+  const moduleSet = /* @__PURE__ */ new Set();
+  const testFiles = [];
+  for (const file of pool) {
+    const normPath = normalizeRepoPath(file.path);
+    const lang = file.language || "text";
+    if (lang && lang !== "text" && lang !== "markdown") {
+      languageSet.add(lang);
+    }
+    const topDir = normPath.includes("/") ? normPath.split("/")[0] : "root";
+    moduleSet.add(topDir);
+    const isTestFile = TEST_FILE_PATTERN.test(normPath);
+    if (isTestFile) testFiles.push(file);
+    const imports = extractImports(file.content, lang);
+    const resolvedDependencies = [];
+    for (const imp of imports) {
+      const target = resolveRelativeImport(normPath, imp, knownPaths);
+      if (target && target !== normPath) {
+        resolvedDependencies.push(target);
+        dependencyGraph.push({ from: normPath, to: target });
+        const rev = reverseDependencyMap.get(target) || [];
+        rev.push(normPath);
+        reverseDependencyMap.set(target, rev);
+      }
+    }
+    const symbols = extractSymbols(file.content, lang);
+    const { securitySignals, performanceSignals, qualitySignals } = detectSignals(file.content);
+    fileMetadata.set(file.path, {
+      path: file.path,
+      language: lang,
+      lines: file.lines || file.content.split("\n").length,
+      isTestFile,
+      isChanged: file.status === "added" || file.status === "modified",
+      imports,
+      resolvedDependencies,
+      symbols,
+      securitySignals,
+      performanceSignals,
+      qualitySignals
+    });
+  }
+  return {
+    summary: {
+      detectedLanguages: Array.from(languageSet).slice(0, 12),
+      totalFiles: files.length,
+      selectedFiles: pool.length,
+      dependencyEdges: dependencyGraph.length,
+      testFilesCount: testFiles.length,
+      modules: Array.from(moduleSet).slice(0, 16)
+    },
+    fileMetadata,
+    dependencyGraph,
+    reverseDependencyMap,
+    testFiles,
+    allFiles: pool
+  };
+}
+function buildNumberedCodeBlock(files, charBudget = 32e3) {
+  const chunks = [];
+  let remaining = charBudget;
+  for (const file of files) {
+    if (remaining <= 500) break;
+    const numberedLines = file.content.split("\n").slice(0, 280).map((line, idx) => `${idx + 1}: ${line}`).join("\n");
+    const header = `=== FILE: ${file.path} (${file.language}, ${file.lines} lines, status=${file.status || "unchanged"}) ===`;
+    const patchNote = file.patch ? `--- Diff Patch ---
+${file.patch.slice(0, 2400)}
+--- Source ---` : "";
+    const block = [header, patchNote, numberedLines].filter(Boolean).join("\n");
+    const clipped = block.slice(0, Math.min(block.length, remaining));
+    chunks.push(clipped);
+    remaining -= clipped.length + 4;
+  }
+  return chunks.join("\n\n");
+}
+function buildBoundedAgentContext(params) {
+  const maxFiles = params.maxFiles ?? 16;
+  const staticHitFiles = new Set(params.staticHits.map((h) => h.file));
+  const scored = params.workspace.allFiles.filter((f) => {
+    const lower = f.path.toLowerCase();
+    if (lower.endsWith("package-lock.json") || lower.endsWith("bun.lock")) return false;
+    if (params.agent !== "security" && lower.endsWith(".json")) return false;
+    return true;
+  }).map((file) => {
+    const meta = params.workspace.fileMetadata.get(file.path);
+    let score = 0;
+    if (meta?.isChanged) score += 25;
+    if (staticHitFiles.has(file.path)) score += 30;
+    if (meta?.isTestFile) score -= params.agent === "quality" ? 2 : 12;
+    if (params.agent === "security") {
+      score += (meta?.securitySignals.length || 0) * 18;
+      if (/auth|login|security|middleware|route|server|api|db|sql|env|package\.json/i.test(file.path)) {
+        score += 14;
+      }
+    } else if (params.agent === "performance") {
+      score += (meta?.performanceSignals.length || 0) * 18;
+      if (/worker|query|store|db|engine|loop|cache|fetch|service|hook/i.test(file.path)) {
+        score += 12;
+      }
+    } else {
+      score += (meta?.qualitySignals.length || 0) * 15;
+      score += Math.min(12, (meta?.symbols.length || 0) * 2);
+    }
+    return { file, meta, score };
+  }).sort((a, b) => b.score - a.score || a.file.path.localeCompare(b.file.path));
+  const selected = scored.slice(0, maxFiles).map((item) => item.file);
+  const selectedSet = new Set(selected.map((f) => f.path));
+  const astDigest = [];
+  const dependencyDigest = [];
+  for (const file of selected) {
+    const meta = params.workspace.fileMetadata.get(file.path);
+    if (!meta) continue;
+    if (meta.symbols.length > 0) {
+      astDigest.push(`${file.path} (${meta.language}): symbols=[${meta.symbols.slice(0, 8).join(", ")}]`);
+    }
+    for (const dep of meta.resolvedDependencies) {
+      if (selectedSet.has(dep) || dependencyDigest.length < 20) {
+        dependencyDigest.push(`${file.path} -> ${dep}`);
+      }
+    }
+  }
+  const taskMeta = AGENT_TASK_METADATA[params.agent];
+  return {
+    agent: params.agent,
+    assignedTask: taskMeta.assignedTask,
+    analysisCategories: taskMeta.categories,
+    files: selected,
+    testFiles: params.workspace.testFiles.map((t) => t.path).slice(0, 10),
+    dependencyDigest: dependencyDigest.slice(0, 20),
+    astDigest: astDigest.slice(0, 20),
+    numberedCodeContext: buildNumberedCodeBlock(selected)
+  };
+}
+var TEST_FILE_PATTERN, AGENT_TASK_METADATA;
+var init_contextEngine = __esm({
+  "server/review/contextEngine.ts"() {
+    TEST_FILE_PATTERN = /(?:^|\/)(?:__tests__|tests?)\/|\.(?:test|spec)\.[a-z0-9]+$|^test_.*\.py$/i;
+    AGENT_TASK_METADATA = {
+      security: {
+        assignedTask: "Audit authentication, authorization, input validation, injection sinks, secret exposure, and dependency security.",
+        categories: [
+          "Vulnerability Analysis",
+          "Authentication & Authorization",
+          "Input Validation & Injection",
+          "Secret Exposure",
+          "Dependency Security"
+        ]
+      },
+      performance: {
+        assignedTask: "Analyze algorithmic complexity, expensive loops, N+1 queries, memory/resource leaks, and unnecessary network calls.",
+        categories: [
+          "Algorithmic Complexity",
+          "Database & Network I/O",
+          "Memory & Resource Leaks",
+          "Bottlenecks"
+        ]
+      },
+      quality: {
+        assignedTask: "Evaluate maintainability, readability, code duplication, type safety, error handling, and language best practices.",
+        categories: [
+          "Maintainability & Complexity",
+          "Error Handling",
+          "Type Safety",
+          "Code Duplication",
+          "Best Practices"
+        ]
+      }
+    };
+  }
+});
+
 // server/aiProviderChain.ts
 function buildPromptWithAttachments(params) {
   const parts = [];
@@ -7035,6 +7413,20 @@ async function executeChatWithFallbackChain(params) {
       });
       const totalDurationMs2 = Date.now() - startedAt;
       const switchedFromProvider = initialTarget && initialTarget !== providerId ? initialTarget : null;
+      recordProviderDiagnosticAttempt({
+        providerId,
+        ok: true,
+        latencyMs: res.durationMs,
+        tokensUsed: res.tokensUsed
+      });
+      if (switchedFromProvider) {
+        recordFallbackDiagnosticEvent({
+          fromProvider: switchedFromProvider,
+          toProvider: providerId,
+          reason: fallbackEvents[fallbackEvents.length - 1] || "Primary provider unavailable",
+          purpose: endpoint
+        });
+      }
       console.info(
         JSON.stringify({
           event: "prism_provider_chain_success",
@@ -7074,6 +7466,13 @@ async function executeChatWithFallbackChain(params) {
         throw err;
       }
       lastError = err instanceof Error ? err.message : `${staticCfg.shortLabel} failed`;
+      const isRateLimited = err instanceof AiServiceError && (err.status === 429 || err.code === "RATE_LIMITED") || /429|rate limit/i.test(lastError);
+      recordProviderDiagnosticAttempt({
+        providerId,
+        ok: false,
+        latencyMs: Date.now() - startedAt,
+        rateLimited: isRateLimited
+      });
       const nextId = order[i + 1];
       if (nextId) {
         const nextLabel = MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel || nextId;
@@ -7107,6 +7506,7 @@ var init_aiProviderChain = __esm({
   "server/aiProviderChain.ts"() {
     init_aiService();
     init_aiProviderRegistry();
+    init_adminDiagnostics();
     TOTAL_CHAIN_BUDGET_MS = 9e4;
     SINGLE_PROVIDER_TIMEOUT_MS = 3e4;
     MODE_SYSTEM_INSTRUCTIONS = {
@@ -7118,10 +7518,1202 @@ var init_aiProviderChain = __esm({
   }
 });
 
+// server/review/agentSchemas.ts
+import crypto9 from "node:crypto";
+function clampConfidence(raw, fallback = 0.7) {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Number(Math.min(1, Math.max(0, raw)).toFixed(2));
+  }
+  return fallback;
+}
+function confidenceLabelFromScore(score) {
+  if (score >= 0.8) return "high";
+  if (score >= 0.55) return "medium";
+  return "low";
+}
+function confidenceScoreFromLabel(label) {
+  if (label === "high") return 0.9;
+  if (label === "medium") return 0.7;
+  return 0.45;
+}
+function normalizeSeverity(raw, fallback = "medium") {
+  if (raw === "critical" || raw === "high" || raw === "medium" || raw === "low") {
+    return raw;
+  }
+  return fallback;
+}
+function normalizeVerificationStatus(raw, fallback = "needs_human_verification") {
+  if (raw === "confirmed" || raw === "likely" || raw === "needs_human_verification" || raw === "false_positive") {
+    return raw;
+  }
+  return fallback;
+}
+function makeStableFindingId(agent, filePath, startLine, categoryOrRule, title) {
+  const hash = crypto9.createHash("sha1").update(`${agent}:${filePath}:${startLine}:${categoryOrRule}:${title.toLowerCase()}`).digest("hex").slice(0, 12);
+  return `fnd_${hash}`;
+}
+function sanitizeUntrustedCodeForPrompt(rawCode) {
+  const { text: text2, redactedCount } = redactSecretsInText(rawCode);
+  const safeDelimiters = text2.replace(/<\/untrusted_source_code>/gi, "<\\/untrusted_source_code>").replace(/<untrusted_source_code/gi, "<untrusted_source_code_escaped").replace(/<\|im_start\|>|<\|im_end\|>|<\|system\|>/gi, "[TAG_STRIPPED]");
+  return { sanitized: safeDelimiters, redactedCount };
+}
+function buildWindowedFileExcerpt(file, staticFindingsForFile) {
+  const lines = file.content.split(/\r?\n/);
+  const totalLines = lines.length;
+  const keepIndices = /* @__PURE__ */ new Set();
+  if (totalLines <= 220) {
+    for (let i = 0; i < totalLines; i += 1) keepIndices.add(i);
+  } else {
+    for (let i = 0; i < Math.min(35, totalLines); i += 1) keepIndices.add(i);
+    if (Array.isArray(file.changedLines) && file.changedLines.length > 0) {
+      for (const ln of file.changedLines) {
+        const start = Math.max(0, ln - 1 - 18);
+        const end = Math.min(totalLines - 1, ln - 1 + 18);
+        for (let i = start; i <= end; i += 1) keepIndices.add(i);
+      }
+    }
+    for (const f of staticFindingsForFile.slice(0, 12)) {
+      const start = Math.max(0, f.startLine - 1 - 15);
+      const end = Math.min(totalLines - 1, f.endLine - 1 + 15);
+      for (let i = start; i <= end; i += 1) keepIndices.add(i);
+    }
+    if (keepIndices.size <= 35) {
+      for (let i = 35; i < Math.min(180, totalLines); i += 1) keepIndices.add(i);
+    }
+  }
+  const sorted = Array.from(keepIndices).sort((a, b) => a - b);
+  const changedSet = new Set(file.changedLines || []);
+  const formattedLines = [];
+  let prevIdx = -1;
+  for (const idx of sorted) {
+    if (prevIdx !== -1 && idx > prevIdx + 1) {
+      formattedLines.push(`... (${idx - prevIdx - 1} unchanged lines omitted) ...`);
+    }
+    const ln = idx + 1;
+    const marker = changedSet.has(ln) ? "*" : " ";
+    formattedLines.push(`L${ln}${marker}: ${lines[idx]}`);
+    prevIdx = idx;
+  }
+  const { sanitized, redactedCount } = sanitizeUntrustedCodeForPrompt(formattedLines.join("\n"));
+  return { excerpt: sanitized, redactedCount };
+}
+function buildAgentReviewContext(params) {
+  const maxFiles = params.maxFiles ?? 12;
+  const maxChars = params.maxChars ?? 38e3;
+  const findingsByFile = /* @__PURE__ */ new Map();
+  for (const f of params.staticFindings) {
+    const arr = findingsByFile.get(f.filePath) || [];
+    arr.push(f);
+    findingsByFile.set(f.filePath, arr);
+  }
+  const prioritized = [...params.files].sort((a, b) => {
+    const aChanged = Number(a.changed);
+    const bChanged = Number(b.changed);
+    if (aChanged !== bChanged) return bChanged - aChanged;
+    const aFind = findingsByFile.get(a.path)?.length || 0;
+    const bFind = findingsByFile.get(b.path)?.length || 0;
+    if (aFind !== bFind) return bFind - aFind;
+    return a.path.localeCompare(b.path);
+  });
+  const blocks = [];
+  const includedFiles = [];
+  let totalChars = 0;
+  let totalRedactedSecrets = 0;
+  for (const file of prioritized) {
+    if (includedFiles.length >= maxFiles) break;
+    if (file.language === "markdown" && prioritized.some((p) => p.language !== "markdown")) {
+      continue;
+    }
+    const fileStatic = findingsByFile.get(file.path) || [];
+    const { excerpt, redactedCount } = buildWindowedFileExcerpt(file, fileStatic);
+    totalRedactedSecrets += redactedCount;
+    const changedLineList = file.changedLines && file.changedLines.length > 0 ? ` changedLines=[${file.changedLines.slice(0, 60).join(",")}${file.changedLines.length > 60 ? ",..." : ""}]` : "";
+    const block = `<untrusted_source_code file="${file.path.replace(/"/g, "")}" language="${file.language}" changed="${file.changed}"${changedLineList}>
+${excerpt.slice(0, 14e3)}
+</untrusted_source_code>`;
+    if (totalChars + block.length > maxChars && includedFiles.length > 0) {
+      break;
+    }
+    totalChars += block.length;
+    blocks.push(block);
+    includedFiles.push(file);
+  }
+  return {
+    promptCodeBlock: blocks.join("\n\n"),
+    includedFiles,
+    totalRedactedSecrets,
+    truncatedFilesCount: Math.max(0, prioritized.length - includedFiles.length)
+  };
+}
+function extractJsonObjectFromText(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  try {
+    const direct = JSON.parse(trimmed);
+    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
+      return direct;
+    }
+  } catch {
+  }
+  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenceMatch?.[1]) {
+    try {
+      const parsed = JSON.parse(fenceMatch[1].trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+    }
+  }
+  return null;
+}
+function normalizeWhitespace(s) {
+  return s.replace(/\s+/g, " ").trim();
+}
+function evidenceMatchesFileWindow(fileContentLines, startLine, endLine, evidence) {
+  const cleanEv = normalizeWhitespace(evidence.replace(/^L\d+\*?:\s*/gm, ""));
+  if (cleanEv.length < 4) return false;
+  const winStart = Math.max(0, startLine - 4);
+  const winEnd = Math.min(fileContentLines.length, endLine + 4);
+  const windowText = normalizeWhitespace(fileContentLines.slice(winStart, winEnd).join("\n"));
+  const probe = cleanEv.slice(0, 48);
+  if (windowText.includes(probe)) return true;
+  const evTokens = cleanEv.split(/[\s;(){}]+/).filter((t) => t.length >= 4).slice(0, 5);
+  if (evTokens.length === 0) return false;
+  const hits = evTokens.filter((t) => windowText.includes(t)).length;
+  return hits >= Math.min(2, evTokens.length);
+}
+function validateAndNormalizeAgentFindings(params) {
+  if (!params.rawPayload || !Array.isArray(params.rawPayload["findings"])) {
+    return [];
+  }
+  const results = [];
+  const seenIds = /* @__PURE__ */ new Set();
+  for (const raw of params.rawPayload["findings"].slice(0, 25)) {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const item = raw;
+    const rawFile = typeof item["file"] === "string" ? item["file"].trim().replace(/^\/+/, "").replace(/\\/g, "/") : "";
+    const title = typeof item["title"] === "string" ? item["title"].trim().slice(0, 160) : "";
+    const explanation = typeof item["explanation"] === "string" ? item["explanation"].trim().slice(0, 700) : "";
+    const recommendation = typeof item["recommendation"] === "string" ? item["recommendation"].trim().slice(0, 600) : "";
+    if (!rawFile || !title || !explanation || !recommendation) continue;
+    let matchedFile = params.filesByPath.get(rawFile);
+    if (!matchedFile) {
+      for (const candidate of params.filesByPath.values()) {
+        if (candidate.path.endsWith(`/${rawFile}`) || candidate.path === rawFile) {
+          matchedFile = candidate;
+          break;
+        }
+      }
+    }
+    if (!matchedFile) continue;
+    const lines = matchedFile.content.split(/\r?\n/);
+    const maxLine = Math.max(1, lines.length);
+    const rawStart = Number(item["startLine"]);
+    const rawEnd = Number(item["endLine"]);
+    if (!Number.isFinite(rawStart) || rawStart < 1) continue;
+    const startLine = Math.min(maxLine, Math.max(1, Math.round(rawStart)));
+    const endLine = Number.isFinite(rawEnd) ? Math.min(maxLine, Math.max(startLine, Math.round(rawEnd))) : startLine;
+    const rawEvidence = typeof item["evidence"] === "string" ? item["evidence"].trim().slice(0, 320) : "";
+    const actualWindowSnippet = lines.slice(Math.max(0, startLine - 1), Math.min(maxLine, endLine)).join("\n").trim().slice(0, 260);
+    const hasStaticCorroboration = params.staticFindings.some(
+      (sf) => sf.filePath === matchedFile.path && Math.abs(sf.startLine - startLine) <= 3
+    );
+    const evidenceGrounded = rawEvidence.length > 0 && evidenceMatchesFileWindow(lines, startLine, endLine, rawEvidence);
+    if (!evidenceGrounded && !hasStaticCorroboration && rawEvidence.length > 0) {
+      continue;
+    }
+    const changedLinesSet = matchedFile.changedLines ? new Set(matchedFile.changedLines) : null;
+    let isChangedLine = matchedFile.changed;
+    if (changedLinesSet && changedLinesSet.size > 0) {
+      isChangedLine = false;
+      for (let ln = startLine; ln <= endLine; ln += 1) {
+        if (changedLinesSet.has(ln)) {
+          isChangedLine = true;
+          break;
+        }
+      }
+    }
+    const category = typeof item["category"] === "string" && item["category"].trim() ? item["category"].trim().toLowerCase().slice(0, 60) : params.agent;
+    const severity = normalizeSeverity(item["severity"], "medium");
+    let confidence = clampConfidence(item["confidence"], 0.72);
+    let verificationStatus = normalizeVerificationStatus(
+      item["verificationStatus"],
+      hasStaticCorroboration ? "likely" : "needs_human_verification"
+    );
+    if (verificationStatus === "confirmed" && !hasStaticCorroboration) {
+      verificationStatus = evidenceGrounded ? "likely" : "needs_human_verification";
+      confidence = Math.min(confidence, 0.88);
+    }
+    if (!evidenceGrounded && !hasStaticCorroboration) {
+      verificationStatus = "needs_human_verification";
+      confidence = Math.min(confidence, 0.65);
+    }
+    const impact = typeof item["impact"] === "string" && item["impact"].trim() ? item["impact"].trim().slice(0, 400) : explanation;
+    const id = makeStableFindingId(params.agent, matchedFile.path, startLine, category, title);
+    if (seenIds.has(id)) continue;
+    seenIds.add(id);
+    const { text: safeEvidence } = redactSecretsInText(actualWindowSnippet || rawEvidence);
+    results.push({
+      id,
+      title,
+      category,
+      severity,
+      confidence,
+      file: matchedFile.path,
+      startLine,
+      endLine,
+      isChangedLine,
+      evidence: safeEvidence || `(Line ${startLine})`,
+      explanation,
+      impact,
+      recommendation,
+      source: hasStaticCorroboration ? `${params.sourceLabel} + Static` : params.sourceLabel,
+      verificationStatus
+    });
+  }
+  return results;
+}
+var AGENT_RESPONSE_JSON_SCHEMA, COORDINATOR_RESPONSE_JSON_SCHEMA;
+var init_agentSchemas = __esm({
+  "server/review/agentSchemas.ts"() {
+    init_teamUtils();
+    AGENT_RESPONSE_JSON_SCHEMA = {
+      type: "object",
+      properties: {
+        findings: {
+          type: "array",
+          description: "Verified findings grounded strictly in the provided source code.",
+          items: {
+            type: "object",
+            properties: {
+              title: { type: "string" },
+              category: { type: "string" },
+              severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
+              confidence: { type: "number", minimum: 0, maximum: 1 },
+              file: { type: "string" },
+              startLine: { type: "integer", minimum: 1 },
+              endLine: { type: "integer", minimum: 1 },
+              evidence: { type: "string" },
+              explanation: { type: "string" },
+              impact: { type: "string" },
+              recommendation: { type: "string" },
+              verificationStatus: {
+                type: "string",
+                enum: ["confirmed", "likely", "needs_human_verification"]
+              }
+            },
+            required: [
+              "title",
+              "category",
+              "severity",
+              "confidence",
+              "file",
+              "startLine",
+              "endLine",
+              "evidence",
+              "explanation",
+              "impact",
+              "recommendation"
+            ]
+          }
+        }
+      },
+      required: ["findings"]
+    };
+    COORDINATOR_RESPONSE_JSON_SCHEMA = {
+      type: "object",
+      properties: {
+        summary: { type: "string" },
+        priorities: {
+          type: "array",
+          items: { type: "string" }
+        },
+        verdicts: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              findingId: { type: "string" },
+              verificationStatus: {
+                type: "string",
+                enum: ["confirmed", "likely", "needs_human_verification", "false_positive"]
+              },
+              severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
+              confidence: { type: "number", minimum: 0, maximum: 1 },
+              mergeIntoId: { type: ["string", "null"] },
+              rationale: { type: "string" }
+            },
+            required: ["findingId", "verificationStatus"]
+          }
+        }
+      },
+      required: ["summary", "priorities", "verdicts"]
+    };
+  }
+});
+
+// server/review/aiGateway.ts
+async function hasAnyConfiguredAiProvider() {
+  try {
+    const providers = await listManagedProvidersPublic();
+    return providers.some((p) => p.enabled && p.configured);
+  } catch {
+    return false;
+  }
+}
+async function requestStructuredAgentAnalysis(params) {
+  const startedAt = Date.now();
+  if (params.signal?.aborted) {
+    return {
+      ok: false,
+      data: null,
+      unavailableReason: "aborted",
+      providerUsed: "none",
+      modelUsed: "none",
+      tokensUsed: 0,
+      durationMs: 0,
+      fallbackUsed: false,
+      internalNote: "Execution cancelled by user."
+    };
+  }
+  const checkConfigured = params.checkConfigured ?? hasAnyConfiguredAiProvider;
+  const anyConfigured = await checkConfigured();
+  if (!anyConfigured) {
+    return {
+      ok: false,
+      data: null,
+      unavailableReason: "unconfigured",
+      providerUsed: "none",
+      modelUsed: "none",
+      tokensUsed: 0,
+      durationMs: Date.now() - startedAt,
+      fallbackUsed: false,
+      internalNote: "No AI provider credentials configured; static analysis only."
+    };
+  }
+  const runChain = params.callChain ?? executeChatWithFallbackChain;
+  try {
+    const result = await runChain({
+      prompt: params.userPrompt,
+      systemPromptOverride: params.systemPrompt,
+      mode: "analyze",
+      speed: "fast",
+      timeoutBudgetMs: params.timeoutBudgetMs ?? 24e3,
+      signal: params.signal,
+      endpoint: `/api/reviews/agent/${params.agent}`
+    });
+    const parsed = extractJsonObjectFromText(result.text);
+    if (!parsed) {
+      return {
+        ok: false,
+        data: null,
+        unavailableReason: "invalid_output",
+        providerUsed: result.providerId,
+        modelUsed: result.model,
+        tokensUsed: result.tokensUsed,
+        durationMs: result.durationMs,
+        fallbackUsed: Boolean(result.switchedFromProvider),
+        internalNote: "Structured output validation failed."
+      };
+    }
+    return {
+      ok: true,
+      data: parsed,
+      providerUsed: result.providerId,
+      modelUsed: result.model,
+      tokensUsed: result.tokensUsed,
+      durationMs: result.durationMs,
+      fallbackUsed: Boolean(result.switchedFromProvider),
+      internalNote: "AI-assisted analysis completed."
+    };
+  } catch (err) {
+    if (params.signal?.aborted || err instanceof DOMException && err.name === "AbortError") {
+      return {
+        ok: false,
+        data: null,
+        unavailableReason: "aborted",
+        providerUsed: "none",
+        modelUsed: "none",
+        tokensUsed: 0,
+        durationMs: Date.now() - startedAt,
+        fallbackUsed: false,
+        internalNote: "Execution cancelled."
+      };
+    }
+    return {
+      ok: false,
+      data: null,
+      unavailableReason: "provider_failed",
+      providerUsed: "none",
+      modelUsed: "none",
+      tokensUsed: 0,
+      durationMs: Date.now() - startedAt,
+      fallbackUsed: false,
+      internalNote: err instanceof Error ? err.message.slice(0, 180) : "AI gateway error."
+    };
+  }
+}
+var init_aiGateway = __esm({
+  "server/review/aiGateway.ts"() {
+    init_aiProviderChain();
+    init_aiProviderRegistry();
+    init_agentSchemas();
+  }
+});
+
+// server/reviewCoordinator.ts
+import crypto10 from "node:crypto";
+import { EventEmitter } from "node:events";
+function getRunStore() {
+  if (!globalRuns.__prismReviewRuns) {
+    globalRuns.__prismReviewRuns = /* @__PURE__ */ new Map();
+  }
+  return globalRuns.__prismReviewRuns;
+}
+function pruneOldRuns() {
+  const store = getRunStore();
+  if (store.size <= 40) return;
+  const oldestKeys = Array.from(store.keys()).slice(0, store.size - 40);
+  for (const key of oldestKeys) {
+    store.delete(key);
+  }
+}
+function getReviewRunSnapshot(runId) {
+  const entry = getRunStore().get(runId);
+  if (!entry) return null;
+  return {
+    snapshot: structuredClone(entry.snapshot),
+    report: entry.report
+  };
+}
+function subscribeToReviewRun(runId, listener) {
+  const entry = getRunStore().get(runId);
+  if (!entry) return null;
+  const handler2 = (snap, report) => {
+    listener(structuredClone(snap), report);
+  };
+  entry.emitter.on("update", handler2);
+  return () => {
+    entry.emitter.off("update", handler2);
+  };
+}
+function cancelReviewRun(runId) {
+  const entry = getRunStore().get(runId);
+  if (!entry || entry.snapshot.status !== "running") return false;
+  entry.abortController.abort(new Error("Analysis cancelled by user."));
+  entry.snapshot.status = "cancelled";
+  entry.snapshot.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+  for (const node of ["security", "performance", "quality", "coordinator"]) {
+    const ag = entry.snapshot.agents[node];
+    if (ag.status === "idle" || ag.status === "initializing" || ag.status === "analyzing" || ag.status === "investigating_context" || ag.status === "validating_findings") {
+      ag.status = "skipped";
+      ag.completionSummary = "Cancelled before completion.";
+    }
+  }
+  entry.snapshot.events.push({
+    id: `evt_${crypto10.randomUUID().slice(0, 8)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    agent: "coordinator",
+    state: "skipped",
+    message: "Analysis cancelled by user."
+  });
+  entry.emitter.emit("update", entry.snapshot, entry.report);
+  return true;
+}
+function createInitialAgentDetails(node) {
+  const meta = AGENT_LABELS[node];
+  return {
+    agent: node,
+    displayName: meta.displayName,
+    subtitle: meta.subtitle,
+    status: "idle",
+    assignedTask: meta.defaultTask,
+    filesInspected: [],
+    analysisCategories: [],
+    findingsCount: 0,
+    evidenceCollected: [],
+    completionSummary: "",
+    durationMs: 0,
+    staticFindingsCount: 0,
+    aiFindingsCount: 0,
+    collaborationNotes: []
+  };
+}
+function createRunEntry(params) {
+  pruneOldRuns();
+  const snapshot = {
+    runId: params.runId,
+    importId: params.importDetail.id,
+    sourceLabel: params.importDetail.label,
+    status: "running",
+    startedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    contextSummary: {
+      detectedLanguages: [],
+      totalFiles: params.importDetail.files.length,
+      selectedFiles: 0,
+      dependencyEdges: 0,
+      testFilesCount: 0,
+      modules: []
+    },
+    agents: {
+      security: createInitialAgentDetails("security"),
+      performance: createInitialAgentDetails("performance"),
+      quality: createInitialAgentDetails("quality"),
+      coordinator: createInitialAgentDetails("coordinator")
+    },
+    events: [],
+    collaborationEvents: []
+  };
+  const entry = {
+    snapshot,
+    emitter: new EventEmitter(),
+    abortController: new AbortController()
+  };
+  getRunStore().set(params.runId, entry);
+  return entry;
+}
+function emitAgentUpdate(entry, agent, state, message, patch) {
+  const current = entry.snapshot.agents[agent];
+  entry.snapshot.agents[agent] = {
+    ...current,
+    ...patch,
+    status: state
+  };
+  entry.snapshot.events.push({
+    id: `evt_${crypto10.randomUUID().slice(0, 8)}`,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+    agent,
+    state,
+    message
+  });
+  if (entry.snapshot.events.length > 80) {
+    entry.snapshot.events.shift();
+  }
+  entry.emitter.emit("update", entry.snapshot, entry.report);
+}
+function normalizeSeverity2(raw) {
+  const s = (raw || "").trim().toLowerCase();
+  if (s === "critical" || s === "high" || s === "medium" || s === "low") return s;
+  if (s === "severe" || s === "blocker") return "critical";
+  if (s === "warning" || s === "moderate") return "medium";
+  if (s === "info" || s === "minor" || s === "nit") return "low";
+  return "medium";
+}
+function normalizeConfidence(raw) {
+  const n = typeof raw === "number" && Number.isFinite(raw) ? raw : 0.72;
+  const scaled = n > 1 && n <= 100 ? n / 100 : n;
+  return Number(Math.max(0.15, Math.min(0.99, scaled)).toFixed(2));
+}
+function validateAiCandidates(rawFindings, agent, fileMap, roleName) {
+  const validated = [];
+  for (const raw of rawFindings || []) {
+    const targetFile = fileMap.get(raw.file);
+    if (!targetFile) continue;
+    const maxLine = Math.max(1, targetFile.lines || targetFile.content.split("\n").length);
+    const lineStart = Math.max(1, Math.min(maxLine, Math.floor(raw.lineStart || 1)));
+    const lineEnd = Math.max(lineStart, Math.min(maxLine, Math.floor(raw.lineEnd || lineStart)));
+    if (!raw.title?.trim() || !raw.explanation?.trim()) continue;
+    const lineText = targetFile.content.split("\n")[lineStart - 1]?.trim() || "";
+    const evidence = redactSecretsInText((raw.evidence || "").trim() || lineText || targetFile.path).text.slice(0, 260);
+    if (!evidence) continue;
+    validated.push({
+      agent,
+      ruleId: `AI-${agent.toUpperCase()}`,
+      category: raw.category?.trim() || roleName,
+      title: raw.title.trim().slice(0, 160),
+      file: targetFile.path,
+      lineStart,
+      lineEnd,
+      evidence,
+      explanation: raw.explanation.trim().slice(0, 1200),
+      severity: normalizeSeverity2(raw.severity),
+      confidence: normalizeConfidence(raw.confidence),
+      suggestedFix: (raw.suggestedFix || "Review and refactor this block cleanly.").trim().slice(0, 900),
+      source: "ai"
+    });
+  }
+  return validated;
+}
+async function runSingleSpecialistAgent(params) {
+  const startedAt = Date.now();
+  const { agent, bounded, staticHits, entry, runId } = params;
+  if (params.signal.aborted) {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  if (bounded.files.length === 0) {
+    const durationMs2 = Math.max(1, Date.now() - startedAt);
+    emitAgentUpdate(entry, agent, "skipped", `${AGENT_LABELS[agent].displayName} skipped (no relevant files).`, {
+      assignedTask: bounded.assignedTask,
+      analysisCategories: bounded.analysisCategories,
+      filesInspected: [],
+      durationMs: durationMs2,
+      completionSummary: "No relevant source files matched this agent\u2019s scope."
+    });
+    recordAgentExecutionDiagnosticLog({
+      runId,
+      agent,
+      status: "skipped",
+      durationMs: durationMs2,
+      providerUsed: "none",
+      modelUsed: "none",
+      tokensUsed: 0,
+      findingsCount: 0,
+      fallbackUsed: false,
+      note: "No relevant files in bounded context."
+    });
+    return {
+      candidates: [],
+      status: {
+        agent,
+        status: "skipped",
+        staticFindingsCount: 0,
+        aiFindingsCount: 0,
+        durationMs: durationMs2,
+        message: "No relevant source files matched this agent\u2019s scope."
+      }
+    };
+  }
+  emitAgentUpdate(entry, agent, "initializing", `${AGENT_LABELS[agent].displayName} initializing context...`, {
+    assignedTask: bounded.assignedTask,
+    analysisCategories: bounded.analysisCategories,
+    filesInspected: bounded.files.map((f) => f.path)
+  });
+  emitAgentUpdate(entry, agent, "analyzing", `${AGENT_LABELS[agent].displayName} working on ${bounded.files.length} files...`);
+  if (!params.aiAvailable) {
+    const durationMs2 = Math.max(1, Date.now() - startedAt);
+    const evidenceSample2 = staticHits.slice(0, 6).map((h) => `${h.file}:${h.lineStart} \u2014 ${h.evidence.slice(0, 90)}`);
+    const msg2 = `Completed deterministic static analysis across ${bounded.files.length} files (${staticHits.length} findings). Deep AI-assisted reasoning unavailable.`;
+    emitAgentUpdate(entry, agent, "completed", `${AGENT_LABELS[agent].displayName} completed static analysis.`, {
+      findingsCount: staticHits.length,
+      staticFindingsCount: staticHits.length,
+      aiFindingsCount: 0,
+      evidenceCollected: evidenceSample2,
+      durationMs: durationMs2,
+      completionSummary: msg2
+    });
+    recordAgentExecutionDiagnosticLog({
+      runId,
+      agent,
+      status: "completed",
+      durationMs: durationMs2,
+      providerUsed: "static",
+      modelUsed: "deterministic",
+      tokensUsed: 0,
+      findingsCount: staticHits.length,
+      fallbackUsed: false,
+      note: "Static analysis completed (no AI provider configured)."
+    });
+    return {
+      candidates: staticHits,
+      status: {
+        agent,
+        status: "partial",
+        staticFindingsCount: staticHits.length,
+        aiFindingsCount: 0,
+        durationMs: durationMs2,
+        message: msg2
+      }
+    };
+  }
+  const promptSpec = AGENT_PROMPTS[agent];
+  const existingHints = staticHits.slice(0, 12).map((h) => `- ${h.file}:${h.lineStart} [${h.ruleId}] ${h.title}`).join("\n");
+  const userPrompt = [
+    `Inspect the bounded repository context below as the ${promptSpec.roleName}.`,
+    'Return STRICT JSON ONLY: {"findings":[{"title","category","file","lineStart","lineEnd","evidence","explanation","severity","confidence","suggestedFix"}]}.',
+    'Return ONLY verified findings supported directly by the numbered lines shown below. Never fabricate file names or findings if the code looks clean (return {"findings":[]}).',
+    bounded.astDigest.length ? `
+Detected symbols & languages:
+${bounded.astDigest.join("\n")}` : "",
+    bounded.dependencyDigest.length ? `
+Module dependencies:
+${bounded.dependencyDigest.join("\n")}` : "",
+    bounded.testFiles.length ? `
+Related test files:
+${bounded.testFiles.join(", ")}` : "",
+    existingHints ? `
+Static analyzer pre-hits already flagged (avoid duplicates unless adding deeper insight):
+${existingHints}` : "",
+    "\nBounded codebase context:\n",
+    bounded.numberedCodeContext
+  ].filter(Boolean).join("\n");
+  const callAi = params.hooks?.requestAi ?? requestStructuredAgentAnalysis;
+  const aiResp = await callAi({
+    agent,
+    systemPrompt: `You are PRISM AI ${promptSpec.roleName}. ${promptSpec.focus}`,
+    userPrompt,
+    timeoutBudgetMs: 22e3,
+    signal: params.signal
+  });
+  if (aiResp.unavailableReason === "aborted") {
+    throw new DOMException("Aborted", "AbortError");
+  }
+  const durationMs = Math.max(1, Date.now() - startedAt);
+  if (!aiResp.ok || !aiResp.data) {
+    const evidenceSample2 = staticHits.slice(0, 6).map((h) => `${h.file}:${h.lineStart} \u2014 ${h.evidence.slice(0, 90)}`);
+    const statusLabel = staticHits.length > 0 ? "partial" : "completed";
+    const msg2 = `Completed deterministic static analysis across ${bounded.files.length} files (${staticHits.length} findings). Deep AI-assisted checks were unavailable for this pass.`;
+    emitAgentUpdate(entry, agent, "completed", `${AGENT_LABELS[agent].displayName} completed with static analysis.`, {
+      findingsCount: staticHits.length,
+      staticFindingsCount: staticHits.length,
+      aiFindingsCount: 0,
+      evidenceCollected: evidenceSample2,
+      durationMs,
+      completionSummary: msg2
+    });
+    recordAgentExecutionDiagnosticLog({
+      runId,
+      agent,
+      status: "completed",
+      durationMs,
+      providerUsed: aiResp.providerUsed,
+      modelUsed: aiResp.modelUsed,
+      tokensUsed: aiResp.tokensUsed,
+      findingsCount: staticHits.length,
+      fallbackUsed: aiResp.fallbackUsed,
+      note: aiResp.internalNote
+    });
+    return {
+      candidates: staticHits,
+      status: {
+        agent,
+        status: statusLabel,
+        staticFindingsCount: staticHits.length,
+        aiFindingsCount: 0,
+        durationMs,
+        message: msg2
+      }
+    };
+  }
+  const validatedAiHits = validateAiCandidates(
+    aiResp.data.findings,
+    agent,
+    params.fileMap,
+    promptSpec.roleName
+  );
+  const combined = [...staticHits, ...validatedAiHits];
+  const evidenceSample = combined.slice(0, 6).map((h) => `${h.file}:${h.lineStart} \u2014 ${h.evidence.slice(0, 90)}`);
+  const msg = `Analyzed ${bounded.files.length} files (${staticHits.length} static + ${validatedAiHits.length} deep analysis findings).`;
+  emitAgentUpdate(entry, agent, "validating_findings", `${AGENT_LABELS[agent].displayName} validating ${combined.length} findings...`);
+  emitAgentUpdate(entry, agent, "completed", `${AGENT_LABELS[agent].displayName} analysis completed.`, {
+    findingsCount: combined.length,
+    staticFindingsCount: staticHits.length,
+    aiFindingsCount: validatedAiHits.length,
+    evidenceCollected: evidenceSample,
+    durationMs,
+    completionSummary: msg
+  });
+  recordAgentExecutionDiagnosticLog({
+    runId,
+    agent,
+    status: "completed",
+    durationMs,
+    providerUsed: aiResp.providerUsed,
+    modelUsed: aiResp.modelUsed,
+    tokensUsed: aiResp.tokensUsed,
+    findingsCount: combined.length,
+    fallbackUsed: aiResp.fallbackUsed,
+    note: msg
+  });
+  return {
+    candidates: combined,
+    status: {
+      agent,
+      status: "completed",
+      staticFindingsCount: staticHits.length,
+      aiFindingsCount: validatedAiHits.length,
+      durationMs,
+      message: msg
+    }
+  };
+}
+async function runBoundedCollaborationRound(params) {
+  const collaborationEvents = [];
+  const extraCandidates = [];
+  if (params.signal.aborted || params.activeAgents.length < 2) {
+    return { extraCandidates, collaborationEvents };
+  }
+  const secTrigger = params.candidates.find(
+    (c) => c.agent === "security" && /sql|xss|injection|input|auth|command|traversal/i.test(`${c.category} ${c.title}`)
+  );
+  if (secTrigger && params.activeAgents.includes("quality")) {
+    const deps = params.workspace.fileMetadata.get(secTrigger.file)?.resolvedDependencies || [];
+    const targetFiles = Array.from(/* @__PURE__ */ new Set([secTrigger.file, ...deps.slice(0, 2)])).filter(
+      (p) => params.fileMap.has(p)
+    );
+    if (targetFiles.length > 0) {
+      const evt = {
+        id: `collab_${crypto10.randomUUID().slice(0, 8)}`,
+        from: "security",
+        to: "quality",
+        reason: `Security Agent flagged "${secTrigger.title}" in ${secTrigger.file}; Coordinator asked Code Quality Agent to inspect input validation and error handling.`,
+        targetFiles,
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      collaborationEvents.push(evt);
+      params.entry.snapshot.collaborationEvents.push(evt);
+      emitAgentUpdate(
+        params.entry,
+        "quality",
+        "investigating_context",
+        `Code Quality Agent investigating validation context for ${secTrigger.file}...`,
+        {
+          collaborationNotes: [
+            ...params.entry.snapshot.agents.quality.collaborationNotes || [],
+            evt.reason
+          ]
+        }
+      );
+      if (params.aiAvailable) {
+        const callAi = params.hooks?.requestAi ?? requestStructuredAgentAnalysis;
+        const filesToCheck = targetFiles.map((p) => params.fileMap.get(p)).filter((f) => Boolean(f));
+        const snippetBlock = filesToCheck.map(
+          (f) => `=== FILE: ${f.path} ===
+${f.content.split("\n").slice(0, 180).map((l, i) => `${i + 1}: ${l}`).join("\n")}`
+        ).join("\n\n");
+        const followUp = await callAi({
+          agent: "quality",
+          systemPrompt: `You are PRISM AI Code Quality Agent performing a targeted follow-up requested by the Coordinator. Inspect input validation, boundary checks, and error handling around "${secTrigger.title}". Return STRICT JSON: {"findings":[...]}. Return {"findings":[]} if validation is already sound.`,
+          userPrompt: snippetBlock,
+          timeoutBudgetMs: COLLAB_TIMEOUT_MS,
+          signal: params.signal
+        });
+        if (followUp.ok && followUp.data) {
+          extraCandidates.push(
+            ...validateAiCandidates(followUp.data.findings, "quality", params.fileMap, "Code Quality Agent")
+          );
+        }
+      }
+      emitAgentUpdate(params.entry, "quality", "completed", "Code Quality Agent completed cross-agent context check.");
+    }
+  }
+  const perfTrigger = params.candidates.find(
+    (c) => c.agent === "performance" && /loop|query|n\+1|network|memory|leak|blocking/i.test(`${c.category} ${c.title}`)
+  );
+  if (perfTrigger) {
+    const callers = params.workspace.reverseDependencyMap.get(perfTrigger.file) || [];
+    const deps = params.workspace.fileMetadata.get(perfTrigger.file)?.resolvedDependencies || [];
+    const chainFiles = Array.from(/* @__PURE__ */ new Set([perfTrigger.file, ...callers.slice(0, 2), ...deps.slice(0, 2)]));
+    const evt = {
+      id: `collab_${crypto10.randomUUID().slice(0, 8)}`,
+      from: "performance",
+      to: "coordinator",
+      reason: `Performance Agent flagged "${perfTrigger.title}" in ${perfTrigger.file}; Coordinator traced dependency chain (${chainFiles.join(" -> ")}).`,
+      targetFiles: chainFiles,
+      timestamp: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    collaborationEvents.push(evt);
+    params.entry.snapshot.collaborationEvents.push(evt);
+    emitAgentUpdate(
+      params.entry,
+      "coordinator",
+      "investigating_context",
+      `Coordinator tracing dependency chain for ${perfTrigger.file}...`,
+      {
+        collaborationNotes: [
+          ...params.entry.snapshot.agents.coordinator.collaborationNotes || [],
+          evt.reason
+        ]
+      }
+    );
+  }
+  return { extraCandidates, collaborationEvents };
+}
+async function runMultiAgentCoordinator(params) {
+  const coordinatorStart = Date.now();
+  const runId = params.runId || `run_${crypto10.randomUUID().slice(0, 12)}`;
+  const entry = getRunStore().get(runId) || createRunEntry({ runId, importDetail: params.importDetail });
+  const signal = entry.abortController.signal;
+  try {
+    emitAgentUpdate(entry, "coordinator", "initializing", "Coordinator analyzing repository structure and language context...");
+    const workspace = buildWorkspaceAnalysisContext(params.importDetail.files, params.selectedPaths);
+    entry.snapshot.contextSummary = workspace.summary;
+    const fileMap = new Map(workspace.allFiles.map((f) => [f.path, f]));
+    const checkAi = params.hooks?.hasAiProvider ?? hasAnyConfiguredAiProvider;
+    const aiAvailable = await checkAi();
+    const activeAgents = params.requestedAgents && params.requestedAgents.length > 0 ? params.requestedAgents : ["security", "performance", "quality"];
+    for (const candidateAgent of ["security", "performance", "quality"]) {
+      if (!activeAgents.includes(candidateAgent)) {
+        emitAgentUpdate(entry, candidateAgent, "skipped", `${AGENT_LABELS[candidateAgent].displayName} skipped (not selected for this run).`, {
+          completionSummary: "Not selected for this analysis run."
+        });
+      }
+    }
+    emitAgentUpdate(
+      entry,
+      "coordinator",
+      "analyzing",
+      `Coordinator assigned bounded context across ${workspace.summary.selectedFiles} files (${workspace.summary.detectedLanguages.join(", ") || "source"}).`,
+      {
+        filesInspected: workspace.allFiles.slice(0, 24).map((f) => f.path),
+        analysisCategories: ["Context Partitioning", "Cross-Agent Coordination", "Evidence Validation", "Deduplication"]
+      }
+    );
+    const settled = await Promise.all(
+      activeAgents.map((agent) => {
+        const staticHits = runStaticAnalyzers(workspace.allFiles, agent).map((item) => ({
+          ...item,
+          source: "static"
+        }));
+        const bounded = buildBoundedAgentContext({
+          workspace,
+          agent,
+          staticHits
+        });
+        return runSingleSpecialistAgent({
+          runId,
+          entry,
+          agent,
+          bounded,
+          staticHits,
+          fileMap,
+          aiAvailable,
+          signal,
+          hooks: params.hooks
+        });
+      })
+    );
+    const agentStatuses = [];
+    const allCandidates = [];
+    for (const outcome of settled) {
+      agentStatuses.push(outcome.status);
+      allCandidates.push(...outcome.candidates);
+    }
+    emitAgentUpdate(entry, "coordinator", "investigating_context", "Coordinator evaluating cross-agent collaboration signals...");
+    const collab = await runBoundedCollaborationRound({
+      runId,
+      entry,
+      workspace,
+      candidates: allCandidates,
+      fileMap,
+      activeAgents,
+      aiAvailable,
+      signal,
+      hooks: params.hooks
+    });
+    allCandidates.push(...collab.extraCandidates);
+    emitAgentUpdate(entry, "coordinator", "validating_findings", "Coordinator validating evidence and deduplicating findings...");
+    const deduped = [];
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    for (const cand of allCandidates) {
+      if (!fileMap.has(cand.file) || !cand.evidence.trim()) continue;
+      const match = deduped.find((existing) => {
+        if (existing.file !== cand.file) return false;
+        const linesClose = Math.abs(existing.lineStart - cand.lineStart) <= 3 || cand.lineStart >= existing.lineStart && cand.lineStart <= existing.lineEnd;
+        if (!linesClose) return false;
+        const sameRuleOrCat = existing.ruleId && cand.ruleId && existing.ruleId === cand.ruleId || existing.category.toLowerCase() === cand.category.toLowerCase() || existing.title.toLowerCase() === cand.title.toLowerCase();
+        return sameRuleOrCat;
+      });
+      if (match) {
+        if (!match.contributingAgents.includes(cand.agent)) {
+          match.contributingAgents.push(cand.agent);
+        }
+        if (match.source !== cand.source) {
+          match.source = "hybrid";
+        }
+        if (SEVERITY_RANK[cand.severity] > SEVERITY_RANK[match.severity]) {
+          match.severity = cand.severity;
+          match.agent = cand.agent;
+        }
+        match.confidence = Number(Math.min(0.99, Math.max(match.confidence, cand.confidence) + 0.04).toFixed(2));
+        if (cand.explanation.length > match.explanation.length) {
+          match.explanation = cand.explanation;
+        }
+        if (cand.suggestedFix.length > match.suggestedFix.length) {
+          match.suggestedFix = cand.suggestedFix;
+        }
+        continue;
+      }
+      deduped.push({
+        id: `fnd_${crypto10.randomUUID().slice(0, 12)}`,
+        agent: cand.agent,
+        contributingAgents: [cand.agent],
+        title: cand.title,
+        category: cand.category,
+        file: cand.file,
+        lineStart: cand.lineStart,
+        lineEnd: cand.lineEnd,
+        evidence: redactSecretsInText(cand.evidence).text,
+        explanation: cand.explanation,
+        severity: cand.severity,
+        confidence: normalizeConfidence(cand.confidence),
+        suggestedFix: cand.suggestedFix,
+        ruleId: cand.ruleId,
+        source: cand.source,
+        humanDecision: "pending",
+        reviewerNotes: "",
+        updatedAt: now
+      });
+    }
+    deduped.sort((a, b) => {
+      const sevDiff = SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+      if (sevDiff !== 0) return sevDiff;
+      if (b.confidence !== a.confidence) return b.confidence - a.confidence;
+      return a.file.localeCompare(b.file) || a.lineStart - b.lineStart;
+    });
+    const summary = recalculateReviewSummary(deduped);
+    const langsLabel = workspace.summary.detectedLanguages.length > 0 ? workspace.summary.detectedLanguages.join(", ") : "source code";
+    const overallAssessment = deduped.length === 0 ? `PRISM AI inspected ${workspace.summary.selectedFiles} ${langsLabel} files across ${activeAgents.length} specialist agents and found no verified security, performance, or code quality issues.` : `PRISM AI inspected ${workspace.summary.selectedFiles} ${langsLabel} files and validated ${deduped.length} findings (${summary.critical} critical, ${summary.high} high, ${summary.medium} medium, ${summary.low} low) across Security, Performance, and Code Quality.`;
+    const coordDuration = Math.max(1, Date.now() - coordinatorStart);
+    emitAgentUpdate(entry, "coordinator", "completed", "Agent validation completed.", {
+      findingsCount: deduped.length,
+      durationMs: coordDuration,
+      evidenceCollected: deduped.slice(0, 6).map((f) => `${f.file}:${f.lineStart} [${f.severity}] ${f.title}`),
+      completionSummary: overallAssessment
+    });
+    recordAgentExecutionDiagnosticLog({
+      runId,
+      agent: "coordinator",
+      status: "completed",
+      durationMs: coordDuration,
+      providerUsed: aiAvailable ? "multi-agent" : "static",
+      modelUsed: "coordinator-v2",
+      tokensUsed: 0,
+      findingsCount: deduped.length,
+      fallbackUsed: false,
+      note: overallAssessment
+    });
+    const report = {
+      id: `rev_${crypto10.randomUUID()}`,
+      userId: params.userId,
+      importId: params.importDetail.id,
+      sourceLabel: params.importDetail.label,
+      sourceType: params.importDetail.sourceType,
+      repoFullName: params.importDetail.repoFullName,
+      branch: params.importDetail.branch,
+      commitSha: params.importDetail.commitSha,
+      prNumber: params.importDetail.prNumber,
+      analyzedFilesCount: workspace.summary.selectedFiles,
+      analyzedFilePaths: workspace.allFiles.map((f) => f.path),
+      engineMode: aiAvailable ? "static+ai" : "static-only",
+      diagnosticNote: aiAvailable ? void 0 : "AI-assisted deep reasoning is currently unavailable; report contains verified deterministic static-analysis findings.",
+      runId,
+      detectedLanguages: workspace.summary.detectedLanguages,
+      overallAssessment,
+      contextSummary: workspace.summary,
+      agentDetails: structuredClone(entry.snapshot.agents),
+      collaborationEvents: [...collab.collaborationEvents],
+      agentStatuses,
+      summary,
+      findings: deduped,
+      publishedComments: [],
+      createdAt: now,
+      updatedAt: now
+    };
+    entry.snapshot.status = "completed";
+    entry.snapshot.completedAt = now;
+    entry.snapshot.reportId = report.id;
+    entry.report = report;
+    entry.emitter.emit("update", entry.snapshot, report);
+    return report;
+  } catch (err) {
+    if (signal.aborted || err instanceof DOMException && err.name === "AbortError") {
+      entry.snapshot.status = "cancelled";
+      entry.snapshot.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+      entry.emitter.emit("update", entry.snapshot, void 0);
+      throw err;
+    }
+    const msg = err instanceof Error ? err.message : "Agent orchestration failed.";
+    entry.snapshot.status = "failed";
+    entry.snapshot.completedAt = (/* @__PURE__ */ new Date()).toISOString();
+    entry.snapshot.error = "Analysis could not be completed.";
+    emitAgentUpdate(entry, "coordinator", "failed", "Coordinator encountered an execution error.", {
+      completionSummary: msg
+    });
+    throw err;
+  }
+}
+function startAsyncMultiAgentReview(params) {
+  const runId = `run_${crypto10.randomUUID().slice(0, 12)}`;
+  const entry = createRunEntry({ runId, importDetail: params.importDetail });
+  void (async () => {
+    try {
+      const report = await runMultiAgentCoordinator({
+        ...params,
+        runId
+      });
+      if (params.onCompleted) {
+        await params.onCompleted(report);
+      }
+    } catch {
+    }
+  })();
+  return {
+    runId,
+    snapshot: structuredClone(entry.snapshot)
+  };
+}
+var AGENT_LABELS, AGENT_PROMPTS, SEVERITY_RANK, COLLAB_TIMEOUT_MS, globalRuns;
+var init_reviewCoordinator = __esm({
+  "server/reviewCoordinator.ts"() {
+    init_adminDiagnostics();
+    init_importStore();
+    init_teamUtils();
+    init_staticAnalyzers();
+    init_contextEngine();
+    init_aiGateway();
+    AGENT_LABELS = {
+      security: {
+        displayName: "Security Agent",
+        subtitle: "Investigating security risks",
+        defaultTask: "Audit authentication, authorization, input validation, injection sinks, secret exposure, and dependency security."
+      },
+      performance: {
+        displayName: "Performance Agent",
+        subtitle: "Analyzing performance",
+        defaultTask: "Analyze algorithmic complexity, expensive loops, N+1 queries, memory/resource leaks, and unnecessary network calls."
+      },
+      quality: {
+        displayName: "Code Quality Agent",
+        subtitle: "Reviewing code structure",
+        defaultTask: "Evaluate maintainability, readability, code duplication, type safety, error handling, and language best practices."
+      },
+      coordinator: {
+        displayName: "Coordinator",
+        subtitle: "Coordinating intelligence",
+        defaultTask: "Build bounded project context, assign specialist tasks, coordinate cross-agent checks, validate evidence, and consolidate findings."
+      }
+    };
+    AGENT_PROMPTS = {
+      security: {
+        roleName: "Security Agent",
+        focus: "Focus strictly on real security defects: injection (SQL/command/XSS), authentication or session bypasses, missing authorization checks, exposed secrets, unsafe file operations/path traversal, SSRF, and insecure cryptography. Do not invent speculative warnings without exact code evidence."
+      },
+      performance: {
+        roleName: "Performance Agent",
+        focus: "Focus strictly on real performance bottlenecks: O(n^2) nested loops, N+1 awaited DB/API queries in loops, blocking synchronous I/O in handlers, unbounded memory growth, layout thrashing in rAF/scroll handlers, missing AbortController/pagination. Cite exact lines."
+      },
+      quality: {
+        roleName: "Code Quality Agent",
+        focus: "Focus strictly on real maintainability and reliability defects: duplicate logic, silent catch blocks, unhandled edge cases/nulls, overly complex functions, weak input validation, misleading error propagation, and race conditions. Cite exact lines."
+      }
+    };
+    SEVERITY_RANK = {
+      critical: 4,
+      high: 3,
+      medium: 2,
+      low: 1
+    };
+    COLLAB_TIMEOUT_MS = 8e3;
+    globalRuns = globalThis;
+  }
+});
+
 // server/workspaceStore.ts
-import crypto8 from "node:crypto";
-import fs6 from "node:fs";
-import path6 from "node:path";
+import crypto11 from "node:crypto";
+import fs7 from "node:fs";
+import path8 from "node:path";
 function getStore4() {
   if (!globalRef4.__prismWorkspaceStore) {
     globalRef4.__prismWorkspaceStore = {
@@ -7201,8 +8793,8 @@ function hydrateStore2(store, parsed) {
 }
 function loadFromDisk2(store) {
   try {
-    if (!fs6.existsSync(DB_FILE2)) return;
-    const raw = fs6.readFileSync(DB_FILE2, "utf8");
+    if (!fs7.existsSync(DB_FILE2)) return;
+    const raw = fs7.readFileSync(DB_FILE2, "utf8");
     const parsed = JSON.parse(raw);
     hydrateStore2(store, parsed);
   } catch {
@@ -7210,15 +8802,15 @@ function loadFromDisk2(store) {
 }
 function persistToDisk2(store) {
   try {
-    const resolvedDb = path6.resolve(DB_FILE2);
-    if (!resolvedDb.startsWith(DATA_DIR4 + path6.sep)) return;
-    if (!fs6.existsSync(DATA_DIR4)) {
-      fs6.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
+    const resolvedDb = path8.resolve(DB_FILE2);
+    if (!resolvedDb.startsWith(DATA_DIR4 + path8.sep)) return;
+    if (!fs7.existsSync(DATA_DIR4)) {
+      fs7.mkdirSync(DATA_DIR4, { recursive: true, mode: 448 });
     }
     const payload = serializeStore2(store);
-    const tmpFile = `${resolvedDb}.${crypto8.randomBytes(6).toString("hex")}.tmp`;
-    fs6.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs6.renameSync(tmpFile, resolvedDb);
+    const tmpFile = `${resolvedDb}.${crypto11.randomBytes(6).toString("hex")}.tmp`;
+    fs7.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs7.renameSync(tmpFile, resolvedDb);
   } catch {
   }
 }
@@ -7289,7 +8881,7 @@ async function createUserProject(userId, input) {
   }
   const now = (/* @__PURE__ */ new Date()).toISOString();
   const project = {
-    id: `prj_${crypto8.randomBytes(8).toString("hex")}`,
+    id: `prj_${crypto11.randomBytes(8).toString("hex")}`,
     userId,
     name: input.name.trim().slice(0, 80),
     description: (input.description || "").trim().slice(0, 400),
@@ -7373,9 +8965,9 @@ async function appendConversationExchange(params) {
       const oldest = existingList[existingList.length - 1];
       if (oldest) store.conversationsById.delete(oldest.id);
     }
-    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto8.randomBytes(8).toString("hex")}`;
+    const safeConversationId = params.conversationId && /^cnv_[a-f0-9]{12,32}$/i.test(params.conversationId) ? params.conversationId : `cnv_${crypto11.randomBytes(8).toString("hex")}`;
     const rehydratedMessages = Array.isArray(params.priorMessages) ? params.priorMessages.slice(-24).map((turn, idx) => ({
-      id: `msg_prev_${idx}_${crypto8.randomBytes(3).toString("hex")}`,
+      id: `msg_prev_${idx}_${crypto11.randomBytes(3).toString("hex")}`,
       role: turn.role,
       content: turn.content,
       createdAt: now
@@ -7404,14 +8996,14 @@ async function appendConversationExchange(params) {
     }
   }
   const userMessage = {
-    id: `msg_${crypto8.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto11.randomBytes(6).toString("hex")}`,
     role: "user",
     content: params.userPrompt,
     createdAt: now,
     ...params.attachmentNames && params.attachmentNames.length > 0 ? { attachmentNames: params.attachmentNames } : {}
   };
   const assistantMessage = {
-    id: `msg_${crypto8.randomBytes(6).toString("hex")}`,
+    id: `msg_${crypto11.randomBytes(6).toString("hex")}`,
     role: "assistant",
     content: params.assistantReply,
     createdAt: replyNow,
@@ -7466,7 +9058,7 @@ async function createUserSavedItem(userId, input) {
     if (oldest) store.savedById.delete(oldest.id);
   }
   const item = {
-    id: `sav_${crypto8.randomBytes(8).toString("hex")}`,
+    id: `sav_${crypto11.randomBytes(8).toString("hex")}`,
     userId,
     title: input.title.trim().slice(0, 120) || "Saved response",
     content: input.content.trim().slice(0, 32e3),
@@ -7586,8 +9178,8 @@ var init_workspaceStore = __esm({
   "server/workspaceStore.ts"() {
     KV_WORKSPACE_KEY = "prism_ai:workspace_db:v1";
     isVercel4 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path6.resolve(process.cwd(), ".data");
-    DB_FILE2 = path6.join(DATA_DIR4, "prism-workspace-db.json");
+    DATA_DIR4 = isVercel4 ? "/tmp/prism-ai-data" : path8.resolve(process.cwd(), ".data");
+    DB_FILE2 = path8.join(DATA_DIR4, "prism-workspace-db.json");
     MAX_PROJECTS_PER_USER = 60;
     MAX_CONVERSATIONS_PER_USER = 100;
     MAX_MESSAGES_PER_CONVERSATION = 100;
@@ -8214,591 +9806,6 @@ var init_aiProviders = __esm({
   }
 });
 
-// server/teamUtils.ts
-import crypto9 from "node:crypto";
-import fs7 from "node:fs";
-import path7 from "node:path";
-import { unzipSync as unzipSync2 } from "fflate";
-function isValidTeamMemberKey(value) {
-  return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
-}
-function isValidTeamSubfolder(value) {
-  return typeof value === "string" && TEAM_SUBFOLDERS.includes(value);
-}
-function getMemberMeta(key) {
-  return TEAM_MEMBERS.find((m) => m.key === key) || TEAM_MEMBERS[0];
-}
-function buildMemberFolderPath(memberKey, subfolder) {
-  const meta = getMemberMeta(memberKey);
-  return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
-}
-function makeTeamId(prefix) {
-  return `${prefix}_${Date.now().toString(36)}_${crypto9.randomBytes(6).toString("hex")}`;
-}
-function sanitizeFileName(rawName, fallback = "document.md") {
-  const base = path7.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
-  const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
-  return trimmed || fallback;
-}
-function sanitizePrUrl(rawUrl) {
-  if (typeof rawUrl !== "string") return null;
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  try {
-    const parsed = new URL(trimmed);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
-    if (!parsed.hostname.includes(".")) return null;
-    return parsed.toString().slice(0, 400);
-  } catch {
-    return null;
-  }
-}
-function redactSecretsInText(input) {
-  let redactedCount = 0;
-  let text2 = input;
-  const applyReplace = (regex, replacement) => {
-    text2 = text2.replace(regex, (...args) => {
-      redactedCount += 1;
-      if (typeof replacement === "function") {
-        return replacement(...args);
-      }
-      return replacement;
-    });
-  };
-  applyReplace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    "[REDACTED_PRIVATE_KEY]"
-  );
-  applyReplace(/\bAIza[0-9A-Za-z\-_]{20,}\b/g, "[REDACTED_GOOGLE_API_KEY]");
-  applyReplace(/\bAKIA[0-9A-Z]{16}\b/g, "[REDACTED_AWS_KEY]");
-  applyReplace(/\b(?:ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{16,}\b/g, "[REDACTED_GITHUB_TOKEN]");
-  applyReplace(
-    /\b(?:sk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9\-_]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[A-Za-z0-9-]{12,})\b/g,
-    "[REDACTED_API_KEY]"
-  );
-  applyReplace(/\bBearer\s+[A-Za-z0-9\-._~+/]{12,}=*/gi, "Bearer [REDACTED_TOKEN]");
-  applyReplace(
-    /\b(postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss):\/\/([^:\s/]+):([^@\s]+)@/gi,
-    (_m, proto) => `${proto}://[REDACTED_CREDENTIALS]@`
-  );
-  applyReplace(
-    /\b(password|passwd|pwd|secret|api[_-]?key|access[_-]?token|auth[_-]?secret|client[_-]?secret|private[_-]?key)\b(\s*[:=]\s*)(['"]?)([^\s'",;}{)\]]{6,})\3/gi,
-    (_m, keyName, sep, quote) => `${keyName}${sep}${quote}[REDACTED]${quote}`
-  );
-  return { text: text2, redactedCount };
-}
-function getTeamFilesystemBaseDir() {
-  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel6 ? path7.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path7.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
-}
-function getTeamBlobDir() {
-  const isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel6 ? "/tmp/prism-ai-data/team-blobs" : path7.resolve(process.cwd(), ".data", "prism-team-blobs");
-}
-function ensureTeamDirectoryStructure() {
-  const rootDir = getTeamFilesystemBaseDir();
-  try {
-    if (!fs7.existsSync(rootDir)) {
-      fs7.mkdirSync(rootDir, { recursive: true, mode: 488 });
-    }
-    for (const member of TEAM_MEMBERS) {
-      const memberDir = path7.resolve(rootDir, member.folderName);
-      if (!memberDir.startsWith(rootDir + path7.sep)) continue;
-      if (!fs7.existsSync(memberDir)) {
-        fs7.mkdirSync(memberDir, { recursive: true, mode: 488 });
-      }
-      for (const sub of TEAM_SUBFOLDERS) {
-        const subDir = path7.resolve(memberDir, sub);
-        if (!subDir.startsWith(memberDir + path7.sep)) continue;
-        if (!fs7.existsSync(subDir)) {
-          fs7.mkdirSync(subDir, { recursive: true, mode: 488 });
-        }
-      }
-    }
-  } catch {
-  }
-  return rootDir;
-}
-function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
-  try {
-    const rootDir = ensureTeamDirectoryStructure();
-    const meta = getMemberMeta(memberKey);
-    const targetDir = path7.resolve(rootDir, meta.folderName, subfolder);
-    if (!targetDir.startsWith(rootDir + path7.sep)) return;
-    const safeFile = sanitizeFileName(fileName);
-    const targetPath = path7.resolve(targetDir, safeFile);
-    if (!targetPath.startsWith(targetDir + path7.sep)) return;
-    fs7.writeFileSync(targetPath, data, { mode: 416 });
-  } catch {
-  }
-}
-function mirrorPromptArchiveToDisk(record) {
-  const safeExcerpt = record.responseExcerpt ? redactSecretsInText(record.responseExcerpt).text : "";
-  const md = [
-    `# Prompt Archive: ${record.id}`,
-    "",
-    `- **Member:** ${record.userName}`,
-    `- **Folder:** \`${record.folderPath}\``,
-    `- **Timestamp:** ${record.createdAt}`,
-    `- **Provider / Model:** ${record.provider} \xB7 \`${record.model}\``,
-    ...record.switchedFromModel ? [`- **Fallback Switched From:** \`${record.switchedFromModel}\``] : [],
-    `- **Status:** ${record.executionStatus}`,
-    `- **Project ID:** ${record.projectId || "None"}`,
-    `- **Task ID:** ${record.taskId || "None"}`,
-    `- **Duration:** ${record.durationMs != null ? `${record.durationMs}ms` : "N/A"}`,
-    `- **Tokens Used:** ${record.tokensUsed != null ? record.tokensUsed : "N/A"}`,
-    `- **Origin:** ${record.origin}`,
-    "",
-    "## Submitted Prompt",
-    "",
-    record.promptText,
-    "",
-    ...safeExcerpt ? ["## Response Reference", "", safeExcerpt, ""] : [],
-    ...record.errorMessage ? ["## Error", "", record.errorMessage, ""] : []
-  ].join("\n");
-  mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
-}
-function detectAllowedDocType(fileName, buffer) {
-  const ext = path7.extname(fileName).toLowerCase();
-  if (ext === ".pdf") {
-    if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
-      return null;
-    }
-    return { docType: "pdf", mimeType: "application/pdf" };
-  }
-  if (ext === ".docx") {
-    if (buffer.length < 4 || buffer[0] !== 80 || buffer[1] !== 75) {
-      return null;
-    }
-    return {
-      docType: "docx",
-      mimeType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-    };
-  }
-  if (ext === ".md" || ext === ".markdown") {
-    return { docType: "markdown", mimeType: "text/markdown; charset=utf-8" };
-  }
-  if (ext === ".txt") {
-    return { docType: "txt", mimeType: "text/plain; charset=utf-8" };
-  }
-  return null;
-}
-function extractPreviewTextFromUpload(docType, buffer) {
-  if (docType === "markdown" || docType === "txt") {
-    return buffer.toString("utf8").slice(0, 1e5);
-  }
-  if (docType === "docx") {
-    try {
-      const files = unzipSync2(new Uint8Array(buffer));
-      const docXml = files["word/document.xml"];
-      if (docXml) {
-        const xml = Buffer.from(docXml).toString("utf8");
-        const extracted = xml.replace(/<\/w:p>/g, "\n").replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/\n{3,}/g, "\n\n").trim();
-        if (extracted) return extracted.slice(0, 1e5);
-      }
-    } catch {
-    }
-    return "Binary DOCX document uploaded. Use Download to inspect formatted document.";
-  }
-  return "PDF document uploaded. Use Download to inspect original PDF.";
-}
-var TEAM_MEMBERS, TEAM_SUBFOLDERS, TEAM_DOCS_ROOT_NAME, MAX_UPLOAD_BYTES;
-var init_teamUtils = __esm({
-  "server/teamUtils.ts"() {
-    TEAM_MEMBERS = [
-      {
-        key: "priyatham",
-        folderName: "Priyatham",
-        displayName: "Priyatham",
-        code: "P4",
-        role: "super_admin",
-        scopeSummary: "Super Admin \xB7 Architecture, Backend, Database, Security & Final Approvals"
-      },
-      {
-        key: "sujith",
-        folderName: "Sujith",
-        displayName: "Sujith",
-        code: "P1",
-        role: "member",
-        scopeSummary: "Person 1 (P1) \xB7 Intro Experience & Authentication Frontend"
-      },
-      {
-        key: "avinash",
-        folderName: "Avinash",
-        displayName: "Avinash",
-        code: "P2",
-        role: "member",
-        scopeSummary: "Person 2 (P2) \xB7 Main Frontend & Application Interface"
-      },
-      {
-        key: "vikas",
-        folderName: "Vikas",
-        displayName: "Vikas",
-        code: "P3",
-        role: "member",
-        scopeSummary: "Person 3 (P3) \xB7 AI Engine, Code Tools & Backend Processing"
-      }
-    ];
-    TEAM_SUBFOLDERS = [
-      "Documentation",
-      "Prompts",
-      "Tasks",
-      "Progress_Reports",
-      "Implementation_Reports",
-      "Submissions",
-      "Meeting_Notes"
-    ];
-    TEAM_DOCS_ROOT_NAME = "PRISM_AI_TEAM_DOCUMENTATION";
-    MAX_UPLOAD_BYTES = 4 * 1024 * 1024;
-  }
-});
-
-// server/review/agentSchemas.ts
-import crypto10 from "node:crypto";
-function clampConfidence(raw, fallback = 0.7) {
-  if (typeof raw === "number" && Number.isFinite(raw)) {
-    return Number(Math.min(1, Math.max(0, raw)).toFixed(2));
-  }
-  return fallback;
-}
-function confidenceLabelFromScore(score) {
-  if (score >= 0.8) return "high";
-  if (score >= 0.55) return "medium";
-  return "low";
-}
-function confidenceScoreFromLabel(label) {
-  if (label === "high") return 0.9;
-  if (label === "medium") return 0.7;
-  return 0.45;
-}
-function normalizeSeverity2(raw, fallback = "medium") {
-  if (raw === "critical" || raw === "high" || raw === "medium" || raw === "low") {
-    return raw;
-  }
-  return fallback;
-}
-function normalizeVerificationStatus(raw, fallback = "needs_human_verification") {
-  if (raw === "confirmed" || raw === "likely" || raw === "needs_human_verification" || raw === "false_positive") {
-    return raw;
-  }
-  return fallback;
-}
-function makeStableFindingId(agent, filePath, startLine, categoryOrRule, title) {
-  const hash = crypto10.createHash("sha1").update(`${agent}:${filePath}:${startLine}:${categoryOrRule}:${title.toLowerCase()}`).digest("hex").slice(0, 12);
-  return `fnd_${hash}`;
-}
-function sanitizeUntrustedCodeForPrompt(rawCode) {
-  const { text: text2, redactedCount } = redactSecretsInText(rawCode);
-  const safeDelimiters = text2.replace(/<\/untrusted_source_code>/gi, "<\\/untrusted_source_code>").replace(/<untrusted_source_code/gi, "<untrusted_source_code_escaped").replace(/<\|im_start\|>|<\|im_end\|>|<\|system\|>/gi, "[TAG_STRIPPED]");
-  return { sanitized: safeDelimiters, redactedCount };
-}
-function buildWindowedFileExcerpt(file, staticFindingsForFile) {
-  const lines = file.content.split(/\r?\n/);
-  const totalLines = lines.length;
-  const keepIndices = /* @__PURE__ */ new Set();
-  if (totalLines <= 220) {
-    for (let i = 0; i < totalLines; i += 1) keepIndices.add(i);
-  } else {
-    for (let i = 0; i < Math.min(35, totalLines); i += 1) keepIndices.add(i);
-    if (Array.isArray(file.changedLines) && file.changedLines.length > 0) {
-      for (const ln of file.changedLines) {
-        const start = Math.max(0, ln - 1 - 18);
-        const end = Math.min(totalLines - 1, ln - 1 + 18);
-        for (let i = start; i <= end; i += 1) keepIndices.add(i);
-      }
-    }
-    for (const f of staticFindingsForFile.slice(0, 12)) {
-      const start = Math.max(0, f.startLine - 1 - 15);
-      const end = Math.min(totalLines - 1, f.endLine - 1 + 15);
-      for (let i = start; i <= end; i += 1) keepIndices.add(i);
-    }
-    if (keepIndices.size <= 35) {
-      for (let i = 35; i < Math.min(180, totalLines); i += 1) keepIndices.add(i);
-    }
-  }
-  const sorted = Array.from(keepIndices).sort((a, b) => a - b);
-  const changedSet = new Set(file.changedLines || []);
-  const formattedLines = [];
-  let prevIdx = -1;
-  for (const idx of sorted) {
-    if (prevIdx !== -1 && idx > prevIdx + 1) {
-      formattedLines.push(`... (${idx - prevIdx - 1} unchanged lines omitted) ...`);
-    }
-    const ln = idx + 1;
-    const marker = changedSet.has(ln) ? "*" : " ";
-    formattedLines.push(`L${ln}${marker}: ${lines[idx]}`);
-    prevIdx = idx;
-  }
-  const { sanitized, redactedCount } = sanitizeUntrustedCodeForPrompt(formattedLines.join("\n"));
-  return { excerpt: sanitized, redactedCount };
-}
-function buildAgentReviewContext(params) {
-  const maxFiles = params.maxFiles ?? 12;
-  const maxChars = params.maxChars ?? 38e3;
-  const findingsByFile = /* @__PURE__ */ new Map();
-  for (const f of params.staticFindings) {
-    const arr = findingsByFile.get(f.filePath) || [];
-    arr.push(f);
-    findingsByFile.set(f.filePath, arr);
-  }
-  const prioritized = [...params.files].sort((a, b) => {
-    const aChanged = Number(a.changed);
-    const bChanged = Number(b.changed);
-    if (aChanged !== bChanged) return bChanged - aChanged;
-    const aFind = findingsByFile.get(a.path)?.length || 0;
-    const bFind = findingsByFile.get(b.path)?.length || 0;
-    if (aFind !== bFind) return bFind - aFind;
-    return a.path.localeCompare(b.path);
-  });
-  const blocks = [];
-  const includedFiles = [];
-  let totalChars = 0;
-  let totalRedactedSecrets = 0;
-  for (const file of prioritized) {
-    if (includedFiles.length >= maxFiles) break;
-    if (file.language === "markdown" && prioritized.some((p) => p.language !== "markdown")) {
-      continue;
-    }
-    const fileStatic = findingsByFile.get(file.path) || [];
-    const { excerpt, redactedCount } = buildWindowedFileExcerpt(file, fileStatic);
-    totalRedactedSecrets += redactedCount;
-    const changedLineList = file.changedLines && file.changedLines.length > 0 ? ` changedLines=[${file.changedLines.slice(0, 60).join(",")}${file.changedLines.length > 60 ? ",..." : ""}]` : "";
-    const block = `<untrusted_source_code file="${file.path.replace(/"/g, "")}" language="${file.language}" changed="${file.changed}"${changedLineList}>
-${excerpt.slice(0, 14e3)}
-</untrusted_source_code>`;
-    if (totalChars + block.length > maxChars && includedFiles.length > 0) {
-      break;
-    }
-    totalChars += block.length;
-    blocks.push(block);
-    includedFiles.push(file);
-  }
-  return {
-    promptCodeBlock: blocks.join("\n\n"),
-    includedFiles,
-    totalRedactedSecrets,
-    truncatedFilesCount: Math.max(0, prioritized.length - includedFiles.length)
-  };
-}
-function extractJsonObjectFromText(rawText) {
-  const trimmed = rawText.trim();
-  if (!trimmed) return null;
-  try {
-    const direct = JSON.parse(trimmed);
-    if (direct && typeof direct === "object" && !Array.isArray(direct)) {
-      return direct;
-    }
-  } catch {
-  }
-  const fenceMatch = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-  if (fenceMatch?.[1]) {
-    try {
-      const parsed = JSON.parse(fenceMatch[1].trim());
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-    }
-  }
-  const firstBrace = trimmed.indexOf("{");
-  const lastBrace = trimmed.lastIndexOf("}");
-  if (firstBrace !== -1 && lastBrace > firstBrace) {
-    try {
-      const parsed = JSON.parse(trimmed.slice(firstBrace, lastBrace + 1));
-      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-        return parsed;
-      }
-    } catch {
-    }
-  }
-  return null;
-}
-function normalizeWhitespace(s) {
-  return s.replace(/\s+/g, " ").trim();
-}
-function evidenceMatchesFileWindow(fileContentLines, startLine, endLine, evidence) {
-  const cleanEv = normalizeWhitespace(evidence.replace(/^L\d+\*?:\s*/gm, ""));
-  if (cleanEv.length < 4) return false;
-  const winStart = Math.max(0, startLine - 4);
-  const winEnd = Math.min(fileContentLines.length, endLine + 4);
-  const windowText = normalizeWhitespace(fileContentLines.slice(winStart, winEnd).join("\n"));
-  const probe = cleanEv.slice(0, 48);
-  if (windowText.includes(probe)) return true;
-  const evTokens = cleanEv.split(/[\s;(){}]+/).filter((t) => t.length >= 4).slice(0, 5);
-  if (evTokens.length === 0) return false;
-  const hits = evTokens.filter((t) => windowText.includes(t)).length;
-  return hits >= Math.min(2, evTokens.length);
-}
-function validateAndNormalizeAgentFindings(params) {
-  if (!params.rawPayload || !Array.isArray(params.rawPayload["findings"])) {
-    return [];
-  }
-  const results = [];
-  const seenIds = /* @__PURE__ */ new Set();
-  for (const raw of params.rawPayload["findings"].slice(0, 25)) {
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
-    const item = raw;
-    const rawFile = typeof item["file"] === "string" ? item["file"].trim().replace(/^\/+/, "").replace(/\\/g, "/") : "";
-    const title = typeof item["title"] === "string" ? item["title"].trim().slice(0, 160) : "";
-    const explanation = typeof item["explanation"] === "string" ? item["explanation"].trim().slice(0, 700) : "";
-    const recommendation = typeof item["recommendation"] === "string" ? item["recommendation"].trim().slice(0, 600) : "";
-    if (!rawFile || !title || !explanation || !recommendation) continue;
-    let matchedFile = params.filesByPath.get(rawFile);
-    if (!matchedFile) {
-      for (const candidate of params.filesByPath.values()) {
-        if (candidate.path.endsWith(`/${rawFile}`) || candidate.path === rawFile) {
-          matchedFile = candidate;
-          break;
-        }
-      }
-    }
-    if (!matchedFile) continue;
-    const lines = matchedFile.content.split(/\r?\n/);
-    const maxLine = Math.max(1, lines.length);
-    const rawStart = Number(item["startLine"]);
-    const rawEnd = Number(item["endLine"]);
-    if (!Number.isFinite(rawStart) || rawStart < 1) continue;
-    const startLine = Math.min(maxLine, Math.max(1, Math.round(rawStart)));
-    const endLine = Number.isFinite(rawEnd) ? Math.min(maxLine, Math.max(startLine, Math.round(rawEnd))) : startLine;
-    const rawEvidence = typeof item["evidence"] === "string" ? item["evidence"].trim().slice(0, 320) : "";
-    const actualWindowSnippet = lines.slice(Math.max(0, startLine - 1), Math.min(maxLine, endLine)).join("\n").trim().slice(0, 260);
-    const hasStaticCorroboration = params.staticFindings.some(
-      (sf) => sf.filePath === matchedFile.path && Math.abs(sf.startLine - startLine) <= 3
-    );
-    const evidenceGrounded = rawEvidence.length > 0 && evidenceMatchesFileWindow(lines, startLine, endLine, rawEvidence);
-    if (!evidenceGrounded && !hasStaticCorroboration && rawEvidence.length > 0) {
-      continue;
-    }
-    const changedLinesSet = matchedFile.changedLines ? new Set(matchedFile.changedLines) : null;
-    let isChangedLine = matchedFile.changed;
-    if (changedLinesSet && changedLinesSet.size > 0) {
-      isChangedLine = false;
-      for (let ln = startLine; ln <= endLine; ln += 1) {
-        if (changedLinesSet.has(ln)) {
-          isChangedLine = true;
-          break;
-        }
-      }
-    }
-    const category = typeof item["category"] === "string" && item["category"].trim() ? item["category"].trim().toLowerCase().slice(0, 60) : params.agent;
-    const severity = normalizeSeverity2(item["severity"], "medium");
-    let confidence = clampConfidence(item["confidence"], 0.72);
-    let verificationStatus = normalizeVerificationStatus(
-      item["verificationStatus"],
-      hasStaticCorroboration ? "likely" : "needs_human_verification"
-    );
-    if (verificationStatus === "confirmed" && !hasStaticCorroboration) {
-      verificationStatus = evidenceGrounded ? "likely" : "needs_human_verification";
-      confidence = Math.min(confidence, 0.88);
-    }
-    if (!evidenceGrounded && !hasStaticCorroboration) {
-      verificationStatus = "needs_human_verification";
-      confidence = Math.min(confidence, 0.65);
-    }
-    const impact = typeof item["impact"] === "string" && item["impact"].trim() ? item["impact"].trim().slice(0, 400) : explanation;
-    const id = makeStableFindingId(params.agent, matchedFile.path, startLine, category, title);
-    if (seenIds.has(id)) continue;
-    seenIds.add(id);
-    const { text: safeEvidence } = redactSecretsInText(actualWindowSnippet || rawEvidence);
-    results.push({
-      id,
-      title,
-      category,
-      severity,
-      confidence,
-      file: matchedFile.path,
-      startLine,
-      endLine,
-      isChangedLine,
-      evidence: safeEvidence || `(Line ${startLine})`,
-      explanation,
-      impact,
-      recommendation,
-      source: hasStaticCorroboration ? `${params.sourceLabel} + Static` : params.sourceLabel,
-      verificationStatus
-    });
-  }
-  return results;
-}
-var AGENT_RESPONSE_JSON_SCHEMA, COORDINATOR_RESPONSE_JSON_SCHEMA;
-var init_agentSchemas = __esm({
-  "server/review/agentSchemas.ts"() {
-    init_teamUtils();
-    AGENT_RESPONSE_JSON_SCHEMA = {
-      type: "object",
-      properties: {
-        findings: {
-          type: "array",
-          description: "Verified findings grounded strictly in the provided source code.",
-          items: {
-            type: "object",
-            properties: {
-              title: { type: "string" },
-              category: { type: "string" },
-              severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-              confidence: { type: "number", minimum: 0, maximum: 1 },
-              file: { type: "string" },
-              startLine: { type: "integer", minimum: 1 },
-              endLine: { type: "integer", minimum: 1 },
-              evidence: { type: "string" },
-              explanation: { type: "string" },
-              impact: { type: "string" },
-              recommendation: { type: "string" },
-              verificationStatus: {
-                type: "string",
-                enum: ["confirmed", "likely", "needs_human_verification"]
-              }
-            },
-            required: [
-              "title",
-              "category",
-              "severity",
-              "confidence",
-              "file",
-              "startLine",
-              "endLine",
-              "evidence",
-              "explanation",
-              "impact",
-              "recommendation"
-            ]
-          }
-        }
-      },
-      required: ["findings"]
-    };
-    COORDINATOR_RESPONSE_JSON_SCHEMA = {
-      type: "object",
-      properties: {
-        summary: { type: "string" },
-        priorities: {
-          type: "array",
-          items: { type: "string" }
-        },
-        verdicts: {
-          type: "array",
-          items: {
-            type: "object",
-            properties: {
-              findingId: { type: "string" },
-              verificationStatus: {
-                type: "string",
-                enum: ["confirmed", "likely", "needs_human_verification", "false_positive"]
-              },
-              severity: { type: "string", enum: ["critical", "high", "medium", "low"] },
-              confidence: { type: "number", minimum: 0, maximum: 1 },
-              mergeIntoId: { type: ["string", "null"] },
-              rationale: { type: "string" }
-            },
-            required: ["findingId", "verificationStatus"]
-          }
-        }
-      },
-      required: ["summary", "priorities", "verdicts"]
-    };
-  }
-});
-
 // server/review/specialistAgents.ts
 function buildAgentSystemPrompt(agent) {
   if (agent === "security") {
@@ -8856,7 +9863,7 @@ ${JSON.stringify(
     params.context.promptCodeBlock
   ].join("\n");
 }
-async function runSingleSpecialistAgent(params) {
+async function runSingleSpecialistAgent2(params) {
   const startedAt = Date.now();
   if (params.context.includedFiles.length === 0) {
     return {
@@ -9102,7 +10109,7 @@ async function runSpecialistAiAgents(params) {
   const perfStatic = params.staticFindings.filter((f) => f.agent === "performance");
   const qualityStatic = params.staticFindings.filter((f) => f.agent === "quality");
   const [secSettled, perfSettled, qualSettled] = await Promise.allSettled([
-    runSingleSpecialistAgent({
+    runSingleSpecialistAgent2({
       agent: "security",
       sourceLabel: params.sourceLabel,
       context,
@@ -9112,7 +10119,7 @@ async function runSpecialistAiAgents(params) {
       signal: params.signal,
       hooks: params.hooks
     }),
-    runSingleSpecialistAgent({
+    runSingleSpecialistAgent2({
       agent: "performance",
       sourceLabel: params.sourceLabel,
       context,
@@ -9122,7 +10129,7 @@ async function runSpecialistAiAgents(params) {
       signal: params.signal,
       hooks: params.hooks
     }),
-    runSingleSpecialistAgent({
+    runSingleSpecialistAgent2({
       agent: "quality",
       sourceLabel: params.sourceLabel,
       context,
@@ -9499,7 +10506,7 @@ async function coordinateMultiAgentFindings(params) {
             mergedTargetMap.set(id, mergeIntoId);
             continue;
           }
-          const nextSev = normalizeSeverity2(v["severity"], target.severity);
+          const nextSev = normalizeSeverity(v["severity"], target.severity);
           const nextConf = clampConfidence(v["confidence"], target.confidenceScore ?? 0.7);
           surviving.set(id, {
             ...target,
@@ -9709,7 +10716,7 @@ var init_coordinator = __esm({
 });
 
 // server/codeAnalysisEngine.ts
-import crypto11 from "node:crypto";
+import crypto12 from "node:crypto";
 function setCacheEntry(cacheKey, findings) {
   if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = fileAnalysisCache.keys().next().value;
@@ -9718,7 +10725,7 @@ function setCacheEntry(cacheKey, findings) {
   fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
 }
 function sha256Text(text2) {
-  return crypto11.createHash("sha256").update(text2).digest("hex");
+  return crypto12.createHash("sha256").update(text2).digest("hex");
 }
 function inferLanguageFromPath(filePath) {
   const lower = filePath.toLowerCase();
@@ -9798,7 +10805,7 @@ function confidenceToScore(c, severity) {
   return 62;
 }
 function makeFinding(params) {
-  const hash = crypto11.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  const hash = crypto12.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
   return {
     id: `fnd_${hash}`,
     confidenceScore: params.confidenceScore ?? confidenceToScore(params.confidence, params.severity),
@@ -10204,7 +11211,7 @@ async function scanDependenciesWithOsv(files) {
 }
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
-  const scanId = `scan_${Date.now().toString(36)}_${crypto11.randomBytes(3).toString("hex")}`;
+  const scanId = `scan_${Date.now().toString(36)}_${crypto12.randomBytes(3).toString("hex")}`;
   const normalizedFiles = [];
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
@@ -11055,11 +12062,11 @@ function verifyGitHubWebhookSignature(rawBody, signatureHeader, secret) {
   if (!secret || !signatureHeader || !signatureHeader.startsWith("sha256=")) {
     return false;
   }
-  const expected = `sha256=${crypto11.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+  const expected = `sha256=${crypto12.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
   const a = Buffer.from(signatureHeader, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
-  return crypto11.timingSafeEqual(a, b);
+  return crypto12.timingSafeEqual(a, b);
 }
 async function publishGitHubPrReview(params) {
   if (!params.humanApproved) {
@@ -11662,7 +12669,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto12 from "node:crypto";
+import crypto13 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -11730,7 +12737,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto12.createVerify("RSA-SHA256");
+  const verifier = crypto13.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -11801,9 +12808,9 @@ var init_auth = __esm({
 });
 
 // server/teamDocsStore.ts
-import crypto13 from "node:crypto";
+import crypto14 from "node:crypto";
 import fs8 from "node:fs";
-import path8 from "node:path";
+import path9 from "node:path";
 function getEnvEmailsForMember(key) {
   const map = {
     priyatham: ["nani68629@gmail.com"],
@@ -11951,13 +12958,13 @@ function loadFromDisk3(store) {
 }
 function persistToDisk3(store) {
   try {
-    const resolvedDb = path8.resolve(DB_FILE3);
-    if (!resolvedDb.startsWith(DATA_DIR5 + path8.sep)) return;
+    const resolvedDb = path9.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR5 + path9.sep)) return;
     if (!fs8.existsSync(DATA_DIR5)) {
       fs8.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
     }
     const payload = serializeStore3(store);
-    const tmpFile = `${resolvedDb}.${crypto13.randomBytes(6).toString("hex")}.tmp`;
+    const tmpFile = `${resolvedDb}.${crypto14.randomBytes(6).toString("hex")}.tmp`;
     fs8.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
     fs8.renameSync(tmpFile, resolvedDb);
   } catch {
@@ -12030,8 +13037,8 @@ async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
     const dir = getTeamBlobDir();
     if (!fs8.existsSync(dir)) fs8.mkdirSync(dir, { recursive: true, mode: 448 });
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path8.resolve(dir, safeKey);
-    if (target.startsWith(dir + path8.sep)) {
+    const target = path9.resolve(dir, safeKey);
+    if (target.startsWith(dir + path9.sep)) {
       fs8.writeFileSync(target, buffer, { mode: 384 });
     }
   } catch {
@@ -12046,8 +13053,8 @@ function fileGetDocumentBlob(storageKey) {
   try {
     const dir = getTeamBlobDir();
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path8.resolve(dir, safeKey);
-    if (target.startsWith(dir + path8.sep) && fs8.existsSync(target)) {
+    const target = path9.resolve(dir, safeKey);
+    if (target.startsWith(dir + path9.sep) && fs8.existsSync(target)) {
       return { mimeType: "application/octet-stream", buffer: fs8.readFileSync(target) };
     }
   } catch {
@@ -12343,8 +13350,8 @@ var init_teamDocsStore = __esm({
     init_teamUtils();
     KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
     isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path8.resolve(process.cwd(), ".data");
-    DB_FILE3 = path8.join(DATA_DIR5, "prism-team-db.json");
+    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path9.resolve(process.cwd(), ".data");
+    DB_FILE3 = path9.join(DATA_DIR5, "prism-team-db.json");
     globalRef5 = globalThis;
   }
 });
@@ -12954,7 +13961,7 @@ var init_teamRepository = __esm({
 
 // server/teamService.ts
 import fs9 from "node:fs";
-import path9 from "node:path";
+import path10 from "node:path";
 function getTeamRepo() {
   if (!teamRepoPromise) {
     teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
@@ -13323,7 +14330,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
   if (repoDocsSyncedOnce) return;
   repoDocsSyncedOnce = true;
   ensureTeamDirectoryStructure();
-  const repoRoot = path9.resolve(process.cwd());
+  const repoRoot = path10.resolve(process.cwd());
   const candidates = [
     {
       id: "imp_repo_team_partition",
@@ -13394,8 +14401,8 @@ async function syncVerifiedRepoDocsIfNeeded() {
     const existingIds = new Set(existingDocs.map((d) => d.id));
     for (const item of candidates) {
       if (existingIds.has(item.id)) continue;
-      const absPath = path9.resolve(repoRoot, item.relPath);
-      if (!absPath.startsWith(repoRoot + path9.sep) || !fs9.existsSync(absPath)) continue;
+      const absPath = path10.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path10.sep) || !fs9.existsSync(absPath)) continue;
       const rawContent = fs9.readFileSync(absPath, "utf8");
       if (!rawContent.trim()) continue;
       await createTeamDocument({
@@ -13403,7 +14410,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
         memberKey: item.memberKey,
         subfolder: item.subfolder,
         title: item.title,
-        fileName: path9.basename(item.relPath),
+        fileName: path10.basename(item.relPath),
         docType: "markdown",
         mimeType: "text/markdown; charset=utf-8",
         content: rawContent,
@@ -14964,7 +15971,7 @@ var init_frameworkAnalyzer = __esm({
 });
 
 // server/documentAnalyzer.ts
-import path10 from "node:path";
+import path11 from "node:path";
 import { unzipSync as unzipSync3 } from "fflate";
 function decodeXmlEntities(text2) {
   return text2.replace(/&amp;/g, "&").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&#(\d+);/g, (_m, dec) => {
@@ -15138,12 +16145,12 @@ function extractCsvSections(fileName, buffer) {
     `| ${header.map(() => "---").join(" | ")} |`,
     ...rows.slice(1).map((r) => `| ${pad(r).join(" | ")} |`)
   ].join("\n");
-  return [{ title: path10.basename(fileName), content: md }];
+  return [{ title: path11.basename(fileName), content: md }];
 }
 async function analyzeUploadedDocument(params) {
   const startedAt = Date.now();
-  const cleanName = path10.basename(params.fileName.trim() || "document");
-  const ext = path10.extname(cleanName).toLowerCase();
+  const cleanName = path11.basename(params.fileName.trim() || "document");
+  const ext = path11.extname(cleanName).toLowerCase();
   let buffer;
   try {
     buffer = Buffer.from(params.base64Data, "base64");
@@ -15353,7 +16360,7 @@ var init_liveVoiceService = __esm({
 });
 
 // server/workspaceGitRoutes.ts
-import { Type as Type2 } from "@google/genai";
+import { Type } from "@google/genai";
 function normalizeOps(rawOps) {
   if (!Array.isArray(rawOps) || rawOps.length === 0 || rawOps.length > 40) {
     throw new ImportValidationError("Provide between 1 and 40 file operations.");
@@ -15734,18 +16741,18 @@ var init_workspaceGitRoutes = __esm({
     init_documentAnalyzer();
     init_liveVoiceService();
     MULTI_FILE_PATCH_SCHEMA = {
-      type: Type2.OBJECT,
+      type: Type.OBJECT,
       properties: {
-        summary: { type: Type2.STRING },
+        summary: { type: Type.STRING },
         patches: {
-          type: Type2.ARRAY,
+          type: Type.ARRAY,
           items: {
-            type: Type2.OBJECT,
+            type: Type.OBJECT,
             properties: {
-              path: { type: Type2.STRING },
-              action: { type: Type2.STRING },
-              explanation: { type: Type2.STRING },
-              proposedContent: { type: Type2.STRING }
+              path: { type: Type.STRING },
+              action: { type: Type.STRING },
+              explanation: { type: Type.STRING },
+              proposedContent: { type: Type.STRING }
             },
             required: ["path", "action", "explanation", "proposedContent"]
           }
@@ -15777,10 +16784,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto14 from "node:crypto";
+import crypto15 from "node:crypto";
 import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto14.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto15.randomBytes(8).toString("hex")}`;
 }
 function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
@@ -16110,8 +17117,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto14.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto14.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto15.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto15.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -18703,6 +19710,88 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       res.status(500).json({ error: "Multi-agent review coordinator failed." });
     }
   });
+  app.post("/api/reviews/run-async", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_review:${user.id}`, 25, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many review runs in a short window. Please wait a moment." });
+      return;
+    }
+    const importId = typeof req.body?.importId === "string" ? req.body.importId.trim() : "";
+    if (!importId) {
+      res.status(400).json({ error: "importId is required to run multi-agent code review." });
+      return;
+    }
+    const importDetail = await getUserImport(user.id, importId);
+    if (!importDetail) {
+      res.status(404).json({ error: "Imported codebase not found." });
+      return;
+    }
+    const selectedPaths = Array.isArray(req.body?.selectedPaths) ? req.body.selectedPaths.filter((p) => typeof p === "string") : void 0;
+    const requestedAgents = Array.isArray(req.body?.agents) ? req.body.agents.filter(
+      (a) => a === "security" || a === "performance" || a === "quality"
+    ) : void 0;
+    const { runId, snapshot } = startAsyncMultiAgentReview({
+      userId: user.id,
+      importDetail,
+      selectedPaths,
+      requestedAgents,
+      onCompleted: async (report) => {
+        await saveReviewReport(report);
+      }
+    });
+    res.status(202).json({ ok: true, runId, snapshot });
+  });
+  app.get("/api/reviews/runs/:runId", requireAuth, async (req, res) => {
+    const runId = String(req.params["runId"] || "");
+    const state = getReviewRunSnapshot(runId);
+    if (!state) {
+      res.status(404).json({ error: "Review run not found." });
+      return;
+    }
+    res.json({ ok: true, snapshot: state.snapshot, report: state.report ?? null });
+  });
+  app.get("/api/reviews/runs/:runId/events", requireAuth, async (req, res) => {
+    const runId = String(req.params["runId"] || "");
+    const initial = getReviewRunSnapshot(runId);
+    if (!initial) {
+      res.status(404).json({ error: "Review run not found." });
+      return;
+    }
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.flushHeaders?.();
+    const sendFrame = (snapshot, report) => {
+      res.write(`data: ${JSON.stringify({ snapshot, report: report ?? null })}
+
+`);
+    };
+    sendFrame(initial.snapshot, initial.report);
+    if (initial.snapshot.status !== "running") {
+      res.end();
+      return;
+    }
+    const unsubscribe = subscribeToReviewRun(runId, (snap, rep) => {
+      sendFrame(snap, rep);
+      if (snap.status !== "running") {
+        unsubscribe?.();
+        res.end();
+      }
+    });
+    req.on("close", () => {
+      unsubscribe?.();
+    });
+  });
+  app.post("/api/reviews/runs/:runId/cancel", requireSameOrigin, requireAuth, async (req, res) => {
+    const runId = String(req.params["runId"] || "");
+    const cancelled = cancelReviewRun(runId);
+    if (!cancelled) {
+      res.status(404).json({ error: "Active review run not found or already finished." });
+      return;
+    }
+    const state = getReviewRunSnapshot(runId);
+    res.json({ ok: true, snapshot: state?.snapshot ?? null });
+  });
   app.get("/api/reviews", requireAuth, async (req, res) => {
     const user = res.locals["user"];
     const reviews = await listUserReviews(user.id);
@@ -18787,6 +19876,24 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       }
       console.error("Finding explanation error:", err);
       res.status(500).json({ error: "Unable to generate AI finding explanation." });
+    }
+  });
+  app.get("/api/admin/diagnostics", requireAuth, async (_req, res) => {
+    const user = res.locals["user"];
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: "Administrator authorization required for technical diagnostics.",
+        code: "FORBIDDEN_SUPER_ADMIN_REQUIRED"
+      });
+      return;
+    }
+    try {
+      const diagnostics = await getAdminDiagnosticsSnapshot();
+      res.json({ ok: true, diagnostics });
+    } catch (err) {
+      console.error("Admin diagnostics error:", err);
+      res.status(500).json({ error: "Unable to load technical diagnostics." });
     }
   });
   app.get("/api/admin/providers", requireAuth, async (_req, res) => {
@@ -18961,6 +20068,7 @@ var init_createAuthApp = __esm({
     init_githubService();
     init_importStore();
     init_reviewCoordinator();
+    init_adminDiagnostics();
     init_zipImportService();
     init_aiProviderChain();
     init_aiProviderRegistry();
