@@ -30,6 +30,10 @@ import {
   SUPPORTED_SPEECH_LANGUAGES,
   useVoiceSettings,
 } from '../workspace/voiceSettings';
+import {
+  emitConstellationEvent,
+  getElementCenterCoords,
+} from '../constellation/constellationBus';
 
 interface SpeechRecognitionAlternativeLike {
   transcript: string;
@@ -148,6 +152,8 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const preDictationPromptRef = useRef<string>('');
   const cancelledDictationRef = useRef<boolean>(false);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
 
   const { settings, recognitionSupported } = useVoiceSettings();
 
@@ -228,6 +234,13 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
     }
     if (preview.length > 0) {
       setDroppedChips(preview);
+      const hasZip = preview.some((p) => p.name.toLowerCase().endsWith('.zip'));
+      const hasFolder = preview.some((p) => p.name.includes('/'));
+      emitConstellationEvent({
+        type: 'upload_reaction',
+        ...getElementCenterCoords(composerRef.current),
+        kind: hasZip ? 'zip' : hasFolder ? 'folder' : 'file',
+      });
     }
     onUploadFiles(files);
   };
@@ -338,6 +351,10 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
     const trimmed = prompt.trim();
     if (!trimmed) return;
     if (isListening) stopDictation(false);
+    emitConstellationEvent({
+      type: 'send_message',
+      ...getElementCenterCoords(composerRef.current),
+    });
     const mode = modeOverride || (isCodeDetected ? 'review_code' : 'ask');
     setPrompt('');
     onSubmitPromptOrCode(trimmed, mode);
@@ -442,7 +459,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
                   className={`prism-hero-logo-glow pointer-events-none absolute -inset-3 rounded-full blur-xl ${
                     logoRotating
                       ? 'prism-hero-logo-glow--active opacity-90'
-                      : 'opacity-45 dark:opacity-65'
+                      : 'prism-hero-logo-glow--idle opacity-45 dark:opacity-65'
                   }`}
                   style={{
                     background: logoRotating
@@ -573,6 +590,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
 
           {/* Central Glassmorphic AI Composer with Integrated Drag-and-Drop & Upload Controls */}
           <div
+            ref={composerRef}
             data-testid="studio-main-composer"
             data-drag-over={isDropActive ? 'true' : 'false'}
             onDragOver={(e) => {
@@ -599,8 +617,8 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
             }}
             className={`prism-studio-composer prism-composer-enter rounded-2xl border backdrop-blur-xl p-4 sm:p-5 ${
               isDropActive
-                ? 'border-indigo-400/70 bg-sky-50/90 dark:bg-[#111728]/90 shadow-[0_0_44px_-12px_rgba(99,102,241,0.55)]'
-                : 'border-zinc-200/90 dark:border-white/[0.1] bg-white/90 dark:bg-[#0d1018]/80 hover:border-zinc-300 dark:hover:border-white/[0.18] focus-within:bg-white dark:focus-within:bg-[#101420]/90 shadow-[0_24px_64px_-24px_rgba(15,23,42,0.16)] dark:shadow-[0_28px_84px_-24px_rgba(0,0,0,0.9),0_0_42px_-20px_rgba(99,102,241,0.22)] focus-within:shadow-[0_24px_72px_-20px_rgba(79,70,229,0.22)] dark:focus-within:shadow-[0_32px_92px_-20px_rgba(0,0,0,0.92),0_0_50px_-16px_rgba(99,102,241,0.34)]'
+                ? 'border-indigo-400/70 bg-sky-50/90 dark:bg-[#111728]/88 shadow-[0_0_44px_-12px_rgba(99,102,241,0.55)]'
+                : 'border-zinc-200/85 dark:border-white/[0.11] bg-white/82 dark:bg-[#0c101b]/72 hover:border-zinc-300 dark:hover:border-white/[0.18] focus-within:bg-white/95 dark:focus-within:bg-[#0e1322]/84 shadow-[0_24px_64px_-24px_rgba(15,23,42,0.16)] dark:shadow-[0_28px_84px_-24px_rgba(0,0,0,0.88),0_0_42px_-20px_rgba(99,102,241,0.22)] focus-within:shadow-[0_24px_72px_-20px_rgba(79,70,229,0.22)] dark:focus-within:shadow-[0_32px_92px_-20px_rgba(0,0,0,0.92),0_0_50px_-16px_rgba(99,102,241,0.34)]'
             }`}
           >
             {/* Clear Inline Drop Indicator Overlay */}
@@ -626,7 +644,17 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
             <textarea
               rows={4}
               value={prompt}
-              onChange={(e) => setPrompt(e.target.value)}
+              onChange={(e) => {
+                setPrompt(e.target.value);
+                const now = performance.now();
+                if (now - lastTypingEmitRef.current > 140) {
+                  lastTypingEmitRef.current = now;
+                  emitConstellationEvent({
+                    type: 'typing',
+                    ...getElementCenterCoords(composerRef.current),
+                  });
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey) {
                   e.preventDefault();

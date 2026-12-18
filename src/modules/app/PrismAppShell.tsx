@@ -145,6 +145,14 @@ import {
   extractFilesFromZipDetailed,
   readUploadedSourceFilesDetailed,
 } from '../studio/ImportModals';
+import { LivingConstellationBackdrop } from '../constellation/LivingConstellationCanvas';
+import {
+  emitConstellationEvent,
+  updateConstellationState,
+  type ConstellationAgentId,
+  type ConstellationAgentSnapshot,
+  type ConstellationAgentStatus,
+} from '../constellation/constellationBus';
 
 type ActiveTab =
   | 'workspace'
@@ -238,116 +246,6 @@ function inferPastedFileName(code: string): string {
   if (/<html|<div|<section/i.test(t)) return 'src/index.html';
   return 'src/snippet.ts';
 }
-
-const WORKSPACE_AURORA_PARTICLES: Array<{
-  left: string;
-  top: string;
-  size: string;
-  dur: string;
-  delay: string;
-  glimmer?: boolean;
-  hideOnMobile?: boolean;
-}> = [
-  { left: '8%', top: '18%', size: '2px', dur: '11s', delay: '0s', glimmer: true },
-  { left: '16%', top: '74%', size: '2.5px', dur: '14s', delay: '-3s' },
-  { left: '24%', top: '34%', size: '1.5px', dur: '12s', delay: '-5s', hideOnMobile: true },
-  { left: '32%', top: '86%', size: '2px', dur: '13s', delay: '-6s', hideOnMobile: true },
-  { left: '38%', top: '14%', size: '2px', dur: '15s', delay: '-2s', glimmer: true, hideOnMobile: true },
-  { left: '46%', top: '58%', size: '1.5px', dur: '16s', delay: '-8s', hideOnMobile: true },
-  { left: '53%', top: '24%', size: '2.5px', dur: '13s', delay: '-4s', glimmer: true },
-  { left: '61%', top: '78%', size: '2px', dur: '12s', delay: '-1s' },
-  { left: '68%', top: '19%', size: '2px', dur: '14s', delay: '-9s', hideOnMobile: true },
-  { left: '75%', top: '52%', size: '2.5px', dur: '11s', delay: '-7s', glimmer: true },
-  { left: '83%', top: '28%', size: '1.5px', dur: '15s', delay: '-5s', hideOnMobile: true },
-  { left: '90%', top: '71%', size: '2px', dur: '13s', delay: '-3s' },
-  { left: '13%', top: '49%', size: '1.5px', dur: '17s', delay: '-10s', hideOnMobile: true },
-  { left: '58%', top: '41%', size: '2px', dur: '14s', delay: '-6s', hideOnMobile: true },
-  { left: '81%', top: '88%', size: '1.5px', dur: '12s', delay: '-2s', hideOnMobile: true },
-  { left: '28%', top: '62%', size: '2px', dur: '15s', delay: '-11s', glimmer: true },
-];
-
-const WorkspaceAuroraBackdrop: React.FC = React.memo(() => (
-  <div
-    aria-hidden="true"
-    className="pointer-events-none absolute inset-0 overflow-hidden select-none z-0"
-  >
-    {/* Deep midnight black ambient vignette & base depth */}
-    <div
-      className="absolute inset-0 opacity-35 dark:opacity-100"
-      style={{
-        background:
-          'radial-gradient(ellipse 95% 78% at 50% 34%, rgba(15, 23, 42, 0.48) 0%, rgba(4, 5, 10, 0.85) 55%, rgba(2, 3, 7, 1) 100%)',
-      }}
-    />
-
-    {/* Aurora Wave A — Royal Blue & Indigo Fluid Mesh */}
-    <div
-      className="prism-aurora-layer-a absolute -top-[28%] -left-[12%] w-[80vw] max-w-[980px] h-[70vh] rounded-full opacity-25 dark:opacity-90 blur-[84px] sm:blur-[122px]"
-      style={{
-        background:
-          'radial-gradient(circle at 38% 44%, rgba(37, 99, 235, 0.36) 0%, rgba(99, 102, 241, 0.24) 44%, transparent 74%)',
-      }}
-    />
-
-    {/* Aurora Wave B — Violet & Deep Purple Drift */}
-    <div
-      className="prism-aurora-layer-b absolute -top-[16%] -right-[14%] w-[76vw] max-w-[920px] h-[70vh] rounded-full opacity-25 dark:opacity-85 blur-[88px] sm:blur-[128px]"
-      style={{
-        background:
-          'radial-gradient(circle at 60% 46%, rgba(124, 58, 237, 0.32) 0%, rgba(168, 85, 247, 0.2) 46%, transparent 76%)',
-      }}
-    />
-
-    {/* Aurora Wave C — Cyan, Indigo & Faint Magenta Whisper */}
-    <div
-      className="prism-aurora-layer-c absolute -bottom-[26%] left-[14%] w-[78vw] max-w-[880px] h-[58vh] rounded-full opacity-20 dark:opacity-80 blur-[86px] sm:blur-[124px]"
-      style={{
-        background:
-          'radial-gradient(circle at 48% 55%, rgba(14, 165, 233, 0.28) 0%, rgba(79, 70, 229, 0.2) 46%, rgba(217, 70, 239, 0.09) 66%, transparent 78%)',
-      }}
-    />
-
-    {/* Fluid Secondary Mesh Node — Subtle Cyan / Magenta Whisper */}
-    <div
-      className="prism-aurora-mesh-d absolute top-[24%] right-[8%] w-[56vw] max-w-[680px] h-[52vh] rounded-full opacity-15 dark:opacity-65 blur-[90px] sm:blur-[120px]"
-      style={{
-        background:
-          'radial-gradient(circle at 52% 48%, rgba(34, 211, 238, 0.18) 0%, rgba(168, 85, 247, 0.14) 48%, rgba(236, 72, 153, 0.06) 68%, transparent 80%)',
-      }}
-    />
-
-    {/* Diagonal Fluid Aurora Curtain */}
-    <div
-      className="prism-aurora-curtain absolute top-[10%] -left-[8%] w-[116%] h-[44vh] rounded-full opacity-20 dark:opacity-60 blur-[92px]"
-      style={{
-        background:
-          'linear-gradient(108deg, transparent 10%, rgba(56, 189, 248, 0.16) 32%, rgba(129, 140, 248, 0.2) 52%, rgba(168, 85, 247, 0.15) 72%, transparent 90%)',
-      }}
-    />
-
-    {/* Glowing Ambient Floating & Glimmering Particles */}
-    {WORKSPACE_AURORA_PARTICLES.map((p, idx) => (
-      <span
-        key={idx}
-        className={`${
-          p.glimmer ? 'prism-studio-particle--glimmer' : 'prism-studio-particle'
-        } absolute rounded-full bg-indigo-400/55 dark:bg-sky-200/80 shadow-[0_0_9px_rgba(129,140,248,0.7)] ${
-          p.hideOnMobile ? 'hidden sm:block' : ''
-        }`}
-        style={
-          {
-            left: p.left,
-            top: p.top,
-            width: p.size,
-            height: p.size,
-            '--p-dur': p.dur,
-            '--p-delay': p.delay,
-          } as React.CSSProperties
-        }
-      />
-    ))}
-  </div>
-));
 
 export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   user,
@@ -473,6 +371,66 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       el.setAttribute('directory', '');
     }
   }, []);
+
+  useEffect(() => {
+    const agentIds: ConstellationAgentId[] = ['security', 'performance', 'quality', 'coordinator'];
+    const nextAgentStates: ConstellationAgentSnapshot = {
+      security: 'idle',
+      performance: 'idle',
+      quality: 'idle',
+      coordinator: 'idle',
+    };
+
+    const isStreamingAnalysis = analyzingCode || visualSession?.stagePhase === 'analyzing';
+
+    if (isStreamingAnalysis) {
+      for (const id of agentIds) {
+        if (visualSession?.activeAgents.includes(id)) {
+          nextAgentStates[id] = 'active';
+        } else if (visualSession?.completedAgents[id]) {
+          nextAgentStates[id] = visualSession.completedAgents[id].status as ConstellationAgentStatus;
+        }
+      }
+    } else if (codeFiles.length > 0 && codeReport) {
+      for (const id of agentIds) {
+        if (id === 'coordinator') {
+          if (codeReport.coordinatorStatus?.status) {
+            nextAgentStates.coordinator = codeReport.coordinatorStatus.status;
+          } else if (visualSession?.completedAgents.coordinator) {
+            nextAgentStates.coordinator =
+              visualSession.completedAgents.coordinator.status as ConstellationAgentStatus;
+          } else {
+            nextAgentStates.coordinator = 'completed';
+          }
+        } else {
+          const matched = codeReport.agentStatuses?.find((s) => s.agent === id);
+          if (matched?.status) {
+            nextAgentStates[id] = matched.status;
+          } else if (visualSession?.completedAgents[id]) {
+            nextAgentStates[id] =
+              visualSession.completedAgents[id].status as ConstellationAgentStatus;
+          } else {
+            nextAgentStates[id] = 'completed';
+          }
+        }
+      }
+    }
+
+    updateConstellationState({
+      aiThinking: assistantStreaming || demoLoading,
+      analyzingCode,
+      agentStates: nextAgentStates,
+    });
+  }, [
+    analyzingCode,
+    assistantStreaming,
+    codeFiles.length,
+    codeReport,
+    demoLoading,
+    visualSession?.activeAgents,
+    visualSession?.completedAgents,
+    visualSession?.stagePhase,
+  ]);
 
   const beginBackgroundTask = useCallback((label: string) => {
     setActiveTaskCount((prev) => prev + 1);
@@ -1050,6 +1008,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
       const opId = `upload-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
       const rawClassified = classifyRawUploadEntries(rawEntries);
+      emitConstellationEvent({
+        type: 'upload_reaction',
+        kind:
+          rawClassified.uploadKind === 'zip'
+            ? 'zip'
+            : rawClassified.uploadKind === 'folder'
+              ? 'folder'
+              : 'file',
+      });
       activeOperationIdRef.current = opId;
       beginBackgroundTask(
         rawClassified.uploadKind === 'zip'
@@ -1312,6 +1279,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       runAnalysisAfter?: boolean;
     }) => {
       setGithubModalOpen(false);
+      emitConstellationEvent({ type: 'upload_reaction', kind: 'github' });
       const label = metadata.pullNumber
         ? `${metadata.owner}/${metadata.repo} #${metadata.pullNumber}`
         : `${metadata.owner}/${metadata.repo}`;
@@ -2524,6 +2492,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const handleSubmitInitialPrompt = useCallback(
     async (text: string, promptMode: 'ask' | 'review_code') => {
       if (promptMode === 'review_code') {
+        emitConstellationEvent({ type: 'upload_reaction', kind: 'paste' });
         const cleanPath = inferPastedFileName(text);
         const file: CodeProjectFile = {
           path: cleanPath,
@@ -3604,9 +3573,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </div>
       )}
 
-      {/* Main Content Area with Persistent Multi-Page Aurora Background */}
+      {/* Main Content Area with Persistent Living Constellation Background */}
       <div className="flex-1 min-w-0 flex flex-col h-full relative overflow-hidden bg-[#f8fafc] dark:bg-[#05060a]">
-        <WorkspaceAuroraBackdrop />
+        <LivingConstellationBackdrop theme={theme} />
 
         {/* Subtle First-Time Auto-Collapse Hint */}
         {sidebarAutoHintVisible && !sidebarOpen && (
