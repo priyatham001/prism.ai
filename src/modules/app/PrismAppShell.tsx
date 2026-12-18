@@ -109,6 +109,7 @@ import {
 import {
   classifyCodeSetUpload,
   classifyRawUploadEntries,
+  type AnalysisTimelineEvent,
   type EndgameVisualSession,
   type UploadVisualKind,
 } from '../studio/uploadMetadata';
@@ -694,15 +695,24 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             onEvent: (ev) => {
               if (activeOperationIdRef.current !== opId) return;
               if (ev.type === 'started') {
-                setVisualSession((prev) =>
-                  prev && prev.operationId === opId
-                    ? {
-                        ...prev,
-                        stagePhase: 'analyzing',
-                        contextSummary: ev.contextSummary || prev.contextSummary,
-                      }
-                    : prev,
-                );
+                setVisualSession((prev) => {
+                  if (!prev || prev.operationId !== opId) return prev;
+                  const evEntry: AnalysisTimelineEvent = {
+                    id: `ev-start-${Date.now()}`,
+                    timestamp: new Date().toISOString(),
+                    label: 'Workspace context indexed',
+                    detail: ev.contextSummary
+                      ? `${ev.contextSummary.dependencyEdgesCount} dependency links · ${ev.contextSummary.symbolsIndexedCount} symbols`
+                      : `${files.length} source file(s)`,
+                    tone: 'info',
+                  };
+                  return {
+                    ...prev,
+                    stagePhase: 'analyzing',
+                    contextSummary: ev.contextSummary || prev.contextSummary,
+                    events: [...(prev.events || []).slice(-18), evEntry],
+                  };
+                });
               } else if (ev.type === 'agent_stage') {
                 setVisualSession((prev) => {
                   if (!prev || prev.operationId !== opId) return prev;
@@ -732,6 +742,47 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                     [ev.agent]: nextDetail,
                   };
 
+                  const agentTitleMap: Record<string, string> = {
+                    security: 'Security Agent',
+                    performance: 'Performance Agent',
+                    quality: 'Code Quality Agent',
+                    dependencies: 'Dependency Agent',
+                    coordinator: 'Coordinator',
+                    static: 'Static Analyzer',
+                  };
+                  const agentTitle = agentTitleMap[ev.agent] || ev.agent;
+                  let nextEvents = prev.events || [];
+                  if (ev.phase === 'started') {
+                    nextEvents = [
+                      ...nextEvents.slice(-18),
+                      {
+                        id: `ev-${ev.agent}-start-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                        timestamp: new Date().toISOString(),
+                        label: `${agentTitle} started`,
+                        detail: ev.message || ev.assignedTask,
+                        agent: ev.agent,
+                        tone: 'running',
+                      },
+                    ];
+                  } else if (ev.phase === 'completed') {
+                    const isFail = ev.status === 'failed';
+                    nextEvents = [
+                      ...nextEvents.slice(-18),
+                      {
+                        id: `ev-${ev.agent}-done-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                        timestamp: new Date().toISOString(),
+                        label: isFail ? `${agentTitle} failed` : `${agentTitle} completed`,
+                        detail: isFail
+                          ? ev.error || 'Execution error'
+                          : typeof ev.findingsCount === 'number'
+                            ? `${ev.findingsCount} finding${ev.findingsCount === 1 ? '' : 's'}${typeof ev.durationMs === 'number' ? ` · ${ev.durationMs}ms` : ''}`
+                            : ev.completionSummary || ev.message,
+                        agent: ev.agent,
+                        tone: isFail ? 'error' : 'completed',
+                      },
+                    ];
+                  }
+
                   if (ev.phase === 'started' || ev.phase === 'updated') {
                     const nextActive = prev.activeAgents.includes(ev.agent)
                       ? prev.activeAgents
@@ -741,6 +792,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                       stagePhase: 'analyzing',
                       activeAgents: nextActive,
                       agentDetails: nextDetails,
+                      events: nextEvents,
                     };
                   }
                   const nextActive = prev.activeAgents.filter((a) => a !== ev.agent);
@@ -748,6 +800,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                     ...prev,
                     activeAgents: nextActive,
                     agentDetails: nextDetails,
+                    events: nextEvents,
                     completedAgents: {
                       ...prev.completedAgents,
                       [ev.agent]: {
@@ -765,35 +818,63 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   const seen = new Set(prev.liveFindings.map((f) => f.id));
                   const added = ev.findings.filter((f) => !seen.has(f.id));
                   if (added.length === 0) return prev;
+                  const batchEvent: AnalysisTimelineEvent = {
+                    id: `ev-batch-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                    timestamp: new Date().toISOString(),
+                    label: `${added.length} new finding${added.length === 1 ? '' : 's'} streamed`,
+                    detail: added[0]?.filePath,
+                    agent: ev.agent,
+                    tone: 'info',
+                  };
                   return {
                     ...prev,
                     liveFindings: [...prev.liveFindings, ...added],
+                    events: [...(prev.events || []).slice(-18), batchEvent],
                   };
                 });
               } else if (ev.type === 'complete') {
-                setVisualSession((prev) =>
-                  prev && prev.operationId === opId
-                    ? {
-                        ...prev,
-                        stagePhase: 'completed',
-                        activeAgents: [],
-                        liveFindings: ev.report.findings,
-                        finalReport: ev.report,
-                        contextSummary: ev.report.contextSummary || prev.contextSummary,
-                      }
-                    : prev,
-                );
+                setVisualSession((prev) => {
+                  if (!prev || prev.operationId !== opId) return prev;
+                  const anyFailed = (ev.report.agentStatuses || []).some(
+                    (s) => s.status === 'failed',
+                  );
+                  const completeEvent: AnalysisTimelineEvent = {
+                    id: `ev-complete-${Date.now()}`,
+                    timestamp: new Date().toISOString(),
+                    label: anyFailed
+                      ? 'Analysis finished with partial agent errors'
+                      : 'Multi-agent analysis completed',
+                    detail: `${ev.report.findings.length} consolidated finding${ev.report.findings.length === 1 ? '' : 's'}`,
+                    tone: anyFailed ? 'error' : 'completed',
+                  };
+                  return {
+                    ...prev,
+                    stagePhase: 'completed',
+                    activeAgents: [],
+                    liveFindings: ev.report.findings,
+                    finalReport: ev.report,
+                    contextSummary: ev.report.contextSummary || prev.contextSummary,
+                    events: [...(prev.events || []).slice(-18), completeEvent],
+                  };
+                });
               } else if (ev.type === 'error') {
-                setVisualSession((prev) =>
-                  prev && prev.operationId === opId
-                    ? {
-                        ...prev,
-                        stagePhase: 'error',
-                        activeAgents: [],
-                        errorMessage: ev.error,
-                      }
-                    : prev,
-                );
+                setVisualSession((prev) => {
+                  if (!prev || prev.operationId !== opId) return prev;
+                  const errEvent: AnalysisTimelineEvent = {
+                    id: `ev-err-${Date.now()}`,
+                    timestamp: new Date().toISOString(),
+                    label: 'Analysis encountered an error',
+                    detail: ev.error,
+                    tone: 'error',
+                  };
+                  return {
+                    ...prev,
+                    stagePhase: 'error',
+                    activeAgents: [],
+                    errorMessage: ev.error,
+                    events: [...(prev.events || []).slice(-18), errEvent],
+                  };
+                });
               }
             },
           },
@@ -801,8 +882,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
 
         if (activeOperationIdRef.current !== opId) return;
         setCodeReport(rep);
+        setSelectedFinding(null);
         if (rep.findings[0]) {
-          setSelectedFinding(rep.findings[0]);
           openFileTab(rep.findings[0].filePath, rep.findings[0].startLine);
         }
         setVisualSession((prev) =>
@@ -932,6 +1013,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             completedAgents: {},
             agentDetails: {},
             liveFindings: [],
+            events: [
+              {
+                id: `ev-init-${opId}`,
+                timestamp: new Date().toISOString(),
+                label: 'Repository loaded for multi-agent analysis',
+                detail: `${nextFiles.length} file(s) prepared`,
+                tone: 'running',
+              },
+            ],
             finalReport: null,
             errorMessage: null,
           };
@@ -972,6 +1062,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         completedAgents: {},
         agentDetails: {},
         liveFindings: [],
+        events: [
+          {
+            id: `ev-run-${opId}`,
+            timestamp: new Date().toISOString(),
+            label: 'Code review initialized',
+            detail: `${targetFiles.length} workspace file(s) queued`,
+            tone: 'running',
+          },
+        ],
         finalReport: null,
         errorMessage: null,
       });
@@ -1044,11 +1143,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setProcessingStatusLabel(null);
     setVisualSession((prev) => {
       if (!prev || prev.files.length === 0) return null;
+      const cancelEvent: AnalysisTimelineEvent = {
+        id: `ev-cancel-${Date.now()}`,
+        timestamp: new Date().toISOString(),
+        label: 'Analysis cancelled by user',
+        tone: 'cancelled',
+      };
       return {
         ...prev,
         active: false,
         stagePhase: 'cancelled',
         activeAgents: [],
+        events: [...(prev.events || []).slice(-18), cancelEvent],
       };
     });
   }, []);
@@ -1161,6 +1267,19 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         completedAgents: {},
         agentDetails: {},
         liveFindings: [],
+        events: [
+          {
+            id: `ev-prep-${opId}`,
+            timestamp: new Date().toISOString(),
+            label:
+              rawClassified.uploadKind === 'folder'
+                ? `Uploading folder ${rawClassified.objectTitle}`
+                : rawClassified.uploadKind === 'zip'
+                  ? `Extracting ${rawClassified.objectTitle}`
+                  : `Uploading ${rawClassified.objectTitle}`,
+            tone: 'running',
+          },
+        ],
         finalReport: null,
         errorMessage: null,
       });
@@ -4131,10 +4250,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onLoadReview={(entry) => {
                     setSourceLabel(entry.sourceLabel);
                     setAnalysisError(null);
+                    setVisualSession(null);
                     if (entry.snapshotReport) {
                       setCodeReport(entry.snapshotReport);
+                      setSelectedFinding(null);
                       const firstFinding = entry.snapshotReport.findings[0] || null;
-                      setSelectedFinding(firstFinding);
                       if (
                         firstFinding &&
                         codeFiles.some((f) => f.path === firstFinding.filePath)

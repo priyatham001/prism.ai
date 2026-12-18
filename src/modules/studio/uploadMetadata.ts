@@ -48,6 +48,15 @@ export interface LiveAgentSessionState {
   error?: string;
 }
 
+export interface AnalysisTimelineEvent {
+  id: string;
+  timestamp: string;
+  label: string;
+  detail?: string;
+  agent?: CodeAnalyzeStreamAgent;
+  tone: 'info' | 'running' | 'completed' | 'error' | 'cancelled';
+}
+
 export interface EndgameVisualSession {
   operationId: string;
   active: boolean;
@@ -73,6 +82,7 @@ export interface EndgameVisualSession {
   >;
   agentDetails?: Partial<Record<CodeAnalyzeStreamAgent, LiveAgentSessionState>>;
   liveFindings: CodeFinding[];
+  events?: AnalysisTimelineEvent[];
   finalReport: CodeReviewReport | null;
   errorMessage: string | null;
 }

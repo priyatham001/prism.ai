@@ -97,7 +97,7 @@ const DASHBOARD_AGENTS: AgentCardConfig[] = [
   },
 ];
 
-export const INITIAL_PRESENTATION_DURATION_MS = 4500;
+export const INITIAL_PRESENTATION_DURATION_MS = 5500;
 const DRAG_ACTIVATION_PX = 6;
 const DRAG_SNAP_THRESHOLD_PX = 48;
 
@@ -186,6 +186,7 @@ export interface AnalysisDashboardDrawerProps {
   githubMeta: GitHubImportMetadata | null;
   files: CodeProjectFile[];
   languageSummary: Array<{ language: string; fileCount: number; findingCount: number }>;
+  dependencyEdgesCount?: number;
   analyzing: boolean;
   report: CodeReviewReport | null;
   visualSession: EndgameVisualSession | null;
@@ -210,6 +211,7 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
   githubMeta,
   files,
   languageSummary,
+  dependencyEdgesCount = 0,
   analyzing,
   report,
   visualSession,
@@ -237,32 +239,40 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
     pointerId: number;
     captureEl: HTMLElement | null;
   } | null>(null);
-  const lastPresentedKeyRef = useRef<string | null>(null);
+  const completedKeysRef = useRef<Set<string>>(new Set());
+  const activeDeadlineRef = useRef<{ key: string; expiresAt: number } | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
 
   const isExpanded = panelMode !== 'collapsed';
 
-  // Exact 4.5-second initial presentation timer.
-  // Independent of whether backend finishes before or after 4.5s!
+  // Exact 5.5-second (5500ms) initial presentation timer.
+  // Independent of whether backend finishes before or after 5.5s, and resilient to StrictMode remounts.
   useEffect(() => {
     if (!presentationKey) return;
-    if (lastPresentedKeyRef.current === presentationKey) return;
-    lastPresentedKeyRef.current = presentationKey;
+    if (completedKeysRef.current.has(presentationKey)) return;
+
+    const now = Date.now();
+    const expiresAt =
+      activeDeadlineRef.current?.key === presentationKey
+        ? activeDeadlineRef.current.expiresAt
+        : now + INITIAL_PRESENTATION_DURATION_MS;
+    activeDeadlineRef.current = { key: presentationKey, expiresAt };
 
     setPanelMode('expanded_initial');
-    const startedAt = Date.now();
-    setRemainingMs(INITIAL_PRESENTATION_DURATION_MS);
+    setRemainingMs(Math.max(0, expiresAt - now));
 
     const intervalId = window.setInterval(() => {
-      const left = Math.max(0, INITIAL_PRESENTATION_DURATION_MS - (Date.now() - startedAt));
+      const left = Math.max(0, expiresAt - Date.now());
       setRemainingMs(left);
     }, 100);
 
     const timerId = window.setTimeout(() => {
       window.clearInterval(intervalId);
+      completedKeysRef.current.add(presentationKey);
+      activeDeadlineRef.current = null;
       setRemainingMs(0);
       setPanelMode((curr) => (curr === 'expanded_initial' ? 'collapsed' : curr));
-    }, INITIAL_PRESENTATION_DURATION_MS);
+    }, Math.max(0, expiresAt - now));
 
     return () => {
       window.clearTimeout(timerId);
@@ -270,17 +280,26 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
     };
   }, [presentationKey]);
 
+  const markPresentationHandled = useCallback(() => {
+    if (presentationKey) {
+      completedKeysRef.current.add(presentationKey);
+    }
+    activeDeadlineRef.current = null;
+    setRemainingMs(0);
+  }, [presentationKey]);
+
   // Escape key collapses an expanded drawer cleanly
   useEffect(() => {
     if (!isExpanded) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        markPresentationHandled();
         setPanelMode('collapsed');
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [isExpanded]);
+  }, [isExpanded, markPresentationHandled]);
 
   const folderCount = useMemo(() => countUniqueFolders(files), [files]);
 
@@ -392,12 +411,53 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
   }, [analyzing, metricsTotalUnresolved, report, unresolvedCounts, visualSession?.liveFindings]);
 
   const expandManual = useCallback(() => {
+    markPresentationHandled();
     setPanelMode('expanded_manual');
-  }, []);
+  }, [markPresentationHandled]);
 
   const collapseManual = useCallback(() => {
+    markPresentationHandled();
     setPanelMode('collapsed');
-  }, []);
+  }, [markPresentationHandled]);
+
+  const failedAgentsList = useMemo(
+    () => agentCards.filter((c) => c.status === 'Failed'),
+    [agentCards],
+  );
+
+  const effectiveOverallStatus: DashboardAnalysisStatus = useMemo(() => {
+    if (overallStatus === 'Cancelled' || overallStatus === 'Running' || overallStatus === 'Failed') {
+      return overallStatus;
+    }
+    if (overallStatus === 'Completed' && failedAgentsList.length === agentCards.length) {
+      return 'Failed';
+    }
+    return overallStatus;
+  }, [agentCards.length, failedAgentsList.length, overallStatus]);
+
+  const dependencyInfoSummary = useMemo(() => {
+    const manifestCount = files.filter((f) => {
+      const base = f.name.toLowerCase();
+      return (
+        base === 'package.json' ||
+        base === 'requirements.txt' ||
+        base === 'cargo.toml' ||
+        base === 'go.mod' ||
+        base === 'pom.xml' ||
+        base === 'pyproject.toml'
+      );
+    }).length;
+    const edgesCount =
+      visualSession?.contextSummary?.dependencyEdgesCount ?? dependencyEdgesCount;
+    const advisoriesCount = report?.dependencyAdvisories?.length ?? 0;
+    const parts: string[] = [];
+    if (edgesCount > 0) parts.push(`${edgesCount} dep links`);
+    if (manifestCount > 0) parts.push(`${manifestCount} manifest${manifestCount === 1 ? '' : 's'}`);
+    if (advisoriesCount > 0) {
+      parts.push(`${advisoriesCount} advisor${advisoriesCount === 1 ? 'y' : 'ies'}`);
+    }
+    return parts.join(' · ');
+  }, [dependencyEdgesCount, files, report?.dependencyAdvisories?.length, visualSession?.contextSummary?.dependencyEdgesCount]);
 
   // Pointer drag lifecycle on window so mouse & touch dragging stay silky smooth even outside handle bounds
   useEffect(() => {
@@ -443,9 +503,11 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
 
       if (modeAtStart === 'collapsed') {
         if (delta >= DRAG_SNAP_THRESHOLD_PX) {
+          markPresentationHandled();
           setPanelMode('expanded_manual');
         }
       } else if (delta <= -DRAG_SNAP_THRESHOLD_PX) {
+        markPresentationHandled();
         setPanelMode('collapsed');
       }
     };
@@ -458,7 +520,7 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
       window.removeEventListener('pointerup', onPointerEnd);
       window.removeEventListener('pointercancel', onPointerEnd);
     };
-  }, []);
+  }, [markPresentationHandled]);
 
   const beginDragPointerDown = (
     e: React.PointerEvent<HTMLElement>,
@@ -518,13 +580,13 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
       >
         <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 min-w-0 text-[11px]">
           <span className="inline-flex items-center gap-1.5 font-semibold tracking-wider uppercase text-zinc-900 dark:text-[#F4F6F8]">
-            {overallStatus === 'Running' ? (
+            {effectiveOverallStatus === 'Running' ? (
               <Loader2 className="w-3.5 h-3.5 text-cyan-500 animate-spin shrink-0" />
-            ) : overallStatus === 'Completed' ? (
+            ) : effectiveOverallStatus === 'Completed' ? (
               <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
-            ) : overallStatus === 'Failed' ? (
+            ) : effectiveOverallStatus === 'Failed' ? (
               <AlertTriangle className="w-3.5 h-3.5 text-rose-500 shrink-0" />
-            ) : overallStatus === 'Cancelled' ? (
+            ) : effectiveOverallStatus === 'Cancelled' ? (
               <Ban className="w-3.5 h-3.5 text-amber-500 shrink-0" />
             ) : (
               <Sparkles className="w-3.5 h-3.5 text-cyan-500 shrink-0" />
@@ -571,9 +633,12 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
 
           <span
             data-testid="compact-analysis-status"
-            className={`px-2 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${statusBadgeTone(overallStatus)}`}
+            className={`px-2 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${statusBadgeTone(effectiveOverallStatus)}`}
           >
-            {overallStatus}
+            {effectiveOverallStatus}
+            {failedAgentsList.length > 0 && effectiveOverallStatus === 'Completed'
+              ? ` (${failedAgentsList.length} agent failed)`
+              : ''}
           </span>
         </div>
 
@@ -654,14 +719,14 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
               onPointerDown={(e) => beginDragPointerDown(e, panelMode)}
               className="pointer-events-auto border-b border-zinc-200 dark:border-[#242C3A] bg-white/98 dark:bg-[#0B0F17]/98 backdrop-blur-xl shadow-[0_24px_60px_-15px_rgba(0,0,0,0.65)] max-h-[calc(100vh-120px)] overflow-y-auto"
             >
-              <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 space-y-4">
+              <div className="max-w-7xl mx-auto px-4 sm:px-6 py-4 space-y-3.5">
                 {/* Repository Metadata Header */}
                 <div className="flex flex-wrap items-start justify-between gap-3 pb-3 border-b border-zinc-200/80 dark:border-[#1E2532]">
                   <div className="space-y-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border border-cyan-500/30 bg-cyan-500/10 text-[10.5px] font-semibold uppercase tracking-wider text-cyan-700 dark:text-cyan-300">
                         <Sparkles className="w-3 h-3" />
-                        <span>Multi-Agent Analysis</span>
+                        <span>PRISM AI · Multi-Agent Analysis</span>
                       </span>
                       <h2 className="text-sm sm:text-base font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
                         {sourceLabel || 'Active Repository'}
@@ -674,9 +739,9 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
                       )}
                       <span
                         data-testid="stage1-analysis-status"
-                        className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold uppercase tracking-wide ${statusBadgeTone(overallStatus)}`}
+                        className={`px-2 py-0.5 rounded border text-[10.5px] font-semibold uppercase tracking-wide ${statusBadgeTone(effectiveOverallStatus)}`}
                       >
-                        {overallStatus}
+                        {effectiveOverallStatus}
                       </span>
                     </div>
 
@@ -704,6 +769,14 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
                           <span className="text-zinc-400">+{languageSummary.length - 4}</span>
                         )}
                       </span>
+                      {dependencyInfoSummary && (
+                        <span
+                          data-testid="stage1-dependency-info"
+                          className="inline-flex items-center gap-1 text-[11px] font-mono-dev text-zinc-700 dark:text-[#C8D0DC]"
+                        >
+                          · {dependencyInfoSummary}
+                        </span>
+                      )}
                       {report?.executionMetadata && (
                         <span
                           data-testid="stage1-execution-source"
@@ -944,6 +1017,96 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
                     );
                   })}
                 </div>
+
+                {/* Error or Partial Agent Failure Alert */}
+                {(analysisError || failedAgentsList.length > 0) && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 flex items-center gap-2 text-xs text-rose-700 dark:text-rose-200"
+                  >
+                    <AlertTriangle className="w-4 h-4 text-rose-500 shrink-0" />
+                    <span>
+                      {analysisError ||
+                        `${failedAgentsList.map((a) => a.name).join(', ')} reported execution errors. Partial findings remain inspectable below.`}
+                    </span>
+                  </div>
+                )}
+
+                {/* Genuine Analysis Event Timeline */}
+                {((visualSession?.events && visualSession.events.length > 0) || report) && (
+                  <div
+                    data-testid="analysis-event-timeline"
+                    className="rounded-xl border border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50/70 dark:bg-[#0F141F] px-3 py-2"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-[10.5px] font-semibold uppercase tracking-wider text-zinc-600 dark:text-[#9BA4B0]">
+                        Analysis Event Timeline
+                      </span>
+                      <span className="text-[10px] font-mono-dev text-zinc-500 dark:text-[#8E98A8] tabular-nums">
+                        {visualSession?.events?.length
+                          ? `${visualSession.events.length} event${visualSession.events.length === 1 ? '' : 's'}`
+                          : report
+                            ? `${(report.durationMs / 1000).toFixed(2)}s elapsed`
+                            : ''}
+                      </span>
+                    </div>
+                    <div className="max-h-24 overflow-y-auto space-y-1 pr-1">
+                      {(visualSession?.events && visualSession.events.length > 0
+                        ? [...visualSession.events].reverse()
+                        : [
+                            {
+                              id: 'rep-complete',
+                              timestamp: report?.analyzedAt || new Date().toISOString(),
+                              label:
+                                failedAgentsList.length > 0
+                                  ? 'Analysis finished with partial agent errors'
+                                  : 'Multi-agent analysis completed',
+                              detail: report
+                                ? `${report.filesScanned} files scanned · ${report.findings.length} consolidated findings`
+                                : undefined,
+                              tone: (failedAgentsList.length > 0 ? 'error' : 'completed') as
+                                | 'error'
+                                | 'completed',
+                            },
+                          ]
+                      )
+                        .slice(0, 8)
+                        .map((ev) => (
+                          <div
+                            key={ev.id}
+                            className="flex items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span
+                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                                  ev.tone === 'completed'
+                                    ? 'bg-emerald-500'
+                                    : ev.tone === 'error'
+                                      ? 'bg-rose-500'
+                                      : ev.tone === 'cancelled'
+                                        ? 'bg-amber-500'
+                                        : ev.tone === 'running'
+                                          ? 'bg-cyan-500 animate-pulse'
+                                          : 'bg-zinc-400'
+                                }`}
+                              />
+                              <span className="font-medium text-zinc-800 dark:text-[#E5E9F0] truncate">
+                                {ev.label}
+                              </span>
+                              {ev.detail && (
+                                <span className="text-zinc-500 dark:text-[#8E98A8] truncate">
+                                  — {ev.detail}
+                                </span>
+                              )}
+                            </div>
+                            <span className="text-[10px] font-mono-dev text-zinc-400 dark:text-[#6B7688] tabular-nums shrink-0">
+                              {new Date(ev.timestamp).toLocaleTimeString()}
+                            </span>
+                          </div>
+                        ))}
+                    </div>
+                  </div>
+                )}
 
                 {/* Drag-up Handle Bar at Bottom of Drawer */}
                 <div

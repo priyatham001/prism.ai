@@ -502,7 +502,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
             <button
               type="button"
               onClick={onSaveFile}
-              title="Save changes in Studio (Ctrl+S)"
+              title="Save changes in PRISM AI (Ctrl+S)"
               aria-label="Save file"
               className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium border transition-colors cursor-pointer ${
                 isDirty || file.changed
@@ -627,6 +627,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
         </div>
       ) : (
         <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#0B0D10] font-mono-dev text-[13.5px] leading-6 py-2">
+          <div className="min-w-full w-max">
           {lines.map((rawLine, idx) => {
             const lineNum = idx + 1;
             if (hiddenLines.has(lineNum)) return null;
@@ -733,6 +734,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
               </div>
             );
           })}
+          </div>
         </div>
       )}
     </div>

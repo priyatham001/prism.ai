@@ -174,8 +174,8 @@ function makeSampleReport(files: CodeProjectFile[]): CodeReviewReport {
   };
 }
 
-test('Stage 1 AI Analysis Dashboard enforces exact 4500ms constant and renders repo + 4 agents across states', () => {
-  assert.equal(INITIAL_PRESENTATION_DURATION_MS, 4500);
+test('Stage 1 AI Analysis Dashboard enforces exact 5500ms constant and renders repo + 4 agents across states', () => {
+  assert.equal(INITIAL_PRESENTATION_DURATION_MS, 5500);
 
   const files = makeSampleFiles(4);
   const runningSession: EndgameVisualSession = {
@@ -200,6 +200,16 @@ test('Stage 1 AI Analysis Dashboard enforces exact 4500ms constant and renders r
     liveFindings: [sampleFindings[0]],
     finalReport: null,
     errorMessage: null,
+    events: [
+      {
+        id: 'ev-1',
+        timestamp: new Date().toISOString(),
+        label: 'Security Agent analyzing',
+        detail: '1 finding detected',
+        agent: 'security',
+        tone: 'running',
+      },
+    ],
   };
 
   const compactHtml = renderToString(
@@ -316,6 +326,7 @@ test('FindingsRepairPanel streams live findings with severity quick filters and 
     }),
   ).replace(/<!--[\s\S]*?-->/g, '');
 
+  assert.match(streamingHtml, /Findings &amp; AI Repair/);
   assert.match(streamingHtml, /Background analysis running/);
   assert.match(streamingHtml, /All \(1\)/);
   assert.match(streamingHtml, /Critical \(1\)/);
@@ -323,9 +334,115 @@ test('FindingsRepairPanel streams live findings with severity quick filters and 
   assert.match(streamingHtml, /Related Files/);
   assert.match(streamingHtml, /src\/db\/client\.ts/);
   assert.match(streamingHtml, /Suggested Correction/);
+  assert.match(streamingHtml, /View Code/);
+  assert.match(streamingHtml, /Generate Fix/);
 });
 
-test('CodeEditorPane renders Stage 2 three-panel IDE workspace (Project Structure, Code Editor, Error Analysis)', () => {
+test('FindingsRepairPanel collapses Coordinator Assessment and Finding cards by default and bounds large lists', () => {
+  const files = makeSampleFiles(4);
+  const baseReport = makeSampleReport(files);
+  const reportWithCoordinator: CodeReviewReport = {
+    ...baseReport,
+    coordinatorAssessment: {
+      overallRisk: 'critical',
+      summary: 'Coordinator narrative should stay hidden until expanded.',
+      topPriorities: ['Fix SQL injection first'],
+      strengths: ['Parameterized DB client exists'],
+      conflictsResolved: 2,
+      crossAgentVerifications: 4,
+      collaborationsExecuted: 1,
+    },
+  };
+  const metrics = computeRepairDashboardMetrics(reportWithCoordinator, {}, new Set(), files);
+
+  const collapsedHtml = renderToString(
+    React.createElement(FindingsRepairPanel, {
+      files,
+      projectEdges: [],
+      repairedFilePaths: new Set<string>(),
+      report: reportWithCoordinator,
+      analyzing: false,
+      analysisError: null,
+      liveStream: null,
+      severityFilter: 'all',
+      onSeverityFilterChange: () => {},
+      agentFilter: 'all',
+      onAgentFilterChange: () => {},
+      selectedFinding: null,
+      onSelectFinding: () => {},
+      decisions: {},
+      onSetDecision: () => {},
+      fixLedger: {},
+      generatingFixId: null,
+      fixError: null,
+      repairBatchProgress: null,
+      metrics,
+      githubMeta: null,
+      onRequestFix: () => {},
+      onConfirmApplyFix: () => {},
+      onAskAiAboutFinding: () => {},
+    }),
+  ).replace(/<!--[\s\S]*?-->/g, '');
+
+  assert.match(collapsedHtml, /data-testid="findings-severity-summary"/);
+  assert.match(collapsedHtml, /data-testid="repair-lifecycle-summary"/);
+  assert.match(collapsedHtml, /Approved:/);
+  assert.match(collapsedHtml, /Applied:/);
+  assert.match(collapsedHtml, /Verified:/);
+  assert.match(collapsedHtml, /data-testid="toggle-coordinator-assessment"/);
+  assert.match(collapsedHtml, /View assessment/);
+  assert.doesNotMatch(collapsedHtml, /data-testid="consolidated-agent-report"/);
+  assert.doesNotMatch(collapsedHtml, /Coordinator narrative should stay hidden until expanded\./);
+  assert.match(collapsedHtml, /View Details/);
+  assert.doesNotMatch(collapsedHtml, /Why Issue Exists/);
+
+  // Bounded large-list rendering (> 60 findings)
+  const manyFindings: CodeFinding[] = Array.from({ length: 75 }, (_, i) => ({
+    ...sampleFindings[0],
+    id: `f-bulk-${i}`,
+    title: `Bulk finding #${i}`,
+    startLine: (i % 3) + 1,
+    endLine: (i % 3) + 1,
+  }));
+  const largeReport: CodeReviewReport = {
+    ...baseReport,
+    findings: manyFindings,
+  };
+  const largeMetrics = computeRepairDashboardMetrics(largeReport, {}, new Set(), files);
+  const largeHtml = renderToString(
+    React.createElement(FindingsRepairPanel, {
+      files,
+      projectEdges: [],
+      repairedFilePaths: new Set<string>(),
+      report: largeReport,
+      analyzing: false,
+      analysisError: null,
+      liveStream: null,
+      severityFilter: 'all',
+      onSeverityFilterChange: () => {},
+      agentFilter: 'all',
+      onAgentFilterChange: () => {},
+      selectedFinding: null,
+      onSelectFinding: () => {},
+      decisions: {},
+      onSetDecision: () => {},
+      fixLedger: {},
+      generatingFixId: null,
+      fixError: null,
+      repairBatchProgress: null,
+      metrics: largeMetrics,
+      githubMeta: null,
+      onRequestFix: () => {},
+      onConfirmApplyFix: () => {},
+      onAskAiAboutFinding: () => {},
+    }),
+  ).replace(/<!--[\s\S]*?-->/g, '');
+
+  assert.match(largeHtml, /Showing 60 of 75 findings/);
+  assert.match(largeHtml, /data-testid="load-more-findings"/);
+});
+
+test('CodeEditorPane renders Stage 2 three-panel IDE workspace (Project Structure, Code Editor, Findings & AI Repair)', () => {
   const files = makeSampleFiles(4);
   const report = makeSampleReport(files);
 

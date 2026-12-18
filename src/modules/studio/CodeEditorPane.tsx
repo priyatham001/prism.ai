@@ -669,44 +669,34 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     />
   );
 
-  if (files.length === 0) {
-    return (
-      <div className="relative flex flex-col h-full min-h-0 bg-transparent overflow-hidden">
-        <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-transparent">
-          <InitialWorkspaceHero
-            user={user}
-            isProcessingUpload={isProcessingUpload}
-            processingStatusLabel={processingStatusLabel}
-            onImportGitHub={() => onTriggerImport('github')}
-            onUploadFiles={(fileList) => {
-              if (onUploadFiles) onUploadFiles(fileList);
-              else onTriggerImport('files');
-            }}
-            uploadProgress={uploadProgress}
-            uploadNotice={uploadNotice}
-            onDismissUploadNotice={onDismissUploadNotice}
-            onOpenPasteCode={() => onTriggerImport('paste')}
-            onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
-          />
-        </section>
-        {isVisualOverlayActive && visualSession && (
-          <EndgameDisintegrationOverlay
-            session={visualSession}
-            onCancel={() => onCancelVisualSession?.()}
-            onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
-          />
-        )}
-        {!isVisualOverlayActive && progressWidget}
-      </div>
-    );
-  }
-
   return (
     <div className="relative flex flex-col h-full min-h-0 bg-transparent overflow-hidden">
-      <section
-        aria-label="Code Review Workspace"
-        className="flex flex-col h-full min-h-0 bg-white dark:bg-[#080B10]"
-      >
+      {files.length === 0 ? (
+        <>
+          <section aria-label="PRISM AI Workspace" className="flex flex-col h-full min-h-0 bg-transparent">
+            <InitialWorkspaceHero
+              user={user}
+              isProcessingUpload={isProcessingUpload}
+              processingStatusLabel={processingStatusLabel}
+              onImportGitHub={() => onTriggerImport('github')}
+              onUploadFiles={(fileList) => {
+                if (onUploadFiles) onUploadFiles(fileList);
+                else onTriggerImport('files');
+              }}
+              uploadProgress={uploadProgress}
+              uploadNotice={uploadNotice}
+              onDismissUploadNotice={onDismissUploadNotice}
+              onOpenPasteCode={() => onTriggerImport('paste')}
+              onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
+            />
+          </section>
+          {!isVisualOverlayActive && progressWidget}
+        </>
+      ) : (
+        <section
+          aria-label="Code Review Workspace"
+          className="flex flex-col h-full min-h-0 bg-white dark:bg-[#080B10]"
+        >
         {/* A. COMPACT TOP PROJECT TOOLBAR */}
         <header className="px-3.5 py-2 border-b border-zinc-200/85 dark:border-[#242A34] bg-zinc-50/95 dark:bg-[#0F131A] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
@@ -1107,6 +1097,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           githubMeta={githubMeta}
           files={files}
           languageSummary={languageSummary}
+          dependencyEdgesCount={projectStructure.edges.length}
           analyzing={analyzing}
           report={report}
           visualSession={visualSession}
@@ -1565,19 +1556,19 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               role="separator"
               aria-orientation="vertical"
               aria-label="Resize editor and findings panels"
-              title="Drag horizontally to resize Error Analysis"
+              title="Drag horizontally to resize Findings & AI Repair"
               className="hidden lg:flex w-1 shrink-0 items-center justify-center bg-zinc-200/60 dark:bg-[#161C26] hover:bg-cyan-500/70 transition-colors cursor-col-resize select-none"
             />
           )}
 
-          {/* RIGHT PANEL: ERROR ANALYSIS (~26% Desktop, collapsible & resizable) */}
+          {/* RIGHT PANEL: FINDINGS & AI REPAIR (~25% Desktop, collapsible & resizable) */}
           {rightCollapsed ? (
             <div className="hidden lg:flex w-9 shrink-0 flex-col items-center py-2.5 gap-2 border-l border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50 dark:bg-[#0A0E14]">
               <button
                 type="button"
                 onClick={() => setRightCollapsed(false)}
-                title="Expand Error Analysis panel"
-                aria-label="Expand Error Analysis panel"
+                title="Expand Findings & AI Repair panel"
+                aria-label="Expand Findings & AI Repair panel"
                 className="p-1.5 rounded-md text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-[#171D28] cursor-pointer"
               >
                 <PanelRightOpen className="w-4 h-4" />
@@ -1589,7 +1580,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           ) : (
             <aside
               data-testid="ide-right-findings-panel"
-              aria-label="Error Analysis"
+              aria-label="Findings & AI Repair"
               style={{ ['--right-w' as string]: `${rightSplitPct}%` }}
               className={`${
                 mobilePane === 'findings' ? 'flex' : 'hidden'
@@ -1787,7 +1778,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             setMobilePane('findings');
           }}
         />
-      </section>
+        </section>
+      )}
       {isVisualOverlayActive && visualSession && (
         <EndgameDisintegrationOverlay
           session={visualSession}

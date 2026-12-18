@@ -268,6 +268,8 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   const [expandedFindingId, setExpandedFindingId] = useState<string | null>(
     selectedFinding?.id ?? null,
   );
+  const [coordinatorOpen, setCoordinatorOpen] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(60);
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
   const [showInlineDiff, setShowInlineDiff] = useState(true);
   const [langIntelOpen, setLangIntelOpen] = useState(false);
@@ -277,6 +279,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   const [prPublishError, setPrPublishError] = useState<string | null>(null);
   const [prPublishResult, setPrPublishResult] = useState<GitHubPrPublishResult | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const prevScanIdRef = useRef<string | undefined>(report?.scanId);
 
   const findingsById = useMemo(() => {
     const map = new Map<string, CodeFinding>();
@@ -293,6 +296,19 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
     }
     return map;
   }, [report?.rootCauseGroups]);
+
+  useEffect(() => {
+    if (prevScanIdRef.current !== report?.scanId) {
+      prevScanIdRef.current = report?.scanId;
+      setCoordinatorOpen(false);
+      setVisibleLimit(60);
+      setExpandedFindingId(selectedFinding?.id ?? null);
+    }
+  }, [report?.scanId, selectedFinding?.id]);
+
+  useEffect(() => {
+    setVisibleLimit(60);
+  }, [severityFilter, agentFilter, fileFilter, statusFilter, searchQuery]);
 
   useEffect(() => {
     if (selectedFinding?.id) {
@@ -426,6 +442,24 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
     statusFilter,
   ]);
 
+  const totalCountsBySeverity = useMemo(() => {
+    const counts: Record<CodeFindingSeverity, number> = {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+    };
+    for (const f of filteredFindings) {
+      counts[f.severity] += 1;
+    }
+    return counts;
+  }, [filteredFindings]);
+
+  const boundedFindings = useMemo(
+    () => filteredFindings.slice(0, visibleLimit),
+    [filteredFindings, visibleLimit],
+  );
+
   const groupedBySeverity = useMemo(() => {
     const groups: Record<CodeFindingSeverity, CodeFinding[]> = {
       critical: [],
@@ -433,11 +467,11 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
       medium: [],
       low: [],
     };
-    for (const f of filteredFindings) {
+    for (const f of boundedFindings) {
       groups[f.severity].push(f);
     }
     return groups;
-  }, [filteredFindings]);
+  }, [boundedFindings]);
 
   const handleToggleFindingRow = (finding: CodeFinding) => {
     if (expandedFindingId === finding.id) {
@@ -478,15 +512,12 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2 min-w-0">
             <ShieldAlert className="w-4 h-4 text-cyan-500 shrink-0" />
-            <h2 className="text-xs font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
-              Error Analysis
+            <h2
+              data-testid="findings-panel-title"
+              className="text-xs font-semibold uppercase tracking-wide text-zinc-950 dark:text-[#F4F6F8] truncate"
+            >
+              Findings &amp; AI Repair
             </h2>
-            {(report || activeFindingsSource.length > 0) && (
-              <span className="text-[11px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
-                · {analyzing ? `${activeFindingsSource.length} live` : `${metrics.totalUnresolved} active`}
-                {metrics.verifiedFixedCount > 0 && !analyzing ? ` (${metrics.verifiedFixedCount} verified)` : ''}
-              </span>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0">
@@ -541,8 +572,8 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               <button
                 type="button"
                 onClick={onCollapsePanel}
-                title="Collapse Error Analysis panel"
-                aria-label="Collapse Error Analysis panel"
+                title="Collapse Findings & AI Repair panel"
+                aria-label="Collapse Findings & AI Repair panel"
                 className="hidden lg:inline-flex p-1 rounded-md text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/60 dark:hover:bg-[#1A202B] cursor-pointer"
               >
                 <PanelRightClose className="w-3.5 h-3.5" />
@@ -551,9 +582,40 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
           </div>
         </div>
 
-        {/* Concise inline repair summary strip (no duplicate KPI card grid) */}
+        {/* Compact Severity Metrics Row */}
+        {(report || activeFindingsSource.length > 0) && (
+          <div
+            data-testid="findings-severity-summary"
+            className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-zinc-600 dark:text-[#9BA4B0] tabular-nums"
+          >
+            <span>
+              <strong className="text-zinc-950 dark:text-[#F4F6F8]">{severityCountsForFilter.total}</strong> Total
+            </span>
+            <span className="text-zinc-300 dark:text-[#2D3542]">|</span>
+            <span>
+              <strong className="text-rose-600 dark:text-rose-400">{severityCountsForFilter.critical}</strong> Critical
+            </span>
+            <span className="text-zinc-300 dark:text-[#2D3542]">|</span>
+            <span>
+              <strong className="text-orange-600 dark:text-orange-400">{severityCountsForFilter.high}</strong> High
+            </span>
+            <span className="text-zinc-300 dark:text-[#2D3542]">|</span>
+            <span>
+              <strong className="text-amber-700 dark:text-amber-300">{severityCountsForFilter.medium}</strong> Medium
+            </span>
+            <span className="text-zinc-300 dark:text-[#2D3542]">|</span>
+            <span>
+              <strong className="text-sky-600 dark:text-sky-400">{severityCountsForFilter.low}</strong> Low
+            </span>
+          </div>
+        )}
+
+        {/* Transparent Repair Lifecycle Strip (Generated != Verified) */}
         {report && report.findings.length > 0 && (
-          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-600 dark:text-[#9BA4B0] tabular-nums">
+          <div
+            data-testid="repair-lifecycle-summary"
+            className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-600 dark:text-[#9BA4B0] tabular-nums"
+          >
             <span>
               Eligible: <strong className="text-zinc-900 dark:text-[#F4F6F8]">{metrics.eligibleCount}</strong>
             </span>
@@ -561,19 +623,23 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               Generated: <strong className="text-sky-600 dark:text-sky-400">{metrics.generatedCount}</strong>
             </span>
             <span>
+              Approved: <strong className="text-indigo-600 dark:text-indigo-400">{metrics.approvedCount}</strong>
+            </span>
+            <span>
+              Applied: <strong className="text-amber-700 dark:text-amber-300">{metrics.appliedCount}</strong>
+            </span>
+            <span>
               Verified: <strong className="text-emerald-600 dark:text-emerald-400">{metrics.verifiedFixedCount}</strong>
             </span>
-            {metrics.failedCount + metrics.conflictCount > 0 && (
+            <span>
+              Manual: <strong className="text-zinc-800 dark:text-[#E5E9F0]">{metrics.manualReviewCount}</strong>
+            </span>
+            <span>
+              Failed: <strong className="text-rose-600 dark:text-rose-400">{metrics.failedCount}</strong>
+            </span>
+            {metrics.conflictCount > 0 && (
               <span>
-                Conflicts/Failed:{' '}
-                <strong className="text-rose-600 dark:text-rose-400">
-                  {metrics.failedCount + metrics.conflictCount}
-                </strong>
-              </span>
-            )}
-            {metrics.manualReviewCount > 0 && (
-              <span>
-                Manual: <strong className="text-zinc-800 dark:text-[#E5E9F0]">{metrics.manualReviewCount}</strong>
+                Conflicts: <strong className="text-orange-600 dark:text-orange-400">{metrics.conflictCount}</strong>
               </span>
             )}
           </div>
@@ -968,38 +1034,62 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               agentFilter === 'all' &&
               severityFilter === 'all' &&
               !searchQuery && (
-                <div
-                  data-testid="consolidated-agent-report"
-                  className="px-3.5 py-3 border-b border-zinc-200/80 dark:border-[#242A34] bg-indigo-500/[0.04] text-[11.5px] text-zinc-700 dark:text-[#D5DCE6] space-y-2"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 text-[11px]">
-                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                      <span>Coordinator Consolidated Assessment</span>
-                    </div>
-                    {report.coordinatorAssessment && (
-                      <span className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
-                        Risk: <strong className="uppercase text-zinc-800 dark:text-[#F4F6F8]">{report.coordinatorAssessment.overallRisk}</strong>
-                        {report.coordinatorAssessment.conflictsResolved > 0
-                          ? ` · ${report.coordinatorAssessment.conflictsResolved} duplicates reconciled`
-                          : ''}
-                        {report.coordinatorAssessment.crossAgentVerifications > 0
-                          ? ` · ${report.coordinatorAssessment.crossAgentVerifications} cross-agent checks`
-                          : ''}
+                <div className="border-b border-zinc-200/80 dark:border-[#242A34] bg-indigo-500/[0.04]">
+                  <button
+                    type="button"
+                    data-testid="toggle-coordinator-assessment"
+                    aria-expanded={coordinatorOpen}
+                    onClick={() => setCoordinatorOpen((v) => !v)}
+                    className="w-full px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-indigo-500/[0.07] transition-colors cursor-pointer"
+                  >
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-300 shrink-0" />
+                      <span className="text-[10.5px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300 shrink-0">
+                        Coordinator Assessment
                       </span>
-                    )}
-                  </div>
-                  <p className="leading-relaxed">
-                    {report.coordinatorAssessment?.summary || report.aiSummary}
-                  </p>
-                  {report.coordinatorAssessment?.topPriorities &&
-                    report.coordinatorAssessment.topPriorities.length > 0 && (
-                      <ul className="space-y-0.5 text-[11px] text-zinc-600 dark:text-[#9BA4B0] list-disc pl-4">
-                        {report.coordinatorAssessment.topPriorities.slice(0, 3).map((item, i) => (
-                          <li key={i}>{item}</li>
-                        ))}
-                      </ul>
-                    )}
+                      {report.coordinatorAssessment && (
+                        <span className="text-[10.5px] text-zinc-600 dark:text-[#9BA4B0] tabular-nums truncate">
+                          · Risk:{' '}
+                          <strong className="uppercase text-zinc-800 dark:text-[#F4F6F8]">
+                            {report.coordinatorAssessment.overallRisk}
+                          </strong>
+                          {report.coordinatorAssessment.conflictsResolved > 0
+                            ? ` · ${report.coordinatorAssessment.conflictsResolved} duplicates reconciled`
+                            : ''}
+                          {report.coordinatorAssessment.crossAgentVerifications > 0
+                            ? ` · ${report.coordinatorAssessment.crossAgentVerifications} cross-checks`
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+                    <span className="inline-flex items-center gap-1 text-[10.5px] font-medium text-indigo-600 dark:text-indigo-300 shrink-0">
+                      <span>{coordinatorOpen ? 'Hide' : 'View assessment'}</span>
+                      {coordinatorOpen ? (
+                        <ChevronUp className="w-3 h-3" />
+                      ) : (
+                        <ChevronDown className="w-3 h-3" />
+                      )}
+                    </span>
+                  </button>
+
+                  {coordinatorOpen && (
+                    <div
+                      data-testid="consolidated-agent-report"
+                      className="px-3.5 pb-3 pt-1 text-[11.5px] text-zinc-700 dark:text-[#D5DCE6] space-y-2 border-t border-indigo-500/15"
+                    >
+                      <p className="leading-relaxed">
+                        {report.coordinatorAssessment?.summary || report.aiSummary}
+                      </p>
+                      {report.coordinatorAssessment?.topPriorities &&
+                        report.coordinatorAssessment.topPriorities.length > 0 && (
+                          <ul className="space-y-0.5 text-[11px] text-zinc-600 dark:text-[#9BA4B0] list-disc pl-4">
+                            {report.coordinatorAssessment.topPriorities.slice(0, 3).map((item, i) => (
+                              <li key={i}>{item}</li>
+                            ))}
+                          </ul>
+                        )}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -1017,6 +1107,8 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                 if (groupItems.length === 0) return null;
                 const SevIcon = SEVERITY_ICON[sev];
 
+                const totalBucketCount = totalCountsBySeverity[sev];
+
                 return (
                   <div key={sev} className="border-b border-zinc-200/80 dark:border-[#242A34] last:border-b-0">
                     <div className="sticky top-0 z-10 px-3.5 py-1.5 bg-zinc-100/95 dark:bg-[#131822]/95 backdrop-blur-xs border-b border-zinc-200/70 dark:border-[#242A34] flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider">
@@ -1025,7 +1117,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                         <span>{sev}</span>
                       </span>
                       <span className="text-zinc-500 dark:text-[#8E98A8] tabular-nums">
-                        {groupItems.length}
+                        {groupItems.length < totalBucketCount
+                          ? `${groupItems.length} of ${totalBucketCount}`
+                          : totalBucketCount}
                       </span>
                     </div>
 
@@ -1055,7 +1149,14 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                           classification.eligibility === 'manual_review' ||
                           repairStatus === 'manual_review_required';
                         const relatedFiles = relatedFilesByPath.get(finding.filePath) || [];
-                        const shortExplanation = finding.explanation || finding.description;
+                        const agentDisplayLabel =
+                          finding.agent === 'quality'
+                            ? 'Code Quality Agent'
+                            : finding.agent === 'security'
+                              ? 'Security Agent'
+                              : finding.agent === 'performance'
+                                ? 'Performance Agent'
+                                : 'Dependencies Agent';
 
                         return (
                           <div
@@ -1072,7 +1173,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   : ''
                             }`}
                           >
-                            {/* Compact Row Trigger (always visible, toggles inline expansion + jumps to editor line) */}
+                            {/* Compact Row Trigger (collapsed by default; toggles inline details + opens code line) */}
                             <button
                               type="button"
                               aria-expanded={isExpanded}
@@ -1081,26 +1182,28 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                             >
                               <div className="flex items-start justify-between gap-2">
                                 <div className="min-w-0 flex-1 space-y-1">
-                                  <p className="text-xs font-medium text-zinc-950 dark:text-[#F4F6F8] leading-snug">
-                                    {finding.title}
-                                  </p>
-                                  {shortExplanation && (
-                                    <p className="text-[11px] text-zinc-600 dark:text-[#9BA4B0] line-clamp-1">
-                                      {shortExplanation}
-                                    </p>
-                                  )}
-                                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
+                                  <div className="flex items-center gap-1.5 min-w-0">
                                     <span
-                                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9.5px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[finding.severity]}`}
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9.5px] font-semibold uppercase tracking-wide shrink-0 ${SEVERITY_SURFACE[finding.severity]}`}
                                     >
                                       <SevIcon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
                                       <span>{finding.severity}</span>
                                     </span>
-                                    <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[190px]">
-                                      {finding.filePath}:{finding.startLine}
+                                    <p className="text-xs font-medium text-zinc-950 dark:text-[#F4F6F8] leading-snug truncate">
+                                      {finding.title}
+                                    </p>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
+                                    <span
+                                      title={finding.filePath}
+                                      className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[160px]"
+                                    >
+                                      {finding.filePath}
                                     </span>
-                                    <span className="uppercase">{finding.agent}</span>
-                                    <span className="tabular-nums">{confidencePct}% conf</span>
+                                    <span className="font-mono-dev tabular-nums text-zinc-600 dark:text-[#9BA4B0]">
+                                      Line {finding.startLine}
+                                    </span>
+                                    <span>{agentDisplayLabel}</span>
                                     {decision !== 'pending' && (
                                       <span
                                         className={
@@ -1115,7 +1218,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   </div>
                                 </div>
 
-                                <div className="flex items-center gap-1.5 shrink-0">
+                                <div className="flex items-center gap-1.5 shrink-0 pt-0.5">
                                   {repairStatus !== 'unverified' ? (
                                     <span
                                       className={`px-1.5 py-0.5 rounded border text-[9.5px] font-semibold tracking-wide ${outcomeBadgeClass(repairStatus)}`}
@@ -1124,13 +1227,16 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                     </span>
                                   ) : entry?.status === 'ready' ? (
                                     <span className="px-1.5 py-0.5 rounded border border-sky-500/35 bg-sky-500/12 text-sky-700 dark:text-sky-300 text-[9.5px] font-semibold">
-                                      PATCH READY
+                                      GENERATED
                                     </span>
                                   ) : classification.eligibility === 'manual_review' ? (
                                     <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#2A313D] text-zinc-500 dark:text-[#8E98A8] text-[9.5px] font-medium">
                                       Manual
                                     </span>
                                   ) : null}
+                                  <span className="text-[10px] font-medium text-cyan-600 dark:text-cyan-400">
+                                    {isExpanded ? 'Hide' : 'View Details'}
+                                  </span>
                                   {isExpanded ? (
                                     <ChevronUp className="w-3.5 h-3.5 text-zinc-400" />
                                   ) : (
@@ -1345,6 +1451,15 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
 
                                 {/* Action Buttons */}
                                 <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectFinding(finding)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141821] text-zinc-700 dark:text-[#F4F6F8] text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-[#1B202C] cursor-pointer"
+                                  >
+                                    <FileCode2 className="w-3.5 h-3.5 text-cyan-500" />
+                                    <span>View Code</span>
+                                  </button>
+
                                   {!isManual && !isVerifiedFixed && (
                                     <button
                                       type="button"
@@ -1369,7 +1484,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                           ? 'Generating...'
                                           : readyFix
                                             ? 'Regenerate'
-                                            : 'Preview Fix'}
+                                            : 'Generate Fix'}
                                       </span>
                                     </button>
                                   )}
@@ -1550,6 +1665,21 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                   </div>
                 );
               })
+            )}
+            {filteredFindings.length > visibleLimit && (
+              <div className="px-3.5 py-3 border-t border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#10141C] flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
+                  Showing {boundedFindings.length} of {filteredFindings.length} findings
+                </span>
+                <button
+                  type="button"
+                  data-testid="load-more-findings"
+                  onClick={() => setVisibleLimit((n) => n + 60)}
+                  className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#2A313D] bg-white dark:bg-[#161B24] text-zinc-800 dark:text-[#F4F6F8] font-medium hover:bg-zinc-100 dark:hover:bg-[#1D232E] cursor-pointer"
+                >
+                  Show more ({Math.min(60, filteredFindings.length - visibleLimit)})
+                </button>
+              </div>
             )}
           </div>
         </div>
