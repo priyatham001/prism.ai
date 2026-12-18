@@ -189,18 +189,20 @@ export const PromptArchiveView: React.FC<PromptArchiveViewProps> = ({ mode, iden
           </select>
         )}
 
-        <select
-          value={providerFilter}
-          onChange={(e) => setProviderFilter(e.target.value)}
-          className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-white/[0.1] bg-zinc-50 dark:bg-[#09090b] cursor-pointer"
-        >
-          <option value="">All providers</option>
-          <option value="gemini">Gemini</option>
-          <option value="groq">Groq</option>
-          <option value="openrouter">OpenRouter</option>
-          <option value="cloudflare">Cloudflare</option>
-          <option value="all">All Providers Mode</option>
-        </select>
+        {identity.isSuperAdmin && (
+          <select
+            value={providerFilter}
+            onChange={(e) => setProviderFilter(e.target.value)}
+            className="px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-white/[0.1] bg-zinc-50 dark:bg-[#09090b] cursor-pointer"
+          >
+            <option value="">All providers</option>
+            <option value="gemini">Gemini</option>
+            <option value="groq">Groq</option>
+            <option value="openrouter">OpenRouter</option>
+            <option value="cloudflare">Cloudflare</option>
+            <option value="all">All Providers Mode</option>
+          </select>
+        )}
 
         <select
           value={statusFilter}
@@ -238,7 +240,7 @@ export const PromptArchiveView: React.FC<PromptArchiveViewProps> = ({ mode, iden
             No prompts archived yet
           </p>
           <p className="text-xs text-zinc-500">
-            Submit any message in the PRISM AI workspace (Gemini, Groq, OpenRouter, or Voice) and it will automatically archive here.
+            Submit any message in the PRISM AI workspace and it will automatically archive here.
           </p>
         </div>
       ) : (
@@ -258,9 +260,11 @@ export const PromptArchiveView: React.FC<PromptArchiveViewProps> = ({ mode, iden
                     {p.executionStatus}
                   </span>
                   <span className="px-2 py-0.5 rounded bg-zinc-100 dark:bg-white/[0.08] font-medium text-zinc-700 dark:text-zinc-200">
-                    {p.provider} · {p.model}
+                    {identity.isSuperAdmin
+                      ? `${p.provider} · ${p.model}`
+                      : 'PRISM Intelligence'}
                   </span>
-                  {p.switchedFromModel && (
+                  {identity.isSuperAdmin && p.switchedFromModel && (
                     <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/12 text-amber-700 dark:text-amber-300">
                       <Zap className="w-3 h-3" />
                       <span>Fallback from {p.switchedFromModel}</span>

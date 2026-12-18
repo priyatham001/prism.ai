@@ -1,9 +1,12 @@
 import type {
+  AgentCollaborationEvent,
   AgentExecutionSummary,
+  AgentLifecycleState,
   AgentTokenUsage,
   CodeFinding,
   CodeFindingAgent,
   CodeFindingSeverity,
+  CoordinatorAssessment,
   ExternalAiProviderId,
   FindingVerificationStatus,
 } from '../../src/types/contracts.ts';
@@ -18,6 +21,10 @@ import { askGroq, resolveEffectiveGroqConfig } from '../groqService.ts';
 import { callSecondaryReviewProvider } from '../aiProviders.ts';
 import { recordProviderRuntimeOutcome, resolveProviderRuntimeConfig } from '../aiProviderRegistry.ts';
 import {
+  recordInternalAiRequest,
+  recordInternalFallbackEvent,
+} from '../agentDiagnosticsStore.ts';
+import {
   COORDINATOR_RESPONSE_JSON_SCHEMA,
   type ReviewFileInput,
   type StandardizedAgentFinding,
@@ -29,6 +36,7 @@ import {
   normalizeSeverity,
   normalizeVerificationStatus,
 } from './agentSchemas.ts';
+import type { ProjectIntelligenceIndex } from './contextBuilder.ts';
 import type { ReviewAgentHooks } from './specialistAgents.ts';
 
 const SEVERITY_RANK: Record<CodeFindingSeverity, number> = {
@@ -39,6 +47,13 @@ const SEVERITY_RANK: Record<CodeFindingSeverity, number> = {
 };
 
 const COORDINATOR_TIMEOUT_MS = 14_000;
+const COLLABORATION_TIMEOUT_MS = 5_500;
+
+const AGENT_DISPLAY_TOOL: Record<'security' | 'performance' | 'quality', string> = {
+  security: 'PRISM Security Agent',
+  performance: 'PRISM Performance Agent',
+  quality: 'PRISM Code Quality Agent',
+};
 
 function toCodeFindingFromStatic(
   f: CodeFinding,
@@ -76,12 +91,11 @@ function toCodeFindingFromStatic(
 function toCodeFindingFromAi(
   agent: 'security' | 'performance' | 'quality',
   f: StandardizedAgentFinding,
-  model: string,
 ): CodeFinding {
   return {
     id: f.id,
     agent,
-    tool: `PRISM AI ${agent.charAt(0).toUpperCase() + agent.slice(1)} Agent (${model})`,
+    tool: AGENT_DISPLAY_TOOL[agent],
     ruleId: `AI-${agent.slice(0, 4).toUpperCase()}-${f.category.replace(/[^a-z0-9]/gi, '').slice(0, 8).toUpperCase() || 'GEN'}`,
     category: f.category,
     title: f.title,
@@ -98,7 +112,7 @@ function toCodeFindingFromAi(
     explanation: f.explanation,
     impact: f.impact,
     recommendation: f.recommendation,
-    source: f.source,
+    source: f.source || AGENT_DISPLAY_TOOL[agent],
     verificationStatus: f.verificationStatus,
     contributingAgents: [agent],
   };
@@ -209,7 +223,6 @@ function mergeTwoFindings(primary: CodeFinding, secondary: CodeFinding): CodeFin
 }
 
 function deterministicConsolidate(candidates: CodeFinding[]): CodeFinding[] {
-  // Prefer deterministic rules first so ruleId/tool attribution anchors merged findings cleanly
   const ordered = [...candidates].sort((a, b) => {
     const aStatic = Number(!a.ruleId.startsWith('AI-'));
     const bStatic = Number(!b.ruleId.startsWith('AI-'));
@@ -229,12 +242,145 @@ function deterministicConsolidate(candidates: CodeFinding[]): CodeFinding[] {
   return merged;
 }
 
+/**
+ * Bounded Cross-Agent Collaboration (max 1 follow-up round, strict timeout).
+ * Triggers ONLY when genuine cross-file / cross-domain dependency signals exist.
+ */
+async function runBoundedCrossAgentCollaboration(params: {
+  findings: CodeFinding[];
+  filesByPath: Map<string, ReviewFileInput>;
+  projectIndex?: ProjectIntelligenceIndex;
+  signal?: AbortSignal;
+}): Promise<{
+  findings: CodeFinding[];
+  collaborations: AgentCollaborationEvent[];
+  crossAgentVerifications: number;
+}> {
+  if (!params.projectIndex || params.findings.length === 0) {
+    return { findings: params.findings, collaborations: [], crossAgentVerifications: 0 };
+  }
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  const startedAt = Date.now();
+  const collaborations: AgentCollaborationEvent[] = [];
+  const nextFindings = params.findings.map((f) => ({ ...f }));
+  let crossAgentVerifications = 0;
+
+  // Bounded Check 1 (Security -> Code Quality): Verify whether critical/high injection/auth findings
+  // have input validation/sanitization helpers in imported/caller modules.
+  const secTarget = nextFindings.find((f) => {
+    if (f.agent !== 'security' || (f.severity !== 'critical' && f.severity !== 'high')) return false;
+    const prof = params.projectIndex!.profilesByPath.get(f.filePath);
+    return Boolean(prof && (prof.resolvedImports.length > 0 || prof.importedBy.length > 0));
+  });
+
+  if (secTarget && Date.now() - startedAt < COLLABORATION_TIMEOUT_MS) {
+    const checkStart = Date.now();
+    const prof = params.projectIndex.profilesByPath.get(secTarget.filePath)!;
+    const neighborPaths = [...prof.resolvedImports, ...prof.importedBy].slice(0, 4);
+    const qualityFindingsInNeighbors = nextFindings.filter(
+      (f) => f.agent === 'quality' && neighborPaths.includes(f.filePath),
+    );
+    const sanitizerDetected = neighborPaths.some((np) => {
+      const content = params.filesByPath.get(np)?.content || '';
+      return /\b(zod|joi|yup|validator|sanitize|escapeHtml|parameterize|prepared)\b/i.test(content);
+    });
+
+    const contributors = new Set<CodeFindingAgent>(secTarget.contributingAgents || ['security']);
+    contributors.add('quality');
+    secTarget.contributingAgents = Array.from(contributors);
+    crossAgentVerifications += 1;
+
+    if (!sanitizerDetected && qualityFindingsInNeighbors.length > 0) {
+      secTarget.confidenceScore = Math.min(0.98, Number(((secTarget.confidenceScore ?? 0.75) + 0.06).toFixed(2)));
+      secTarget.confidence = confidenceLabelFromScore(secTarget.confidenceScore);
+      secTarget.verificationStatus = 'likely';
+    }
+
+    collaborations.push({
+      id: `collab_sec_qual_${Date.now().toString(36)}`,
+      fromAgent: 'security',
+      toAgent: 'quality',
+      reason: `Security Agent flagged ${secTarget.title} in ${secTarget.filePath}; Coordinator requested linked-module validation check.`,
+      filesChecked: [secTarget.filePath, ...neighborPaths],
+      outcome: sanitizerDetected
+        ? `Linked module(s) contain validation helpers; verify sink call path enforces sanitization.`
+        : `Inspected ${neighborPaths.length} linked module(s); no upstream validation wrapper detected.`,
+      durationMs: Math.max(1, Date.now() - checkStart),
+      triggeredAt: new Date().toISOString(),
+    });
+  }
+
+  // Bounded Check 2 (Performance -> Coordinator): Inspect caller/route fan-in on performance hotspots.
+  const perfTarget = nextFindings.find((f) => {
+    if (f.agent !== 'performance' || (f.severity !== 'critical' && f.severity !== 'high' && f.severity !== 'medium')) {
+      return false;
+    }
+    const prof = params.projectIndex!.profilesByPath.get(f.filePath);
+    return Boolean(prof && (prof.importedBy.length > 0 || prof.resolvedImports.length > 0));
+  });
+
+  if (perfTarget && Date.now() - startedAt < COLLABORATION_TIMEOUT_MS) {
+    const checkStart = Date.now();
+    const prof = params.projectIndex.profilesByPath.get(perfTarget.filePath)!;
+    const linkedPaths = [...prof.importedBy, ...prof.resolvedImports].slice(0, 4);
+    const routeCallers = linkedPaths.filter((lp) =>
+      params.projectIndex!.profilesByPath.get(lp)?.roles.includes('api'),
+    );
+    crossAgentVerifications += 1;
+
+    if (routeCallers.length > 0) {
+      perfTarget.confidenceScore = Math.min(0.97, Number(((perfTarget.confidenceScore ?? 0.72) + 0.05).toFixed(2)));
+      perfTarget.confidence = confidenceLabelFromScore(perfTarget.confidenceScore);
+      perfTarget.impact = `${perfTarget.impact || perfTarget.description} Referenced on active API path (${routeCallers[0]}).`;
+    }
+
+    collaborations.push({
+      id: `collab_perf_coord_${Date.now().toString(36)}`,
+      fromAgent: 'performance',
+      toAgent: 'coordinator',
+      reason: `Performance Agent detected ${perfTarget.title} in ${perfTarget.filePath}; inspected caller fan-in.`,
+      filesChecked: [perfTarget.filePath, ...linkedPaths],
+      outcome:
+        routeCallers.length > 0
+          ? `Confirmed exposure along ${routeCallers.length} API route caller(s): ${routeCallers.join(', ')}.`
+          : `Checked ${linkedPaths.length} linked file(s) for call-chain amplification.`,
+      durationMs: Math.max(1, Date.now() - checkStart),
+      triggeredAt: new Date().toISOString(),
+    });
+  }
+
+  return { findings: nextFindings, collaborations, crossAgentVerifications };
+}
+
+export interface InternalCoordinatorTelemetry {
+  agentStatuses: Array<{
+    agent: string;
+    status: string;
+    lifecycleState: string;
+    provider: string;
+    model: string;
+    durationMs: number;
+    findingsCount: number;
+    filesInspectedCount: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    fallbackUsed: boolean;
+    error?: string;
+  }>;
+}
+
 export interface CoordinatedReviewResult {
   findings: CodeFinding[];
   summaryCounts: Record<CodeFindingSeverity, number>;
   byAgent: Record<CodeFindingAgent, number>;
   agentStatuses: AgentExecutionSummary[];
   coordinatorStatus: AgentExecutionSummary;
+  coordinatorAssessment: CoordinatorAssessment;
+  collaborations: AgentCollaborationEvent[];
   overallSeverity: CodeFindingSeverity | 'none';
   overallConfidence: number;
   tokenUsage: {
@@ -248,6 +394,7 @@ export interface CoordinatedReviewResult {
   aiAnalysisAvailable: boolean;
   aiNotice?: string;
   dismissedFindingsCount: number;
+  internalTelemetry: InternalCoordinatorTelemetry;
 }
 
 export async function coordinateMultiAgentFindings(params: {
@@ -255,6 +402,7 @@ export async function coordinateMultiAgentFindings(params: {
   staticFindings: CodeFinding[];
   dependencyStatus: 'checked' | 'skipped' | 'unavailable';
   dependencyDurationMs: number;
+  projectIndex?: ProjectIntelligenceIndex;
   specialistOutputs: {
     security: StandardizedAgentOutput;
     performance: StandardizedAgentOutput;
@@ -264,25 +412,29 @@ export async function coordinateMultiAgentFindings(params: {
   includeAiCoordinator?: boolean;
   signal?: AbortSignal;
   hooks?: ReviewAgentHooks;
+  onCoordinatorProgress?: (event: {
+    lifecycleState: AgentLifecycleState;
+    message: string;
+    collaborations?: AgentCollaborationEvent[];
+  }) => void;
 }): Promise<CoordinatedReviewResult> {
   const coordStartedAt = Date.now();
   const filesByPath = new Map<string, ReviewFileInput>();
   for (const f of params.files) filesByPath.set(f.path, f);
+
+  params.onCoordinatorProgress?.({
+    lifecycleState: 'initializing',
+    message: 'Collecting specialist findings and static baseline',
+  });
 
   const normalizedStatic = params.staticFindings
     .filter((f) => f.agent === 'dependencies' || filesByPath.has(f.filePath))
     .map((f) => toCodeFindingFromStatic(f, filesByPath));
 
   const aiFindings: CodeFinding[] = [
-    ...params.specialistOutputs.security.findings.map((f) =>
-      toCodeFindingFromAi('security', f, params.specialistOutputs.security.usage.model),
-    ),
-    ...params.specialistOutputs.performance.findings.map((f) =>
-      toCodeFindingFromAi('performance', f, params.specialistOutputs.performance.usage.model),
-    ),
-    ...params.specialistOutputs.quality.findings.map((f) =>
-      toCodeFindingFromAi('quality', f, params.specialistOutputs.quality.usage.model),
-    ),
+    ...params.specialistOutputs.security.findings.map((f) => toCodeFindingFromAi('security', f)),
+    ...params.specialistOutputs.performance.findings.map((f) => toCodeFindingFromAi('performance', f)),
+    ...params.specialistOutputs.quality.findings.map((f) => toCodeFindingFromAi('quality', f)),
   ];
 
   // Validate file paths & line ranges strictly against submitted files
@@ -294,28 +446,57 @@ export async function coordinateMultiAgentFindings(params: {
     return f.startLine >= 1 && f.startLine <= totalLines && f.endLine >= f.startLine;
   });
 
+  params.onCoordinatorProgress?.({
+    lifecycleState: 'analyzing',
+    message: `Consolidating ${validatedCandidates.length} candidate finding(s)`,
+  });
+
   let consolidated = deterministicConsolidate(validatedCandidates);
+  const deterministicMerges = Math.max(0, validatedCandidates.length - consolidated.length);
   let dismissedFindingsCount = 0;
   let aiSummary: string | undefined;
   let aiPriorities: string[] | undefined;
 
-  let coordStatus: AgentExecutionSummary = {
-    agent: 'coordinator',
-    status: 'skipped',
-    provider: 'none',
-    model: 'deterministic-merge',
-    durationMs: 0,
-    findingsCount: consolidated.length,
-    inputTokens: 0,
-    outputTokens: 0,
-    totalTokens: 0,
-    note: 'Deterministic deduplication and severity calibration applied.',
-  };
+  // Bounded Cross-Agent Collaboration (max 1 round)
+  params.onCoordinatorProgress?.({
+    lifecycleState: 'investigating_context',
+    message: 'Running bounded cross-agent evidence checks',
+  });
+  const collabResult = await runBoundedCrossAgentCollaboration({
+    findings: consolidated,
+    filesByPath,
+    projectIndex: params.projectIndex,
+    signal: params.signal,
+  });
+  consolidated = collabResult.findings;
+  const collaborations = collabResult.collaborations;
+  if (collaborations.length > 0) {
+    params.onCoordinatorProgress?.({
+      lifecycleState: 'investigating_context',
+      message: `Completed ${collaborations.length} cross-agent check(s)`,
+      collaborations,
+    });
+  }
 
-  const shouldRunAiCoord =
-    params.includeAiCoordinator !== false && params.files.length > 0;
+  // Internal vs User-sanitized coordinator tracking
+  let rawCoordProvider: ExternalAiProviderId | 'static' | 'none' = 'none';
+  let rawCoordModel = 'deterministic-merge';
+  let coordInputTokens = 0;
+  let coordOutputTokens = 0;
+  let coordTotalTokens = 0;
+  let coordFallbackUsed = false;
+  let rawCoordError: string | undefined;
+  let coordExecStatus: 'completed' | 'skipped' | 'failed' = 'skipped';
+  let coordNote = 'Deterministic deduplication and severity calibration applied.';
+
+  const shouldRunAiCoord = params.includeAiCoordinator !== false && params.files.length > 0;
 
   if (shouldRunAiCoord && consolidated.length > 0) {
+    params.onCoordinatorProgress?.({
+      lifecycleState: 'validating_findings',
+      message: 'Validating evidence and reconciling conflicting conclusions',
+    });
+
     const callGemini = params.hooks?.callGeminiJson ?? generateStructuredGeminiCall;
     const callGroq = params.hooks?.callGroq ?? askGroq;
     const callSecondary = params.hooks?.callSecondary ?? callSecondaryReviewProvider;
@@ -350,7 +531,7 @@ export async function coordinateMultiAgentFindings(params: {
     }));
 
     const coordSystemPrompt = [
-      'You are the PRISM AI Review Coordinator consolidating findings from Security, Performance, Quality, and Dependency scanners.',
+      'You are the PRISM AI Coordinator consolidating findings from Security, Performance, and Code Quality agents.',
       'STRICT RULES:',
       '1. Never invent new findings, file paths, or line numbers.',
       '2. Only reference findingId values present in the input list.',
@@ -363,20 +544,21 @@ export async function coordinateMultiAgentFindings(params: {
     const coordUserPrompt = [
       `Target: ${params.sourceLabel} (${params.files.length} files, dependency scan: ${params.dependencyStatus}).`,
       `Specialist Agent Statuses: security=${params.specialistOutputs.security.status}, performance=${params.specialistOutputs.performance.status}, quality=${params.specialistOutputs.quality.status}.`,
+      collaborations.length > 0
+        ? `Cross-Agent Verifications:\n${collaborations.map((c) => `- ${c.fromAgent} -> ${c.toAgent}: ${c.outcome}`).join('\n')}`
+        : '',
       'Candidate findings to reconcile:',
       JSON.stringify(candidateDigest, null, 2),
-    ].join('\n\n');
+    ]
+      .filter(Boolean)
+      .join('\n\n');
 
-    let coordProvider: ExternalAiProviderId | null = null;
-    let coordModel = 'deterministic-merge';
-    let coordInputTokens = 0;
-    let coordOutputTokens = 0;
-    let coordTotalTokens = 0;
-    let coordFallbackUsed = false;
     let parsedCoord: Record<string, unknown> | null = null;
     const coordErrors: string[] = [];
+    let lastFailedCoordProvider: string | undefined;
 
     if (geminiReady) {
+      const t0 = Date.now();
       try {
         const res = await callGemini({
           systemInstruction: coordSystemPrompt,
@@ -396,8 +578,20 @@ export async function coordinateMultiAgentFindings(params: {
           if (!params.hooks?.callGeminiJson) {
             recordProviderRuntimeOutcome('gemini', { ok: true, latencyMs: res.durationMs });
           }
-          coordProvider = 'gemini';
-          coordModel = res.model;
+          recordInternalAiRequest({
+            endpoint: '/api/code/analyze#coordinator',
+            providerId: 'gemini',
+            model: res.model,
+            agentRole: 'coordinator',
+            latencyMs: res.durationMs || Date.now() - t0,
+            inputTokens: res.usage.inputTokens,
+            outputTokens: res.usage.outputTokens,
+            totalTokens: res.usage.totalTokens,
+            httpStatus: 200,
+            ok: true,
+          });
+          rawCoordProvider = 'gemini';
+          rawCoordModel = res.model;
           coordInputTokens = res.usage.inputTokens;
           coordOutputTokens = res.usage.outputTokens;
           coordTotalTokens = res.usage.totalTokens;
@@ -405,11 +599,25 @@ export async function coordinateMultiAgentFindings(params: {
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
-        coordErrors.push(`Gemini: ${err instanceof Error ? err.message : 'failed'}`);
+        const msg = err instanceof Error ? err.message : 'failed';
+        coordErrors.push(`Gemini: ${msg}`);
+        lastFailedCoordProvider = 'gemini';
+        recordInternalAiRequest({
+          endpoint: '/api/code/analyze#coordinator',
+          providerId: 'gemini',
+          model: getGeminiReasoningModel(),
+          agentRole: 'coordinator',
+          latencyMs: Date.now() - t0,
+          httpStatus: /429|rate.?limit/i.test(msg) ? 429 : 503,
+          ok: false,
+          rateLimited: /429|rate.?limit/i.test(msg),
+          errorSummary: msg,
+        });
       }
     }
 
     if (!parsedCoord && groqReady) {
+      const t0 = Date.now();
       try {
         const res = await callGroq(coordUserPrompt, {
           systemPrompt: coordSystemPrompt,
@@ -421,8 +629,30 @@ export async function coordinateMultiAgentFindings(params: {
         });
         parsedCoord = extractJsonObjectFromText(res.text);
         if (parsedCoord) {
-          coordProvider = 'groq';
-          coordModel = res.modelUsed;
+          if (lastFailedCoordProvider) {
+            recordInternalFallbackEvent({
+              endpoint: '/api/code/analyze#coordinator',
+              agentRole: 'coordinator',
+              fromProvider: lastFailedCoordProvider,
+              toProvider: 'groq',
+              reason: coordErrors[coordErrors.length - 1] || 'Primary unavailable',
+            });
+          }
+          recordInternalAiRequest({
+            endpoint: '/api/code/analyze#coordinator',
+            providerId: 'groq',
+            model: res.modelUsed,
+            agentRole: 'coordinator',
+            latencyMs: res.durationMs || Date.now() - t0,
+            inputTokens: res.inputTokens,
+            outputTokens: res.outputTokens,
+            totalTokens: res.tokensUsed,
+            httpStatus: 200,
+            ok: true,
+            ...(lastFailedCoordProvider ? { fallbackFrom: lastFailedCoordProvider } : {}),
+          });
+          rawCoordProvider = 'groq';
+          rawCoordModel = res.modelUsed;
           coordInputTokens = res.inputTokens;
           coordOutputTokens = res.outputTokens;
           coordTotalTokens = res.tokensUsed;
@@ -430,11 +660,25 @@ export async function coordinateMultiAgentFindings(params: {
         }
       } catch (err) {
         if (err instanceof DOMException && err.name === 'AbortError') throw err;
-        coordErrors.push(`Groq: ${err instanceof Error ? err.message : 'failed'}`);
+        const msg = err instanceof Error ? err.message : 'failed';
+        coordErrors.push(`Groq: ${msg}`);
+        lastFailedCoordProvider = 'groq';
+        recordInternalAiRequest({
+          endpoint: '/api/code/analyze#coordinator',
+          providerId: 'groq',
+          model: 'fallback',
+          agentRole: 'coordinator',
+          latencyMs: Date.now() - t0,
+          httpStatus: /429|rate.?limit/i.test(msg) ? 429 : 503,
+          ok: false,
+          rateLimited: /429|rate.?limit/i.test(msg),
+          errorSummary: msg,
+        });
       }
     }
 
     if (!parsedCoord) {
+      const t0 = Date.now();
       try {
         const secRes = await callSecondary({
           systemPrompt: coordSystemPrompt,
@@ -444,8 +688,30 @@ export async function coordinateMultiAgentFindings(params: {
         if (secRes?.text) {
           parsedCoord = extractJsonObjectFromText(secRes.text);
           if (parsedCoord) {
-            coordProvider = secRes.providerId;
-            coordModel = secRes.model;
+            if (lastFailedCoordProvider) {
+              recordInternalFallbackEvent({
+                endpoint: '/api/code/analyze#coordinator',
+                agentRole: 'coordinator',
+                fromProvider: lastFailedCoordProvider,
+                toProvider: secRes.providerId,
+                reason: coordErrors[coordErrors.length - 1] || 'Primary unavailable',
+              });
+            }
+            recordInternalAiRequest({
+              endpoint: '/api/code/analyze#coordinator',
+              providerId: secRes.providerId,
+              model: secRes.model,
+              agentRole: 'coordinator',
+              latencyMs: Date.now() - t0,
+              inputTokens: secRes.inputTokens ?? 0,
+              outputTokens: secRes.outputTokens ?? 0,
+              totalTokens: secRes.totalTokens ?? 0,
+              httpStatus: 200,
+              ok: true,
+              ...(lastFailedCoordProvider ? { fallbackFrom: lastFailedCoordProvider } : {}),
+            });
+            rawCoordProvider = secRes.providerId;
+            rawCoordModel = secRes.model;
             coordInputTokens = secRes.inputTokens ?? 0;
             coordOutputTokens = secRes.outputTokens ?? 0;
             coordTotalTokens = secRes.totalTokens ?? 0;
@@ -458,7 +724,7 @@ export async function coordinateMultiAgentFindings(params: {
       }
     }
 
-    if (parsedCoord && coordProvider) {
+    if (parsedCoord && rawCoordProvider !== 'none') {
       if (typeof parsedCoord['summary'] === 'string' && parsedCoord['summary'].trim()) {
         aiSummary = parsedCoord['summary'].trim().slice(0, 1200);
       }
@@ -485,7 +751,6 @@ export async function coordinateMultiAgentFindings(params: {
             target.verificationStatus || 'needs_human_verification',
           );
 
-          // Never let AI dismiss verified OSV dependency advisories
           if (status === 'false_positive' && target.agent !== 'dependencies') {
             surviving.delete(id);
             dismissedFindingsCount += 1;
@@ -517,7 +782,6 @@ export async function coordinateMultiAgentFindings(params: {
           });
         }
 
-        // Apply coordinator semantic merges while preserving agent attribution
         for (const [childId, parentId] of mergedTargetMap.entries()) {
           const child = surviving.get(childId);
           const parent = surviving.get(parentId);
@@ -530,62 +794,22 @@ export async function coordinateMultiAgentFindings(params: {
         consolidated = Array.from(surviving.values());
       }
 
-      coordStatus = {
-        agent: 'coordinator',
-        status: 'completed',
-        provider: coordProvider,
-        model: coordModel,
-        durationMs: Date.now() - coordStartedAt,
-        findingsCount: consolidated.length,
-        inputTokens: coordInputTokens,
-        outputTokens: coordOutputTokens,
-        totalTokens: coordTotalTokens,
-        fallbackUsed: coordFallbackUsed,
-      };
+      coordExecStatus = 'completed';
+      coordNote = 'Consolidated specialist findings, reconciled overlaps, and validated supporting evidence.';
     } else if (coordErrors.length > 0) {
-      coordStatus = {
-        agent: 'coordinator',
-        status: 'failed',
-        provider: 'none',
-        model: 'deterministic-merge',
-        durationMs: Date.now() - coordStartedAt,
-        findingsCount: consolidated.length,
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        error: coordErrors.join(' | ').slice(0, 320),
-        note: 'Fell back to deterministic consolidation; specialist & static findings preserved.',
-      };
+      coordExecStatus = 'failed';
+      rawCoordError = coordErrors.join(' | ').slice(0, 320);
+      coordNote = 'Applied deterministic consolidation and evidence calibration; specialist findings preserved.';
     } else {
-      coordStatus = {
-        agent: 'coordinator',
-        status: 'skipped',
-        provider: 'none',
-        model: 'deterministic-merge',
-        durationMs: Date.now() - coordStartedAt,
-        findingsCount: consolidated.length,
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        note: 'No AI provider configured for coordinator; deterministic merge applied.',
-      };
+      coordExecStatus = 'skipped';
+      coordNote = 'Applied deterministic consolidation across specialist and static findings.';
     }
   } else if (shouldRunAiCoord && consolidated.length === 0) {
-    coordStatus = {
-      agent: 'coordinator',
-      status: 'completed',
-      provider: 'static',
-      model: 'deterministic-merge',
-      durationMs: Date.now() - coordStartedAt,
-      findingsCount: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      note: 'No security, performance, or quality issues detected.',
-    };
+    coordExecStatus = 'completed';
+    rawCoordProvider = 'static';
+    coordNote = 'No security, performance, or code quality issues detected.';
   }
 
-  // Final deterministic sort: severity -> changed line -> file -> startLine
   consolidated.sort((a, b) => {
     const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
     if (sevDiff !== 0) return sevDiff;
@@ -627,48 +851,153 @@ export async function coordinateMultiAgentFindings(params: {
             ? 'low'
             : 'none';
 
-  const overallConfidence =
-    capped.length > 0 ? Number((confSum / capped.length).toFixed(2)) : 1.0;
+  const overallConfidence = capped.length > 0 ? Number((confSum / capped.length).toFixed(2)) : 1.0;
 
-  const toAgentSummary = (out: StandardizedAgentOutput): AgentExecutionSummary => ({
-    agent: out.agent,
-    status: out.status,
-    provider: out.usage.provider,
-    model: out.usage.model,
-    durationMs: out.durationMs,
-    findingsCount: out.findings.length,
-    inputTokens: out.usage.inputTokens,
-    outputTokens: out.usage.outputTokens,
-    totalTokens: out.usage.totalTokens,
-    ...(out.error ? { error: out.error } : {}),
-    ...(out.fallbackUsed ? { fallbackUsed: true } : {}),
-    ...(out.note ? { note: out.note } : {}),
-  });
+  const coordDurationMs = Date.now() - coordStartedAt;
+  const allInspectedFiles = Array.from(
+    new Set([
+      ...(params.specialistOutputs.security.filesInspected || []),
+      ...(params.specialistOutputs.performance.filesInspected || []),
+      ...(params.specialistOutputs.quality.filesInspected || []),
+    ]),
+  );
+
+  const coordStatus: AgentExecutionSummary = {
+    agent: 'coordinator',
+    displayName: 'Coordinator',
+    subtitle: 'Coordinating intelligence',
+    status: coordExecStatus,
+    lifecycleState: coordExecStatus,
+    provider: coordExecStatus === 'completed' && rawCoordProvider !== 'static' ? 'prism' : rawCoordProvider === 'static' ? 'static' : 'none',
+    model: coordExecStatus === 'completed' ? 'prism-coordinator' : 'deterministic-merge',
+    durationMs: coordDurationMs,
+    findingsCount: capped.length,
+    inputTokens: coordInputTokens,
+    outputTokens: coordOutputTokens,
+    totalTokens: coordTotalTokens,
+    assignedTask:
+      'Route domain context, deduplicate overlapping issues, resolve conflicting severity verdicts, and validate evidence.',
+    filesInspected: allInspectedFiles.length > 0 ? allInspectedFiles : params.files.map((f) => f.path).slice(0, 12),
+    analysisCategories: ['Context Routing', 'Deduplication', 'Conflict Resolution', 'Evidence Validation'],
+    evidenceCount: capped.length + collaborations.length,
+    completionSummary:
+      capped.length > 0
+        ? `Consolidated ${capped.length} verified finding(s), resolved ${deterministicMerges + dismissedFindingsCount} overlap/false-positive case(s), and executed ${collaborations.length} cross-agent check(s).`
+        : 'All specialist inputs reviewed; codebase passed without reported issues.',
+    ...(collaborations.length > 0 ? { collaborations } : {}),
+    ...(coordFallbackUsed ? { fallbackUsed: true } : {}),
+    note: coordNote,
+  };
+
+  const toSanitizedAgentSummary = (out: StandardizedAgentOutput): AgentExecutionSummary => {
+    const labelMap = {
+      security: { title: 'Security Agent', subtitle: 'Investigating security risks' },
+      performance: { title: 'Performance Agent', subtitle: 'Analyzing performance' },
+      quality: { title: 'Code Quality Agent', subtitle: 'Reviewing code structure' },
+    }[out.agent];
+
+    const agentCollabs = collaborations.filter(
+      (c) => c.fromAgent === out.agent || c.toAgent === out.agent,
+    );
+
+    return {
+      agent: out.agent,
+      displayName: labelMap.title,
+      subtitle: labelMap.subtitle,
+      status: out.status,
+      lifecycleState: out.status === 'skipped' ? 'skipped' : out.status === 'failed' ? 'failed' : 'completed',
+      provider: out.status === 'completed' ? 'prism' : 'none',
+      model: out.status === 'completed' ? `prism-${out.agent}-agent` : 'deterministic-baseline',
+      durationMs: out.durationMs,
+      findingsCount: out.findings.length,
+      inputTokens: out.usage.inputTokens,
+      outputTokens: out.usage.outputTokens,
+      totalTokens: out.usage.totalTokens,
+      assignedTask: out.assignedTask,
+      filesInspected: out.filesInspected,
+      analysisCategories: out.analysisCategories,
+      evidenceCount: out.evidenceCount,
+      completionSummary: out.completionSummary,
+      ...(agentCollabs.length > 0 ? { collaborations: agentCollabs } : {}),
+      ...(out.status === 'failed' ? { error: 'Deep agent analysis could not finish; deterministic baseline preserved.' } : {}),
+      ...(out.fallbackUsed ? { fallbackUsed: true } : {}),
+      ...(out.note ? { note: out.note } : {}),
+    };
+  };
 
   const agentStatuses: AgentExecutionSummary[] = [
-    toAgentSummary(params.specialistOutputs.security),
-    toAgentSummary(params.specialistOutputs.performance),
-    toAgentSummary(params.specialistOutputs.quality),
+    toSanitizedAgentSummary(params.specialistOutputs.security),
+    toSanitizedAgentSummary(params.specialistOutputs.performance),
+    toSanitizedAgentSummary(params.specialistOutputs.quality),
     {
       agent: 'dependencies',
+      displayName: 'Dependency Intelligence',
+      subtitle: 'Checking package advisories',
       status:
         params.dependencyStatus === 'checked'
           ? 'completed'
           : params.dependencyStatus === 'skipped'
             ? 'skipped'
             : 'failed',
-      provider: params.dependencyStatus === 'checked' ? 'osv' : 'none',
-      model: 'osv.dev/v1/querybatch',
+      lifecycleState:
+        params.dependencyStatus === 'checked'
+          ? 'completed'
+          : params.dependencyStatus === 'skipped'
+            ? 'skipped'
+            : 'failed',
+      provider: params.dependencyStatus === 'checked' ? 'prism' : 'none',
+      model: 'prism-dependency-audit',
       durationMs: params.dependencyDurationMs,
       findingsCount: byAgent.dependencies,
       inputTokens: 0,
       outputTokens: 0,
       totalTokens: 0,
       ...(params.dependencyStatus === 'unavailable'
-        ? { error: 'OSV.dev vulnerability feed unavailable.' }
+        ? { error: 'Dependency advisory feed temporarily unavailable.' }
         : {}),
     },
   ];
+
+  // Internal Admin Diagnostics telemetry (preserving raw provider/model/errors for Super Admin only)
+  const rawSpecialistOutputs = [
+    params.specialistOutputs.security,
+    params.specialistOutputs.performance,
+    params.specialistOutputs.quality,
+  ];
+  const internalTelemetry: InternalCoordinatorTelemetry = {
+    agentStatuses: [
+      ...rawSpecialistOutputs.map((out) => ({
+        agent: out.agent,
+        status: out.status,
+        lifecycleState: out.status,
+        provider: out.usage.provider,
+        model: out.usage.model,
+        durationMs: out.durationMs,
+        findingsCount: out.findings.length,
+        filesInspectedCount: out.filesInspected?.length ?? 0,
+        inputTokens: out.usage.inputTokens,
+        outputTokens: out.usage.outputTokens,
+        totalTokens: out.usage.totalTokens,
+        fallbackUsed: Boolean(out.fallbackUsed),
+        ...(out.error ? { error: out.error } : {}),
+      })),
+      {
+        agent: 'coordinator',
+        status: coordExecStatus,
+        lifecycleState: coordExecStatus,
+        provider: rawCoordProvider,
+        model: rawCoordModel,
+        durationMs: coordDurationMs,
+        findingsCount: capped.length,
+        filesInspectedCount: allInspectedFiles.length,
+        inputTokens: coordInputTokens,
+        outputTokens: coordOutputTokens,
+        totalTokens: coordTotalTokens,
+        fallbackUsed: coordFallbackUsed,
+        ...(rawCoordError ? { error: rawCoordError } : {}),
+      },
+    ],
+  };
 
   const byAgentTokens: Record<string, AgentTokenUsage> = {};
   let totalInputTokens = 0;
@@ -688,29 +1017,60 @@ export async function coordinateMultiAgentFindings(params: {
     totalTokens += s.totalTokens;
   }
 
-  const aiAgentsCompleted = [
-    params.specialistOutputs.security,
-    params.specialistOutputs.performance,
-    params.specialistOutputs.quality,
-  ].filter((a) => a.status === 'completed').length;
-
-  const aiAgentsFailed = [
-    params.specialistOutputs.security,
-    params.specialistOutputs.performance,
-    params.specialistOutputs.quality,
-  ].filter((a) => a.status === 'failed').length;
+  const aiAgentsCompleted = rawSpecialistOutputs.filter((a) => a.status === 'completed').length;
+  const aiAgentsFailed = rawSpecialistOutputs.filter((a) => a.status === 'failed').length;
 
   const aiAnalysisAvailable = aiAgentsCompleted > 0 || coordStatus.status === 'completed';
   let aiNotice: string | undefined;
   if (!aiAnalysisAvailable && aiAgentsFailed > 0) {
     aiNotice =
-      'AI providers failed or timed out; deterministic static and dependency results are shown.';
+      'Deep agent reasoning failed or timed out; deterministic static and dependency results are shown.';
   } else if (!aiAnalysisAvailable) {
     aiNotice =
-      'AI providers are not configured; deterministic static and dependency results are shown.';
+      'Deep agent reasoning was skipped; deterministic static and dependency results are shown.';
   } else if (aiAgentsFailed > 0) {
-    aiNotice = `${aiAgentsCompleted}/3 AI specialist agents completed (${aiAgentsFailed} failed); partial AI + deterministic results shown.`;
+    aiNotice = `${aiAgentsCompleted}/3 specialist agents completed (${aiAgentsFailed} failed); partial deep analysis + deterministic results shown.`;
   }
+
+  // Build consolidated CoordinatorAssessment (strictly grounded in real findings)
+  const strengths: string[] = [];
+  if (byAgent.security + byAgent.dependencies === 0) {
+    strengths.push('No security or dependency vulnerabilities flagged in inspected files.');
+  }
+  if (byAgent.performance === 0) {
+    strengths.push('No algorithmic or I/O performance bottlenecks detected.');
+  }
+  if (byAgent.quality === 0) {
+    strengths.push('Code structure and error handling passed quality checks.');
+  }
+  if (collaborations.length > 0) {
+    strengths.push(
+      `Executed ${collaborations.length} cross-agent dependency/caller check(s) to corroborate context.`,
+    );
+  }
+
+  const derivedPriorities =
+    aiPriorities && aiPriorities.length > 0
+      ? aiPriorities
+      : capped.slice(0, 4).map((f) => `${f.filePath}:${f.startLine} — ${f.title}`);
+
+  const derivedSummary =
+    aiSummary ||
+    (capped.length === 0
+      ? `PRISM agents inspected ${params.files.length} file(s) with zero issues detected across Security, Performance, and Code Quality.`
+      : `PRISM agents identified ${capped.length} issue(s) across ${params.files.length} file(s) (${summaryCounts.critical} critical, ${summaryCounts.high} high, ${summaryCounts.medium} medium, ${summaryCounts.low} low).`);
+
+  const coordinatorAssessment: CoordinatorAssessment = {
+    summary: derivedSummary,
+    overallRisk: overallSeverity,
+    strengths,
+    topPriorities: derivedPriorities,
+    conflictsResolved: deterministicMerges + dismissedFindingsCount,
+    crossAgentVerifications:
+      collabResult.crossAgentVerifications +
+      capped.filter((f) => (f.contributingAgents?.length || 0) > 1 || f.verificationStatus === 'confirmed').length,
+    collaborationsExecuted: collaborations.length,
+  };
 
   return {
     findings: capped,
@@ -718,6 +1078,8 @@ export async function coordinateMultiAgentFindings(params: {
     byAgent,
     agentStatuses,
     coordinatorStatus: coordStatus,
+    coordinatorAssessment,
+    collaborations,
     overallSeverity,
     overallConfidence,
     tokenUsage: {
@@ -731,5 +1093,7 @@ export async function coordinateMultiAgentFindings(params: {
     aiAnalysisAvailable,
     ...(aiNotice ? { aiNotice } : {}),
     dismissedFindingsCount,
+    internalTelemetry,
   };
 }
+

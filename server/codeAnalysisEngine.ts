@@ -27,13 +27,18 @@ import { buildCodeQualityGroqFallbackOrder } from './config/groq.ts';
 import { askGroq, resolveEffectiveGroqConfig } from './groqService.ts';
 import { redactSecretsInText } from './teamUtils.ts';
 import { extractJsonObjectFromText } from './review/agentSchemas.ts';
+import { buildProjectIntelligenceIndex } from './review/contextBuilder.ts';
 import { type ReviewAgentHooks, runSpecialistAiAgents } from './review/specialistAgents.ts';
 import { coordinateMultiAgentFindings } from './review/coordinator.ts';
+import {
+  recordAgentExecutionDiagnostics,
+  recordInternalAiRequest,
+  sanitizeProviderErrorForUser,
+} from './agentDiagnosticsStore.ts';
 
 import { executeChatWithFallbackChain } from './aiProviderChain.ts';
 import {
   MANAGED_PROVIDERS,
-  type ManagedProviderId,
   resolveProviderRuntimeConfig,
 } from './aiProviderRegistry.ts';
 
@@ -1155,7 +1160,7 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
         findings.push(
           makeFinding({
             agent: 'dependencies',
-            tool: 'OSV.dev Dependency Check',
+            tool: 'PRISM Dependency Audit',
             ruleId: vuln.id,
             title: `Vulnerable dependency: ${spec.name}@${spec.version} (${vuln.id})`,
             description: summary,
@@ -1167,7 +1172,7 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
             snippet: `"${spec.name}": "${spec.version}"`,
             recommendation: fixedVersion
               ? `Upgrade ${spec.name} to version ${fixedVersion} or newer to remediate ${vuln.id}.`
-              : `Review advisory ${vuln.id} on osv.dev and upgrade ${spec.name} to a patched release.`,
+              : `Review advisory ${vuln.id} and upgrade ${spec.name} to a patched release.`,
           }),
         );
       }
@@ -1237,6 +1242,7 @@ export async function analyzeCodeProject(params: {
     if (normalizedFiles.length >= MAX_ANALYZE_FILES) break;
   }
 
+  const projectIndex = buildProjectIntelligenceIndex(normalizedFiles);
   let cacheHits = 0;
   const changedCount = normalizedFiles.filter((f) => f.changed).length;
   const sourceLabel = params.sourceLabel || 'Workspace';
@@ -1245,14 +1251,31 @@ export async function analyzeCodeProject(params: {
     scanId,
     filesCount: normalizedFiles.length,
     sourceLabel,
+    contextSummary: projectIndex.summary,
   });
+
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
 
   const staticStartedAt = Date.now();
   const depStartedAt = Date.now();
-  emit({ type: 'agent_stage', agent: 'static', phase: 'started' });
-  emit({ type: 'agent_stage', agent: 'dependencies', phase: 'started' });
+  emit({
+    type: 'agent_stage',
+    agent: 'static',
+    phase: 'started',
+    lifecycleState: 'initializing',
+    message: 'Scanning syntax patterns and structural rules',
+  });
+  emit({
+    type: 'agent_stage',
+    agent: 'dependencies',
+    phase: 'started',
+    lifecycleState: 'analyzing',
+    message: 'Checking package manifests for known advisories',
+  });
 
-  // Stage A: Run deterministic static scanners + OSV.dev dependency check concurrently
+  // Stage A: Run deterministic static scanners + dependency check concurrently
   const [perFileResults, depResult] = await Promise.all([
     Promise.all(
       normalizedFiles.map(async (file) => {
@@ -1274,6 +1297,7 @@ export async function analyzeCodeProject(params: {
         agent: 'static',
         phase: 'completed',
         status: 'completed',
+        lifecycleState: 'completed',
         durationMs: Date.now() - staticStartedAt,
         findingsCount: flatStatic.length,
       });
@@ -1283,20 +1307,22 @@ export async function analyzeCodeProject(params: {
       return res;
     }),
     scanDependenciesWithOsv(normalizedFiles).then((depOut) => {
+      const depStatus =
+        depOut.status === 'checked'
+          ? 'completed'
+          : depOut.status === 'skipped'
+            ? 'skipped'
+            : 'failed';
       emit({
         type: 'agent_stage',
         agent: 'dependencies',
         phase: 'completed',
-        status:
-          depOut.status === 'checked'
-            ? 'completed'
-            : depOut.status === 'skipped'
-              ? 'skipped'
-              : 'failed',
+        status: depStatus,
+        lifecycleState: depStatus,
         durationMs: Date.now() - depStartedAt,
         findingsCount: depOut.findings.length,
         provider: depOut.status === 'checked' ? 'osv' : 'none',
-        model: 'osv.dev/v1/querybatch',
+        model: 'prism-dependency-audit',
       });
       if (depOut.findings.length > 0) {
         emit({ type: 'findings_batch', agent: 'dependencies', findings: depOut.findings });
@@ -1305,6 +1331,10 @@ export async function analyzeCodeProject(params: {
     }),
   ]);
   const dependencyDurationMs = Date.now() - depStartedAt;
+
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
 
   const seenKeys = new Set<string>();
   const staticFindings: CodeFinding[] = [];
@@ -1322,37 +1352,68 @@ export async function analyzeCodeProject(params: {
   }
 
   const runAi = params.includeAiSummary !== false && normalizedFiles.length > 0;
+  const agentToolNameMap: Record<'security' | 'performance' | 'quality', string> = {
+    security: 'PRISM Security Agent',
+    performance: 'PRISM Performance Agent',
+    quality: 'PRISM Code Quality Agent',
+  };
 
-  // Stage B: Execute real AI Security, Performance, and Quality specialist agents concurrently
+  // Stage B: Execute real Security, Performance, and Code Quality specialist agents concurrently
   const specialistOutputs = runAi
     ? await runSpecialistAiAgents({
         files: normalizedFiles,
         staticFindings,
         dependencyAdvisories: depResult.advisories,
         sourceLabel,
+        projectIndex,
         signal: params.signal,
         hooks: params.hooks,
         onAgentProgress: (ev) => {
-          if (ev.phase === 'started') {
-            emit({ type: 'agent_stage', agent: ev.agent, phase: 'started' });
+          if (ev.phase === 'started' || ev.phase === 'updated') {
+            emit({
+              type: 'agent_stage',
+              agent: ev.agent,
+              phase: ev.phase,
+              lifecycleState: ev.lifecycleState,
+              ...(ev.assignedTask ? { assignedTask: ev.assignedTask } : {}),
+              ...(ev.filesInspected ? { filesInspected: ev.filesInspected } : {}),
+              ...(ev.analysisCategories ? { analysisCategories: ev.analysisCategories } : {}),
+              ...(typeof ev.evidenceCount === 'number' ? { evidenceCount: ev.evidenceCount } : {}),
+              ...(ev.message ? { message: ev.message } : {}),
+            });
           } else {
             const out = ev.output;
+            const resolvedStatus = out ? out.status : 'failed';
+            const resolvedLifecycle =
+              resolvedStatus === 'skipped'
+                ? 'skipped'
+                : resolvedStatus === 'failed'
+                  ? 'failed'
+                  : 'completed';
             emit({
               type: 'agent_stage',
               agent: ev.agent,
               phase: 'completed',
-              status: out ? out.status : 'failed',
+              status: resolvedStatus,
+              lifecycleState: resolvedLifecycle,
               durationMs: out?.durationMs,
               findingsCount: out?.findings.length ?? 0,
-              provider: out?.usage.provider,
-              model: out?.usage.model,
-              error: out?.error || ev.error,
+              provider: resolvedStatus === 'completed' ? 'prism' : 'none',
+              model: resolvedStatus === 'completed' ? `prism-${ev.agent}-agent` : 'deterministic-baseline',
+              ...(out?.assignedTask ? { assignedTask: out.assignedTask } : {}),
+              ...(out?.filesInspected ? { filesInspected: out.filesInspected } : {}),
+              ...(out?.analysisCategories ? { analysisCategories: out.analysisCategories } : {}),
+              ...(typeof out?.evidenceCount === 'number' ? { evidenceCount: out.evidenceCount } : {}),
+              ...(out?.completionSummary ? { completionSummary: out.completionSummary } : {}),
+              ...(resolvedStatus === 'failed'
+                ? { error: sanitizeProviderErrorForUser(out?.error || ev.error) }
+                : {}),
             });
             if (out && out.findings.length > 0) {
               const converted: CodeFinding[] = out.findings.map((f) => ({
                 id: f.id,
                 agent: ev.agent,
-                tool: `PRISM AI ${ev.agent.charAt(0).toUpperCase() + ev.agent.slice(1)} Agent (${out.usage.model})`,
+                tool: agentToolNameMap[ev.agent],
                 ruleId: `AI-${ev.agent.slice(0, 4).toUpperCase()}-${f.category.replace(/[^a-z0-9]/gi, '').slice(0, 8).toUpperCase() || 'GEN'}`,
                 category: f.category,
                 title: f.title,
@@ -1369,7 +1430,7 @@ export async function analyzeCodeProject(params: {
                 explanation: f.explanation,
                 impact: f.impact,
                 recommendation: f.recommendation,
-                source: f.source,
+                source: f.source || agentToolNameMap[ev.agent],
                 verificationStatus: f.verificationStatus,
                 contributingAgents: [ev.agent],
               }));
@@ -1385,7 +1446,12 @@ export async function analyzeCodeProject(params: {
           findings: [],
           usage: { provider: 'none' as const, model: 'none', inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           durationMs: 0,
-          note: 'AI agents disabled for this scan.',
+          assignedTask: 'Inspect vulnerabilities, auth boundaries, and dependency security.',
+          filesInspected: [],
+          analysisCategories: ['Vulnerability Analysis', 'Auth & Access Control', 'Input Validation'],
+          evidenceCount: staticFindings.filter((f) => f.agent === 'security' || f.agent === 'dependencies').length,
+          completionSummary: 'Deep reasoning disabled for this scan; deterministic baseline preserved.',
+          note: 'Deep agent reasoning disabled for this scan.',
         },
         performance: {
           agent: 'performance' as const,
@@ -1393,7 +1459,12 @@ export async function analyzeCodeProject(params: {
           findings: [],
           usage: { provider: 'none' as const, model: 'none', inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           durationMs: 0,
-          note: 'AI agents disabled for this scan.',
+          assignedTask: 'Analyze algorithmic complexity, loops, query patterns, and resource leaks.',
+          filesInspected: [],
+          analysisCategories: ['Algorithmic Complexity', 'Loops & Query Patterns', 'Memory & Resource Leaks'],
+          evidenceCount: staticFindings.filter((f) => f.agent === 'performance').length,
+          completionSummary: 'Deep reasoning disabled for this scan; deterministic baseline preserved.',
+          note: 'Deep agent reasoning disabled for this scan.',
         },
         quality: {
           agent: 'quality' as const,
@@ -1401,18 +1472,38 @@ export async function analyzeCodeProject(params: {
           findings: [],
           usage: { provider: 'none' as const, model: 'none', inputTokens: 0, outputTokens: 0, totalTokens: 0 },
           durationMs: 0,
-          note: 'AI agents disabled for this scan.',
+          assignedTask: 'Review maintainability, duplication, type safety, and error handling.',
+          filesInspected: [],
+          analysisCategories: ['Maintainability', 'Code Duplication', 'Type Safety', 'Error Handling'],
+          evidenceCount: staticFindings.filter((f) => f.agent === 'quality').length,
+          completionSummary: 'Deep reasoning disabled for this scan; deterministic baseline preserved.',
+          note: 'Deep agent reasoning disabled for this scan.',
         },
         redactedSecretsCount: 0,
+        projectIndex,
       };
 
-  // Stage C: Coordinator validates, deduplicates, reconciles severity/confidence & summarizes
-  emit({ type: 'agent_stage', agent: 'coordinator', phase: 'started' });
+  if (params.signal?.aborted) {
+    throw new DOMException('Aborted', 'AbortError');
+  }
+
+  // Stage C: Coordinator validates, runs bounded cross-agent checks, deduplicates, and summarizes
+  emit({
+    type: 'agent_stage',
+    agent: 'coordinator',
+    phase: 'started',
+    lifecycleState: 'initializing',
+    assignedTask: 'Consolidate specialist findings, resolve conflicts, and validate evidence.',
+    filesInspected: normalizedFiles.map((f) => f.path).slice(0, 12),
+    analysisCategories: ['Context Routing', 'Deduplication', 'Conflict Resolution', 'Evidence Validation'],
+    message: 'Coordinating specialist results and cross-file context',
+  });
   const coordinated = await coordinateMultiAgentFindings({
     files: normalizedFiles,
     staticFindings,
     dependencyStatus: depResult.status,
     dependencyDurationMs,
+    projectIndex,
     specialistOutputs: {
       security: specialistOutputs.security,
       performance: specialistOutputs.performance,
@@ -1422,45 +1513,71 @@ export async function analyzeCodeProject(params: {
     includeAiCoordinator: runAi,
     signal: params.signal,
     hooks: params.hooks,
+    onCoordinatorProgress: (ev) => {
+      emit({
+        type: 'agent_stage',
+        agent: 'coordinator',
+        phase: 'updated',
+        lifecycleState: ev.lifecycleState,
+        message: ev.message,
+        ...(ev.collaborations ? { collaborations: ev.collaborations } : {}),
+      });
+    },
   });
   emit({
     type: 'agent_stage',
     agent: 'coordinator',
     phase: 'completed',
     status: coordinated.coordinatorStatus.status,
+    lifecycleState: coordinated.coordinatorStatus.lifecycleState,
     durationMs: coordinated.coordinatorStatus.durationMs,
     findingsCount: coordinated.findings.length,
     provider: coordinated.coordinatorStatus.provider,
     model: coordinated.coordinatorStatus.model,
-    error: coordinated.coordinatorStatus.error,
+    assignedTask: coordinated.coordinatorStatus.assignedTask,
+    filesInspected: coordinated.coordinatorStatus.filesInspected,
+    analysisCategories: coordinated.coordinatorStatus.analysisCategories,
+    evidenceCount: coordinated.coordinatorStatus.evidenceCount,
+    completionSummary: coordinated.coordinatorStatus.completionSummary,
+    ...(coordinated.collaborations.length > 0 ? { collaborations: coordinated.collaborations } : {}),
+    ...(coordinated.coordinatorStatus.status === 'failed'
+      ? { error: sanitizeProviderErrorForUser(coordinated.coordinatorStatus.error) }
+      : {}),
   });
 
-  const primaryCoordProvider = coordinated.coordinatorStatus.provider;
-  const resolvedProviderId: ManagedProviderId =
-    primaryCoordProvider !== 'static' && primaryCoordProvider !== 'osv' && primaryCoordProvider !== 'none'
-      ? primaryCoordProvider
-      : 'gemini';
-  const coordModelUsed = coordinated.coordinatorStatus.model || PRISM_AI_MODEL;
-  const providerBadge =
-    primaryCoordProvider !== 'static' && primaryCoordProvider !== 'osv' && primaryCoordProvider !== 'none'
-      ? `Coordinated by ${primaryCoordProvider} (${coordModelUsed})`
-      : 'Reviewed by PRISM Deterministic + Static Coordinator';
   const totalMergedDuplicates =
     duplicatesRemoved +
     coordinated.findings.reduce((sum, f) => sum + Math.max(0, (f.mergedFindingIds?.length || 1) - 1), 0);
-  const coordinatorNote = `Coordinator ran Security, Performance, and Quality agents concurrently · merged ${totalMergedDuplicates} duplicate ${totalMergedDuplicates === 1 ? 'finding' : 'findings'}`;
+  const coordinatorNote = `Coordinator consolidated Security, Performance, and Code Quality findings · resolved ${totalMergedDuplicates} overlap${totalMergedDuplicates === 1 ? '' : 's'}`;
 
   const durationMs = Date.now() - startedAt;
+  const internalCoordModel =
+    coordinated.internalTelemetry.agentStatuses.find((a) => a.agent === 'coordinator')?.model ||
+    'deterministic-merge';
   logAiDiagnostic({
     requestId: scanId,
     timestamp: new Date().toISOString(),
     endpoint: '/api/code/analyze',
-    model: coordModelUsed,
+    model: internalCoordModel,
     durationMs,
     httpStatus: 200,
     retryAttempts: 0,
     errorCategory: null,
     responseReceived: true,
+  });
+
+  recordAgentExecutionDiagnostics({
+    scanId,
+    timestamp: new Date().toISOString(),
+    sourceLabel,
+    filesScanned: normalizedFiles.length,
+    durationMs,
+    overallRisk: coordinated.overallSeverity,
+    totalFindings: coordinated.findings.length,
+    totalTokens: coordinated.tokenUsage.totalTokens,
+    collaborationsCount: coordinated.collaborations.length,
+    agents: coordinated.internalTelemetry.agentStatuses,
+    collaborations: coordinated.collaborations,
   });
 
   const finalReport: CodeReviewReport = {
@@ -1473,8 +1590,8 @@ export async function analyzeCodeProject(params: {
     cacheHits,
     duplicatesRemoved: totalMergedDuplicates,
     coordinatorNote,
-    providerId: resolvedProviderId,
-    providerBadge,
+    providerId: 'prism',
+    providerBadge: 'PRISM Multi-Agent Intelligence',
     summaryCounts: coordinated.summaryCounts,
     byAgent: coordinated.byAgent,
     findings: coordinated.findings,
@@ -1484,6 +1601,9 @@ export async function analyzeCodeProject(params: {
     dependencyCheckStatus: depResult.status,
     agentStatuses: coordinated.agentStatuses,
     coordinatorStatus: coordinated.coordinatorStatus,
+    contextSummary: projectIndex.summary,
+    ...(coordinated.collaborations.length > 0 ? { collaborations: coordinated.collaborations } : {}),
+    coordinatorAssessment: coordinated.coordinatorAssessment,
     overallSeverity: coordinated.overallSeverity,
     overallConfidence: coordinated.overallConfidence,
     tokenUsage: coordinated.tokenUsage,
@@ -2031,7 +2151,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     const hasChainProvider = otherChecks.some((rt) => Boolean(rt?.enabled && rt?.apiKey));
     if (!anyProviderConfigured && !hasChainProvider) {
       throw new AiServiceError(
-        'No AI repair provider is configured. Add GEMINI_API_KEY, GROQ_API_KEY, or another AI provider key in Settings / environment configuration to generate automated code patches.',
+        'PRISM AI automated repair is currently unconfigured. Ask your workspace administrator to enable inference.',
         422,
         'AI_PROVIDER_UNCONFIGURED',
         { category: 'CONFIGURATION', retryable: false },
@@ -2109,6 +2229,16 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     Math.min(10, Math.round(Number(params.attempt) || (params.regenerate ? 2 : 1))),
   );
 
+  recordInternalAiRequest({
+    endpoint: '/api/code/fix',
+    providerId: usedProvider,
+    model: usedModel,
+    agentRole: 'repair',
+    latencyMs: usedDurationMs,
+    httpStatus: 200,
+    ok: true,
+  });
+
   return {
     findingId: params.finding.id,
     filePath: params.filePath,
@@ -2120,8 +2250,8 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     originalSnippet,
     fixedSnippet,
     fixedFileContent,
-    model: usedModel,
-    provider: usedProvider,
+    model: 'prism-repair-agent',
+    provider: 'prism',
     attempt: attemptNumber,
     durationMs: usedDurationMs,
     validation,
@@ -2416,11 +2546,11 @@ export async function verifyAppliedCodeRepair(params: {
     remainingMatches: 0,
     newlyIntroducedCount: 0,
     summary:
-      'Syntax and deterministic static checks passed, but semantic verification of this AI-detected finding requires an active AI provider or manual review.',
+      'Syntax and deterministic static checks passed, but semantic verification of this finding requires deep verification inference or manual review.',
     checks,
     errors: [],
     warnings: [
-      'Cannot confirm semantic resolution deterministically without an active verification provider.',
+      'Cannot confirm semantic resolution deterministically without deep verification inference.',
     ],
     verifiedAt,
   };

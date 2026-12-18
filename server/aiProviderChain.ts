@@ -14,6 +14,10 @@ import {
   recordProviderRuntimeOutcome,
   resolveProviderRuntimeConfig,
 } from './aiProviderRegistry.ts';
+import {
+  recordInternalAiRequest,
+  recordInternalFallbackEvent,
+} from './agentDiagnosticsStore.ts';
 
 export type ChatProviderChoice = 'auto' | ManagedProviderId;
 
@@ -407,6 +411,17 @@ export async function executeChatWithFallbackChain(params: {
         responseReceived: true,
       });
 
+      recordInternalAiRequest({
+        endpoint,
+        providerId,
+        model: res.model,
+        latencyMs: res.durationMs,
+        totalTokens: res.tokensUsed,
+        httpStatus: 200,
+        ok: true,
+        ...(switchedFromProvider ? { fallbackFrom: switchedFromProvider } : {}),
+      });
+
       return {
         text: res.text,
         providerId,
@@ -424,11 +439,28 @@ export async function executeChatWithFallbackChain(params: {
         throw err;
       }
       lastError = err instanceof Error ? err.message : `${staticCfg.shortLabel} failed`;
+      const errStatus = err instanceof AiServiceError ? err.status : 503;
+      recordInternalAiRequest({
+        endpoint,
+        providerId,
+        model: runtime.model,
+        latencyMs: Date.now() - startedAt,
+        httpStatus: errStatus,
+        ok: false,
+        rateLimited: errStatus === 429 || /rate.?limit|429/i.test(lastError),
+        errorSummary: lastError,
+      });
       const nextId = order[i + 1];
       if (nextId) {
         const nextLabel = MANAGED_PROVIDERS.find((p) => p.id === nextId)?.shortLabel || nextId;
         const switchMsg = `${staticCfg.shortLabel} busy... switching to ${nextLabel}...`;
         fallbackEvents.push(switchMsg);
+        recordInternalFallbackEvent({
+          endpoint,
+          fromProvider: providerId,
+          toProvider: nextId,
+          reason: lastError,
+        });
         params.onStatus?.(switchMsg, nextId);
       }
     }

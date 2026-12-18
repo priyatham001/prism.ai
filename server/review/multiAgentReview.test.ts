@@ -12,6 +12,10 @@ import {
 } from '../codeAnalysisEngine.ts';
 import { createAuthApp } from '../createAuthApp.ts';
 import { updateGroqAdminSettings } from '../groqService.ts';
+import {
+  getAdminDiagnosticsSnapshot,
+  resetAdminDiagnosticsForTest,
+} from '../agentDiagnosticsStore.ts';
 import { sanitizeUntrustedCodeForPrompt } from './agentSchemas.ts';
 import type { ReviewAgentHooks } from './specialistAgents.ts';
 
@@ -304,6 +308,7 @@ test('3. Multi-agent AI pipeline + Coordinator execute concurrently, merge overl
     },
   };
 
+  resetAdminDiagnosticsForTest();
   const report = await analyzeCodeProject({
     files: FIXTURE_FILES,
     sourceLabel: 'multi-agent-test',
@@ -317,17 +322,31 @@ test('3. Multi-agent AI pipeline + Coordinator execute concurrently, merge overl
     assert.equal(p.includes(SYNTHETIC_GROQ_KEY), false);
   }
 
-  // Verify all 3 specialist agents + coordinator completed
+  // Verify all 3 specialist agents + coordinator completed with sanitized public identifiers
   assert.equal(report.aiAnalysisAvailable, true);
+  assert.equal(report.providerId, 'prism');
   assert.equal(report.agentStatuses?.find((a) => a.agent === 'security')?.status, 'completed');
   assert.equal(report.agentStatuses?.find((a) => a.agent === 'performance')?.status, 'completed');
-  assert.equal(report.agentStatuses?.find((a) => a.agent === 'quality')?.status, 'completed');
+  const qualitySummary = report.agentStatuses?.find((a) => a.agent === 'quality');
+  assert.equal(qualitySummary?.status, 'completed');
+  assert.equal(qualitySummary?.provider, 'prism');
+  assert.equal(qualitySummary?.model, 'prism-quality-agent');
+  assert.equal(report.coordinatorStatus?.status, 'completed');
+  assert.equal(report.coordinatorStatus?.provider, 'prism');
+  assert.equal(report.coordinatorStatus?.model, 'prism-coordinator');
+
+  // Verify real internal provider/model telemetry was recorded strictly for Super Admin diagnostics
+  const adminSnap = getAdminDiagnosticsSnapshot();
+  assert.ok(adminSnap.agentExecutionLogs.length >= 1);
+  const latestScan = adminSnap.agentExecutionLogs[0];
   assert.equal(
-    report.agentStatuses?.find((a) => a.agent === 'quality')?.model,
+    latestScan.agents.find((a) => a.agent === 'quality')?.model,
     'openai/gpt-oss-120b',
   );
-  assert.equal(report.coordinatorStatus?.status, 'completed');
-  assert.equal(report.coordinatorStatus?.model, 'gemini-3.8-flash');
+  assert.equal(
+    latestScan.agents.find((a) => a.agent === 'coordinator')?.model,
+    'gemini-3.8-flash',
+  );
 
   // Verify hallucinated file was rejected
   assert.equal(report.findings.some((f) => f.filePath === 'src/doesNotExist.ts'), false);

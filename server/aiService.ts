@@ -787,7 +787,7 @@ export function mapProviderError(err: unknown, modelName = PRISM_AI_MODEL): AiSe
     lower.includes('caller does not have permission')
   ) {
     return new AiServiceError(
-      'AI configuration is missing or lacks permission for this Gemini model.',
+      'PRISM Intelligence configuration is missing or lacks execution permission.',
       403,
       'PERMISSION_DENIED',
       { category: 'PERMISSION_DENIED', retryable: false },
@@ -801,7 +801,7 @@ export function mapProviderError(err: unknown, modelName = PRISM_AI_MODEL): AiSe
     lower.includes('is not supported for generatecontent')
   ) {
     return new AiServiceError(
-      `Configured AI model (${modelName}) is unavailable.`,
+      'Configured intelligence engine is temporarily unavailable.',
       404,
       'MODEL_UNAVAILABLE',
       { category: 'MODEL_UNAVAILABLE', retryable: false },
@@ -837,7 +837,7 @@ export function mapProviderError(err: unknown, modelName = PRISM_AI_MODEL): AiSe
     lower.includes('rate limit')
   ) {
     return new AiServiceError(
-      'Gemini API quota exceeded. Please wait a moment and retry.',
+      'PRISM Intelligence capacity is temporarily busy. Please wait a moment and retry.',
       429,
       'RATE_LIMITED',
       {
@@ -1523,10 +1523,10 @@ export async function streamPrismReply(params: {
         label:
           attempt === 0
             ? isDeep
-              ? 'Reasoning deeply with Gemini'
-              : 'Analyzing with Gemini Fast'
-            : `Retrying Gemini connection (attempt ${attempt + 1}/${MAX_RETRIES + 1})`,
-        detail: isDeep ? 'Balanced thinking depth' : 'Low-latency instant path',
+              ? 'Reasoning deeply with PRISM Intelligence'
+              : 'Analyzing with PRISM Intelligence'
+            : `Retrying PRISM analysis (attempt ${attempt + 1}/${MAX_RETRIES + 1})`,
+        detail: isDeep ? 'Balanced thinking depth' : 'Fast intelligence path',
         status: 'running',
       });
 

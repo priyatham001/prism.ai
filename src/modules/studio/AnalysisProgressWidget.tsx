@@ -9,9 +9,10 @@ import {
   Sparkles,
   X,
 } from 'lucide-react';
-import type { CodeFindingAgent, CodeReviewReport } from '../../types/contracts';
+import type { AgentLifecycleState, CodeFindingAgent, CodeReviewReport } from '../../types/contracts';
 import type { UploadProgressState } from './ImportModals';
 import type { EndgameVisualSession } from './uploadMetadata';
+import { formatLifecycleLabel } from './AgentIntelligenceBoard';
 
 interface AnalysisProgressWidgetProps {
   visualSession: EndgameVisualSession | null;
@@ -27,15 +28,14 @@ interface AnalysisProgressWidgetProps {
 }
 
 const AGENT_ROWS: Array<{
-  id: CodeFindingAgent | 'coordinator';
+  id: 'security' | 'performance' | 'quality' | 'coordinator';
   label: string;
   accentClass: string;
 }> = [
-  { id: 'security', label: 'Security', accentClass: 'text-rose-500' },
-  { id: 'performance', label: 'Performance', accentClass: 'text-cyan-500' },
-  { id: 'quality', label: 'Code Quality', accentClass: 'text-emerald-500' },
-  { id: 'dependencies', label: 'Dependencies', accentClass: 'text-amber-500' },
-  { id: 'coordinator', label: 'Coordinator', accentClass: 'text-violet-500' },
+  { id: 'security', label: 'Security Agent', accentClass: 'text-rose-500' },
+  { id: 'performance', label: 'Performance Agent', accentClass: 'text-sky-500' },
+  { id: 'quality', label: 'Code Quality Agent', accentClass: 'text-emerald-500' },
+  { id: 'coordinator', label: 'Coordinator', accentClass: 'text-indigo-500' },
 ];
 
 export const AnalysisProgressWidget: React.FC<AnalysisProgressWidgetProps> = ({
@@ -222,18 +222,36 @@ export const AnalysisProgressWidget: React.FC<AnalysisProgressWidgetProps> = ({
             <ul className="space-y-1">
               {AGENT_ROWS.map((agent) => {
                 const done = completedAgents[agent.id];
+                const detail = visualSession?.agentDetails?.[agent.id];
                 const active = activeAgents.includes(agent.id);
-                const statusLabel = done
-                  ? done.status === 'failed'
-                    ? 'Failed'
-                    : typeof done.findingsCount === 'number' && done.findingsCount > 0
-                      ? `${done.findingsCount} found`
-                      : 'Done'
-                  : active
-                    ? 'Running'
-                    : isCompleted
-                      ? 'Done'
-                      : 'Queued';
+                const lifecycle: AgentLifecycleState = detail?.lifecycleState
+                  ? detail.lifecycleState
+                  : done
+                    ? done.status === 'failed'
+                      ? 'failed'
+                      : 'completed'
+                    : active
+                      ? 'analyzing'
+                      : isCompleted
+                        ? 'completed'
+                        : 'idle';
+
+                const isDoneState =
+                  lifecycle === 'completed' || lifecycle === 'failed' || lifecycle === 'skipped';
+                const isRunningState =
+                  lifecycle === 'initializing' ||
+                  lifecycle === 'analyzing' ||
+                  lifecycle === 'investigating_context' ||
+                  lifecycle === 'validating_findings';
+
+                const statusLabel =
+                  lifecycle === 'completed' &&
+                  typeof (done?.findingsCount ?? detail?.findingsCount) === 'number' &&
+                  (done?.findingsCount ?? detail?.findingsCount ?? 0) > 0
+                    ? `${done?.findingsCount ?? detail?.findingsCount} found`
+                    : lifecycle === 'idle'
+                      ? 'Idle'
+                      : formatLifecycleLabel(lifecycle);
 
                 return (
                   <li
@@ -241,13 +259,15 @@ export const AnalysisProgressWidget: React.FC<AnalysisProgressWidgetProps> = ({
                     className="flex items-center justify-between gap-2 text-[11px]"
                   >
                     <span className="inline-flex items-center gap-1.5 text-zinc-700 dark:text-[#D5DCE6]">
-                      {done ? (
-                        done.status === 'failed' ? (
+                      {isDoneState ? (
+                        lifecycle === 'failed' ? (
                           <AlertTriangle className="w-3 h-3 text-rose-500 shrink-0" />
+                        ) : lifecycle === 'skipped' ? (
+                          <Circle className="w-3 h-3 text-zinc-400 shrink-0" />
                         ) : (
                           <CheckCircle2 className="w-3 h-3 text-emerald-500 shrink-0" />
                         )
-                      ) : active ? (
+                      ) : isRunningState ? (
                         <Loader2 className={`w-3 h-3 animate-spin shrink-0 ${agent.accentClass}`} />
                       ) : (
                         <Circle className="w-3 h-3 text-zinc-300 dark:text-zinc-700 shrink-0" />
@@ -256,11 +276,11 @@ export const AnalysisProgressWidget: React.FC<AnalysisProgressWidgetProps> = ({
                     </span>
                     <span
                       className={`text-[10px] font-mono-dev ${
-                        done?.status === 'failed'
+                        lifecycle === 'failed'
                           ? 'text-rose-500'
-                          : done
+                          : lifecycle === 'completed'
                             ? 'text-emerald-600 dark:text-emerald-400'
-                            : active
+                            : isRunningState
                               ? 'text-sky-600 dark:text-sky-400'
                               : 'text-zinc-400 dark:text-zinc-600'
                       }`}

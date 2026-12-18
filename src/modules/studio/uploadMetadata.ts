@@ -1,10 +1,13 @@
 import type {
+  AgentCollaborationEvent,
   AgentExecutionStatus,
+  AgentLifecycleState,
   CodeAnalyzeStreamAgent,
   CodeFinding,
   CodeProjectFile,
   CodeReviewReport,
   GitHubImportMetadata,
+  ProjectContextGraphSummary,
 } from '../../types/contracts';
 import type { UploadedFileEntry } from './ImportModals';
 
@@ -30,6 +33,21 @@ export interface ProjectStructureNode {
   snippets: string[];
 }
 
+export interface LiveAgentSessionState {
+  lifecycleState: AgentLifecycleState;
+  status?: AgentExecutionStatus;
+  assignedTask?: string;
+  filesInspected?: string[];
+  analysisCategories?: string[];
+  evidenceCount?: number;
+  completionSummary?: string;
+  collaborations?: AgentCollaborationEvent[];
+  message?: string;
+  durationMs?: number;
+  findingsCount?: number;
+  error?: string;
+}
+
 export interface EndgameVisualSession {
   operationId: string;
   active: boolean;
@@ -40,6 +58,7 @@ export interface EndgameVisualSession {
   previewFileNames: string[];
   files: CodeProjectFile[];
   stagePhase: 'preparing' | 'analyzing' | 'completed' | 'error' | 'cancelled';
+  contextSummary?: ProjectContextGraphSummary;
   activeAgents: CodeAnalyzeStreamAgent[];
   completedAgents: Partial<
     Record<
@@ -48,12 +67,11 @@ export interface EndgameVisualSession {
         status: AgentExecutionStatus;
         durationMs?: number;
         findingsCount?: number;
-        provider?: string;
-        model?: string;
         error?: string;
       }
     >
   >;
+  agentDetails?: Partial<Record<CodeAnalyzeStreamAgent, LiveAgentSessionState>>;
   liveFindings: CodeFinding[];
   finalReport: CodeReviewReport | null;
   errorMessage: string | null;

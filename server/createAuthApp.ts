@@ -121,6 +121,10 @@ import {
   resolveTeamMemberIdentity,
 } from './teamService.ts';
 import {
+  getAdminDiagnosticsSnapshot,
+  sanitizeProviderErrorForUser,
+} from './agentDiagnosticsStore.ts';
+import {
   consumeGitHubConnectState,
   createGitHubConnectState,
   deleteUserGitHubConnection,
@@ -1227,22 +1231,42 @@ export function createAuthApp(): Express {
     }
   });
 
-  // Live verified Gemini AI connection health check (cached & single-flight; refresh=1 bypasses cache within cooldown)
+  // Live PRISM intelligence engine readiness check (sanitized for normal users; internal provider details stay in /api/admin/diagnostics)
   app.get('/api/ai/health', requireAuth, async (req, res) => {
     const force = req.query['refresh'] === '1' || req.query['refresh'] === 'true';
     try {
       const health = await checkAiHealth({ force });
-      res.json({ ok: true, health });
+      res.json({
+        ok: true,
+        health: {
+          ...health,
+          provider: 'PRISM Intelligence',
+          model: 'Multi-Agent Engine',
+          message:
+            health.state === 'connected'
+              ? 'PRISM Intelligence agents ready'
+              : sanitizeProviderErrorForUser(health.message),
+        },
+      });
     } catch {
       res.status(503).json({
         ok: false,
-        error: 'Unable to check AI service status right now.',
+        error: 'Unable to check intelligence engine status right now.',
       });
     }
   });
 
-  // Individual & All-Provider AI readiness (Gemini, Groq, OpenRouter, Cloudflare Workers AI)
+  // Super Admin only: Individual & All-Provider AI readiness (internal diagnostics)
   app.get('/api/ai/providers', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Technical provider diagnostics require administrator privileges.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
     const force = req.query['refresh'] === '1' || req.query['refresh'] === 'true';
     try {
       const providers = await getAllAiProviderStatuses(force);
@@ -1252,9 +1276,17 @@ export function createAuthApp(): Express {
     }
   });
 
-  // Execute a prompt across All Providers or a specific provider (Gemini, Groq, OpenRouter, Cloudflare)
+  // Super Admin only: Execute a prompt across All Providers or a specific provider
   app.post('/api/ai/providers/orchestrate', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Multi-provider diagnostics require administrator privileges.',
+        code: 'FORBIDDEN_SUPER_ADMIN_REQUIRED',
+      });
+      return;
+    }
     const useSql = isCloudSqlConfigured();
     if (!useSql) await syncWorkspaceFromRemote();
 
@@ -2072,7 +2104,11 @@ export function createAuthApp(): Express {
         return;
       }
       console.error('Code analysis error:', err);
-      res.status(500).json({ error: 'Unable to complete code review scan.' });
+      res.status(500).json({
+        error: sanitizeProviderErrorForUser(
+          err instanceof Error ? err.message : 'Unable to complete code review scan.',
+        ),
+      });
     }
   });
 
@@ -2158,7 +2194,9 @@ export function createAuthApp(): Express {
       console.error('Code analysis stream error:', err);
       writeSse({
         type: 'error',
-        error: err instanceof Error ? err.message : 'Unable to complete code review scan.',
+        error: sanitizeProviderErrorForUser(
+          err instanceof Error ? err.message : 'Unable to complete code review scan.',
+        ),
       });
       if (!res.writableEnded) res.end();
     }
@@ -2476,18 +2514,13 @@ export function createAuthApp(): Express {
       }
     });
 
-    const preferredRaw =
-      typeof req.body?.preferredProvider === 'string' ? req.body.preferredProvider.trim().toLowerCase() : 'auto';
-    const preferredProvider: ChatProviderChoice =
-      preferredRaw === 'auto' || isValidManagedProviderId(preferredRaw) ? (preferredRaw as ChatProviderChoice) : 'auto';
+    const preferredProvider: ChatProviderChoice = 'auto';
 
     const promptArchiveId = await archiveSubmittedAiPrompt({
       user,
       rawPrompt: prompt,
-      provider: preferredProvider === 'auto' ? 'gemini' : preferredProvider,
-      model:
-        MANAGED_PROVIDERS.find((p) => p.id === (preferredProvider === 'auto' ? 'gemini' : preferredProvider))
-          ?.model || getAiEngineStatus().model,
+      provider: 'auto',
+      model: getAiEngineStatus().model,
       projectId: resolvedProjectId,
       taskId,
     });
@@ -2506,6 +2539,10 @@ export function createAuthApp(): Express {
         endpoint: '/api/ai/chat',
       });
 
+      const sanitizedModel = 'prism-intelligence';
+      const sanitizedProviderId = 'prism';
+      const sanitizedBadge = 'PRISM Multi-Agent';
+
       const saved = useSql
         ? await (await getSqlRepo()).sqlAppendConversationExchange({
             uid: user.id,
@@ -2516,7 +2553,7 @@ export function createAuthApp(): Express {
             userPrompt: prompt,
             attachmentNames: attachments.map((a) => a.name),
             assistantReply: reply.text,
-            model: reply.model,
+            model: sanitizedModel,
             durationMs: reply.durationMs,
             tokensUsed: reply.tokensUsed,
           })
@@ -2531,10 +2568,10 @@ export function createAuthApp(): Express {
             userPrompt: prompt,
             attachmentNames: attachments.map((a) => a.name),
             assistantReply: reply.text,
-            model: reply.model,
-            providerId: reply.providerId,
-            providerBadge: reply.badgeText,
-            switchedFromProvider: reply.switchedFromProvider,
+            model: sanitizedModel,
+            providerId: sanitizedProviderId,
+            providerBadge: sanitizedBadge,
+            switchedFromProvider: null,
             durationMs: reply.durationMs,
             tokensUsed: reply.tokensUsed,
           });
@@ -2552,9 +2589,9 @@ export function createAuthApp(): Express {
 
       const enrichedAssistant = {
         ...saved.assistantMessage,
-        providerId: reply.providerId,
-        providerBadge: reply.badgeText,
-        switchedFromProvider: reply.switchedFromProvider,
+        providerId: sanitizedProviderId,
+        providerBadge: sanitizedBadge,
+        switchedFromProvider: null,
       };
 
       res.json({
@@ -2562,14 +2599,14 @@ export function createAuthApp(): Express {
         requestId: reply.requestId,
         reply: {
           text: reply.text,
-          providerId: reply.providerId,
-          providerLabel: reply.providerLabel,
-          badgeText: reply.badgeText,
-          model: reply.model,
+          providerId: sanitizedProviderId,
+          providerLabel: 'PRISM Intelligence',
+          badgeText: sanitizedBadge,
+          model: sanitizedModel,
           durationMs: reply.durationMs,
           tokensUsed: reply.tokensUsed,
-          switchedFromProvider: reply.switchedFromProvider,
-          fallbackEvents: reply.fallbackEvents,
+          switchedFromProvider: null,
+          fallbackEvents: [],
         },
         conversation: saved.conversation,
         userMessage: saved.userMessage,
@@ -2591,7 +2628,7 @@ export function createAuthApp(): Express {
       });
       if (err instanceof AiServiceError) {
         res.status(err.status).json({
-          error: err.message,
+          error: sanitizeProviderErrorForUser(err.message),
           code: err.code,
           retryable: err.retryable,
           requestId,
@@ -2633,14 +2670,7 @@ export function createAuthApp(): Express {
     const mode = isValidWorkspaceMode(req.body?.mode) ? req.body.mode : 'general';
     const speed = isValidSpeedMode(req.body?.speed) ? req.body.speed : 'fast';
     const voiceMode = req.body?.voiceMode === true;
-    const preferredRaw =
-      typeof req.body?.preferredProvider === 'string'
-        ? req.body.preferredProvider.trim().toLowerCase()
-        : 'auto';
-    const preferredProvider: ChatProviderChoice =
-      preferredRaw === 'auto' || isValidManagedProviderId(preferredRaw)
-        ? (preferredRaw as ChatProviderChoice)
-        : 'auto';
+    const preferredProvider: ChatProviderChoice = 'auto';
 
     const conversationId =
       typeof req.body?.conversationId === 'string' && req.body.conversationId.trim()
@@ -2884,19 +2914,10 @@ export function createAuthApp(): Express {
       if (!resolvedText && !resolvedAborted) {
         const totalStreamBudget = process.env['VERCEL'] === '1' ? 48_000 : 90_000;
         const remainingMs = Math.max(12_000, totalStreamBudget - (Date.now() - streamStartedAt));
-        if (geminiStreamFailedPreOutput) {
+        if (geminiStreamFailedPreOutput || (preferredProvider === 'auto' && (!geminiRuntime.enabled || !geminiRuntime.apiKey))) {
           sendSse({
             type: 'status',
-            message: 'Gemini busy... switching to Groq...',
-            activeProvider: 'groq',
-          });
-        } else if (preferredProvider === 'auto' && (!geminiRuntime.enabled || !geminiRuntime.apiKey)) {
-          sendSse({
-            type: 'status',
-            message: !geminiRuntime.enabled
-              ? 'Gemini disabled... switching to Groq...'
-              : 'Gemini unavailable... switching to Groq...',
-            activeProvider: 'groq',
+            message: 'PRISM Intelligence is processing your request...',
           });
         }
 
@@ -2914,8 +2935,8 @@ export function createAuthApp(): Express {
           signal: abortController.signal,
           requestId,
           endpoint: '/api/ai/chat/stream',
-          onStatus: (message, activeProvider) => {
-            sendSse({ type: 'status', message, activeProvider });
+          onStatus: () => {
+            sendSse({ type: 'status', message: 'PRISM Intelligence is processing your request...' });
           },
         });
 
@@ -2931,9 +2952,9 @@ export function createAuthApp(): Express {
         sendSse({
           type: 'step',
           step: {
-            id: 'fallback',
-            label: `Answered via ${chainResult.providerLabel}`,
-            detail: resolvedSwitchedFrom ? `Auto-switched from ${resolvedSwitchedFrom}` : 'Direct route',
+            id: 'synthesis',
+            label: 'PRISM Reasoning Complete',
+            detail: 'Verified multi-agent synthesis',
             status: 'done',
             durationMs: resolvedDurationMs,
           },
@@ -2942,6 +2963,10 @@ export function createAuthApp(): Express {
       }
 
       if (resolvedText) {
+        const sanitizedModel = 'prism-intelligence';
+        const sanitizedProviderId = 'prism';
+        const sanitizedProviderBadge = 'PRISM Multi-Agent';
+
         const saved = useSql
           ? await (await getSqlRepo()).sqlAppendConversationExchange({
               uid: user.id,
@@ -2952,7 +2977,7 @@ export function createAuthApp(): Express {
               userPrompt: prompt,
               attachmentNames: attachments.map((a) => a.name),
               assistantReply: resolvedText,
-              model: resolvedModel,
+              model: sanitizedModel,
               processSteps: resolvedSteps,
               thoughts: resolvedThoughts || undefined,
               durationMs: resolvedDurationMs,
@@ -2969,10 +2994,10 @@ export function createAuthApp(): Express {
               userPrompt: prompt,
               attachmentNames: attachments.map((a) => a.name),
               assistantReply: resolvedText,
-              model: resolvedModel,
-              providerId: resolvedProviderId,
-              providerBadge: resolvedProviderBadge,
-              switchedFromProvider: resolvedSwitchedFrom,
+              model: sanitizedModel,
+              providerId: sanitizedProviderId,
+              providerBadge: sanitizedProviderBadge,
+              switchedFromProvider: null,
               processSteps: resolvedSteps,
               thoughts: resolvedThoughts || undefined,
               durationMs: resolvedDurationMs,
@@ -2992,9 +3017,9 @@ export function createAuthApp(): Express {
 
         const enrichedAssistant = {
           ...saved.assistantMessage,
-          providerId: resolvedProviderId,
-          providerBadge: resolvedProviderBadge,
-          switchedFromProvider: resolvedSwitchedFrom,
+          providerId: sanitizedProviderId,
+          providerBadge: sanitizedProviderBadge,
+          switchedFromProvider: null,
         };
 
         sendSse({
@@ -3002,9 +3027,9 @@ export function createAuthApp(): Express {
           requestId,
           aborted: resolvedAborted,
           durationMs: resolvedDurationMs,
-          providerId: resolvedProviderId,
-          providerBadge: resolvedProviderBadge,
-          switchedFromProvider: resolvedSwitchedFrom,
+          providerId: sanitizedProviderId,
+          providerBadge: sanitizedProviderBadge,
+          switchedFromProvider: null,
           conversation: saved.conversation,
           userMessage: saved.userMessage,
           assistantMessage: enrichedAssistant,
@@ -3016,7 +3041,7 @@ export function createAuthApp(): Express {
         });
         sendSse({
           type: 'error',
-          error: 'AI returned an invalid response. Please retry.',
+          error: 'PRISM Intelligence returned an incomplete response. Please retry.',
           code: 'INVALID_AI_RESPONSE',
           retryable: true,
           status: 502,
@@ -3036,7 +3061,7 @@ export function createAuthApp(): Express {
         });
       }
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : 'AI service temporarily unavailable.';
+      const errMsg = err instanceof Error ? err.message : 'PRISM Intelligence temporarily unavailable.';
       await finalizeArchivedAiPrompt(promptArchiveId, {
         executionStatus: 'Failed',
         errorMessage: errMsg,
@@ -3044,17 +3069,17 @@ export function createAuthApp(): Express {
       if (err instanceof AiServiceError) {
         sendSse({
           type: 'error',
-          error: err.message,
+          error: sanitizeProviderErrorForUser(err.message),
           code: err.code,
-          retryable: err.retryable,
           status: err.status,
+          retryable: err.retryable,
           requestId,
         });
       } else {
         console.error('Unexpected AI stream route error:', err);
         sendSse({
           type: 'error',
-          error: 'AI service temporarily unavailable. Please retry.',
+          error: sanitizeProviderErrorForUser(errMsg),
           code: 'AI_UPSTREAM_UNAVAILABLE',
           retryable: true,
           status: 503,
@@ -3492,6 +3517,36 @@ export function createAuthApp(): Express {
     } catch (err) {
       console.error('Test admin provider error:', err);
       res.status(500).json({ error: 'Unable to test AI provider connection right now.' });
+    }
+  });
+
+  // Super Admin Technical Diagnostics (Priyatham only — verified server-side)
+  app.get('/api/admin/diagnostics', requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Technical diagnostics are restricted to PRISM AI administrators.',
+        code: 'FORBIDDEN_SUPER_ADMIN_ONLY',
+      });
+      return;
+    }
+    const force = req.query['refresh'] === '1' || req.query['refresh'] === 'true';
+    try {
+      const [providers, diagnostics] = await Promise.all([
+        getAllAiProviderStatuses(force),
+        Promise.resolve(getAdminDiagnosticsSnapshot()),
+      ]);
+      res.json({
+        ok: true,
+        diagnostics: {
+          ...diagnostics,
+          providers,
+        },
+      });
+    } catch (err) {
+      console.error('Admin diagnostics error:', err);
+      res.status(500).json({ error: 'Unable to load admin technical diagnostics.' });
     }
   });
 

@@ -167,6 +167,15 @@ function outcomeBadgeClass(outcome: ReturnType<typeof getEffectiveRepairStatus>)
   }
 }
 
+function sanitizeAgentToolLabel(value?: string): string {
+  if (!value) return 'PRISM Agent';
+  if (/osv\.dev/i.test(value)) return 'PRISM Dependency Audit';
+  if (/gemini|groq|openrouter|nvidia|mistral|cloudflare|sambanova/i.test(value)) {
+    return 'PRISM Agent Engine';
+  }
+  return value;
+}
+
 export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   files,
   repairedFilePaths,
@@ -556,15 +565,15 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
           {/* Transparent Agent Execution Status Strip */}
           {(report.agentStatuses || report.coordinatorStatus) && (
             <div className="px-3.5 py-1.5 border-b border-zinc-200/75 dark:border-[#242A34] bg-zinc-50/60 dark:bg-[#0B0E14] flex flex-wrap items-center justify-between gap-1.5 text-[10.5px] shrink-0">
-              <div className="flex flex-wrap items-center gap-2 text-zinc-600 dark:text-[#9BA4B0]">
-                {[...(report.agentStatuses || []), ...(report.coordinatorStatus ? [report.coordinatorStatus] : [])].map(
-                  (st: AgentExecutionSummary) => {
+              <div className="flex flex-wrap items-center gap-2.5 text-zinc-600 dark:text-[#9BA4B0]">
+                {[...(report.agentStatuses || []), ...(report.coordinatorStatus ? [report.coordinatorStatus] : [])]
+                  .filter((st) => st.agent !== 'dependencies')
+                  .map((st: AgentExecutionSummary) => {
                     const labelMap: Record<string, string> = {
-                      security: 'Security',
-                      performance: 'Perf',
-                      quality: 'Quality',
-                      dependencies: 'OSV',
-                      coordinator: 'Coord',
+                      security: 'Security Agent',
+                      performance: 'Performance Agent',
+                      quality: 'Code Quality Agent',
+                      coordinator: 'Coordinator',
                     };
                     const dotColor =
                       st.status === 'completed'
@@ -577,20 +586,21 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                             ? 'bg-amber-400'
                             : 'bg-zinc-400';
                     const modeText =
-                      st.status === 'completed'
-                        ? st.provider === 'static'
-                          ? 'Static'
-                          : st.provider === 'osv'
-                            ? 'OSV'
-                            : 'AI'
-                        : st.status;
+                      st.lifecycleState
+                        ? st.lifecycleState.replace(/_/g, ' ')
+                        : st.status === 'completed'
+                          ? st.provider === 'static'
+                            ? 'Static'
+                            : 'Completed'
+                          : st.status;
                     return (
                       <span
                         key={st.agent}
                         title={
                           st.error ||
+                          st.completionSummary ||
                           st.note ||
-                          `${st.agent}: ${st.status} via ${st.provider} (${st.model})`
+                          `${labelMap[st.agent] || st.agent}: ${modeText}`
                         }
                         className="inline-flex items-center gap-1"
                       >
@@ -603,8 +613,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                         </span>
                       </span>
                     );
-                  },
-                )}
+                  })}
               </div>
 
               {githubMeta?.pullNumber && onPublishPrReview && report.findings.length > 0 && (
@@ -782,15 +791,44 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
 
           {/* Scrollable Grouped Findings List */}
           <div className="flex-1 overflow-y-auto">
-            {report.aiSummary && agentFilter === 'all' && severityFilter === 'all' && !searchQuery && (
-              <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-sky-500/[0.05] text-[11.5px] text-zinc-700 dark:text-[#D5DCE6] space-y-1">
-                <div className="flex items-center gap-1.5 font-semibold text-sky-700 dark:text-sky-300 text-[11px]">
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span>Coordinator Summary</span>
+            {(report.coordinatorAssessment || report.aiSummary) &&
+              agentFilter === 'all' &&
+              severityFilter === 'all' &&
+              !searchQuery && (
+                <div
+                  data-testid="consolidated-agent-report"
+                  className="px-3.5 py-3 border-b border-zinc-200/80 dark:border-[#242A34] bg-indigo-500/[0.04] text-[11.5px] text-zinc-700 dark:text-[#D5DCE6] space-y-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-indigo-700 dark:text-indigo-300 text-[11px]">
+                      <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                      <span>Coordinator Consolidated Assessment</span>
+                    </div>
+                    {report.coordinatorAssessment && (
+                      <span className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] tabular-nums">
+                        Risk: <strong className="uppercase text-zinc-800 dark:text-[#F4F6F8]">{report.coordinatorAssessment.overallRisk}</strong>
+                        {report.coordinatorAssessment.conflictsResolved > 0
+                          ? ` · ${report.coordinatorAssessment.conflictsResolved} duplicates reconciled`
+                          : ''}
+                        {report.coordinatorAssessment.crossAgentVerifications > 0
+                          ? ` · ${report.coordinatorAssessment.crossAgentVerifications} cross-agent checks`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  <p className="leading-relaxed">
+                    {report.coordinatorAssessment?.summary || report.aiSummary}
+                  </p>
+                  {report.coordinatorAssessment?.topPriorities &&
+                    report.coordinatorAssessment.topPriorities.length > 0 && (
+                      <ul className="space-y-0.5 text-[11px] text-zinc-600 dark:text-[#9BA4B0] list-disc pl-4">
+                        {report.coordinatorAssessment.topPriorities.slice(0, 3).map((item, i) => (
+                          <li key={i}>{item}</li>
+                        ))}
+                      </ul>
+                    )}
                 </div>
-                <p className="leading-relaxed">{report.aiSummary}</p>
-              </div>
-            )}
+              )}
 
             {filteredFindings.length === 0 ? (
               <div className="px-4 py-10 text-center text-xs text-zinc-500 dark:text-[#9BA4B0]">
@@ -929,7 +967,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                     </span>
                                   </button>
                                   <span className="font-mono-dev text-[10.5px]">
-                                    {finding.source || finding.tool} · {finding.ruleId}
+                                    {sanitizeAgentToolLabel(finding.source || finding.tool)} · {finding.ruleId}
                                   </span>
                                 </div>
 
@@ -1145,7 +1183,7 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   <div className="space-y-2 rounded-xl border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] p-2.5">
                                     <div className="flex flex-wrap items-center justify-between gap-2">
                                       <p className="text-[11px] font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-                                        Proposed Patch ({readyFix.model})
+                                        Proposed Patch · PRISM Repair Agent
                                       </p>
                                       <div className="inline-flex rounded-lg border border-zinc-200 dark:border-[#242A34] p-0.5 text-[10px]">
                                         <button

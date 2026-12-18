@@ -43,6 +43,8 @@ import type {
   GitHubPrPublishResult,
   RepairBatchProgress,
 } from '../../types/contracts';
+import { AgentDetailModal } from './AgentDetailModal';
+import { AgentIntelligenceBoard, type PrimaryAgentId } from './AgentIntelligenceBoard';
 import { AnalysisProgressWidget } from './AnalysisProgressWidget';
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { FindingsRepairPanel } from './FindingsRepairPanel';
@@ -193,6 +195,20 @@ export function buildMarkdownReport(
     unresolvedCounts.medium +
     unresolvedCounts.low;
 
+  const sanitizeReportEngineLabel = (badge?: string) => {
+    if (!badge || /gemini|groq|openrouter|nvidia|mistral|cloudflare|sambanova|osv/i.test(badge)) {
+      return 'PRISM AI Multi-Agent Pipeline';
+    }
+    return badge;
+  };
+  const sanitizeFindingTool = (tool: string) => {
+    if (/osv\.dev/i.test(tool)) return 'PRISM Dependency Audit';
+    if (/gemini|groq|openrouter|nvidia|mistral|cloudflare|sambanova/i.test(tool)) {
+      return 'PRISM Agent Engine';
+    }
+    return tool;
+  };
+
   const lines: string[] = [
     `# PRISM AI Multi-Agent Code Review & Repair Report`,
     '',
@@ -200,7 +216,7 @@ export function buildMarkdownReport(
     `- **Analyzed At**: ${new Date(report.analyzedAt).toLocaleString()}`,
     `- **Files Scanned**: ${report.filesScanned} (${(report.durationMs / 1000).toFixed(2)}s)`,
     `- **Coordinator Status**: ${report.coordinatorNote || `${report.duplicatesRemoved || 0} duplicates removed`}`,
-    `- **Engine**: ${report.providerBadge || 'PRISM AI Multi-Agent Pipeline'}`,
+    `- **Engine**: ${sanitizeReportEngineLabel(report.providerBadge)}`,
     `- **Human Review Status**: ${acceptedCount} Accepted · ${rejectedCount} Rejected · ${pendingCount} Pending`,
     `- **Repair Verification**: ${verifiedFixedCount} Verified Fixed · ${modifiedPaths.length} File(s) Modified`,
     '',
@@ -219,8 +235,13 @@ export function buildMarkdownReport(
     lines.push('');
   }
 
-  if (report.aiSummary) {
-    lines.push('## Coordinator Executive Triage', '', report.aiSummary, '');
+  if (report.coordinatorAssessment?.summary || report.aiSummary) {
+    lines.push(
+      '## Coordinator Consolidated Assessment',
+      '',
+      report.coordinatorAssessment?.summary || report.aiSummary || '',
+      '',
+    );
   }
 
   lines.push('## Findings & Repair Ledger', '');
@@ -231,7 +252,7 @@ export function buildMarkdownReport(
     const repairOutcome = getEffectiveRepairStatus(f, ledger);
     lines.push(
       `### ${idx + 1}. [${f.severity.toUpperCase()}] ${f.title}`,
-      `- **Agent**: ${f.agent} (${f.tool} / ${f.ruleId})`,
+      `- **Agent**: ${f.agent} (${sanitizeFindingTool(f.tool)} / ${f.ruleId})`,
       `- **Location**: \`${f.filePath}:${f.startLine}${f.endLine > f.startLine ? `-${f.endLine}` : ''}\``,
       `- **Confidence**: ${pct}% (${f.confidence})`,
       `- **Human Decision**: ${decision.toUpperCase()}`,
@@ -340,6 +361,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [mobilePane, setMobilePane] = useState<'editor' | 'findings'>('editor');
   const [editorSplitPct, setEditorSplitPct] = useState(60);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
+  const [selectedAgentId, setSelectedAgentId] = useState<PrimaryAgentId | null>(null);
 
   const plusMenuRef = useRef<HTMLDivElement | null>(null);
   const reportMenuRef = useRef<HTMLDivElement | null>(null);
@@ -1018,6 +1040,17 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           </div>
         )}
 
+        {/* Agent-First Intelligence Board (4 interactive agents) */}
+        <AgentIntelligenceBoard
+          analyzing={analyzing}
+          report={report}
+          visualSession={visualSession}
+          analysisError={analysisError}
+          selectedAgentId={selectedAgentId}
+          onSelectAgent={(id) => setSelectedAgentId(id)}
+          onCancelAnalysis={onCancelVisualSession}
+        />
+
         {/* B. COMPACT ANALYSIS OVERVIEW — 5 SEVERITY SUMMARY CARDS */}
         <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#0B0E14] shrink-0">
           <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
@@ -1581,6 +1614,21 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             </div>
           </div>
         )}
+        <AgentDetailModal
+          agentId={selectedAgentId}
+          analyzing={analyzing}
+          report={report}
+          visualSession={visualSession}
+          onClose={() => setSelectedAgentId(null)}
+          onOpenFile={(path) => {
+            onSelectTab(path);
+            setMobilePane('editor');
+          }}
+          onSelectFinding={(f) => {
+            onSelectFinding(f);
+            setMobilePane('findings');
+          }}
+        />
       </section>
       {progressWidget}
     </div>

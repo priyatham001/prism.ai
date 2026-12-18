@@ -30,7 +30,6 @@ import type {
   AiConversation,
   AiHealthReport,
   AiProcessStep,
-  AiProviderDescriptor,
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
@@ -38,15 +37,11 @@ import type {
   CodeProjectFile,
   CodeReviewReport,
   PrismProject,
-  ProviderExecutionMode,
-  ProviderExecutionResult,
   TeamTaskRecord,
 } from '../../types/contracts';
 import {
   WorkspaceApiError,
   fetchAiHealthStatus,
-  fetchAiProviders,
-  orchestrateAiProviders,
   saveItem,
   streamAiChatMessage,
 } from '../../services/workspaceService';
@@ -74,7 +69,6 @@ interface AiWorkspaceViewProps {
   selectedProjectId: string | null;
   speed: AiSpeedMode;
   mode: AiWorkspaceMode;
-  providerMode?: ProviderExecutionMode;
   embedded?: boolean;
   floating?: boolean;
   mainWorkspaceChat?: boolean;
@@ -89,7 +83,6 @@ interface AiWorkspaceViewProps {
   pendingQuickPrompt: { prompt: string; mode: AiWorkspaceMode; id?: number } | null;
   onModeChange: (mode: AiWorkspaceMode) => void;
   onSpeedChange: (speed: AiSpeedMode) => void;
-  onProviderModeChange?: (mode: ProviderExecutionMode) => void;
   onClearPendingQuickPrompt: () => void;
   onSelectConversation: (conversationId: string | null) => void;
   onSelectProject: (projectId: string | null) => void;
@@ -110,19 +103,12 @@ const MODE_LABELS: Record<AiWorkspaceMode, string> = {
 const ALLOWED_TEXT_EXTENSIONS =
   /\.(txt|md|markdown|json|ts|tsx|js|jsx|py|java|go|rs|c|cpp|h|css|html|xml|yaml|yml|csv|sql|sh|env\.example)$/i;
 
-const GROQ_LABEL_MAP: Record<string, string> = {
-  'openai/gpt-oss-120b': 'GPT-OSS 120B',
-  'openai/gpt-oss-20b': 'GPT-OSS 20B',
-  'qwen/qwen3.8-27b': 'Qwen 3.8 27B',
-  'llama-3.3-70b-versatile': 'Llama 3.3 70B',
-  'llama-3.1-8b-instant': 'Llama 3.1 8B Instant',
-  'mixtral-8x7b-32768': 'Mixtral 8x7B',
-  'gemma2-9b-it': 'Gemma 2 9B',
-};
-
-function formatGroqModelLabel(rawModel: string): string {
-  const clean = rawModel.replace(/^groq:/, '');
-  return GROQ_LABEL_MAP[clean] || clean;
+function sanitizeUserFacingBadge(badge?: string | null): string | null {
+  if (!badge) return null;
+  if (/gemini|groq|sambanova|openrouter|mistral|cloudflare|nvidia|gpt-oss|llama|qwen|mixtral|gemma/i.test(badge)) {
+    return 'PRISM Multi-Agent';
+  }
+  return badge;
 }
 
 interface StreamingState {
@@ -132,7 +118,6 @@ interface StreamingState {
   text: string;
   thoughts: string;
   statusNote?: string;
-  provider?: ProviderExecutionMode;
   steps: AiProcessStep[];
   startedAt: number;
   speed: AiSpeedMode;
@@ -160,7 +145,6 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   selectedProjectId,
   speed,
   mode,
-  providerMode: controlledProviderMode,
   embedded = false,
   floating = false,
   mainWorkspaceChat = false,
@@ -175,7 +159,6 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   onTriggerImport,
   onModeChange,
   onSpeedChange,
-  onProviderModeChange,
   onClearPendingQuickPrompt,
   onSelectConversation,
   onSelectProject,
@@ -192,24 +175,12 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const [streaming, setStreaming] = useState<StreamingState | null>(null);
   const [failedTurn, setFailedTurn] = useState<FailedTurnState | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [internalProviderMode, setInternalProviderMode] = useState<ProviderExecutionMode>('auto');
-  const providerMode = controlledProviderMode ?? internalProviderMode;
-  const setProviderMode = useCallback(
-    (next: ProviderExecutionMode) => {
-      setInternalProviderMode(next);
-      onProviderModeChange?.(next);
-    },
-    [onProviderModeChange],
-  );
-  const [providers, setProviders] = useState<AiProviderDescriptor[]>([]);
-  const [providerStatusOpen, setProviderStatusOpen] = useState(false);
-  const [lastMultiProviderRuns, setLastMultiProviderRuns] = useState<ProviderExecutionResult[]>([]);
   const [aiHealth, setAiHealth] = useState<AiHealthReport>({
     state: 'connecting',
     configured: true,
-    provider: 'Google Gemini',
-    model: 'gemini-3.5-flash-lite',
-    message: 'Connecting to Gemini...',
+    provider: 'PRISM Intelligence',
+    model: 'Multi-Agent Engine',
+    message: 'Connecting to PRISM Intelligence...',
     checkedAt: new Date().toISOString(),
   });
   const [refreshingHealth, setRefreshingHealth] = useState(false);
@@ -236,21 +207,20 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     activeConvIdRef.current = activeConversationId;
   }, [activeConversationId]);
 
-  // Verify live Gemini + multi-provider readiness once on mount (cached server-side, never polls in a loop)
+  // Verify PRISM Intelligence readiness once on mount (cached server-side, never polls in a loop)
   useEffect(() => {
     let active = true;
-    Promise.all([fetchAiHealthStatus(false), fetchAiProviders(false).catch(() => [])])
-      .then(([report, list]) => {
+    fetchAiHealthStatus(false)
+      .then((report) => {
         if (!active) return;
         setAiHealth(report);
-        if (list.length > 0) setProviders(list);
       })
       .catch(() => {
         if (active) {
           setAiHealth((prev) => ({
             ...prev,
             state: 'temporarily_unavailable',
-            message: 'Unable to verify AI service status.',
+            message: 'Unable to verify PRISM Intelligence status.',
           }));
         }
       });
@@ -264,17 +234,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     setRefreshingHealth(true);
     setAiHealth((prev) => ({ ...prev, state: 'connecting', message: 'Verifying connection...' }));
     try {
-      const [report, list] = await Promise.all([
-        fetchAiHealthStatus(true),
-        fetchAiProviders(true).catch(() => []),
-      ]);
+      const report = await fetchAiHealthStatus(true);
       setAiHealth(report);
-      if (list.length > 0) setProviders(list);
     } catch {
       setAiHealth((prev) => ({
         ...prev,
         state: 'temporarily_unavailable',
-        message: 'Unable to verify AI service status.',
+        message: 'Unable to verify PRISM Intelligence status.',
       }));
     } finally {
       setRefreshingHealth(false);
@@ -487,7 +453,6 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
         attachmentNames: chosenAttachments.map((a) => a.name),
         text: '',
         thoughts: '',
-        provider: providerMode,
         steps: [],
         startedAt,
         speed: chosenSpeed,
@@ -500,120 +465,99 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             ? [studioAttach, ...chosenAttachments]
             : chosenAttachments;
 
-        if (providerMode === 'all') {
-          const orch = await orchestrateAiProviders(
-            {
-              providerMode,
-              prompt: trimmed,
-              codeContext: studioAttach?.content,
-              conversationId: convId,
-              projectId: selectedProjectId,
-              taskId: selectedTaskId,
-              history: historyPayload,
+        const result = await streamAiChatMessage(
+          {
+            prompt: trimmed,
+            mode: chosenMode,
+            speed: chosenSpeed,
+            preferredProvider: 'auto',
+            conversationId: convId,
+            conversationTitle: convForHistory?.title,
+            replaceFromMessageId: options?.replaceFromMessageId ?? null,
+            history: historyPayload,
+            projectId: selectedProjectId,
+            taskId: selectedTaskId,
+            attachments: combinedAttachments,
+          },
+          {
+            signal: controller.signal,
+            onStatus: (ev) => {
+              setStreaming((prev) =>
+                prev && prev.conversationKey === convKey
+                  ? { ...prev, statusNote: ev.message }
+                  : prev,
+              );
             },
-            controller.signal,
-          );
-          setLastMultiProviderRuns(orch.result.providers);
-          onConversationUpdated(orch.conversation);
+            onStep: (step) => {
+              setStreaming((prev) => {
+                if (!prev || prev.conversationKey !== convKey) return prev;
+                const idx = prev.steps.findIndex((s) => s.id === step.id);
+                const nextSteps =
+                  idx >= 0
+                    ? prev.steps.map((s, i) => (i === idx ? step : s))
+                    : [...prev.steps, step];
+                return { ...prev, steps: nextSteps };
+              });
+            },
+            onThought: (thoughtDelta) => {
+              setStreaming((prev) =>
+                prev && prev.conversationKey === convKey
+                  ? { ...prev, thoughts: prev.thoughts + thoughtDelta }
+                  : prev,
+              );
+            },
+            onDelta: (textDelta) => {
+              setStreaming((prev) =>
+                prev && prev.conversationKey === convKey
+                  ? { ...prev, text: prev.text + textDelta }
+                  : prev,
+              );
+            },
+            onReplace: (fullText) => {
+              setStreaming((prev) =>
+                prev && prev.conversationKey === convKey
+                  ? { ...prev, text: fullText }
+                  : prev,
+              );
+            },
+          },
+        );
+
+        if (result.conversation) {
+          setAiHealth((prev) => ({
+            ...prev,
+            state: 'connected',
+            configured: true,
+            provider: 'PRISM Intelligence',
+            model: 'Multi-Agent Engine',
+            message: 'PRISM Intelligence ready',
+            checkedAt: new Date().toISOString(),
+          }));
+          onConversationUpdated(result.conversation);
           if (activeConvIdRef.current === convId) {
-            activeConvIdRef.current = orch.conversation.id;
-            onSelectConversation(orch.conversation.id);
+            activeConvIdRef.current = result.conversation.id;
+            onSelectConversation(result.conversation.id);
           }
           onWorkspaceMutated();
-        } else {
-          const result = await streamAiChatMessage(
-            {
-              prompt: trimmed,
+        } else if (result.aborted) {
+          if (userAbortedRef.current) {
+            if (activeConvIdRef.current === convId) {
+              setPrompt(trimmed);
+              setAttachments(chosenAttachments);
+            }
+          } else {
+            setFailedTurn({
+              id: `err_${Date.now()}`,
+              conversationKey: convKey,
+              userPrompt: trimmed,
+              attachmentNames: chosenAttachments.map((a) => a.name),
+              attachments: chosenAttachments,
+              errorMessage: 'Response stream was interrupted or timed out. Please retry.',
               mode: chosenMode,
               speed: chosenSpeed,
-              preferredProvider: providerMode,
               conversationId: convId,
-              conversationTitle: convForHistory?.title,
               replaceFromMessageId: options?.replaceFromMessageId ?? null,
-              history: historyPayload,
-              projectId: selectedProjectId,
-              taskId: selectedTaskId,
-              attachments: combinedAttachments,
-            },
-            {
-              signal: controller.signal,
-              onStatus: (ev) => {
-                setStreaming((prev) =>
-                  prev && prev.conversationKey === convKey
-                    ? { ...prev, statusNote: ev.message }
-                    : prev,
-                );
-              },
-              onStep: (step) => {
-                setStreaming((prev) => {
-                  if (!prev || prev.conversationKey !== convKey) return prev;
-                  const idx = prev.steps.findIndex((s) => s.id === step.id);
-                  const nextSteps =
-                    idx >= 0
-                      ? prev.steps.map((s, i) => (i === idx ? step : s))
-                      : [...prev.steps, step];
-                  return { ...prev, steps: nextSteps };
-                });
-              },
-              onThought: (thoughtDelta) => {
-                setStreaming((prev) =>
-                  prev && prev.conversationKey === convKey
-                    ? { ...prev, thoughts: prev.thoughts + thoughtDelta }
-                    : prev,
-                );
-              },
-              onDelta: (textDelta) => {
-                setStreaming((prev) =>
-                  prev && prev.conversationKey === convKey
-                    ? { ...prev, text: prev.text + textDelta }
-                    : prev,
-                );
-              },
-              onReplace: (fullText) => {
-                setStreaming((prev) =>
-                  prev && prev.conversationKey === convKey
-                    ? { ...prev, text: fullText }
-                    : prev,
-                );
-              },
-            },
-          );
-
-          if (result.conversation) {
-            setLastMultiProviderRuns([]);
-            setAiHealth((prev) => ({
-              ...prev,
-              state: 'connected',
-              configured: true,
-              message: `Connected to ${prev.model}`,
-              checkedAt: new Date().toISOString(),
-            }));
-            onConversationUpdated(result.conversation);
-            if (activeConvIdRef.current === convId) {
-              activeConvIdRef.current = result.conversation.id;
-              onSelectConversation(result.conversation.id);
-            }
-            onWorkspaceMutated();
-          } else if (result.aborted) {
-            if (userAbortedRef.current) {
-              if (activeConvIdRef.current === convId) {
-                setPrompt(trimmed);
-                setAttachments(chosenAttachments);
-              }
-            } else {
-              setFailedTurn({
-                id: `err_${Date.now()}`,
-                conversationKey: convKey,
-                userPrompt: trimmed,
-                attachmentNames: chosenAttachments.map((a) => a.name),
-                attachments: chosenAttachments,
-                errorMessage: 'Response stream was interrupted or timed out. Please retry.',
-                mode: chosenMode,
-                speed: chosenSpeed,
-                conversationId: convId,
-                replaceFromMessageId: options?.replaceFromMessageId ?? null,
-              });
-            }
+            });
           }
         }
       } catch (err) {
@@ -696,7 +640,6 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
       onConversationUpdated,
       onSelectConversation,
       onWorkspaceMutated,
-      providerMode,
       selectedProjectId,
       selectedTaskId,
     ],
@@ -1203,49 +1146,25 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               textClass: 'text-amber-700 dark:text-amber-300',
             };
 
-  const providerModes: Array<{ id: ProviderExecutionMode; label: string }> = [
-    { id: 'auto', label: 'Auto (Gemini Primary)' },
-    { id: 'gemini', label: 'Gemini' },
-    { id: 'groq', label: 'Groq' },
-    { id: 'sambanova', label: 'SambaNova' },
-    { id: 'openrouter', label: 'OpenRouter' },
-    { id: 'mistral', label: 'Mistral' },
-    { id: 'cloudflare', label: 'Cloudflare' },
-    { id: 'nvidia', label: 'NVIDIA' },
-    { id: 'all', label: 'All' },
-  ];
-
-  const studioProviderBar = (
+  const workspaceHeaderBar = (
     <div
-      className={`border-b px-3 py-2 shrink-0 space-y-2 ${
+      className={`border-b px-3.5 py-2 shrink-0 space-y-1.5 ${
         mainWorkspaceChat
           ? 'border-zinc-200/75 dark:border-white/[0.08] bg-white/70 dark:bg-[#090d16]/55 backdrop-blur-md'
           : 'border-zinc-200/75 dark:border-[#272D36] bg-zinc-50/85 dark:bg-[#111419]'
       }`}
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-          {providerModes.map((pm) => {
-            const active = providerMode === pm.id;
-            const desc = providers.find((p) => p.id === pm.id);
-            const unconfigured = pm.id !== 'all' && pm.id !== 'auto' && desc && !desc.configured;
-            return (
-              <button
-                key={pm.id}
-                type="button"
-                onClick={() => setProviderMode(pm.id)}
-                title={desc ? desc.message : pm.label}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium transition-colors cursor-pointer shrink-0 ${
-                  active
-                    ? 'bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10]'
-                    : 'text-zinc-600 dark:text-[#9BA4B0] hover:bg-zinc-200/70 dark:hover:bg-[#171B22] hover:text-zinc-950 dark:hover:text-[#F4F6F8]'
-                } ${unconfigured ? 'opacity-65' : ''}`}
-              >
-                {pm.id === 'all' && <Layers className="w-3 h-3" />}
-                <span>{pm.label}</span>
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2 min-w-0 text-xs">
+          <span className="font-semibold text-zinc-900 dark:text-[#F4F6F8] truncate">
+            PRISM Intelligence
+          </span>
+          <span aria-hidden="true" className="text-zinc-400">
+            ·
+          </span>
+          <span className="text-zinc-500 dark:text-[#9BA4B0] truncate">
+            Multi-Agent Assistant
+          </span>
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -1261,7 +1180,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
               }}
               title="Start a new AI thread"
               aria-label="Start a new AI thread"
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] text-[11px] font-medium text-zinc-700 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-[#F4F6F8] hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer whitespace-nowrap shrink-0"
             >
               <Plus className="w-3 h-3" />
               <span>New chat</span>
@@ -1269,106 +1188,23 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           )}
           <button
             type="button"
-            onClick={() => setProviderStatusOpen((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] ${healthMeta.textClass} hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer`}
+            onClick={() => void handleRefreshAiHealth()}
+            title="Check PRISM Intelligence availability"
+            className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11px] ${healthMeta.textClass} hover:bg-zinc-200/60 dark:hover:bg-[#171B22] transition-colors cursor-pointer whitespace-nowrap shrink-0`}
           >
-            <span className={`w-1.5 h-1.5 rounded-full ${healthMeta.dotClass}`} aria-hidden="true" />
+            <RefreshCw className={`w-3 h-3 ${refreshingHealth ? 'animate-spin' : ''}`} />
             <span>{healthMeta.label}</span>
-            {providerStatusOpen ? (
-              <ChevronUp className="w-3 h-3" />
-            ) : (
-              <ChevronDown className="w-3 h-3" />
-            )}
           </button>
         </div>
       </div>
 
       {studioContext && studioContext.filesCount > 0 && (
-        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-[#9BA4B0] px-1">
+        <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-[#9BA4B0]">
           <span className="truncate">
             Context: <strong className="font-medium text-zinc-800 dark:text-[#F4F6F8]">{studioContext.activeFile?.path || studioContext.sourceLabel}</strong>
             {studioContext.selectedFinding ? ` · Line ${studioContext.selectedFinding.startLine}` : ''}
           </span>
           <span className="shrink-0 tabular-nums">{studioContext.filesCount} files</span>
-        </div>
-      )}
-
-      {providerStatusOpen && (
-        <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#171B22] p-2.5 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">
-              AI Provider Execution Status
-            </span>
-            <button
-              type="button"
-              onClick={() => void handleRefreshAiHealth()}
-              className="inline-flex items-center gap-1 text-[11px] text-zinc-500 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
-            >
-              <RefreshCw className={`w-3 h-3 ${refreshingHealth ? 'animate-spin' : ''}`} />
-              <span>Verify</span>
-            </button>
-          </div>
-          <div className="space-y-1.5">
-            {providers.map((p) => (
-              <div
-                key={p.id}
-                className="flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
-              >
-                <div className="min-w-0">
-                  <span className="font-medium text-zinc-800 dark:text-zinc-200">{p.label}</span>
-                  <span className="ml-1.5 font-mono-dev text-[10px] text-zinc-400">{p.model}</span>
-                </div>
-                <span
-                  title={p.message}
-                  className={`shrink-0 font-medium ${
-                    p.status === 'connected' || p.status === 'ready'
-                      ? 'text-emerald-600 dark:text-emerald-400'
-                      : p.status === 'not_configured'
-                        ? 'text-zinc-400'
-                        : 'text-amber-600 dark:text-amber-400'
-                  }`}
-                >
-                  {p.status === 'connected'
-                    ? `Connected${p.latencyMs ? ` (${p.latencyMs}ms)` : ''}`
-                    : p.status === 'ready'
-                      ? 'Ready'
-                      : p.status === 'not_configured'
-                        ? 'Key needed'
-                        : 'Unavailable'}
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {lastMultiProviderRuns.length > 0 && (
-        <div className="rounded-xl border border-zinc-200 dark:border-white/[0.08] bg-white dark:bg-[#141416] p-2 space-y-1">
-          <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-400 px-1">
-            Last Orchestrated Run
-          </p>
-          <div className="flex flex-wrap gap-1.5">
-            {lastMultiProviderRuns.map((run) => (
-              <span
-                key={run.providerId}
-                title={run.error || run.model}
-                className={`px-2 py-0.5 rounded text-[10.5px] font-medium ${
-                  run.status === 'completed'
-                    ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
-                    : run.status === 'not_configured'
-                      ? 'bg-zinc-200/70 dark:bg-white/[0.06] text-zinc-500'
-                      : 'bg-rose-500/12 text-rose-600 dark:text-rose-400'
-                }`}
-              >
-                {run.label}:{' '}
-                {run.status === 'completed'
-                  ? `${run.durationMs}ms`
-                  : run.status === 'not_configured'
-                    ? 'Not configured'
-                    : 'Failed'}
-              </span>
-            ))}
-          </div>
         </div>
       )}
     </div>
@@ -1395,20 +1231,14 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                   <span className="text-xs font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
                     PRISM AI
                   </span>
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${healthMeta.dotClass}`}
-                    title={healthMeta.label}
-                  />
                 </div>
                 <button
                   type="button"
                   onClick={() => setFloatingToolsOpen((prev) => !prev)}
-                  title="Switch AI provider or view connection status"
+                  title="View assistant status"
                   className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] hover:text-zinc-900 dark:hover:text-[#F4F6F8] truncate max-w-[180px] text-left cursor-pointer"
                 >
-                  {providerMode === 'auto'
-                    ? `${aiHealth.provider} · ${aiHealth.model}`
-                    : `Provider: ${providerMode}`}
+                  PRISM Intelligence · {healthMeta.label}
                 </button>
               </div>
             </div>
@@ -1449,7 +1279,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
             </div>
           </div>
 
-          {floatingToolsOpen && studioProviderBar}
+          {floatingToolsOpen && workspaceHeaderBar}
           {!floatingToolsOpen && studioContext && studioContext.filesCount > 0 && (
             <div className="px-3.5 py-1 border-b border-zinc-200/60 dark:border-[#272D36] bg-zinc-50/50 dark:bg-[#111419]/60 flex items-center justify-between gap-2 text-[10.5px] text-zinc-500 dark:text-[#9BA4B0] shrink-0">
               <span className="truncate">
@@ -1461,7 +1291,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           )}
         </>
       ) : (
-        studioProviderBar
+        workspaceHeaderBar
       )}
 
       {!hasMessages ? (
@@ -1536,14 +1366,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                         </div>
 
                         <div className="flex-1 min-w-0">
-                          {(msg.providerBadge || msg.model?.startsWith('groq:')) && (
-                            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[11px]">
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-[#272D36] bg-zinc-100 dark:bg-[#171B22] text-zinc-700 dark:text-[#F4F6F8] font-medium">
-                                <span>
-                                  {msg.providerBadge ||
-                                    `Answered by Groq - ${formatGroqModelLabel(msg.model || '')}`}
-                                </span>
-                              </span>
+                          {sanitizeUserFacingBadge(msg.providerBadge) && (
+                            <div className="mb-1.5 text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+                              {sanitizeUserFacingBadge(msg.providerBadge)}
                             </div>
                           )}
 
@@ -1601,23 +1426,10 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                               <RotateCcw className="w-3.5 h-3.5" />
                             </button>
 
-                            {msg.model?.startsWith('groq:') ? (
-                              <span className="ml-1.5 text-[11px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                                Answered by Groq - {msg.model.slice(5)}
-                                {typeof msg.durationMs === 'number' && msg.durationMs > 0
-                                  ? ` · Answered in ${(msg.durationMs / 1000).toFixed(1)}s`
-                                  : ''}
-                                {typeof msg.tokensUsed === 'number' && msg.tokensUsed > 0
-                                  ? ` · ${msg.tokensUsed} tokens`
-                                  : ''}
+                            {typeof msg.durationMs === 'number' && msg.durationMs > 0 && (
+                              <span className="ml-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
+                                {(msg.durationMs / 1000).toFixed(1)}s
                               </span>
-                            ) : (
-                              typeof msg.durationMs === 'number' &&
-                              msg.durationMs > 0 && (
-                                <span className="ml-1 text-[11px] text-zinc-400 dark:text-zinc-500 tabular-nums">
-                                  {(msg.durationMs / 1000).toFixed(1)}s
-                                </span>
-                              )
                             )}
                           </div>
                         </div>
@@ -1718,11 +1530,7 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
                           className="inline-flex items-center gap-2 py-1 text-sm text-zinc-500 dark:text-zinc-400"
                         >
                           <Loader2 className="w-4 h-4 animate-spin text-sky-500 dark:text-[#35CFFF]" />
-                          <span>
-                            {visibleStreaming.provider && visibleStreaming.provider !== 'auto'
-                              ? `Streaming reply via ${visibleStreaming.provider}...`
-                              : 'Generating response...'}
-                          </span>
+                          <span>PRISM Intelligence is analyzing...</span>
                         </div>
                       ) : null}
                       {visibleStreaming.text && (

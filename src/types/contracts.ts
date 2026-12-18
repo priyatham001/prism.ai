@@ -166,8 +166,46 @@ export type FindingVerificationStatus =
   | 'false_positive';
 export type AgentExecutionStatus = 'completed' | 'partial' | 'skipped' | 'failed';
 
+export type AgentLifecycleState =
+  | 'idle'
+  | 'initializing'
+  | 'analyzing'
+  | 'investigating_context'
+  | 'validating_findings'
+  | 'completed'
+  | 'failed'
+  | 'skipped';
+
+export interface AgentCollaborationEvent {
+  id: string;
+  fromAgent: ReviewAgentRole | 'coordinator';
+  toAgent: ReviewAgentRole | 'coordinator';
+  reason: string;
+  filesChecked: string[];
+  outcome: string;
+  durationMs: number;
+  triggeredAt: string;
+}
+
+export interface ProjectContextGraphSummary {
+  languages: Record<string, number>;
+  dependencyEdgesCount: number;
+  symbolsIndexedCount: number;
+  linkedTestsCount: number;
+}
+
+export interface CoordinatorAssessment {
+  summary: string;
+  overallRisk: CodeFindingSeverity | 'none';
+  strengths: string[];
+  topPriorities: string[];
+  conflictsResolved: number;
+  crossAgentVerifications: number;
+  collaborationsExecuted: number;
+}
+
 export interface AgentTokenUsage {
-  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  provider: ExternalAiProviderId | 'osv' | 'static' | 'prism' | 'none';
   model: string;
   inputTokens: number;
   outputTokens: number;
@@ -176,14 +214,23 @@ export interface AgentTokenUsage {
 
 export interface AgentExecutionSummary {
   agent: ReviewAgentRole | 'dependencies' | 'coordinator';
+  displayName?: string;
+  subtitle?: string;
   status: AgentExecutionStatus;
-  provider: ExternalAiProviderId | 'osv' | 'static' | 'none';
+  lifecycleState?: AgentLifecycleState;
+  provider: ExternalAiProviderId | 'osv' | 'static' | 'prism' | 'none';
   model: string;
   durationMs: number;
   findingsCount: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
+  assignedTask?: string;
+  filesInspected?: string[];
+  analysisCategories?: string[];
+  evidenceCount?: number;
+  completionSummary?: string;
+  collaborations?: AgentCollaborationEvent[];
   error?: string;
   fallbackUsed?: boolean;
   note?: string;
@@ -250,7 +297,7 @@ export interface CodeReviewReport {
   cacheHits: number;
   duplicatesRemoved: number;
   coordinatorNote: string;
-  providerId?: ManagedAiProviderId;
+  providerId?: ManagedAiProviderId | 'prism';
   providerBadge?: string;
   summaryCounts: Record<CodeFindingSeverity, number>;
   byAgent: Record<CodeFindingAgent, number>;
@@ -261,6 +308,9 @@ export interface CodeReviewReport {
   dependencyCheckStatus: 'checked' | 'skipped' | 'unavailable';
   agentStatuses?: AgentExecutionSummary[];
   coordinatorStatus?: AgentExecutionSummary;
+  contextSummary?: ProjectContextGraphSummary;
+  collaborations?: AgentCollaborationEvent[];
+  coordinatorAssessment?: CoordinatorAssessment;
   overallSeverity?: CodeFindingSeverity | 'none';
   overallConfidence?: number;
   tokenUsage?: {
@@ -288,12 +338,21 @@ export type CodeAnalyzeStreamEvent =
       scanId: string;
       filesCount: number;
       sourceLabel: string;
+      contextSummary?: ProjectContextGraphSummary;
     }
   | {
       type: 'agent_stage';
       agent: CodeAnalyzeStreamAgent;
-      phase: 'started' | 'completed';
+      phase: 'started' | 'updated' | 'completed';
       status?: AgentExecutionStatus;
+      lifecycleState?: AgentLifecycleState;
+      assignedTask?: string;
+      filesInspected?: string[];
+      analysisCategories?: string[];
+      evidenceCount?: number;
+      completionSummary?: string;
+      collaborations?: AgentCollaborationEvent[];
+      message?: string;
       durationMs?: number;
       findingsCount?: number;
       provider?: string;
@@ -1117,3 +1176,86 @@ export interface TeamAdminOverview {
   pendingReviewDocs: TeamDocumentRecord[];
   auditLogs: TeamAuditLogRecord[];
 }
+
+export interface AdminDiagnosticsSnapshot {
+  generatedAt: string;
+  externalProcessingNotice: string;
+  totals: {
+    requestsCount: number;
+    failedRequestsCount: number;
+    rateLimitEventsCount: number;
+    fallbackEventsCount: number;
+    totalTokens: number;
+    totalInputTokens: number;
+    totalOutputTokens: number;
+    avgLatencyMs: number;
+    scansLoggedCount: number;
+  };
+  byProvider: Record<
+    string,
+    {
+      requestsCount: number;
+      failuresCount: number;
+      rateLimitsCount: number;
+      totalTokens: number;
+      avgLatencyMs: number;
+      lastModel: string | null;
+      lastError: string | null;
+      lastUsedAt: string | null;
+    }
+  >;
+  recentRequests: Array<{
+    id: string;
+    timestamp: string;
+    endpoint: string;
+    providerId: string;
+    model: string;
+    agentRole?: string;
+    latencyMs: number;
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    httpStatus: number;
+    ok: boolean;
+    rateLimited: boolean;
+    fallbackFrom?: string;
+    errorSummary?: string;
+  }>;
+  fallbackHistory: Array<{
+    id: string;
+    timestamp: string;
+    agentRole?: string;
+    endpoint: string;
+    fromProvider: string;
+    toProvider: string;
+    reason: string;
+  }>;
+  agentExecutionLogs: Array<{
+    scanId: string;
+    timestamp: string;
+    sourceLabel: string;
+    filesScanned: number;
+    durationMs: number;
+    overallRisk: string;
+    totalFindings: number;
+    totalTokens: number;
+    collaborationsCount: number;
+    agents: Array<{
+      agent: string;
+      status: string;
+      lifecycleState: string;
+      provider: string;
+      model: string;
+      durationMs: number;
+      findingsCount: number;
+      filesInspectedCount: number;
+      inputTokens: number;
+      outputTokens: number;
+      totalTokens: number;
+      fallbackUsed: boolean;
+      error?: string;
+    }>;
+    collaborations: AgentCollaborationEvent[];
+  }>;
+}
+

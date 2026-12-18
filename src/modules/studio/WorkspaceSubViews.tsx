@@ -774,7 +774,7 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose }) => {
               <span>Team CodeCatalysts · PS-004</span>
             </p>
             <p>
-              Built by students, for students (SRKR Coding Club, Bhimavaram). 7-provider fallback chain across Gemini, Groq, SambaNova, OpenRouter, Mistral, Cloudflare Workers AI, and NVIDIA NIM.
+              Built by students, for students (SRKR Coding Club, Bhimavaram). Multi-agent review powered by Security Agent, Performance Agent, Code Quality Agent, and Coordinator.
             </p>
           </div>
         </div>

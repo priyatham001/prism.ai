@@ -9,6 +9,11 @@ import type {
   ReviewAgentRole,
 } from '../../src/types/contracts.ts';
 import { redactSecretsInText } from '../teamUtils.ts';
+import {
+  formatDomainIntelligenceHeader,
+  scoreFileForAgentDomain,
+  type ProjectIntelligenceIndex,
+} from './contextBuilder.ts';
 
 export interface ReviewFileInput {
   path: string;
@@ -51,6 +56,11 @@ export interface StandardizedAgentOutput {
   findings: StandardizedAgentFinding[];
   usage: AgentUsageRecord;
   durationMs: number;
+  assignedTask?: string;
+  filesInspected?: string[];
+  analysisCategories?: string[];
+  evidenceCount?: number;
+  completionSummary?: string;
   error?: string;
   fallbackUsed?: boolean;
   note?: string;
@@ -274,18 +284,21 @@ function buildWindowedFileExcerpt(
 
 export interface PreparedReviewContext {
   promptCodeBlock: string;
+  domainIntelligenceHeader: string;
   includedFiles: ReviewFileInput[];
   totalRedactedSecrets: number;
   truncatedFilesCount: number;
 }
 
 /**
- * Selects only the highest-priority changed/flagged files within strict token/char budgets
+ * Selects only the highest-priority changed/flagged/domain-relevant files within strict token/char budgets
  * so the pipeline never dumps an entire repository to every agent.
  */
 export function buildAgentReviewContext(params: {
   files: ReviewFileInput[];
   staticFindings: CodeFinding[];
+  agent?: ReviewAgentRole;
+  projectIndex?: ProjectIntelligenceIndex;
   maxFiles?: number;
   maxChars?: number;
 }): PreparedReviewContext {
@@ -300,6 +313,21 @@ export function buildAgentReviewContext(params: {
   }
 
   const prioritized = [...params.files].sort((a, b) => {
+    if (params.agent && params.projectIndex) {
+      const aScore = scoreFileForAgentDomain(
+        params.agent,
+        a,
+        params.projectIndex.profilesByPath.get(a.path),
+        findingsByFile.get(a.path)?.length || 0,
+      );
+      const bScore = scoreFileForAgentDomain(
+        params.agent,
+        b,
+        params.projectIndex.profilesByPath.get(b.path),
+        findingsByFile.get(b.path)?.length || 0,
+      );
+      if (aScore !== bScore) return bScore - aScore;
+    }
     const aChanged = Number(a.changed);
     const bChanged = Number(b.changed);
     if (aChanged !== bChanged) return bChanged - aChanged;
@@ -339,8 +367,18 @@ export function buildAgentReviewContext(params: {
     includedFiles.push(file);
   }
 
+  const domainIntelligenceHeader =
+    params.agent && params.projectIndex
+      ? formatDomainIntelligenceHeader({
+          agent: params.agent,
+          includedFiles,
+          index: params.projectIndex,
+        })
+      : '';
+
   return {
     promptCodeBlock: blocks.join('\n\n'),
+    domainIntelligenceHeader,
     includedFiles,
     totalRedactedSecrets,
     truncatedFilesCount: Math.max(0, prioritized.length - includedFiles.length),

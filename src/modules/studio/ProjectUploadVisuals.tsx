@@ -590,7 +590,7 @@ export const ProjectAnalysisPipeline: React.FC<ProjectAnalysisPipelineProps> = (
       hasReport,
       analysisError,
       liveStream,
-      'Checking package manifests & OSV advisories...',
+      'Checking package manifests & dependency advisories...',
       'Dependency graph & advisories inspected',
     );
     const secMapped = mapAgentStatusToStage(

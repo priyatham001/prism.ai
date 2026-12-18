@@ -1,6 +1,7 @@
 import { getInMemorySessionToken } from '../auth/sessionToken';
 import { auth } from '../firebase/firebase';
 import type {
+  AdminDiagnosticsSnapshot,
   AiAttachment,
   AiConversation,
   AiEngineStatus,
@@ -349,6 +350,17 @@ export async function testAdminProvider(providerId: ManagedAiProviderId): Promis
     body: JSON.stringify({}),
   });
   return { result: data.result, providers: data.providers };
+}
+
+export async function fetchAdminDiagnostics(forceRefresh = false): Promise<
+  AdminDiagnosticsSnapshot & { providers?: AiProviderDescriptor[] }
+> {
+  const qs = forceRefresh ? '?refresh=1' : '';
+  const data = await requestWorkspaceApi<{
+    ok: boolean;
+    diagnostics: AdminDiagnosticsSnapshot & { providers?: AiProviderDescriptor[] };
+  }>(`/api/admin/diagnostics${qs}`, { timeoutMs: 15_000 });
+  return data.diagnostics;
 }
 
 export async function fetchTeamAuditLogs(limit = 50): Promise<TeamAuditLogRecord[]> {
@@ -1233,7 +1245,7 @@ export async function streamGroqChatMessage(
   } catch (err) {
     cleanup();
     if (timedOutReason) {
-      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+      throw new WorkspaceApiError('Provider request timed out. Please retry.', 504, 'PROVIDER_TIMEOUT', {
         retryable: true,
       });
     }
@@ -1241,7 +1253,7 @@ export async function streamGroqChatMessage(
       return { aborted: true, durationMs: 0 };
     }
     throw new WorkspaceApiError(
-      'Unable to reach PRISM AI Groq endpoint. Check your connection and try again.',
+      'Unable to reach diagnostics inference endpoint. Check your connection and try again.',
       0,
       'NETWORK_ERROR',
       { retryable: true },
@@ -1258,7 +1270,7 @@ export async function streamGroqChatMessage(
     }
     const msg =
       (typeof parsed?.['error'] === 'string' && parsed['error'].trim()) ||
-      `Groq request failed (HTTP ${resp.status}).`;
+      `Provider request failed (HTTP ${resp.status}).`;
     const code = typeof parsed?.['code'] === 'string' ? parsed['code'] : undefined;
     throw new WorkspaceApiError(msg, resp.status, code, {
       retryable: resp.status >= 500 || resp.status === 429,
@@ -1354,7 +1366,7 @@ export async function streamGroqChatMessage(
       const errMsg =
         typeof parsed['error'] === 'string' && parsed['error'].trim()
           ? parsed['error']
-          : 'Groq AI service temporarily unavailable. Please retry.';
+          : 'Diagnostics inference service temporarily unavailable. Please retry.';
       const status = typeof parsed['status'] === 'number' ? parsed['status'] : 503;
       const code = typeof parsed['code'] === 'string' ? parsed['code'] : undefined;
       throw new WorkspaceApiError(errMsg, status, code, {
@@ -1381,7 +1393,7 @@ export async function streamGroqChatMessage(
   } catch (err) {
     if (err instanceof WorkspaceApiError) throw err;
     if (timedOutReason) {
-      throw new WorkspaceApiError('Groq request timed out. Please retry.', 504, 'GROQ_TIMEOUT', {
+      throw new WorkspaceApiError('Diagnostics request timed out. Please retry.', 504, 'PROVIDER_TIMEOUT', {
         retryable: true,
         partialText: receivedDelta ? accumulatedDelta : undefined,
       });
@@ -1391,8 +1403,8 @@ export async function streamGroqChatMessage(
     }
     throw new WorkspaceApiError(
       receivedDelta
-        ? 'Groq connection interrupted mid-stream. Partial reply preserved.'
-        : 'Groq connection interrupted before receiving a reply. Please retry.',
+        ? 'Connection interrupted mid-stream. Partial reply preserved.'
+        : 'Connection interrupted before receiving a reply. Please retry.',
       503,
       'STREAM_INTERRUPTED',
       {
@@ -1408,7 +1420,7 @@ export async function streamGroqChatMessage(
   if (finalResult.aborted) return finalResult;
   if (!receivedDone || !finalResult.conversation || !finalResult.assistantMessage?.content) {
     throw new WorkspaceApiError(
-      'Groq stream closed before completing. Please retry.',
+      'Stream closed before completing. Please retry.',
       502,
       'STREAM_INCOMPLETE',
       {

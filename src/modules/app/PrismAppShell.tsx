@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  Activity,
   AlertCircle,
   Archive,
   BarChart3,
@@ -36,7 +37,6 @@ import {
   Settings2,
   ShieldAlert,
   ShieldCheck,
-  SlidersHorizontal,
   Sun,
   Trash2,
   Upload,
@@ -46,7 +46,6 @@ import {
 } from 'lucide-react';
 import type {
   AiConversation,
-  AiProviderDescriptor,
   AiSpeedMode,
   AiWorkspaceMode,
   AuthUser,
@@ -61,11 +60,7 @@ import type {
   GitHubChangedFileDiff,
   GitHubImportMetadata,
   GitHubPushCommitResult,
-  GroqSettingsPublic,
-  ManagedAiProviderId,
-  ManagedProviderPublic,
   PrismProject,
-  ProviderExecutionMode,
   RepairBatchProgress,
   RepairHistoryEntry,
   SavedItem,
@@ -78,13 +73,10 @@ import {
   WorkspaceApiError,
   deleteCodeReview,
   deleteConversation,
-  fetchAdminProviders,
-  fetchAiProviders,
   fetchCodeReviews,
   fetchConversations,
   fetchDashboardSummary,
   fetchDemoCodeFiles,
-  fetchGroqSettings,
   fetchProjects,
   fetchSavedItems,
   fetchSettings,
@@ -95,8 +87,6 @@ import {
   publishGitHubPrReview,
   requestCodeFix,
   streamCodeAnalysis,
-  testAdminProvider,
-  updateAdminProvider,
   updateSettings,
   verifyCodeRepair,
 } from '../../services/workspaceService';
@@ -109,6 +99,7 @@ import { HistoryView } from '../history/HistoryView';
 import { SettingsView } from '../settings/SettingsView';
 import { TeamDocsView } from '../team/TeamDocsView';
 import { PromptArchiveView } from '../team/PromptArchiveView';
+import { AdminDiagnosticsView } from '../team/AdminDiagnosticsView';
 import { CodeEditorPane, ImportMenuAction } from '../studio/CodeEditorPane';
 import {
   applyNonConflictingPatches,
@@ -170,7 +161,8 @@ type ActiveTab =
   | 'team_tasks'
   | 'team_reports'
   | 'admin_team_docs'
-  | 'admin_prompt_archive';
+  | 'admin_prompt_archive'
+  | 'admin_diagnostics';
 type FloatingAssistantView = 'closed' | 'open' | 'minimized';
 
 interface PrismAppShellProps {
@@ -232,6 +224,7 @@ const SECTION_TITLES: Record<ActiveTab, string> = {
   team_reports: 'Team Activity & Reports',
   admin_team_docs: 'Team Documentation',
   admin_prompt_archive: 'Team Activity & Prompt Archive',
+  admin_diagnostics: 'Technical Diagnostics',
 };
 
 function inferPastedFileName(code: string): string {
@@ -294,7 +287,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [adminDrawerOpen, setAdminDrawerOpen] = useState(false);
   const [helpModalOpen, setHelpModalOpen] = useState(false);
-  const [adminTab, setAdminTab] = useState<'providers' | 'audit'>('providers');
   const [githubConnectNotice, setGithubConnectNotice] = useState<{
     status: 'success' | 'error';
     message: string;
@@ -306,11 +298,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [conversations, setConversations] = useState<AiConversation[]>([]);
   const [savedItems, setSavedItems] = useState<SavedItem[]>([]);
   const [reviewHistory, setReviewHistory] = useState<CodeReviewHistoryEntry[]>([]);
-  const [adminProviders, setAdminProviders] = useState<AiProviderDescriptor[]>([]);
-  const [managedProviders, setManagedProviders] = useState<ManagedProviderPublic[]>([]);
-  const [providerKeyInputs, setProviderKeyInputs] = useState<Record<string, string>>({});
-  const [providerBusyId, setProviderBusyId] = useState<string | null>(null);
-  const [providerNotice, setProviderNotice] = useState<string | null>(null);
   const [auditLogs, setAuditLogs] = useState<TeamAuditLogRecord[]>([]);
   const [promptAuditDecisions, setPromptAuditDecisions] = useState<
     Record<string, 'pending' | 'approved' | 'reverted'>
@@ -318,7 +305,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [teamIdentity, setTeamIdentity] = useState<TeamMemberIdentity | null>(null);
   const [teamTasks, setTeamTasks] = useState<TeamTaskRecord[]>([]);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
-  const [groqSettings, setGroqSettings] = useState<GroqSettingsPublic | null>(null);
   const [loading, setLoading] = useState(true);
   const [workspaceError, setWorkspaceError] = useState<string | null>(null);
   const [recoveringWorkspace, setRecoveringWorkspace] = useState(false);
@@ -329,7 +315,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [projectViewFocusId, setProjectViewFocusId] = useState<string | null>(null);
   const [speed, setSpeed] = useState<AiSpeedMode>('fast');
   const [mode, setMode] = useState<AiWorkspaceMode>('general');
-  const [providerMode, setProviderMode] = useState<ProviderExecutionMode>('auto');
   const [voiceModalOpen, setVoiceModalOpen] = useState(false);
   const [pendingQuickPrompt, setPendingQuickPrompt] = useState<{
     prompt: string;
@@ -472,7 +457,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const loadWorkspaceData = useCallback(async () => {
     setWorkspaceError(null);
     try {
-      const [sum, proj, convs, saved, settings, reviews, provs, teamMeRes, groqRes] =
+      const [sum, proj, convs, saved, settings, reviews, teamMeRes] =
         await Promise.all([
           fetchDashboardSummary(),
           fetchProjects(),
@@ -480,9 +465,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           fetchSavedItems(),
           fetchSettings(),
           fetchCodeReviews().catch(() => []),
-          fetchAiProviders(false).catch(() => []),
           fetchTeamMe().catch(() => null),
-          fetchGroqSettings().catch(() => null),
         ]);
       guestRecoveryAttemptedRef.current = false;
       setSummary(sum);
@@ -490,8 +473,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setConversations(convs);
       setSavedItems(saved);
       setReviewHistory(reviews);
-      if (provs.length > 0) setAdminProviders(provs);
-      if (groqRes) setGroqSettings(groqRes);
       if (teamMeRes?.identity) {
         setTeamIdentity(teamMeRes.identity);
         if (teamMeRes.identity.isTeamMember && teamMeRes.identity.memberKey) {
@@ -714,13 +695,43 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               if (ev.type === 'started') {
                 setVisualSession((prev) =>
                   prev && prev.operationId === opId
-                    ? { ...prev, stagePhase: 'analyzing' }
+                    ? {
+                        ...prev,
+                        stagePhase: 'analyzing',
+                        contextSummary: ev.contextSummary || prev.contextSummary,
+                      }
                     : prev,
                 );
               } else if (ev.type === 'agent_stage') {
                 setVisualSession((prev) => {
                   if (!prev || prev.operationId !== opId) return prev;
-                  if (ev.phase === 'started') {
+                  const existingDetail = prev.agentDetails?.[ev.agent];
+                  const nextDetail = {
+                    agent: ev.agent,
+                    phase: ev.phase,
+                    status: ev.status || (ev.phase === 'completed' ? 'completed' : 'active'),
+                    lifecycleState:
+                      ev.lifecycleState ||
+                      (ev.phase === 'completed' ? 'completed' : 'analyzing'),
+                    message: ev.message || existingDetail?.message,
+                    durationMs: ev.durationMs ?? existingDetail?.durationMs,
+                    findingsCount: ev.findingsCount ?? existingDetail?.findingsCount,
+                    evidenceCount: ev.evidenceCount ?? existingDetail?.evidenceCount,
+                    assignedTask: ev.assignedTask || existingDetail?.assignedTask,
+                    filesInspected: ev.filesInspected || existingDetail?.filesInspected,
+                    analysisCategories:
+                      ev.analysisCategories || existingDetail?.analysisCategories,
+                    completionSummary:
+                      ev.completionSummary || existingDetail?.completionSummary,
+                    collaborations: ev.collaborations || existingDetail?.collaborations,
+                    error: ev.error ?? existingDetail?.error,
+                  };
+                  const nextDetails = {
+                    ...(prev.agentDetails || {}),
+                    [ev.agent]: nextDetail,
+                  };
+
+                  if (ev.phase === 'started' || ev.phase === 'updated') {
                     const nextActive = prev.activeAgents.includes(ev.agent)
                       ? prev.activeAgents
                       : [...prev.activeAgents, ev.agent];
@@ -728,20 +739,20 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                       ...prev,
                       stagePhase: 'analyzing',
                       activeAgents: nextActive,
+                      agentDetails: nextDetails,
                     };
                   }
                   const nextActive = prev.activeAgents.filter((a) => a !== ev.agent);
                   return {
                     ...prev,
                     activeAgents: nextActive,
+                    agentDetails: nextDetails,
                     completedAgents: {
                       ...prev.completedAgents,
                       [ev.agent]: {
                         status: ev.status || 'completed',
                         durationMs: ev.durationMs,
                         findingsCount: ev.findingsCount,
-                        provider: ev.provider,
-                        model: ev.model,
                         error: ev.error,
                       },
                     },
@@ -767,6 +778,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                         activeAgents: [],
                         liveFindings: ev.report.findings,
                         finalReport: ev.report,
+                        contextSummary: ev.report.contextSummary || prev.contextSummary,
                       }
                     : prev,
                 );
@@ -917,6 +929,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             stagePhase: 'analyzing',
             activeAgents: [],
             completedAgents: {},
+            agentDetails: {},
             liveFindings: [],
             finalReport: null,
             errorMessage: null,
@@ -956,6 +969,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         stagePhase: 'analyzing',
         activeAgents: [],
         completedAgents: {},
+        agentDetails: {},
         liveFindings: [],
         finalReport: null,
         errorMessage: null,
@@ -1136,6 +1150,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         stagePhase: 'preparing',
         activeAgents: [],
         completedAgents: {},
+        agentDetails: {},
         liveFindings: [],
         finalReport: null,
         errorMessage: null,
@@ -1706,7 +1721,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         filePath: finding.filePath,
         action: options?.regenerate ? 'regenerated' : 'generated',
         status: 'unverified',
-        summary: `Generated patch (lines ${fix.startLine}-${fix.endLine}) via ${fix.model}`,
+        summary: `Generated patch (lines ${fix.startLine}-${fix.endLine}) via PRISM Repair Agent`,
         model: fix.model,
         provider: fix.provider,
         startLine: fix.startLine,
@@ -2117,7 +2132,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             filePath: finding.filePath,
             action: 'generated',
             status: 'unverified',
-            summary: `Generated batch patch (${fix.startLine}-${fix.endLine}) via ${fix.model}`,
+            summary: `Generated batch patch (${fix.startLine}-${fix.endLine}) via PRISM Repair Agent`,
             model: fix.model,
             provider: fix.provider,
             startLine: fix.startLine,
@@ -2796,78 +2811,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     .map((p) => p[0]?.toUpperCase() || '')
     .join('');
 
-  const loadAdminDrawerData = useCallback(async () => {
-    setProviderNotice(null);
+  const loadAdminAuditLogs = useCallback(async () => {
+    if (!teamIdentity?.isSuperAdmin) return;
     try {
-      const [list, gSettings] = await Promise.all([
-        fetchAiProviders(false),
-        fetchGroqSettings().catch(() => null),
-      ]);
-      setAdminProviders(list);
-      if (gSettings) setGroqSettings(gSettings);
-      if (teamIdentity?.isSuperAdmin) {
-        const [managed, logs] = await Promise.all([
-          fetchAdminProviders().catch(() => []),
-          fetchTeamAuditLogs(40).catch(() => []),
-        ]);
-        if (managed.length > 0) setManagedProviders(managed);
-        setAuditLogs(logs);
-      }
+      const logs = await fetchTeamAuditLogs(40).catch(() => []);
+      setAuditLogs(logs);
     } catch {
       // Non-fatal
     }
   }, [teamIdentity?.isSuperAdmin]);
-
-  const handleToggleManagedProvider = async (prov: ManagedProviderPublic) => {
-    if (providerBusyId) return;
-    setProviderBusyId(prov.id);
-    setProviderNotice(null);
-    try {
-      const updated = await updateAdminProvider(prov.id, { enabled: !prov.enabled });
-      setManagedProviders((prev) => prev.map((p) => (p.id === prov.id ? updated : p)));
-      setProviderNotice(`${updated.name} ${updated.enabled ? 'enabled' : 'disabled'}.`);
-    } catch (err) {
-      setProviderNotice(err instanceof Error ? err.message : 'Unable to update provider.');
-    } finally {
-      setProviderBusyId(null);
-    }
-  };
-
-  const handleSaveProviderKey = async (provId: ManagedAiProviderId) => {
-    const key = (providerKeyInputs[provId] || '').trim();
-    if (!key || providerBusyId) return;
-    setProviderBusyId(provId);
-    setProviderNotice(null);
-    try {
-      const updated = await updateAdminProvider(provId, { apiKey: key });
-      setManagedProviders((prev) => prev.map((p) => (p.id === provId ? updated : p)));
-      setProviderKeyInputs((prev) => ({ ...prev, [provId]: '' }));
-      setProviderNotice(`${updated.name} key saved securely on server.`);
-    } catch (err) {
-      setProviderNotice(err instanceof Error ? err.message : 'Unable to update provider key.');
-    } finally {
-      setProviderBusyId(null);
-    }
-  };
-
-  const handleTestManagedProvider = async (provId: ManagedAiProviderId) => {
-    if (providerBusyId) return;
-    setProviderBusyId(provId);
-    setProviderNotice(null);
-    try {
-      const res = await testAdminProvider(provId);
-      setManagedProviders(res.providers);
-      setProviderNotice(
-        res.result.ok
-          ? `${res.result.name} connected (${res.result.latencyMs}ms).`
-          : `${res.result.name} failed: ${res.result.error || 'Connection error'}`,
-      );
-    } catch (err) {
-      setProviderNotice(err instanceof Error ? err.message : 'Provider connection test failed.');
-    } finally {
-      setProviderBusyId(null);
-    }
-  };
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -3300,9 +3252,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             active: activeTab === 'team_reports' || activeTab === 'admin_prompt_archive',
             onClick: () => {
               if (teamIdentity?.isSuperAdmin) {
-                setAdminTab('audit');
-                setAdminDrawerOpen(true);
-                void loadAdminDrawerData();
+                setActiveTab('admin_prompt_archive');
               } else if (teamIdentity?.isTeamMember) {
                 setActiveTab('team_reports');
               } else {
@@ -3408,24 +3358,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           })}
           {renderNavItem({
             compact,
-            label: 'Admin Controls',
-            active: adminDrawerOpen,
-            onClick: () => {
-              setAdminDrawerOpen(true);
-              setMobileNavOpen(false);
-              void loadAdminDrawerData();
-            },
-            icon: (
-              <SlidersHorizontal
-                className={`w-4 h-4 shrink-0 ${
-                  adminDrawerOpen ? 'text-sky-600 dark:text-[#35CFFF]' : 'text-slate-500 dark:text-[#A8B1C7]'
-                }`}
-                strokeWidth={1.75}
-              />
-            ),
-          })}
-          {renderNavItem({
-            compact,
             label: 'Help',
             active: helpModalOpen,
             onClick: () => {
@@ -3444,13 +3376,23 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         </div>
 
         {/* Team Super Admin Extended Navigation */}
-        {teamIdentity?.isSuperAdmin && (
+        {teamIdentity?.isSuperAdmin && !user.isGuest && (
           <div className="pt-2 border-t border-zinc-200/70 dark:border-white/[0.06] space-y-0.5">
             {!compact && (
               <p className="px-2.5 pb-0.5 text-[10.5px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#9BA4B0]/70">
-                Team Admin
+                Super Admin
               </p>
             )}
+            {renderNavItem({
+              compact,
+              label: 'Technical Diagnostics',
+              active: activeTab === 'admin_diagnostics',
+              onClick: () => {
+                setActiveTab('admin_diagnostics');
+                setMobileNavOpen(false);
+              },
+              icon: <Activity className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            })}
             {renderNavItem({
               compact,
               label: 'Team Documentation',
@@ -3468,6 +3410,17 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               onClick: () => {
                 setActiveTab('admin_prompt_archive');
                 setMobileNavOpen(false);
+              },
+              icon: <Archive className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
+            })}
+            {renderNavItem({
+              compact,
+              label: 'Admin Audit Logs',
+              active: adminDrawerOpen,
+              onClick: () => {
+                setAdminDrawerOpen(true);
+                setMobileNavOpen(false);
+                void loadAdminAuditLogs();
               },
               icon: <ShieldCheck className="w-4 h-4 shrink-0" strokeWidth={1.75} />,
             })}
@@ -3875,7 +3828,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                             PRISM Fast
                           </p>
                           <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
-                            Low-latency streaming Gemini responses
+                            Fast, balanced PRISM intelligence responses
                           </p>
                         </div>
                       </div>
@@ -4001,7 +3954,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   selectedProjectId={selectedProjectId}
                   speed={speed}
                   mode={mode}
-                  providerMode={providerMode}
                   embedded={true}
                   floating={false}
                   mainWorkspaceChat={true}
@@ -4011,7 +3963,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   pendingQuickPrompt={pendingQuickPrompt}
                   onModeChange={setMode}
                   onSpeedChange={setSpeed}
-                  onProviderModeChange={setProviderMode}
                   onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
                   onSelectConversation={setActiveConversationId}
                   onSelectProject={setSelectedProjectId}
@@ -4203,7 +4154,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               {activeTab === 'settings' && (
                 <SettingsView
                   user={user}
-                  isSuperAdmin={Boolean(teamIdentity?.isSuperAdmin)}
                   signingOut={signingOut}
                   onUserUpdated={onUserUpdated}
                   onHistoryCleared={() => {
@@ -4214,12 +4164,12 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onSignOut={onSignOut}
                   onSwitchToAccountAuth={onSwitchToAccountAuth}
                   onReplayIntro={onReplayIntro}
-                  onGroqSettingsChanged={() => {
-                    void fetchAiProviders(true).then((list) => setAdminProviders(list)).catch(() => {});
-                    void fetchGroqSettings().then((s) => setGroqSettings(s)).catch(() => {});
-                  }}
                 />
               )}
+
+              {activeTab === 'admin_diagnostics' &&
+                teamIdentity?.isSuperAdmin &&
+                !user.isGuest && <AdminDiagnosticsView identity={teamIdentity} />}
 
               {(activeTab === 'team_docs' ||
                 activeTab === 'team_tasks' ||
@@ -4341,7 +4291,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 selectedProjectId={selectedProjectId}
                 speed={speed}
                 mode={mode}
-                providerMode={providerMode}
                 embedded={true}
                 floating={true}
                 studioContext={studioContext}
@@ -4350,7 +4299,6 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 pendingQuickPrompt={pendingQuickPrompt}
                 onModeChange={setMode}
                 onSpeedChange={setSpeed}
-                onProviderModeChange={setProviderMode}
                 onClearPendingQuickPrompt={() => setPendingQuickPrompt(null)}
                 onSelectConversation={setActiveConversationId}
                 onSelectProject={setSelectedProjectId}
@@ -4470,8 +4418,8 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         onSelectProject={(proj) => handleOpenProjectInWorkspace(proj.id)}
       />
 
-      {/* Embedded Admin Controls Drawer (preserves active workspace state) */}
-      {adminDrawerOpen && (
+      {/* Super-Admin-only Prompt Audit Logs Drawer */}
+      {adminDrawerOpen && teamIdentity?.isSuperAdmin && !user.isGuest && (
         <div className="fixed inset-0 z-50 flex justify-end bg-black/60 backdrop-blur-[1px]">
           <div className="w-full max-w-lg h-full bg-white dark:bg-[#111318] border-l border-zinc-200 dark:border-[#2A2E37] shadow-2xl p-5 flex flex-col justify-between overflow-y-auto">
             <div className="space-y-4">
@@ -4479,13 +4427,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="w-4 h-4 text-emerald-500" />
                   <h2 className="text-sm font-semibold text-zinc-950 dark:text-white">
-                    Admin Controls &amp; 7-Provider Pipeline
+                    Super Admin Prompt Audit Logs
                   </h2>
                 </div>
                 <button
                   type="button"
                   onClick={() => setAdminDrawerOpen(false)}
-                  aria-label="Close admin controls"
+                  aria-label="Close admin audit logs"
                   className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-900 dark:hover:text-white cursor-pointer"
                 >
                   <X className="w-4 h-4" />
@@ -4495,122 +4443,47 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-1.5 text-xs">
                 <p className="font-semibold text-zinc-900 dark:text-white">Session &amp; Identity</p>
                 <p className="text-zinc-600 dark:text-zinc-300">
-                  Account: {user.name} ({user.isGuest ? 'Guest mode' : user.email})
+                  Account: {user.name} ({user.email})
                 </p>
-                {teamIdentity?.isTeamMember && (
-                  <p className="text-emerald-600 dark:text-emerald-400 font-medium">
-                    Team Role: {teamIdentity.displayName} ({teamIdentity.code}) ·{' '}
-                    {teamIdentity.isSuperAdmin ? 'Super Admin (Full Control)' : 'Team Member'}
-                  </p>
-                )}
-                <p className="text-zinc-500 dark:text-zinc-400">
+                <p className="text-emerald-600 dark:text-emerald-400 font-medium">
+                  Team Role: {teamIdentity.displayName} ({teamIdentity.code}) · Super Admin
+                </p>
+                <p className="text-zinc-500 dark:text-zinc-400 tabular-nums">
                   Files in studio: {codeFiles.length} · Saved code scans: {reviewHistory.length}
                 </p>
               </div>
 
-              {teamIdentity?.isSuperAdmin && (
-                <div className="flex items-center gap-1 p-1 rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-100 dark:bg-[#0B0D10] text-xs">
-                  <button
-                    type="button"
-                    onClick={() => setAdminTab('providers')}
-                    className={`flex-1 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
-                      adminTab === 'providers'
-                        ? 'bg-white dark:bg-[#1A1D23] text-zinc-950 dark:text-white shadow-sm'
-                        : 'text-zinc-500 dark:text-zinc-400'
-                    }`}
-                  >
-                    7 AI Providers
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setAdminTab('audit')}
-                    className={`flex-1 py-1.5 rounded-lg font-medium transition-colors cursor-pointer ${
-                      adminTab === 'audit'
-                        ? 'bg-white dark:bg-[#1A1D23] text-zinc-950 dark:text-white shadow-sm'
-                        : 'text-zinc-500 dark:text-zinc-400'
-                    }`}
-                  >
-                    Prompt Audit Logs
-                  </button>
-                </div>
-              )}
-
-              {providerNotice && (
-                <div className="px-3 py-2 rounded-xl border border-sky-500/30 bg-sky-500/10 text-xs text-sky-700 dark:text-sky-300">
-                  {providerNotice}
-                </div>
-              )}
-
-              {adminTab === 'audit' && teamIdentity?.isSuperAdmin ? (
-                <div className="space-y-3 text-xs">
-                  <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-2">
-                    <div className="flex items-center justify-between">
-                      <p className="font-semibold text-zinc-900 dark:text-white">
-                        Admin Prompt Audit Rule (V2 Rebuild)
-                      </p>
-                      <span className="text-[10.5px] px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
-                        IST Recorded
-                      </span>
-                    </div>
-                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                      Every code edit records Prompt ID, Member, Module, File path, and awaits Admin approval or revert.
-                    </p>
-                  </div>
-
-                  {[
-                    {
-                      id: 'PRISM-PROMPT-RESTORE-OLD-INTRO-001',
-                      who: 'Priyatham (Admin)',
-                      when: '16 Dec 2026 · 20:40 PST',
-                      module: 'Intro Restoration (Frozen)',
-                      prompt:
-                        'RESTORE OLD FIRST INTRO ONLY — Reverted src/components/PrismIntroPage.tsx, src/App.tsx, and src/index.css intro animations to priyatham001/prism.ai commit d16f03455af19ea0f11465c2d6b7618c4ffcdf1d (intro source commit 38e21e5224c7912836dd7e0339efe060b998bf80) and froze PrismIntroPage.tsx.',
-                      filesCount: 3,
-                      linesDelta: 'Restored 100% original intro',
-                    },
-                    {
-                      id: 'PRISM-PROMPT-001',
-                      who: 'Priyatham (Super Admin)',
-                      when: '16 Dec 2026 · 20:35 IST',
-                      module: 'AI Fallback Pipeline & Demo Studio',
-                      prompt:
-                        'PRISM AI — COMPLETE FIX + REBUILD FOR HACKOVERFLOW 2K26 (ADMIN: PRIYATHAM) - UPDATED V2: 7 provider fallback order (Gemini -> Groq -> SambaNova -> OpenRouter -> Mistral -> Cloudflare -> NVIDIA), Google AI Studio dark UI, Accept/Reject human controls.',
-                      filesCount: 19,
-                      linesDelta: '+1,420 / -310',
-                    },
-                    ...auditLogs.slice(0, 8).map((log, i) => ({
-                      id: `PRISM-AUDIT-${String(i + 2).padStart(3, '0')}`,
-                      who: log.actorName || 'Priyatham',
-                      when: new Date(log.createdAt).toLocaleString(),
-                      module: log.targetType,
-                      prompt: log.summary,
-                      filesCount: 1,
-                      linesDelta: log.action,
-                    })),
-                  ].map((entry) => {
-                    const status = promptAuditDecisions[entry.id] || 'pending';
+              <div className="space-y-3 text-xs">
+                {auditLogs.length === 0 ? (
+                  <p className="text-zinc-500 dark:text-zinc-400 py-4">
+                    No recent audit events recorded.
+                  </p>
+                ) : (
+                  auditLogs.slice(0, 12).map((log, i) => {
+                    const entryId = `PRISM-AUDIT-${String(i + 1).padStart(3, '0')}`;
+                    const status = promptAuditDecisions[entryId] || 'pending';
                     return (
                       <div
-                        key={entry.id}
+                        key={log.id}
                         className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-white dark:bg-[#1A1D23] p-3 space-y-2"
                       >
                         <div className="flex items-center justify-between gap-2">
                           <span className="font-mono-dev text-[11px] font-semibold text-sky-600 dark:text-sky-400">
-                            {entry.id}
+                            {entryId}
                           </span>
                           <span className="text-[10.5px] text-zinc-500 dark:text-zinc-400">
-                            {entry.when}
+                            {new Date(log.createdAt).toLocaleString()}
                           </span>
                         </div>
                         <p className="text-[11px] font-medium text-zinc-900 dark:text-white">
-                          {entry.who} · {entry.module}
+                          {log.actorName || 'Priyatham'} · {log.targetType}
                         </p>
                         <p className="text-[11px] text-zinc-600 dark:text-zinc-300 leading-relaxed line-clamp-3">
-                          {entry.prompt}
+                          {log.summary}
                         </p>
                         <div className="flex items-center justify-between gap-2 pt-1">
                           <span className="text-[10.5px] font-mono-dev text-zinc-400">
-                            {entry.filesCount} files · {entry.linesDelta}
+                            {log.action}
                           </span>
                           <div className="flex items-center gap-1.5">
                             <button
@@ -4618,7 +4491,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                               onClick={() =>
                                 setPromptAuditDecisions((prev) => ({
                                   ...prev,
-                                  [entry.id]: 'approved',
+                                  [entryId]: 'approved',
                                 }))
                               }
                               className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border cursor-pointer ${
@@ -4627,14 +4500,14 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                                   : 'border-zinc-200 dark:border-[#2A2E37] text-zinc-700 dark:text-zinc-200 hover:border-emerald-500/40'
                               }`}
                             >
-                              {status === 'approved' ? 'Approved' : 'Approve Change'}
+                              {status === 'approved' ? 'Approved' : 'Approve'}
                             </button>
                             <button
                               type="button"
                               onClick={() =>
                                 setPromptAuditDecisions((prev) => ({
                                   ...prev,
-                                  [entry.id]: 'reverted',
+                                  [entryId]: 'reverted',
                                 }))
                               }
                               className={`px-2 py-1 rounded-lg text-[10.5px] font-medium border cursor-pointer ${
@@ -4643,184 +4516,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                                   : 'border-zinc-200 dark:border-[#2A2E37] text-zinc-700 dark:text-zinc-200 hover:border-rose-500/40'
                               }`}
                             >
-                              {status === 'reverted' ? 'Reverted' : 'Revert Change'}
+                              {status === 'reverted' ? 'Reverted' : 'Revert'}
                             </button>
                           </div>
                         </div>
                       </div>
                     );
-                  })}
-                </div>
-              ) : (
-                <>
-                  {groqSettings && (
-                    <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#1A1D23] p-3.5 space-y-1 text-xs">
-                      <div className="flex items-center justify-between">
-                        <p className="font-semibold text-zinc-900 dark:text-white">
-                          Silent Fallback Order
-                        </p>
-                        <span className="text-[10.5px] font-medium text-emerald-600 dark:text-emerald-400">
-                          30s / provider · 90s cap
-                        </span>
-                      </div>
-                      <p className="text-[11px] font-mono-dev text-zinc-500 dark:text-zinc-400">
-                        Gemini → Groq → SambaNova → OpenRouter → Mistral → Cloudflare → NVIDIA
-                      </p>
-                    </div>
-                  )}
-
-                  {teamIdentity?.isSuperAdmin && managedProviders.length > 0 ? (
-                    <div className="space-y-2.5 text-xs">
-                      {managedProviders.map((prov) => {
-                        const isBusy = providerBusyId === prov.id;
-                        return (
-                          <div
-                            key={prov.id}
-                            className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] bg-white dark:bg-[#1A1D23] p-3 space-y-2"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="min-w-0">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="font-semibold text-zinc-900 dark:text-white truncate">
-                                    {prov.name}
-                                  </span>
-                                  <span className="px-1.5 py-0.5 rounded bg-zinc-100 dark:bg-[#0B0D10] border border-zinc-200 dark:border-[#2A2E37] text-[10px] text-zinc-600 dark:text-zinc-300">
-                                    {prov.roleLabel}
-                                  </span>
-                                </div>
-                                <p className="text-[10.5px] font-mono-dev text-zinc-400 truncate mt-0.5">
-                                  {prov.model} {prov.maskedKey ? `· ${prov.maskedKey}` : ''}
-                                </p>
-                              </div>
-
-                              <button
-                                type="button"
-                                role="switch"
-                                aria-checked={prov.enabled}
-                                disabled={isBusy}
-                                onClick={() => void handleToggleManagedProvider(prov)}
-                                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer disabled:opacity-50 ${
-                                  prov.enabled ? 'bg-emerald-500' : 'bg-zinc-300 dark:bg-zinc-700'
-                                }`}
-                              >
-                                <span
-                                  className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white transition-transform ${
-                                    prov.enabled ? 'translate-x-4.5' : 'translate-x-1'
-                                  }`}
-                                />
-                              </button>
-                            </div>
-
-                            <div className="flex items-center gap-1.5">
-                              <input
-                                type="password"
-                                autoComplete="off"
-                                value={providerKeyInputs[prov.id] || ''}
-                                onChange={(e) =>
-                                  setProviderKeyInputs((prev) => ({
-                                    ...prev,
-                                    [prov.id]: e.target.value,
-                                  }))
-                                }
-                                placeholder={`Optional ${prov.envVar} override...`}
-                                className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#2A2E37] bg-zinc-50 dark:bg-[#0B0D10] text-[11px] font-mono-dev text-zinc-900 dark:text-zinc-100 focus:outline-none"
-                              />
-                              {(providerKeyInputs[prov.id] || '').trim() && (
-                                <button
-                                  type="button"
-                                  disabled={isBusy}
-                                  onClick={() => void handleSaveProviderKey(prov.id)}
-                                  className="px-2.5 py-1.5 rounded-lg bg-zinc-900 dark:bg-white text-white dark:text-zinc-950 text-[11px] font-medium cursor-pointer disabled:opacity-50"
-                                >
-                                  Save
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() => void handleTestManagedProvider(prov.id)}
-                                className="px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#2A2E37] text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-[#22262E] cursor-pointer disabled:opacity-50 shrink-0"
-                              >
-                                {isBusy ? 'Testing...' : 'Test'}
-                              </button>
-                            </div>
-
-                            <div className="flex items-center justify-between text-[10.5px]">
-                              <span
-                                className={`font-medium ${
-                                  prov.status === 'connected' || prov.status === 'ready'
-                                    ? 'text-emerald-600 dark:text-emerald-400'
-                                    : prov.status === 'failed'
-                                      ? 'text-rose-500'
-                                      : 'text-zinc-400'
-                                }`}
-                              >
-                                {prov.status === 'connected'
-                                  ? `Connected${prov.lastLatencyMs ? ` (${prov.lastLatencyMs}ms)` : ''}`
-                                  : prov.status === 'ready'
-                                    ? 'Ready (.env)'
-                                    : prov.status === 'disabled'
-                                      ? 'Disabled'
-                                      : prov.status === 'failed'
-                                        ? `Failed: ${prov.lastError || 'Check key'}`
-                                        : 'Key not configured'}
-                              </span>
-                              <span className="text-zinc-400">{prov.keySource}</span>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : (
-                    <div className="rounded-xl border border-zinc-200 dark:border-[#2A2E37] p-3.5 space-y-2.5 text-xs">
-                      <div className="flex items-center justify-between">
-                        <p className="font-semibold text-zinc-900 dark:text-white">
-                          Provider Execution Health
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void fetchAiProviders(true).then((list) => setAdminProviders(list))
-                          }
-                          className="text-[11px] text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
-                        >
-                          Refresh
-                        </button>
-                      </div>
-                      <div className="space-y-1.5">
-                        {adminProviders.map((prov) => (
-                          <div
-                            key={prov.id}
-                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-white/[0.03]"
-                          >
-                            <div>
-                              <p className="font-medium text-zinc-800 dark:text-zinc-200">
-                                {prov.label}
-                              </p>
-                              <p className="text-[10.5px] font-mono-dev text-zinc-400">
-                                {prov.model}
-                              </p>
-                            </div>
-                            <span
-                              className={`text-[11px] font-medium ${
-                                prov.configured
-                                  ? 'text-emerald-600 dark:text-emerald-400'
-                                  : 'text-zinc-400'
-                              }`}
-                            >
-                              {prov.status === 'connected'
-                                ? 'Connected'
-                                : prov.status === 'ready'
-                                  ? 'Ready'
-                                  : 'Not configured'}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
+                  })
+                )}
+              </div>
             </div>
 
             <div className="pt-4 mt-4 border-t border-zinc-200 dark:border-[#2A2E37] flex items-center justify-between gap-2">
@@ -4828,11 +4532,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                 type="button"
                 onClick={() => {
                   setAdminDrawerOpen(false);
-                  setActiveTab('settings');
+                  setActiveTab('admin_diagnostics');
                 }}
                 className="px-3.5 py-2 rounded-xl border border-zinc-200 dark:border-[#2A2E37] text-xs font-medium hover:bg-zinc-100 dark:hover:bg-[#1A1D23] cursor-pointer"
               >
-                Open Full Settings
+                Open Technical Diagnostics
               </button>
               <button
                 type="button"

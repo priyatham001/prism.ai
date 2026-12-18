@@ -42,11 +42,18 @@ export function registerGroqRoutes(app: Express, deps: RouteDeps): void {
     const user = res.locals['user'] as PublicUser;
     try {
       const identity = await resolveTeamMemberIdentity(user);
+      if (!identity.isSuperAdmin) {
+        res.status(403).json({
+          error: 'Only Super Admin can access internal provider settings.',
+          code: 'FORBIDDEN_SUPER_ADMIN_ONLY',
+        });
+        return;
+      }
       const settings = await getSanitizedGroqSettings(identity.isSuperAdmin);
       res.json({ ok: true, settings });
     } catch (err) {
       console.error('Fetch Groq settings error:', err);
-      res.status(500).json({ error: 'Unable to load Groq AI settings.' });
+      res.status(500).json({ error: 'Unable to load provider settings.' });
     }
   });
 
@@ -143,6 +150,13 @@ export function registerGroqRoutes(app: Express, deps: RouteDeps): void {
     if (!useSql) await syncWorkspaceFromRemote();
     const user = res.locals['user'] as PublicUser;
     const identity = await resolveTeamMemberIdentity(user);
+    if (!identity.isSuperAdmin) {
+      res.status(403).json({
+        error: 'Direct provider endpoints are restricted to administrators.',
+        code: 'FORBIDDEN_SUPER_ADMIN_ONLY',
+      });
+      return;
+    }
 
     // Per-member rate limit: max 30 requests per minute
     const rateKey = `groq_chat:${identity.memberKey || user.id}`;
