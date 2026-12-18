@@ -69,7 +69,7 @@ const IMPORT_STAGES: Array<{ id: GitHubImportStageId; label: string }> = [
   { id: 'reading_tree', label: 'Reading repository tree' },
   { id: 'downloading_files', label: 'Downloading files' },
   { id: 'building_workspace', label: 'Building workspace structure' },
-  { id: 'preparing_studio', label: 'Preparing PRISM AI Studio' },
+  { id: 'preparing_studio', label: 'Preparing PRISM AI' },
 ];
 
 function formatRelativeDate(iso: string | null | undefined): string {
@@ -550,7 +550,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                 Import Repository from GitHub
               </h2>
               <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                Browse personal & organization repositories, choose a branch, and open the full project in PRISM AI Studio.
+                Browse personal & organization repositories, choose a branch, and open the full project in PRISM AI.
               </p>
             </div>
           </div>
@@ -1361,7 +1361,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                       Select a repository to inspect details
                     </p>
                     <p className="text-[11px] text-zinc-500 max-w-xs">
-                      Choose any personal or organization repository on the left to load its branches, latest commit, and import into PRISM AI Studio.
+                      Choose any personal or organization repository on the left to load its branches, latest commit, and import into PRISM AI.
                     </p>
                   </div>
                 ) : (
@@ -1536,7 +1536,7 @@ export const GitHubImportModal: React.FC<GitHubImportModalProps> = ({
                               <span>Run Multi-Agent Code Review automatically after import</span>
                             </p>
                             <p className="text-zinc-500">
-                              You can also run “Analyze Imported Project” anytime from PRISM AI Studio.
+                              You can also run “Analyze Imported Project” anytime from PRISM AI.
                             </p>
                           </div>
                         </label>

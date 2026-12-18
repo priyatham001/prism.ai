@@ -30,10 +30,8 @@ import type {
   GitHubPushPreflightResponse,
 } from '../../types/contracts';
 import {
-  createGitHubPullRequest,
   fetchGitHubBranches,
   preflightGitHubPush,
-  pushChangesToGitHub,
 } from '../../services/workspaceService';
 import { LineDiffViewer } from './codeSyntax';
 
@@ -263,118 +261,21 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
   };
 
   const handleConfirmPush = async () => {
-    if (!metadata || selectedChanges.length === 0 || !activeTargetBranch || !explicitConfirm) return;
-    setPushing(true);
-    setPushError(null);
-    setPushStageLabel('Scanning changes & verifying branch state...');
-    try {
-      const latestPreflight = await preflightGitHubPush({
-        owner: metadata.owner,
-        repo: metadata.repo,
-        targetBranch: activeTargetBranch,
-        baseBranch: metadata.branch || metadata.defaultBranch,
-        baseCommitSha: metadata.lastSyncedCommitSha || metadata.importedCommitSha,
-        createBranch: branchMode === 'new',
-        files: selectedChanges,
-      });
-      setPreflight(latestPreflight);
-
-      if (!latestPreflight.secretScan.clean) {
-        setPushError(latestPreflight.secretScan.summary);
-        return;
-      }
-      if (!latestPreflight.canPush) {
-        setPushError(
-          latestPreflight.pushPermissionReason ||
-            'You do not have write permission for this target branch.',
-        );
-        return;
-      }
-      if (latestPreflight.conflictDetected) {
-        setPushError(
-          latestPreflight.conflictMessage ||
-            'Push stopped due to branch conflict. Resolve or pick a new branch.',
-        );
-        return;
-      }
-
-      setPushStageLabel(
-        `Creating commit on ${activeTargetBranch} (${selectedChanges.length} file(s))...`,
-      );
-      const res = await pushChangesToGitHub({
-        owner: metadata.owner,
-        repo: metadata.repo,
-        targetBranch: activeTargetBranch,
-        baseBranch: metadata.branch || metadata.defaultBranch,
-        baseCommitSha: metadata.lastSyncedCommitSha || metadata.importedCommitSha,
-        createBranch: branchMode === 'new',
-        commitMessage: commitMessage.trim(),
-        files: selectedChanges,
-        confirmed: true,
-      });
-
-      setPushResult(res);
-      setPrTitle(`PRISM AI: Code review repairs (${res.filesCommittedCount} file${res.filesCommittedCount === 1 ? '' : 's'})`);
-      setPrBody(
-        [
-          '## Summary',
-          `- Committed ${res.filesCommittedCount} repaired/modified file(s) from **PRISM AI Code Studio** (\`${res.shortSha}\`).`,
-          report
-            ? `- Source review: \`${report.sourceLabel}\` (${report.findings.length} detected issue(s)).`
-            : '',
-          '',
-          '### Files Updated',
-          ...selectedChanges.map((c) => `- \`${c.path}\` (+${c.additions} / -${c.deletions})`),
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      );
-      onPushCompleted(
-        res,
-        selectedChanges.map((c) => c.path),
-      );
-    } catch (err) {
-      setPushError(
-        err instanceof Error ? err.message : 'Unable to commit and push changes to GitHub.',
-      );
-    } finally {
-      setPushing(false);
-      setPushStageLabel(null);
-    }
+    // GitHub commit & push mutations are intentionally disabled in local read-only mode.
+    setPushError(
+      'GitHub push is disabled in local read-only mode. Download your repaired project ZIP or inspect the local diffs below.',
+    );
+    return;
   };
 
   const handleCreatePullRequest = async () => {
-    if (!pushResult || creatingPr) return;
-    setCreatingPr(true);
-    setPrError(null);
-    try {
-      const pr = await createGitHubPullRequest({
-        owner: pushResult.owner,
-        repo: pushResult.repo,
-        headBranch: pushResult.branch,
-        baseBranch: pushResult.defaultBranch,
-        title: prTitle.trim() || `PRISM AI repairs (${pushResult.shortSha})`,
-        body: prBody.trim(),
-      });
-      setPrResult(pr);
-    } catch (err) {
-      setPrError(err instanceof Error ? err.message : 'Unable to create Pull Request.');
-    } finally {
-      setCreatingPr(false);
-    }
+    setPrError('Pull Request creation is disabled in local read-only mode.');
+    return;
   };
 
   if (!open) return null;
 
-  const canPushNow =
-    Boolean(metadata) &&
-    selectedChanges.length > 0 &&
-    Boolean(activeTargetBranch) &&
-    Boolean(commitMessage.trim()) &&
-    explicitConfirm &&
-    !preflightLoading &&
-    !pushing &&
-    (preflight ? preflight.canPush && !preflight.conflictDetected && preflight.secretScan.clean : true);
+  const canPushNow = false;
 
   return (
     <div
@@ -421,6 +322,20 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4">
+          <div
+            role="status"
+            className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-4 py-2.5 flex items-start gap-2.5 text-xs text-amber-800 dark:text-amber-200"
+          >
+            <Lock className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-300" />
+            <div>
+              <p className="font-semibold">
+                GitHub Push &amp; Pull Request creation are disabled in local audit mode
+              </p>
+              <p className="opacity-90 mt-0.5">
+                GitHub repository import, branch switching, and outgoing diff previews remain available, while write operations to remote repositories are turned off.
+              </p>
+            </div>
+          </div>
           {!metadata ? (
             <div className="rounded-xl border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0B0E14] p-6 text-center space-y-3">
               <FolderGit2 className="w-8 h-8 mx-auto text-sky-500" />
@@ -857,16 +772,18 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
             </div>
           ) : (
             <>
-              <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-[#D5DCE6] cursor-pointer">
+              <label className="flex items-center gap-2 text-xs text-zinc-500 dark:text-[#8E98A8] cursor-not-allowed">
                 <input
                   type="checkbox"
-                  checked={explicitConfirm}
-                  onChange={(e) => setExplicitConfirm(e.target.checked)}
+                  checked={false}
+                  disabled={true}
+                  onChange={() => {}}
                   className="accent-sky-500"
                 />
                 <span>
-                  I reviewed the diffs and confirm pushing {selectedChanges.length} file(s) to{' '}
-                  <span className="font-mono-dev font-semibold">{activeTargetBranch || '...'}</span>
+                  GitHub push to{' '}
+                  <span className="font-mono-dev font-semibold">{activeTargetBranch || '...'}</span>{' '}
+                  is disabled in local audit mode
                 </span>
               </label>
 
@@ -877,20 +794,16 @@ export const GitHubPushModal: React.FC<GitHubPushModalProps> = ({
                   onClick={onClose}
                   className="px-3.5 py-1.5 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141923] text-xs font-medium text-zinc-800 dark:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#1B212E] cursor-pointer disabled:opacity-45"
                 >
-                  Cancel
+                  Close
                 </button>
                 <button
                   type="button"
                   disabled={!canPushNow}
-                  onClick={() => void handleConfirmPush()}
-                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-semibold hover:opacity-90 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                  aria-disabled="true"
+                  className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-semibold opacity-45 cursor-not-allowed"
                 >
-                  {pushing ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <UploadCloud className="w-3.5 h-3.5" />
-                  )}
-                  <span>{pushing ? 'Pushing...' : 'Confirm & Push to GitHub'}</span>
+                  <UploadCloud className="w-3.5 h-3.5" />
+                  <span>GitHub Push Disabled</span>
                 </button>
               </div>
             </>

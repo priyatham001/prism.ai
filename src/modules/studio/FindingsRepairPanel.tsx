@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertOctagon,
   AlertTriangle,
   Check,
   ChevronDown,
@@ -139,6 +140,16 @@ const SEVERITY_DOT: Record<CodeFindingSeverity, string> = {
   high: 'bg-orange-500',
   medium: 'bg-amber-400',
   low: 'bg-sky-500',
+};
+
+const SEVERITY_ICON: Record<
+  CodeFindingSeverity,
+  React.ComponentType<{ className?: string }>
+> = {
+  critical: AlertOctagon,
+  high: AlertTriangle,
+  medium: ShieldAlert,
+  low: Info,
 };
 
 function normalizeConfidencePct(score?: number, fallback?: 'high' | 'medium' | 'low'): number {
@@ -619,10 +630,12 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               {githubMeta?.pullNumber && onPublishPrReview && report.findings.length > 0 && (
                 <button
                   type="button"
-                  onClick={() => setPrDrawerOpen((v) => !v)}
-                  className="text-[10.5px] font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+                  disabled={true}
+                  aria-disabled="true"
+                  title="Publishing PR review comments to GitHub is disabled in local read-only audit mode"
+                  className="text-[10.5px] font-medium text-zinc-400 dark:text-[#6E788A] cursor-not-allowed"
                 >
-                  Publish PR #{githubMeta.pullNumber}
+                  PR #{githubMeta.pullNumber} Write Disabled
                 </button>
               )}
             </div>
@@ -638,10 +651,10 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
           )}
 
           {prDrawerOpen && githubMeta?.pullNumber && onPublishPrReview && (
-            <div className="px-3.5 py-2 border-b border-sky-500/25 bg-sky-500/[0.06] space-y-1.5 text-[11px] shrink-0">
-              <div className="flex items-center justify-between">
+            <div className="px-3.5 py-2 border-b border-amber-500/25 bg-amber-500/[0.06] space-y-1.5 text-[11px] shrink-0">
+              <div className="flex items-center justify-between gap-2">
                 <span className="font-semibold text-zinc-900 dark:text-[#F4F6F8]">
-                  Publish Review to {githubMeta.owner}/{githubMeta.repo} #{githubMeta.pullNumber}
+                  PR #{githubMeta.pullNumber} Review Publishing Disabled
                 </span>
                 <button
                   type="button"
@@ -651,53 +664,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                   Close
                 </button>
               </div>
-              <div className="flex items-center gap-1.5">
-                <input
-                  type="password"
-                  value={prToken}
-                  onChange={(e) => setPrToken(e.target.value)}
-                  placeholder="Optional GitHub PAT (if not set on server)"
-                  className="flex-1 min-w-0 px-2 py-1 rounded border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#0B0E14] font-mono-dev text-[11px]"
-                />
-                <button
-                  type="button"
-                  disabled={prPublishing}
-                  onClick={async () => {
-                    if (prPublishing) return;
-                    setPrPublishing(true);
-                    setPrPublishError(null);
-                    setPrPublishResult(null);
-                    try {
-                      const chosen = filteredFindings.slice(0, 25).map((f) => ({
-                        findingId: f.id,
-                        filePath: f.filePath,
-                        line: f.startLine,
-                        body: `**[${f.severity.toUpperCase()}] ${f.title}**\n\n${f.explanation || f.description}\n\n**Recommendation:** ${f.recommendation}`,
-                      }));
-                      const res = await onPublishPrReview({
-                        repository: `${githubMeta.owner}/${githubMeta.repo}`,
-                        pullNumber: githubMeta.pullNumber!,
-                        summaryBody:
-                          report.aiSummary ||
-                          `PRISM AI Review: ${metrics.totalUnresolved} active finding(s).`,
-                        comments: chosen,
-                        humanApproved: true,
-                        token: prToken.trim() || undefined,
-                      });
-                      setPrPublishResult(res);
-                    } catch (err) {
-                      setPrPublishError(err instanceof Error ? err.message : 'Unable to publish PR comments.');
-                    } finally {
-                      setPrPublishing(false);
-                    }
-                  }}
-                  className="px-2.5 py-1 rounded bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] font-medium cursor-pointer disabled:opacity-50"
-                >
-                  {prPublishing ? 'Posting...' : 'Confirm & Post'}
-                </button>
-              </div>
-              {prPublishError && <p className="text-rose-500">{prPublishError}</p>}
-              {prPublishResult && <p className="text-emerald-500">{prPublishResult.message}</p>}
+              <p className="text-amber-800 dark:text-amber-200">
+                GitHub PR comment publishing is turned off in local audit mode. You can still inspect all PR files and export Markdown or PDF reports.
+              </p>
             </div>
           )}
 
@@ -840,12 +809,13 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
               SEVERITY_ORDER.map((sev) => {
                 const groupItems = groupedBySeverity[sev];
                 if (groupItems.length === 0) return null;
+                const SevIcon = SEVERITY_ICON[sev];
 
                 return (
                   <div key={sev} className="border-b border-zinc-200/80 dark:border-[#242A34] last:border-b-0">
                     <div className="sticky top-0 z-10 px-3.5 py-1.5 bg-zinc-100/95 dark:bg-[#131822]/95 backdrop-blur-xs border-b border-zinc-200/70 dark:border-[#242A34] flex items-center justify-between text-[10.5px] font-semibold uppercase tracking-wider">
                       <span className={`inline-flex items-center gap-1.5 ${SEVERITY_TEXT[sev]}`}>
-                        <span className={`w-2 h-2 rounded-full ${SEVERITY_DOT[sev]}`} />
+                        <SevIcon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
                         <span>{sev}</span>
                       </span>
                       <span className="text-zinc-500 dark:text-[#8E98A8] tabular-nums">
@@ -906,6 +876,12 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                     {finding.title}
                                   </p>
                                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
+                                    <span
+                                      className={`inline-flex items-center gap-1 px-1.5 py-0.2 rounded border text-[9.5px] font-semibold uppercase tracking-wide ${SEVERITY_SURFACE[finding.severity]}`}
+                                    >
+                                      <SevIcon className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                                      <span>{finding.severity}</span>
+                                    </span>
                                     <span className="font-mono-dev text-zinc-700 dark:text-[#B9C2D0] truncate max-w-[200px]">
                                       {finding.filePath}:{finding.startLine}
                                     </span>

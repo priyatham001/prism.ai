@@ -414,7 +414,7 @@ export const InitialWorkspaceHero: React.FC<InitialWorkspaceHeroProps> = ({
               <div className="mb-3 rounded-xl border border-dashed border-[#35CFFF]/60 bg-sky-500/[0.09] px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-sky-700 dark:text-[#35CFFF] transition-all">
                 <span className="inline-flex items-center gap-2 font-medium">
                   <Upload className="w-4 h-4 shrink-0" strokeWidth={1.75} />
-                  <span>Drop source files, folders, or .zip archives to open in PRISM AI Studio</span>
+                  <span>Drop source files, folders, or .zip archives to open in PRISM AI</span>
                 </span>
               </div>
             )}

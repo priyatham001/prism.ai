@@ -407,7 +407,7 @@ export function createAuthApp(): Express {
       res.status(410).json({
         code: 'GITHUB_LOGIN_DISABLED',
         error:
-          'GitHub account sign-in is disabled. Sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+          'GitHub account sign-in is disabled. Sign in with Google or Email, then connect GitHub inside PRISM AI.',
       });
       return;
     }
@@ -465,7 +465,7 @@ export function createAuthApp(): Express {
           renderOAuthCallbackHtml(
             false,
             'google',
-            'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+            'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI.',
           ),
         );
       return;
@@ -1146,7 +1146,7 @@ export function createAuthApp(): Express {
     if (signInProvider === 'github.com') {
       res.status(401).json({
         error:
-          'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio.',
+          'GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI.',
       });
       return;
     }

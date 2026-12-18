@@ -1003,7 +1003,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                       isLight ? 'text-slate-500' : 'text-slate-400'
                     }`}
                   >
-                    Studio Workspace
+                    Intelligent Workspace
                   </span>
                 </div>
               </div>
@@ -1426,7 +1426,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
                             isLight ? 'text-slate-600' : 'text-slate-300/85'
                           }`}
                         >
-                          Start your journey with PRISM AI Studio.
+                          Start your journey with PRISM AI.
                         </p>
                       </div>
 
@@ -2014,7 +2014,7 @@ export const AuthPage: React.FC<AuthPageProps> = ({
             isLight ? 'text-slate-600' : 'text-zinc-500'
           }`}
         >
-          <span>PRISM AI Studio</span>
+          <span>PRISM AI</span>
           {onReplayIntro && (
             <button
               type="button"

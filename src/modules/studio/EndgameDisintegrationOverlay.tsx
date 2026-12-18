@@ -697,32 +697,31 @@ export const EndgameDisintegrationOverlay: React.FC<EndgameDisintegrationOverlay
       const t = (now - startTime) / 1000;
       const curSession = sessionRef.current;
 
-      // Exact slow-motion cinematic timeline (overlapping smooth stages):
-      // 0.0s -> 2.0s   : Object appearance at moderate scale (~46% of peak)
-      // 1.8s -> 5.2s   : Dramatic enlargement toward camera (peak = 38-45% central height)
-      // 5.0s -> 7.0s   : Enlarged object holds while glowing cracks ignite along edge
-      // 6.8s -> 8.8s   : Initial edge dust detachment
-      // 8.4s -> 15.8s  : Full slow-motion silhouette disintegration into star-dust
-      // 15.5s -> 18.6s : Deep 3D floating star-dust field
-      // 18.3s -> 20.3s : Particle convergence into digital streams & fade reveal of existing UI
-      const appearAlpha = easeOutCubic(t / 1.15);
-      const zoomProgress = easeInOutCubic((t - 1.8) / 3.4);
-      const crackProgress = Math.max(0, Math.min(1, (t - 5.0) / 2.2));
+      // Crisp ~8s cosmic disintegration timeline (overlapping smooth stages):
+      // 0.0s -> 0.8s  : Object appearance at moderate scale (~48% of peak)
+      // 0.7s -> 2.1s  : Dramatic enlargement toward camera (peak = 38-45% central height)
+      // 2.0s -> 3.0s  : Enlarged object holds while glowing cracks ignite along edge
+      // 2.8s -> 5.6s  : Full silhouette disintegration into 3D floating star-dust
+      // 5.6s -> 6.8s  : Deep 3D floating star-dust field
+      // 6.7s -> 7.95s : Particle convergence into digital streams & fade reveal of workspace
+      const appearAlpha = easeOutCubic(t / 0.75);
+      const zoomProgress = easeInOutCubic((t - 0.7) / 1.4);
+      const crackProgress = Math.max(0, Math.min(1, (t - 2.0) / 1.0));
 
-      // Smooth non-linear disintegration curve: gentle start (6.8s–8.8s), sweeping full dissolve (8.8s–15.8s)
+      // Smooth non-linear disintegration curve: gentle edge start (2.8s–3.7s), sweeping dissolve (3.6s–5.6s)
       let disint = 0;
-      if (t >= 6.8) {
-        const initialPhase = Math.max(0, Math.min(1, (t - 6.8) / 2.0));
-        const mainSweep = Math.max(0, Math.min(1, (t - 8.6) / 7.2));
+      if (t >= 2.8) {
+        const initialPhase = Math.max(0, Math.min(1, (t - 2.8) / 0.9));
+        const mainSweep = Math.max(0, Math.min(1, (t - 3.6) / 2.0));
         disint = Math.min(
           1,
-          easeInOutCubic(initialPhase) * 0.14 + easeInOutCubic(mainSweep) * 0.86,
+          easeInOutCubic(initialPhase) * 0.16 + easeInOutCubic(mainSweep) * 0.84,
         );
       }
 
-      const transitionProgress = Math.max(0, Math.min(1, (t - 18.3) / 2.0));
+      const transitionProgress = Math.max(0, Math.min(1, (t - 6.7) / 1.25));
 
-      if (t >= 20.35 && !finishedTransition) {
+      if (t >= 7.95 && !finishedTransition && curSession.stagePhase !== 'error') {
         finishedTransition = true;
         onEnterRef.current();
         return;
@@ -736,7 +735,7 @@ export const EndgameDisintegrationOverlay: React.FC<EndgameDisintegrationOverlay
       } else if (disint >= 0.995) {
         setCaption(
           curSession.stagePhase === 'completed'
-            ? 'Analysis ready · Transitioning to PRISM Studio'
+            ? 'Analysis ready · Transitioning to PRISM AI'
             : 'Streaming cosmic code telemetry into analysis agents',
         );
       } else if (disint > 0.02) {
@@ -1159,7 +1158,7 @@ export const EndgameDisintegrationOverlay: React.FC<EndgameDisintegrationOverlay
                 onClick={onEnterWorkspace}
                 className="px-2.5 py-1 rounded-lg bg-rose-500/25 hover:bg-rose-500/40 text-white font-medium shrink-0 cursor-pointer"
               >
-                Open Studio
+                Open Workspace
               </button>
             )}
           </div>

@@ -749,10 +749,10 @@ export const HelpModal: React.FC<HelpModalProps> = ({ open, onClose }) => {
           <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#111419] p-3 space-y-1">
             <p className="font-semibold text-zinc-900 dark:text-[#F4F6F8] flex items-center gap-1.5">
               <Mic className="w-3.5 h-3.5 text-emerald-400" />
-              <span>Voice Dictation &amp; Hands-Free Mode</span>
+              <span>Voice Chat &amp; Hands-Free Mode</span>
             </p>
             <p>
-              Use the microphone button in any composer for live transcription with real Web Audio level metering, or launch Voice Mode for spoken Q&amp;A with Pause/Resume and configurable speed and voice selection in Settings.
+              Launch Voice Chat from the Overview header for spoken Q&amp;A with live audio metering, Pause/Resume, and configurable speech speed and voice selection in Settings.
             </p>
           </div>
 

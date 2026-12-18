@@ -3,6 +3,7 @@ import {
   Archive,
   Check,
   ChevronDown,
+  ChevronRight,
   ClipboardPaste,
   Code2,
   Download,
@@ -47,6 +48,7 @@ import { AgentDetailModal } from './AgentDetailModal';
 import { AgentIntelligenceBoard, type PrimaryAgentId } from './AgentIntelligenceBoard';
 import { AnalysisProgressWidget } from './AnalysisProgressWidget';
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
+import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
 import { FindingsRepairPanel } from './FindingsRepairPanel';
 import { FixAllPreviewModal } from './FixAllPreviewModal';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
@@ -56,7 +58,7 @@ import {
   formatRepairOutcomeLabel,
   getEffectiveRepairStatus,
 } from './repairUtils';
-import type { EndgameVisualSession } from './uploadMetadata';
+import { extractRealProjectStructure, type EndgameVisualSession } from './uploadMetadata';
 import type {
   UploadNoticeState,
   UploadProgressState,
@@ -357,6 +359,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [prSubmittedNotice, setPrSubmittedNotice] = useState<string | null>(null);
   const [compareModalOpen, setCompareModalOpen] = useState(false);
   const [constellationOpen, setConstellationOpen] = useState(false);
+  const [contextPanelOpen, setContextPanelOpen] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'editor' | 'findings'>('editor');
   const [editorSplitPct, setEditorSplitPct] = useState(60);
@@ -457,6 +460,28 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     () => computeRepairDashboardMetrics(report, fixLedger, repairedFilePaths, files),
     [files, fixLedger, repairedFilePaths, report],
   );
+
+  const projectStructure = useMemo(() => extractRealProjectStructure(files), [files]);
+
+  const languageSummary = useMemo(() => {
+    const counts = new Map<string, { fileCount: number; findingCount: number }>();
+    const findingsByPath = new Map<string, number>();
+    for (const f of report?.findings || []) {
+      if (!verifiedFixedIds.has(f.id)) {
+        findingsByPath.set(f.filePath, (findingsByPath.get(f.filePath) || 0) + 1);
+      }
+    }
+    for (const file of files) {
+      const lang = (file.language || 'text').trim() || 'text';
+      const prev = counts.get(lang) || { fileCount: 0, findingCount: 0 };
+      prev.fileCount += 1;
+      prev.findingCount += findingsByPath.get(file.path) || 0;
+      counts.set(lang, prev);
+    }
+    return Array.from(counts.entries())
+      .map(([language, stats]) => ({ language, ...stats }))
+      .sort((a, b) => b.fileCount - a.fileCount || b.findingCount - a.findingCount);
+  }, [files, report?.findings, verifiedFixedIds]);
 
   const activeRepairedFile = files.find((f) => f.path === activeFilePath) || null;
   const activeOriginalFile = originalFiles.find((f) => f.path === activeFilePath) || null;
@@ -587,6 +612,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           ? { label: 'Completed', tone: 'text-emerald-600 dark:text-emerald-300 border-emerald-500/30 bg-emerald-500/10' }
           : { label: 'Ready', tone: 'text-zinc-600 dark:text-[#9BA4B0] border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#141821]' };
 
+  const isVisualOverlayActive = Boolean(visualSession?.active);
+
   const progressWidget = (
     <AnalysisProgressWidget
       visualSession={visualSession}
@@ -625,7 +652,14 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             onSubmitPromptOrCode={(text, mode) => onSubmitInitialPrompt?.(text, mode)}
           />
         </section>
-        {progressWidget}
+        {isVisualOverlayActive && visualSession && (
+          <EndgameDisintegrationOverlay
+            session={visualSession}
+            onCancel={() => onCancelVisualSession?.()}
+            onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
+          />
+        )}
+        {!isVisualOverlayActive && progressWidget}
       </div>
     );
   }
@@ -808,24 +842,13 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               <button
                 type="button"
                 data-testid="github-push-toolbar-btn"
-                onClick={onOpenGitHubPush}
-                disabled={Boolean(githubMeta) && pushableChangesCount === 0}
-                title={
-                  !githubMeta
-                    ? 'Connect or import a GitHub repository to push changes'
-                    : pushableChangesCount === 0
-                      ? 'Apply approved repairs or edit files to enable GitHub push'
-                      : `Review & push ${pushableChangesCount} modified file(s) to ${githubMeta.owner}/${githubMeta.repo}`
-                }
-                className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-1 rounded-lg border border-sky-500/35 bg-sky-500/10 hover:bg-sky-500/20 text-xs font-medium text-sky-700 dark:text-sky-300 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
+                disabled={true}
+                aria-disabled="true"
+                title="GitHub push is disabled in local audit mode (read-only GitHub import and branch sync remain active)"
+                className="inline-flex items-center gap-1.5 min-h-[32px] px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-100/70 dark:bg-[#141923]/70 text-xs font-medium text-zinc-400 dark:text-[#6B7688] opacity-65 cursor-not-allowed"
               >
                 <UploadCloud className="w-3.5 h-3.5" />
-                <span className="hidden md:inline">GitHub Push</span>
-                {githubMeta && pushableChangesCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded bg-sky-500/20 text-[10px] font-mono-dev tabular-nums">
-                    {pushableChangesCount}
-                  </span>
-                )}
+                <span className="hidden md:inline">GitHub Push (Disabled)</span>
               </button>
             )}
 
@@ -1050,6 +1073,122 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           onSelectAgent={(id) => setSelectedAgentId(id)}
           onCancelAnalysis={onCancelVisualSession}
         />
+
+        {/* Language & Repository Context Strip (Real Detected Languages + Context Edges) */}
+        <div
+          data-testid="language-context-strip"
+          className="px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-white/80 dark:bg-[#0D1118] shrink-0"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0 text-zinc-600 dark:text-[#9BA4B0]">
+              <span className="font-semibold text-zinc-800 dark:text-[#E5E9F0] uppercase tracking-wider text-[10px]">
+                Languages
+              </span>
+              {languageSummary.slice(0, 5).map((item) => (
+                <span
+                  key={item.language}
+                  className="inline-flex items-center gap-1 font-mono-dev text-[11px] text-zinc-800 dark:text-[#D5DCE6] tabular-nums"
+                >
+                  <span className="capitalize font-sans font-medium">{item.language}</span>
+                  <span className="text-zinc-400 dark:text-[#6E788A]">·</span>
+                  <span>{item.fileCount}</span>
+                  {item.findingCount > 0 && (
+                    <span className="text-amber-600 dark:text-amber-300">
+                      ({item.findingCount} {item.findingCount === 1 ? 'issue' : 'issues'})
+                    </span>
+                  )}
+                </span>
+              ))}
+              {languageSummary.length > 5 && (
+                <span className="text-[10.5px] text-zinc-400">
+                  +{languageSummary.length - 5} more
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3 shrink-0 tabular-nums text-[11px] text-zinc-500 dark:text-[#8E98A8]">
+              <span className="hidden sm:inline">
+                {projectStructure.folders.length}{' '}
+                {projectStructure.folders.length === 1 ? 'folder' : 'folders'} ·{' '}
+                {report?.contextSummary
+                  ? `${report.contextSummary.dependencyEdgesCount} edges · ${report.contextSummary.symbolsIndexedCount} symbols`
+                  : `${projectStructure.edges.length} module links`}
+              </span>
+              <button
+                type="button"
+                aria-expanded={contextPanelOpen}
+                onClick={() => setContextPanelOpen((v) => !v)}
+                className="inline-flex items-center gap-1 font-medium text-sky-600 dark:text-sky-400 hover:underline cursor-pointer"
+              >
+                {contextPanelOpen ? (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronRight className="w-3.5 h-3.5" />
+                )}
+                <span>{contextPanelOpen ? 'Hide Context' : 'Context Graph'}</span>
+              </button>
+            </div>
+          </div>
+
+          {contextPanelOpen && (
+            <div className="mt-2 pt-2 border-t border-zinc-200/70 dark:border-[#242A34] grid grid-cols-1 lg:grid-cols-2 gap-3 text-[11px]">
+              <div className="space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                  Detected Languages &amp; Active Findings
+                </p>
+                <div className="flex flex-wrap gap-1.5">
+                  {languageSummary.map((item) => (
+                    <span
+                      key={item.language}
+                      className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-zinc-800 dark:text-[#E5E9F0] tabular-nums"
+                    >
+                      <span className="font-medium capitalize">{item.language}</span>
+                      <span className="text-zinc-500 dark:text-[#8E98A8]">
+                        {item.fileCount} {item.fileCount === 1 ? 'file' : 'files'}
+                      </span>
+                      {item.findingCount > 0 && (
+                        <span className="text-amber-600 dark:text-amber-300 font-medium">
+                          · {item.findingCount} active
+                        </span>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
+                  Real Project Imports &amp; Module Links ({projectStructure.edges.length})
+                </p>
+                {projectStructure.edges.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto">
+                    {projectStructure.edges.slice(0, 8).map((edge) => (
+                      <button
+                        key={`${edge.fromPath}->${edge.toPath}`}
+                        type="button"
+                        onClick={() => onSelectTab(edge.toPath)}
+                        title={`Open ${edge.toPath}`}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] hover:border-sky-500/45 text-[10.5px] font-mono-dev text-zinc-700 dark:text-[#C8D0DC] cursor-pointer"
+                      >
+                        <span className="truncate max-w-[110px]">
+                          {edge.fromPath.split('/').pop()}
+                        </span>
+                        <span className="text-sky-500">→</span>
+                        <span className="truncate max-w-[110px]">
+                          {edge.toPath.split('/').pop()}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-zinc-500 dark:text-[#8E98A8]">
+                    Standalone files loaded ({projectStructure.nodes.length} indexed).
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
 
         {/* B. COMPACT ANALYSIS OVERVIEW — 5 SEVERITY SUMMARY CARDS */}
         <div className="px-3.5 py-2.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#0B0E14] shrink-0">
@@ -1630,7 +1769,14 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           }}
         />
       </section>
-      {progressWidget}
+      {isVisualOverlayActive && visualSession && (
+        <EndgameDisintegrationOverlay
+          session={visualSession}
+          onCancel={() => onCancelVisualSession?.()}
+          onEnterWorkspace={() => onEnterWorkspaceFromVisual?.()}
+        />
+      )}
+      {!isVisualOverlayActive && progressWidget}
     </div>
   );
 };

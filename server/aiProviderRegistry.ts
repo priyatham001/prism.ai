@@ -556,7 +556,7 @@ export async function testManagedProviderConnection(
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${apiKey}`,
-        ...(id === 'openrouter' ? { 'X-Title': 'PRISM AI Studio' } : {}),
+        ...(id === 'openrouter' ? { 'X-Title': 'PRISM AI' } : {}),
       },
       body: JSON.stringify({
         model: runtime.model,

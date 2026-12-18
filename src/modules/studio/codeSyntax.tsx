@@ -608,7 +608,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
           {/* Line numbers gutter during editing */}
           <div
             aria-hidden="true"
-            className="w-12 py-4 pr-2.5 text-right select-none font-mono-dev text-[11px] leading-6 text-zinc-400 dark:text-zinc-600 bg-zinc-50/70 dark:bg-[#111419] border-r border-zinc-200/70 dark:border-[#272D36] overflow-hidden shrink-0"
+            className="w-12 py-4 pr-2.5 text-right select-none font-mono-dev text-xs leading-6 text-zinc-400 dark:text-zinc-600 bg-zinc-50/70 dark:bg-[#111419] border-r border-zinc-200/70 dark:border-[#272D36] overflow-hidden shrink-0"
           >
             {lines.map((_, i) => (
               <div key={i + 1}>{i + 1}</div>
@@ -619,11 +619,11 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
             onChange={(e) => onChangeContent(e.target.value)}
             spellCheck={false}
             aria-label={`Edit ${file.path}`}
-            className="flex-1 w-full h-full p-4 bg-transparent font-mono-dev text-[12.5px] leading-6 text-zinc-900 dark:text-[#F4F6F8] resize-none focus:outline-none overflow-auto"
+            className="flex-1 w-full h-full p-4 bg-transparent font-mono-dev text-[13.5px] leading-6 text-zinc-900 dark:text-[#F4F6F8] resize-none focus:outline-none overflow-auto"
           />
         </div>
       ) : (
-        <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#0B0D10] font-mono-dev text-[12.5px] leading-6 py-2">
+        <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#0B0D10] font-mono-dev text-[13.5px] leading-6 py-2">
           {lines.map((rawLine, idx) => {
             const lineNum = idx + 1;
             if (hiddenLines.has(lineNum)) return null;
@@ -661,7 +661,7 @@ export const CodeEditorCanvas: React.FC<CodeEditorCanvasProps> = ({
                   topFinding ? 'cursor-pointer' : ''
                 }`}
               >
-                <span className="w-9 sm:w-11 pr-2 text-right select-none text-[11px] text-zinc-400 dark:text-zinc-600 tabular-nums shrink-0">
+                <span className="w-10 sm:w-12 pr-2.5 text-right select-none text-xs leading-6 text-zinc-400 dark:text-zinc-600 tabular-nums shrink-0">
                   {lineNum}
                 </span>
 

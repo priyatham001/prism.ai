@@ -134,6 +134,7 @@ import {
   downloadProjectArchiveZip,
   downloadSingleCodeFile,
   extractFilesFromZipDetailed,
+  inferClientLanguage,
   readUploadedSourceFilesDetailed,
 } from '../studio/ImportModals';
 import { LivingConstellationBackdrop } from '../constellation/LivingConstellationCanvas';
@@ -208,7 +209,7 @@ function groupConversationsByRecency(conversations: AiConversation[]): Array<{
 }
 
 const SECTION_TITLES: Record<ActiveTab, string> = {
-  workspace: 'PRISM AI Studio',
+  workspace: 'PRISM AI',
   home: 'Overview',
   projects: 'Projects',
   repository: 'Repository',
@@ -1360,7 +1361,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     setUploadNotice({
       tone: 'success',
       title: `Saved ${shortName}`,
-      detail: 'Workspace changes saved in PRISM AI Studio.',
+      detail: 'Workspace changes saved in PRISM AI.',
     });
   }, []);
 
@@ -1374,7 +1375,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setUploadNotice({
         tone: 'success',
         title: `Saved ${prev.length} modified file(s)`,
-        detail: 'All open edits saved in PRISM AI Studio.',
+        detail: 'All open edits saved in PRISM AI.',
       });
       return [];
     });
@@ -1486,7 +1487,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           nextList.push({
             path: newPath,
             name,
-            language: 'text',
+            language: inferClientLanguage(newPath),
             size: content.length,
             content,
             changed: false,
@@ -2904,11 +2905,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             setActiveTab('workspace');
             if (compact) hideRailTooltip();
           }}
-          onMouseEnter={(e) => showRailTooltip(e, 'PRISM AI Studio', compact)}
+          onMouseEnter={(e) => showRailTooltip(e, 'PRISM AI', compact)}
           onMouseLeave={hideRailTooltip}
-          onFocus={(e) => showRailTooltip(e, 'PRISM AI Studio', compact)}
+          onFocus={(e) => showRailTooltip(e, 'PRISM AI', compact)}
           onBlur={hideRailTooltip}
-          aria-label="PRISM AI Studio"
+          aria-label="PRISM AI"
           className={`flex items-center rounded-lg hover:bg-zinc-200/60 dark:hover:bg-white/[0.06] transition-colors cursor-pointer ${
             compact ? 'p-1.5 justify-center' : 'gap-2 px-1.5 py-1'
           }`}
@@ -3006,7 +3007,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               aria-label="Select workspace project"
               className="flex-1 min-w-0 px-2.5 py-1.5 rounded-xl border border-zinc-200 dark:border-white/[0.09] bg-white dark:bg-[#141821] text-xs font-medium text-zinc-900 dark:text-[#F4F6F8] focus:outline-none truncate"
             >
-              <option value="">Active Studio Workspace</option>
+              <option value="">Active Workspace</option>
               {projects.map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -3804,7 +3805,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   onClick={() => setModelMenuOpen((prev) => !prev)}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl hover:bg-zinc-100 dark:hover:bg-white/[0.07] text-[14px] font-semibold text-zinc-900 dark:text-zinc-100 transition-colors cursor-pointer"
                 >
-                  <span>PRISM AI Studio</span>
+                  <span>PRISM AI</span>
                   <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
                     {speed === 'fast' ? 'Fast' : 'Deep'}
                   </span>
@@ -4074,6 +4075,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   user={user}
                   summary={summary}
                   loading={loading}
+                  sourceLabel={sourceLabel}
+                  githubMeta={githubMeta}
+                  codeFiles={codeFiles}
+                  codeReport={codeReport}
                   onStartQuickPrompt={handleQuickPrompt}
                   onOpenVoiceMode={handleOpenVoiceMode}
                   onOpenConversation={handleOpenConversation}

@@ -1954,11 +1954,11 @@ export async function streamImportGitHubRepository(params: {
     importWarnings,
   };
 
-  // Stage 7: Preparing PRISM AI Studio
+  // Stage 7: Preparing PRISM AI
   emitProgress(
     'preparing_studio',
     7,
-    'Preparing PRISM AI Studio',
+    'Preparing PRISM AI',
     `Ready with ${importedFiles.length} files from ${metadata.owner}/${metadata.repo}@${branch}.`,
   );
 
@@ -1967,7 +1967,7 @@ export async function streamImportGitHubRepository(params: {
     stage: 'preparing_studio',
     stageIndex: 7,
     totalStages: 7,
-    label: 'Preparing PRISM AI Studio',
+    label: 'Preparing PRISM AI',
     detail: `Imported ${importedFiles.length} files across ${foldersCreated} folders.`,
     filesDiscovered,
     filesDownloaded,

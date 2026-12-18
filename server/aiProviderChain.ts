@@ -41,7 +41,7 @@ const SINGLE_PROVIDER_TIMEOUT_MS = IS_VERCEL_SERVERLESS ? 18_000 : 30_000;
 
 const MODE_SYSTEM_INSTRUCTIONS: Record<AiWorkspaceMode, string> = {
   general:
-    'You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI Studio. Answer directly and accurately in Markdown.',
+    'You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI. Answer directly and accurately in Markdown.',
   code:
     'You are PRISM AI in Code Review & Engineering mode. Give exact, production-safe code fixes and concise explanations using labeled Markdown code fences.',
   writing:
@@ -226,7 +226,7 @@ async function callSingleProvider(params: {
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${runtime.apiKey}`,
-        ...(params.providerId === 'openrouter' ? { 'X-Title': 'PRISM AI Studio' } : {}),
+        ...(params.providerId === 'openrouter' ? { 'X-Title': 'PRISM AI' } : {}),
       },
       body: JSON.stringify({
         model: runtime.model,

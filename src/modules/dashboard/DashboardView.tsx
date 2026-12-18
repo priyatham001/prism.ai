@@ -1,18 +1,25 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   ArrowRight,
   AudioLines,
   Bookmark,
+  Code2,
+  FolderGit2,
   FolderKanban,
+  GitBranch,
   MessageSquare,
   Plus,
   Send,
+  ShieldAlert,
   Sparkles,
 } from 'lucide-react';
 import type {
   AiWorkspaceMode,
   AuthUser,
+  CodeProjectFile,
+  CodeReviewReport,
   DashboardSummary,
+  GitHubImportMetadata,
 } from '../../types/contracts';
 import { formatRelativeDate } from '../../services/workspaceService';
 
@@ -20,6 +27,10 @@ interface DashboardViewProps {
   user: AuthUser;
   summary: DashboardSummary | null;
   loading: boolean;
+  sourceLabel?: string;
+  githubMeta?: GitHubImportMetadata | null;
+  codeFiles?: CodeProjectFile[];
+  codeReport?: CodeReviewReport | null;
   onStartQuickPrompt: (prompt: string, mode: AiWorkspaceMode) => void;
   onOpenVoiceMode: () => void;
   onOpenConversation: (conversationId: string) => void;
@@ -56,6 +67,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   user,
   summary,
   loading,
+  sourceLabel = '',
+  githubMeta = null,
+  codeFiles = [],
+  codeReport = null,
   onStartQuickPrompt,
   onOpenVoiceMode,
   onOpenConversation,
@@ -64,6 +79,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 }) => {
   const [quickPrompt, setQuickPrompt] = useState('');
   const [quickMode, setQuickMode] = useState<AiWorkspaceMode>('general');
+
+  const codebaseTelemetry = useMemo(() => {
+    const folders = new Set<string>();
+    const langMap = new Map<string, number>();
+    for (const file of codeFiles) {
+      if (file.path.includes('/')) {
+        folders.add(file.path.slice(0, file.path.lastIndexOf('/')));
+      }
+      const lang = (file.language || 'text').trim() || 'text';
+      langMap.set(lang, (langMap.get(lang) || 0) + 1);
+    }
+    const languages = Array.from(langMap.entries())
+      .map(([language, count]) => ({ language, count }))
+      .sort((a, b) => b.count - a.count);
+    return {
+      fileCount: codeFiles.length,
+      folderCount: folders.size,
+      languages,
+    };
+  }, [codeFiles]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -210,6 +245,111 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             onClick={() => onNavigate('saved')}
           />
         </div>
+      </section>
+
+      {/* Active Repository & Codebase Overview */}
+      <section
+        aria-label="Active repository and codebase overview"
+        data-testid="dashboard-repository-overview"
+        className="rounded-2xl border border-zinc-200/90 dark:border-white/[0.08] bg-white dark:bg-[#111216] p-5 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl border border-sky-500/25 bg-sky-500/10 flex items-center justify-center text-sky-600 dark:text-sky-400 shrink-0">
+              {githubMeta ? (
+                <FolderGit2 className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Code2 className="w-4 h-4" aria-hidden="true" />
+              )}
+            </div>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                  {codebaseTelemetry.fileCount > 0
+                    ? sourceLabel || (githubMeta ? `${githubMeta.owner}/${githubMeta.repo}` : 'Active Codebase')
+                    : 'No Active Repository Loaded'}
+                </h2>
+                {githubMeta?.branch && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-zinc-200 dark:border-white/[0.1] bg-zinc-50 dark:bg-white/[0.04] text-[11px] font-mono-dev text-zinc-700 dark:text-zinc-300">
+                    <GitBranch className="w-3 h-3 text-sky-500" aria-hidden="true" />
+                    <span>{githubMeta.branch}</span>
+                    {githubMeta.pullNumber ? ` · PR #${githubMeta.pullNumber}` : ''}
+                  </span>
+                )}
+              </div>
+              <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400 tabular-nums">
+                {codebaseTelemetry.fileCount > 0
+                  ? `${codebaseTelemetry.fileCount} source ${codebaseTelemetry.fileCount === 1 ? 'file' : 'files'} across ${codebaseTelemetry.folderCount} ${codebaseTelemetry.folderCount === 1 ? 'folder' : 'folders'}${
+                      codeReport?.analyzedAt
+                        ? ` · Last review ${formatRelativeDate(codeReport.analyzedAt)}`
+                        : ' · Ready for multi-agent review'
+                    }`
+                  : 'Import a GitHub repository, upload a ZIP/folder, or load the vulnerable demo project in Workspace.'}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onNavigate('workspace')}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-900 hover:bg-zinc-800 dark:bg-white dark:hover:bg-zinc-200 text-white dark:text-zinc-950 text-xs font-semibold transition-colors cursor-pointer shrink-0 self-start sm:self-auto"
+          >
+            <span>{codebaseTelemetry.fileCount > 0 ? 'Open Code Workspace' : 'Go to Workspace'}</span>
+            <ArrowRight className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+
+        {codebaseTelemetry.fileCount > 0 && (
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-3 border-t border-zinc-100 dark:border-white/[0.06]">
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">
+                Detected Languages
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {codebaseTelemetry.languages.slice(0, 6).map((item) => (
+                  <span
+                    key={item.language}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-zinc-200/80 dark:border-white/[0.08] bg-zinc-50 dark:bg-white/[0.03] text-xs text-zinc-800 dark:text-zinc-200 tabular-nums"
+                  >
+                    <span className="capitalize font-medium">{item.language}</span>
+                    <span className="text-zinc-400 dark:text-zinc-500">·</span>
+                    <span className="font-mono-dev text-[11px]">{item.count}</span>
+                  </span>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <p className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">
+                Latest Multi-Agent Findings
+              </p>
+              {codeReport ? (
+                <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                  <span className="inline-flex items-center gap-1 font-semibold text-zinc-900 dark:text-zinc-100">
+                    <ShieldAlert className="w-3.5 h-3.5 text-sky-500" aria-hidden="true" />
+                    <span>{codeReport.summary.total} Total</span>
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300 font-medium">
+                    {codeReport.summary.critical} Critical
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-300 font-medium">
+                    {codeReport.summary.high} High
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300 font-medium">
+                    {codeReport.summary.medium} Medium
+                  </span>
+                  <span className="px-2 py-0.5 rounded border border-sky-500/25 bg-sky-500/10 text-sky-700 dark:text-sky-300 font-medium">
+                    {codeReport.summary.low} Low
+                  </span>
+                </div>
+              ) : (
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  No scan completed yet for this file set. Open Workspace and click Run Review.
+                </p>
+              )}
+            </div>
+          </div>
+        )}
       </section>
 
       {/* Recent Conversations & Projects */}
