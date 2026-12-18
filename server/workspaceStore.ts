@@ -2,6 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AiEngineStatus, AiProcessStep, AiWorkspaceMode } from './aiService.ts';
+import type {
+  CodeReviewReport,
+  LanguageIntelligenceReport,
+  ScanExecutionStatus,
+} from '../src/types/contracts.ts';
 
 export type ThemeMode = 'dark' | 'light';
 
@@ -93,6 +98,11 @@ export interface CodeReviewRecord {
     low: number;
   };
   aiSummary?: string;
+  scanStatus?: ScanExecutionStatus;
+  executionSource?: 'n8n' | 'local-fallback' | 'prism-local';
+  languageReport?: LanguageIntelligenceReport;
+  filePaths?: string[];
+  snapshotReport?: CodeReviewReport;
 }
 
 interface PersistedWorkspaceDb {
@@ -729,11 +739,20 @@ export async function saveUserCodeReview(
     const oldest = existing[existing.length - 1];
     if (oldest) store.codeReviewsById.delete(oldest.scanId);
   }
+  const boundedSnapshot = review.snapshotReport
+    ? {
+        ...review.snapshotReport,
+        findings: review.snapshotReport.findings.slice(0, 150),
+        collaborations: review.snapshotReport.collaborations?.slice(0, 16),
+      }
+    : undefined;
   const record: CodeReviewRecord = {
     ...review,
     userId,
     sourceLabel: review.sourceLabel.slice(0, 120),
     ...(review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}),
+    ...(review.filePaths ? { filePaths: review.filePaths.slice(0, 120) } : {}),
+    ...(boundedSnapshot ? { snapshotReport: boundedSnapshot } : {}),
   };
   store.codeReviewsById.set(record.scanId, record);
   await flushWorkspaceStore();

@@ -215,7 +215,7 @@ describe('Real GitHub API Workflows (A–G)', () => {
         full_name: 'priyatham001/prism.ai',
         private: false,
         visibility: 'public',
-        description: 'PRISM AI Studio',
+        description: 'PRISM AI Platform',
         language: 'TypeScript',
         default_branch: 'main',
         updated_at: '2026-12-10T10:00:00Z',

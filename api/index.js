@@ -3912,7 +3912,7 @@ async function testManagedProviderConnection(id, apiKeyOverride) {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
-        ...id === "openrouter" ? { "X-Title": "PRISM AI Studio" } : {}
+        ...id === "openrouter" ? { "X-Title": "PRISM AI" } : {}
       },
       body: JSON.stringify({
         model: runtime.model,
@@ -4592,7 +4592,7 @@ async function callSingleProvider(params) {
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${runtime.apiKey}`,
-        ...params.providerId === "openrouter" ? { "X-Title": "PRISM AI Studio" } : {}
+        ...params.providerId === "openrouter" ? { "X-Title": "PRISM AI" } : {}
       },
       body: JSON.stringify({
         model: runtime.model,
@@ -4801,7 +4801,7 @@ var init_aiProviderChain = __esm({
     TOTAL_CHAIN_BUDGET_MS = IS_VERCEL_SERVERLESS2 ? 48e3 : 9e4;
     SINGLE_PROVIDER_TIMEOUT_MS = IS_VERCEL_SERVERLESS2 ? 18e3 : 3e4;
     MODE_SYSTEM_INSTRUCTIONS = {
-      general: "You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI Studio. Answer directly and accurately in Markdown.",
+      general: "You are PRISM AI, a crisp, helpful AI assistant inside PRISM AI. Answer directly and accurately in Markdown.",
       code: "You are PRISM AI in Code Review & Engineering mode. Give exact, production-safe code fixes and concise explanations using labeled Markdown code fences.",
       writing: "You are PRISM AI in Writing mode. Write crisp, clear, natural prose with strong structure.",
       analyze: "You are PRISM AI in Analyze mode. Break down complex problems, codebases, and comparisons cleanly with concrete insights."
@@ -5254,11 +5254,18 @@ async function saveUserCodeReview(userId, review) {
     const oldest = existing[existing.length - 1];
     if (oldest) store.codeReviewsById.delete(oldest.scanId);
   }
+  const boundedSnapshot = review.snapshotReport ? {
+    ...review.snapshotReport,
+    findings: review.snapshotReport.findings.slice(0, 150),
+    collaborations: review.snapshotReport.collaborations?.slice(0, 16)
+  } : void 0;
   const record = {
     ...review,
     userId,
     sourceLabel: review.sourceLabel.slice(0, 120),
-    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {}
+    ...review.aiSummary ? { aiSummary: review.aiSummary.slice(0, 1200) } : {},
+    ...review.filePaths ? { filePaths: review.filePaths.slice(0, 120) } : {},
+    ...boundedSnapshot ? { snapshotReport: boundedSnapshot } : {}
   };
   store.codeReviewsById.set(record.scanId, record);
   await flushWorkspaceStore();
@@ -7281,6 +7288,81 @@ function deterministicConsolidate(candidates) {
   }
   return merged;
 }
+function deriveRootCauseKey(finding) {
+  const rule = (finding.ruleId || "").trim();
+  if (rule && !rule.startsWith("AI-") && !rule.startsWith("N8N-")) {
+    return {
+      key: `rule:${rule}`,
+      title: finding.title,
+      rootCause: finding.description || finding.title,
+      category: finding.category || finding.agent
+    };
+  }
+  const normCategory = (finding.category || finding.agent || "general").toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  const normTitleTokens = finding.title.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 4).slice(0, 4).join("-");
+  return {
+    key: `cat:${finding.agent}:${normCategory || normTitleTokens || "issue"}`,
+    title: finding.title,
+    rootCause: finding.explanation || finding.description || finding.title,
+    category: finding.category || finding.agent
+  };
+}
+function buildRootCauseGroups(findings) {
+  const buckets = /* @__PURE__ */ new Map();
+  for (const f of findings) {
+    const meta = deriveRootCauseKey(f);
+    const existing = buckets.get(meta.key);
+    if (existing) {
+      existing.items.push(f);
+    } else {
+      buckets.set(meta.key, { meta, items: [f] });
+    }
+  }
+  const groups = [];
+  const findingGroupMap = /* @__PURE__ */ new Map();
+  let seq = 1;
+  for (const { meta, items } of buckets.values()) {
+    const primary = items[0];
+    const groupId = `rcg_${seq}_${primary.id.slice(0, 8)}`;
+    seq += 1;
+    const affectedFiles = Array.from(new Set(items.map((i) => i.filePath)));
+    const highestSeverity = items.reduce(
+      (best, cur) => SEVERITY_RANK[cur.severity] < SEVERITY_RANK[best] ? cur.severity : best,
+      primary.severity
+    );
+    groups.push({
+      id: groupId,
+      title: items.length > 1 ? `${meta.title} (${items.length} occurrences)` : meta.title,
+      rootCause: meta.rootCause.slice(0, 320),
+      severity: highestSeverity,
+      category: meta.category,
+      affectedFiles,
+      findingIds: items.map((i) => i.id),
+      primaryFindingId: primary.id,
+      recommendation: primary.recommendation
+    });
+    if (items.length > 1) {
+      for (const item of items) {
+        findingGroupMap.set(item.id, { id: groupId, title: meta.title });
+      }
+    }
+  }
+  groups.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    return b.findingIds.length - a.findingIds.length;
+  });
+  const linkedFindings = findings.map((f) => {
+    const linked = findingGroupMap.get(f.id);
+    if (!linked) return f;
+    return {
+      ...f,
+      rootCauseGroupId: linked.id,
+      rootCauseTitle: linked.title
+    };
+  });
+  return { findings: linkedFindings, groups };
+}
 async function runBoundedCrossAgentCollaboration(params) {
   if (!params.projectIndex || params.findings.length === 0) {
     return { findings: params.findings, collaborations: [], crossAgentVerifications: 0 };
@@ -7369,7 +7451,7 @@ async function coordinateMultiAgentFindings(params) {
     lifecycleState: "initializing",
     message: "Collecting specialist findings and static baseline"
   });
-  const normalizedStatic = params.staticFindings.filter((f) => f.agent === "dependencies" || filesByPath.has(f.filePath)).map((f) => toCodeFindingFromStatic(f, filesByPath));
+  const normalizedStatic = [...params.staticFindings, ...params.extraFindings || []].filter((f) => f.agent === "dependencies" || filesByPath.has(f.filePath)).map((f) => toCodeFindingFromStatic(f, filesByPath));
   const aiFindings = [
     ...params.specialistOutputs.security.findings.map((f) => toCodeFindingFromAi("security", f)),
     ...params.specialistOutputs.performance.findings.map((f) => toCodeFindingFromAi("performance", f)),
@@ -7706,7 +7788,8 @@ ${collaborations.map((c) => `- ${c.fromAgent} -> ${c.toAgent}: ${c.outcome}`).jo
     if (a.filePath !== b.filePath) return a.filePath.localeCompare(b.filePath);
     return a.startLine - b.startLine;
   });
-  const capped = consolidated.slice(0, 200);
+  const cappedRaw = consolidated.slice(0, 200);
+  const { findings: capped, groups: rootCauseGroups } = buildRootCauseGroups(cappedRaw);
   const summaryCounts = {
     critical: 0,
     high: 0,
@@ -7910,6 +7993,7 @@ ${collaborations.map((c) => `- ${c.fromAgent} -> ${c.toAgent}: ${c.outcome}`).jo
     coordinatorStatus: coordStatus,
     coordinatorAssessment,
     collaborations,
+    rootCauseGroups,
     overallSeverity,
     overallConfidence,
     tokenUsage: {
@@ -7952,8 +8036,366 @@ var init_coordinator = __esm({
   }
 });
 
-// server/codeAnalysisEngine.ts
+// server/n8nService.ts
 import crypto8 from "node:crypto";
+import net from "node:net";
+function parseBoundedInt(raw, fallback, min, max) {
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+function isBlockedPrivateOrMetadataHost(hostname, allowLoopback) {
+  const clean = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!clean) return "Webhook hostname is empty.";
+  if (clean === "metadata.google.internal" || clean === "metadata" || clean.endsWith(".internal") || clean === "0.0.0.0" || clean === "::") {
+    return `Host "${clean}" is blocked by SSRF security policy.`;
+  }
+  const isLoopbackName = clean === "localhost" || clean === "127.0.0.1" || clean === "::1";
+  if (isLoopbackName) {
+    return allowLoopback ? null : "Loopback webhook hosts are disabled in production.";
+  }
+  const ipType = net.isIP(clean);
+  if (ipType === 4) {
+    const octets = clean.split(".").map(Number);
+    const [a, b] = octets;
+    if (a === 169 && b === 254) return "Link-local / cloud metadata IP ranges are blocked.";
+    if (a === 127) return allowLoopback ? null : "Loopback IPv4 ranges are disabled in production.";
+    if (a === 10 || a === 0) return "Private RFC1918 / unspecified IPv4 ranges are blocked.";
+    if (a === 192 && b === 168) return "Private 192.168.0.0/16 IPv4 ranges are blocked.";
+    if (a === 172 && b >= 16 && b <= 31) return "Private 172.16.0.0/12 IPv4 ranges are blocked.";
+    if (a === 100 && b >= 64 && b <= 127) return "Carrier-grade NAT 100.64.0.0/10 range is blocked.";
+  } else if (ipType === 6) {
+    if (clean.startsWith("fe80:") || clean.startsWith("fc") || clean.startsWith("fd") || clean.startsWith("::ffff:169.254")) {
+      return "Private or link-local IPv6 ranges are blocked.";
+    }
+  }
+  return null;
+}
+function validateN8nWebhookUrl(rawUrl, options) {
+  const trimmed = (rawUrl || "").trim();
+  if (!trimmed) {
+    return { valid: false, url: null, reason: "N8N_WEBHOOK_URL is not configured." };
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { valid: false, url: null, reason: "N8N_WEBHOOK_URL is not a valid URL." };
+  }
+  const isProd = process.env["NODE_ENV"] === "production";
+  const allowLoopback = options?.allowLoopbackHttp ?? !isProd;
+  const isLoopbackHost = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "::1";
+  if (parsed.protocol !== "https:") {
+    if (!(parsed.protocol === "http:" && allowLoopback && isLoopbackHost)) {
+      return {
+        valid: false,
+        url: null,
+        reason: "n8n webhook URL must use HTTPS (HTTP allowed only for local loopback tests)."
+      };
+    }
+  }
+  if (parsed.username || parsed.password) {
+    return { valid: false, url: null, reason: "n8n webhook URL must not contain embedded credentials." };
+  }
+  const blockedReason = isBlockedPrivateOrMetadataHost(parsed.hostname, allowLoopback);
+  if (blockedReason) {
+    return { valid: false, url: null, reason: blockedReason };
+  }
+  return { valid: true, url: parsed.toString() };
+}
+function getN8nIntegrationStatus() {
+  const rawUrl = (process.env["N8N_WEBHOOK_URL"] || "").trim();
+  const validation = validateN8nWebhookUrl(rawUrl);
+  const timeoutMs = parseBoundedInt(
+    process.env["N8N_TIMEOUT_MS"],
+    DEFAULT_N8N_TIMEOUT_MS,
+    MIN_N8N_TIMEOUT_MS,
+    MAX_N8N_TIMEOUT_MS
+  );
+  const maxRetries = parseBoundedInt(
+    process.env["N8N_MAX_RETRIES"],
+    DEFAULT_N8N_MAX_RETRIES,
+    0,
+    MAX_N8N_RETRIES
+  );
+  return {
+    configured: Boolean(rawUrl),
+    enabled: validation.valid,
+    timeoutMs,
+    maxRetries,
+    activeExecutionsCount: activeExecutionRegistry.size
+  };
+}
+function signN8nPayload(rawBody, secret, timestamp2) {
+  return `sha256=${crypto8.createHmac("sha256", secret).update(`${timestamp2}.${rawBody}`).digest("hex")}`;
+}
+function normalizeAgent(raw) {
+  const s = typeof raw === "string" ? raw.toLowerCase().trim() : "";
+  if (s === "security" || s === "performance" || s === "quality" || s === "dependencies") {
+    return s;
+  }
+  if (s.includes("sec") || s.includes("vuln")) return "security";
+  if (s.includes("perf")) return "performance";
+  if (s.includes("dep")) return "dependencies";
+  return "quality";
+}
+function normalizeSeverity2(raw) {
+  const s = typeof raw === "string" ? raw.toLowerCase().trim() : "";
+  if (s === "critical" || s === "high" || s === "medium" || s === "low") {
+    return s;
+  }
+  return "medium";
+}
+function normalizeConfidence(raw) {
+  if (typeof raw === "number") {
+    return raw >= 0.85 ? "high" : raw >= 0.6 ? "medium" : "low";
+  }
+  const s = typeof raw === "string" ? raw.toLowerCase().trim() : "";
+  if (s === "high" || s === "medium" || s === "low") return s;
+  return "medium";
+}
+function validateAndSanitizeN8nResponse(rawJson, files) {
+  if (!rawJson || typeof rawJson !== "object" || Array.isArray(rawJson)) {
+    return { valid: false, findings: [], error: "n8n response root must be a JSON object." };
+  }
+  const obj = rawJson;
+  if (!Array.isArray(obj["findings"])) {
+    return { valid: false, findings: [], error: 'n8n response missing required "findings" array.' };
+  }
+  const fileLineMap = /* @__PURE__ */ new Map();
+  for (const f of files) {
+    fileLineMap.set(f.path, f.content.split(/\r?\n/));
+  }
+  const findings = [];
+  for (const item of obj["findings"].slice(0, 120)) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const raw = item;
+    const rawPath = typeof raw["filePath"] === "string" ? raw["filePath"].replace(/^\/+/, "").replace(/\\/g, "/") : typeof raw["file"] === "string" ? raw["file"].replace(/^\/+/, "").replace(/\\/g, "/") : "";
+    const fileLines = fileLineMap.get(rawPath);
+    if (!fileLines) continue;
+    const title = typeof raw["title"] === "string" ? raw["title"].trim().slice(0, 180) : "";
+    const description = typeof raw["description"] === "string" ? raw["description"].trim().slice(0, 800) : typeof raw["explanation"] === "string" ? raw["explanation"].trim().slice(0, 800) : "";
+    if (!title || !description) continue;
+    const parsedStart = Number(raw["startLine"]);
+    const startLine = Number.isFinite(parsedStart) && parsedStart >= 1 ? Math.min(fileLines.length, Math.round(parsedStart)) : 1;
+    const parsedEnd = Number(raw["endLine"]);
+    const endLine = Number.isFinite(parsedEnd) && parsedEnd >= startLine ? Math.min(fileLines.length, Math.round(parsedEnd)) : startLine;
+    const actualLineSnippet = fileLines.slice(startLine - 1, endLine).join("\n").trim().slice(0, 400);
+    const snippet = typeof raw["snippet"] === "string" && raw["snippet"].trim() ? raw["snippet"].trim().slice(0, 400) : actualLineSnippet;
+    const agent = normalizeAgent(raw["agent"]);
+    const severity = normalizeSeverity2(raw["severity"]);
+    const confidence = normalizeConfidence(raw["confidence"]);
+    const ruleId = typeof raw["ruleId"] === "string" && raw["ruleId"].trim() ? raw["ruleId"].trim().slice(0, 48) : `N8N-${agent.slice(0, 4).toUpperCase()}-001`;
+    const recommendation = typeof raw["recommendation"] === "string" && raw["recommendation"].trim() ? raw["recommendation"].trim().slice(0, 600) : "Review and remediate the reported issue.";
+    const idHash = crypto8.createHash("sha1").update(`n8n:${rawPath}:${startLine}:${ruleId}:${title}`).digest("hex").slice(0, 10);
+    findings.push({
+      id: `fnd_n8n_${idHash}`,
+      agent,
+      tool: "PRISM n8n Workflow",
+      ruleId,
+      title,
+      description,
+      severity,
+      confidence,
+      confidenceScore: confidence === "high" ? 86 : confidence === "medium" ? 74 : 58,
+      filePath: rawPath,
+      startLine,
+      endLine,
+      snippet,
+      evidence: snippet,
+      explanation: description,
+      recommendation,
+      source: "n8n workflow",
+      verificationStatus: "needs_human_verification",
+      contributingAgents: [agent]
+    });
+  }
+  const aiSummary = typeof obj["summary"] === "string" && obj["summary"].trim() ? obj["summary"].trim().slice(0, 1200) : void 0;
+  const aiPriorities = Array.isArray(obj["priorities"]) ? obj["priorities"].filter((p) => typeof p === "string" && p.trim().length > 0).slice(0, 4) : void 0;
+  return {
+    valid: true,
+    findings,
+    ...aiSummary ? { aiSummary } : {},
+    ...aiPriorities && aiPriorities.length > 0 ? { aiPriorities } : {}
+  };
+}
+async function executeN8nWorkflowAnalysis(params) {
+  const configuredUrl = (params.webhookUrlOverride ?? process.env["N8N_WEBHOOK_URL"] ?? "").trim();
+  if (!configuredUrl) {
+    return {
+      executed: false,
+      findings: [],
+      metadata: {
+        executionSource: "prism-local",
+        n8nConfigured: false
+      }
+    };
+  }
+  const validation = validateN8nWebhookUrl(configuredUrl, {
+    allowLoopbackHttp: params.allowLoopbackHttp
+  });
+  if (!validation.valid || !validation.url) {
+    return {
+      executed: false,
+      findings: [],
+      metadata: {
+        executionSource: "local-fallback",
+        n8nConfigured: true,
+        fallbackReason: validation.reason || "Webhook URL rejected by security policy."
+      }
+    };
+  }
+  const targetUrl = validation.url;
+  const userScope = (params.userId || "system").trim() || "system";
+  const payloadFingerprint = crypto8.createHash("sha256").update(params.files.map((f) => `${f.path}:${f.content.length}:${f.content.slice(0, 64)}`).join("|")).digest("hex").slice(0, 16);
+  const dedupeKey = `${userScope}:${payloadFingerprint}`;
+  const existing = activeExecutionRegistry.get(dedupeKey);
+  if (existing && existing.userId === userScope && Date.now() - existing.startedAt < 45e3) {
+    try {
+      const reused = await existing.promise;
+      return {
+        ...reused,
+        deduplicated: true
+      };
+    } catch {
+    }
+  }
+  const executionId = `n8n_${Date.now().toString(36)}_${crypto8.randomBytes(4).toString("hex")}`;
+  const timeoutMs = typeof params.timeoutMsOverride === "number" ? Math.max(200, Math.min(MAX_N8N_TIMEOUT_MS, Math.round(params.timeoutMsOverride))) : parseBoundedInt(process.env["N8N_TIMEOUT_MS"], DEFAULT_N8N_TIMEOUT_MS, MIN_N8N_TIMEOUT_MS, MAX_N8N_TIMEOUT_MS);
+  const maxRetries = typeof params.maxRetriesOverride === "number" ? Math.max(0, Math.min(MAX_N8N_RETRIES, Math.round(params.maxRetriesOverride))) : parseBoundedInt(process.env["N8N_MAX_RETRIES"], DEFAULT_N8N_MAX_RETRIES, 0, MAX_N8N_RETRIES);
+  const secret = (params.webhookSecretOverride ?? process.env["N8N_WEBHOOK_SECRET"] ?? "").trim();
+  const fetchFn = params.fetchImpl ?? fetch;
+  const redactedFiles = params.files.slice(0, 50).map((f) => ({
+    path: f.path,
+    language: f.language,
+    changed: Boolean(f.changed),
+    content: redactSecretsInText(f.content.slice(0, 2e4)).text
+  }));
+  const payloadObj = {
+    executionId,
+    scanId: params.scanId,
+    sourceLabel: params.sourceLabel,
+    userScopeHash: crypto8.createHash("sha256").update(userScope).digest("hex").slice(0, 12),
+    requestedAt: (/* @__PURE__ */ new Date()).toISOString(),
+    files: redactedFiles
+  };
+  const rawBody = JSON.stringify(payloadObj);
+  const runPromise = (async () => {
+    const startedAt = Date.now();
+    let lastReason = "n8n workflow unavailable";
+    for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+      if (params.signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      const attemptController = new AbortController();
+      const timer = setTimeout(() => attemptController.abort(new Error("n8n timeout")), timeoutMs);
+      timer.unref?.();
+      const onCallerAbort = () => attemptController.abort(params.signal?.reason);
+      params.signal?.addEventListener("abort", onCallerAbort, { once: true });
+      try {
+        const timestamp2 = (/* @__PURE__ */ new Date()).toISOString();
+        const headers = {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": "PRISM-AI-Orchestrator/1.0",
+          "X-Prism-Execution-Id": executionId,
+          "X-Prism-Scan-Id": params.scanId,
+          "X-Prism-Timestamp": timestamp2
+        };
+        if (secret) {
+          headers["X-Prism-Signature"] = signN8nPayload(rawBody, secret, timestamp2);
+        }
+        const resp = await fetchFn(targetUrl, {
+          method: "POST",
+          headers,
+          body: rawBody,
+          signal: attemptController.signal
+        });
+        if (!resp.ok) {
+          lastReason = `n8n webhook returned HTTP ${resp.status}`;
+          if (resp.status >= 400 && resp.status < 500 && resp.status !== 429) {
+            break;
+          }
+          if (attempt < maxRetries) {
+            await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+            continue;
+          }
+          break;
+        }
+        const json = await resp.json().catch(() => null);
+        const validated = validateAndSanitizeN8nResponse(json, params.files);
+        if (!validated.valid) {
+          lastReason = validated.error || "n8n response failed schema validation";
+          break;
+        }
+        return {
+          executed: true,
+          findings: validated.findings,
+          ...validated.aiSummary ? { aiSummary: validated.aiSummary } : {},
+          ...validated.aiPriorities ? { aiPriorities: validated.aiPriorities } : {},
+          metadata: {
+            executionSource: "n8n",
+            n8nConfigured: true,
+            executionId,
+            latencyMs: Date.now() - startedAt
+          }
+        };
+      } catch (err) {
+        if (params.signal?.aborted) {
+          throw err;
+        }
+        lastReason = err instanceof Error && err.message ? err.message : "n8n request failed";
+        if (attempt < maxRetries) {
+          await new Promise((r) => setTimeout(r, 150 * (attempt + 1)));
+          continue;
+        }
+      } finally {
+        clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onCallerAbort);
+      }
+    }
+    return {
+      executed: false,
+      findings: [],
+      metadata: {
+        executionSource: "local-fallback",
+        n8nConfigured: true,
+        executionId,
+        fallbackReason: lastReason,
+        latencyMs: Date.now() - startedAt
+      }
+    };
+  })();
+  activeExecutionRegistry.set(dedupeKey, {
+    executionId,
+    userId: userScope,
+    startedAt: Date.now(),
+    promise: runPromise
+  });
+  try {
+    return await runPromise;
+  } finally {
+    const cur = activeExecutionRegistry.get(dedupeKey);
+    if (cur?.executionId === executionId) {
+      activeExecutionRegistry.delete(dedupeKey);
+    }
+  }
+}
+var DEFAULT_N8N_TIMEOUT_MS, MIN_N8N_TIMEOUT_MS, MAX_N8N_TIMEOUT_MS, DEFAULT_N8N_MAX_RETRIES, MAX_N8N_RETRIES, activeExecutionRegistry;
+var init_n8nService = __esm({
+  "server/n8nService.ts"() {
+    init_teamUtils();
+    DEFAULT_N8N_TIMEOUT_MS = 12e3;
+    MIN_N8N_TIMEOUT_MS = 2e3;
+    MAX_N8N_TIMEOUT_MS = 45e3;
+    DEFAULT_N8N_MAX_RETRIES = 1;
+    MAX_N8N_RETRIES = 3;
+    activeExecutionRegistry = /* @__PURE__ */ new Map();
+  }
+});
+
+// server/codeAnalysisEngine.ts
+import crypto9 from "node:crypto";
 function setCacheEntry(cacheKey, findings) {
   if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = fileAnalysisCache.keys().next().value;
@@ -7962,7 +8404,7 @@ function setCacheEntry(cacheKey, findings) {
   fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
 }
 function sha256Text(text2) {
-  return crypto8.createHash("sha256").update(text2).digest("hex");
+  return crypto9.createHash("sha256").update(text2).digest("hex");
 }
 function inferLanguageFromPath(filePath) {
   const lower = filePath.toLowerCase();
@@ -7995,19 +8437,27 @@ function inferLanguageFromPath(filePath) {
   if (lower.endsWith("dockerfile")) return "dockerfile";
   return "text";
 }
-function isSupportedCodePath(filePath) {
+function hasUnsafePathSegment(rawPath) {
+  const normalized = rawPath.replace(/\\/g, "/");
+  return /(^|\/)\.\.(\/|$)/.test(normalized) || normalized.includes("\0");
+}
+function classifyUnsupportedCodePathReason(filePath) {
   const normalized = filePath.replace(/\\/g, "/").toLowerCase();
   if (normalized.includes("node_modules/") || normalized.includes("/dist/") || normalized.startsWith("dist/") || normalized.includes("/build/") || normalized.startsWith("build/") || normalized.includes("/.git/") || normalized.startsWith(".git/") || normalized.includes("/.next/") || normalized.includes("__pycache__/") || normalized.includes("__macosx/") || normalized.includes("/vendor/")) {
-    return false;
+    return "ignored_path";
   }
   const base = normalized.split("/").pop() || "";
-  if (!base || base === ".ds_store") return false;
+  if (!base || base === ".ds_store") return "ignored_path";
   if (base === "package-lock.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || normalized.endsWith(".min.js") || normalized.endsWith(".min.css") || normalized.endsWith(".map")) {
-    return false;
+    return "ignored_path";
   }
-  return /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
+  const supported = /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
     base
   ) || base === "dockerfile" || base === "makefile" || base === "requirements.txt";
+  return supported ? null : "unsupported_extension";
+}
+function isSupportedCodePath(filePath) {
+  return classifyUnsupportedCodePathReason(filePath) === null;
 }
 function shannonEntropy(str) {
   if (!str) return 0;
@@ -8042,7 +8492,7 @@ function confidenceToScore(c, severity) {
   return 62;
 }
 function makeFinding(params) {
-  const hash = crypto8.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  const hash = crypto9.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
   return {
     id: `fnd_${hash}`,
     confidenceScore: params.confidenceScore ?? confidenceToScore(params.confidence, params.severity),
@@ -8448,7 +8898,7 @@ async function scanDependenciesWithOsv(files) {
 }
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
-  const scanId = `scan_${Date.now().toString(36)}_${crypto8.randomBytes(3).toString("hex")}`;
+  const scanId = `scan_${Date.now().toString(36)}_${crypto9.randomBytes(3).toString("hex")}`;
   const emit = (event) => {
     try {
       params.onEvent?.(event);
@@ -8456,25 +8906,51 @@ async function analyzeCodeProject(params) {
     }
   };
   const normalizedFiles = [];
+  const skippedFiles = [];
+  const unsupportedExtensionsSet = /* @__PURE__ */ new Set();
+  const filesAnalyzedByLanguage = {};
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
   for (const f of sortedInputs) {
     if (!f || typeof f.path !== "string" || typeof f.content !== "string") continue;
     const cleanPath = f.path.replace(/^\/+/, "").replace(/\\/g, "/").slice(0, 260);
-    if (!cleanPath || cleanPath.includes("..") || !isSupportedCodePath(cleanPath)) continue;
+    if (!cleanPath || hasUnsafePathSegment(cleanPath)) {
+      if (cleanPath) skippedFiles.push({ path: cleanPath, reason: "invalid_path" });
+      continue;
+    }
+    const skipReason = classifyUnsupportedCodePathReason(cleanPath);
+    if (skipReason) {
+      skippedFiles.push({ path: cleanPath, reason: skipReason });
+      if (skipReason === "unsupported_extension") {
+        const baseName = cleanPath.split("/").pop() || "";
+        const dotIdx = baseName.lastIndexOf(".");
+        if (dotIdx > 0 && dotIdx < baseName.length - 1) {
+          unsupportedExtensionsSet.add(baseName.slice(dotIdx).toLowerCase());
+        }
+      }
+      continue;
+    }
+    if (normalizedFiles.length >= MAX_ANALYZE_FILES) {
+      skippedFiles.push({ path: cleanPath, reason: "limit_reached" });
+      continue;
+    }
     const clippedContent = f.content.slice(0, MAX_FILE_CHARS);
-    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) continue;
+    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) {
+      skippedFiles.push({ path: cleanPath, reason: "oversized" });
+      continue;
+    }
     totalChars += clippedContent.length;
+    const lang = inferLanguageFromPath(cleanPath);
+    filesAnalyzedByLanguage[lang] = (filesAnalyzedByLanguage[lang] || 0) + 1;
     const cleanChangedLines = Array.isArray(f.changedLines) ? f.changedLines.filter((n) => typeof n === "number" && Number.isInteger(n) && n > 0) : void 0;
     normalizedFiles.push({
       path: cleanPath,
       content: clippedContent,
-      language: inferLanguageFromPath(cleanPath),
+      language: lang,
       sha256: sha256Text(clippedContent),
       changed: Boolean(f.changed),
       ...cleanChangedLines && cleanChangedLines.length > 0 ? { changedLines: cleanChangedLines } : {}
     });
-    if (normalizedFiles.length >= MAX_ANALYZE_FILES) break;
   }
   const projectIndex = buildProjectIntelligenceIndex(normalizedFiles);
   let cacheHits = 0;
@@ -8696,6 +9172,16 @@ async function analyzeCodeProject(params) {
   if (params.signal?.aborted) {
     throw new DOMException("Aborted", "AbortError");
   }
+  const n8nResult = await executeN8nWorkflowAnalysis({
+    scanId,
+    userId: params.userId,
+    sourceLabel,
+    files: normalizedFiles,
+    signal: params.signal
+  });
+  if (n8nResult.executed && n8nResult.findings.length > 0) {
+    emit({ type: "findings_batch", agent: "coordinator", findings: n8nResult.findings });
+  }
   emit({
     type: "agent_stage",
     agent: "coordinator",
@@ -8704,11 +9190,12 @@ async function analyzeCodeProject(params) {
     assignedTask: "Consolidate specialist findings, resolve conflicts, and validate evidence.",
     filesInspected: normalizedFiles.map((f) => f.path).slice(0, 12),
     analysisCategories: ["Context Routing", "Deduplication", "Conflict Resolution", "Evidence Validation"],
-    message: "Coordinating specialist results and cross-file context"
+    message: n8nResult.executed ? "Consolidating n8n workflow and local specialist results" : "Coordinating specialist results and cross-file context"
   });
   const coordinated = await coordinateMultiAgentFindings({
     files: normalizedFiles,
     staticFindings,
+    extraFindings: n8nResult.findings,
     dependencyStatus: depResult.status,
     dependencyDurationMs,
     projectIndex,
@@ -8752,6 +9239,45 @@ async function analyzeCodeProject(params) {
   });
   const totalMergedDuplicates = duplicatesRemoved + coordinated.findings.reduce((sum, f) => sum + Math.max(0, (f.mergedFindingIds?.length || 1) - 1), 0);
   const coordinatorNote = `Coordinator consolidated Security, Performance, and Code Quality findings \xB7 resolved ${totalMergedDuplicates} overlap${totalMergedDuplicates === 1 ? "" : "s"}`;
+  const detectedLanguages = Object.keys(filesAnalyzedByLanguage).sort((a, b) => a.localeCompare(b));
+  const analyzersExecuted = [
+    "PRISM SAST & Secret Scanner",
+    "PRISM Performance Analyzer",
+    "PRISM Code Quality Analyzer",
+    ...depResult.status === "checked" ? ["PRISM Dependency Audit (OSV)"] : [],
+    ...["security", "performance", "quality"].filter((k) => specialistOutputs[k].status === "completed").map((k) => `AI ${k.charAt(0).toUpperCase() + k.slice(1)} Specialist`),
+    ...n8nResult.executed ? ["n8n Workflow Orchestrator"] : [],
+    "Coordinator Consolidation Engine"
+  ];
+  const analyzerFailures = [];
+  if (depResult.status === "unavailable") {
+    analyzerFailures.push({
+      analyzer: "PRISM Dependency Audit (OSV)",
+      message: "Advisory feed unavailable during scan."
+    });
+  }
+  for (const agentKey of ["security", "performance", "quality"]) {
+    if (specialistOutputs[agentKey].status === "failed") {
+      analyzerFailures.push({
+        analyzer: `AI ${agentKey.charAt(0).toUpperCase() + agentKey.slice(1)} Specialist`,
+        message: sanitizeProviderErrorForUser(specialistOutputs[agentKey].error || "Deep reasoning failed; static baseline preserved.")
+      });
+    }
+  }
+  if (n8nResult.metadata.executionSource === "local-fallback" && n8nResult.metadata.fallbackReason) {
+    analyzerFailures.push({
+      analyzer: "n8n Webhook Integration",
+      message: `Fell back to local analyzers (${n8nResult.metadata.fallbackReason}).`
+    });
+  }
+  const languageReport = {
+    detectedLanguages,
+    filesAnalyzedByLanguage,
+    analyzersExecuted,
+    skippedFiles: skippedFiles.slice(0, 60),
+    unsupportedExtensions: Array.from(unsupportedExtensionsSet).sort(),
+    analyzerFailures
+  };
   const durationMs = Date.now() - startedAt;
   const internalCoordModel = coordinated.internalTelemetry.agentStatuses.find((a) => a.agent === "coordinator")?.model || "deterministic-merge";
   logAiDiagnostic({
@@ -8789,13 +9315,13 @@ async function analyzeCodeProject(params) {
     duplicatesRemoved: totalMergedDuplicates,
     coordinatorNote,
     providerId: "prism",
-    providerBadge: "PRISM Multi-Agent Intelligence",
+    providerBadge: n8nResult.executed ? "PRISM Multi-Agent + n8n Workflow" : "PRISM Multi-Agent Intelligence",
     summaryCounts: coordinated.summaryCounts,
     byAgent: coordinated.byAgent,
     findings: coordinated.findings,
     dependencyAdvisories: depResult.advisories,
-    ...coordinated.aiSummary ? { aiSummary: coordinated.aiSummary } : {},
-    ...coordinated.aiPriorities ? { aiPriorities: coordinated.aiPriorities } : {},
+    ...coordinated.aiSummary || n8nResult.aiSummary ? { aiSummary: coordinated.aiSummary || n8nResult.aiSummary } : {},
+    ...coordinated.aiPriorities || n8nResult.aiPriorities ? { aiPriorities: coordinated.aiPriorities || n8nResult.aiPriorities } : {},
     dependencyCheckStatus: depResult.status,
     agentStatuses: coordinated.agentStatuses,
     coordinatorStatus: coordinated.coordinatorStatus,
@@ -8807,7 +9333,11 @@ async function analyzeCodeProject(params) {
     tokenUsage: coordinated.tokenUsage,
     aiAnalysisAvailable: coordinated.aiAnalysisAvailable,
     ...coordinated.aiNotice ? { aiNotice: coordinated.aiNotice } : {},
-    dismissedFindingsCount: coordinated.dismissedFindingsCount
+    dismissedFindingsCount: coordinated.dismissedFindingsCount,
+    scanStatus: "completed",
+    languageReport,
+    rootCauseGroups: coordinated.rootCauseGroups,
+    executionMetadata: n8nResult.metadata
   };
   emit({ type: "complete", report: finalReport });
   return finalReport;
@@ -9170,7 +9700,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     },
     required: ["explanation", "startLine", "endLine", "fixedSnippet"]
   };
-  if (params.filePath.includes("..")) {
+  if (hasUnsafePathSegment(params.filePath)) {
     throw new AiServiceError("Invalid file path outside workspace.", 400, "INVALID_PATH");
   }
   const deterministicDepFix = tryBuildDeterministicDependencyFix({
@@ -9331,7 +9861,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
 async function verifyAppliedCodeRepair(params) {
   const verifiedAt = (/* @__PURE__ */ new Date()).toISOString();
   const cleanPath = params.filePath.replace(/^\/+/, "").replace(/\\/g, "/");
-  if (!cleanPath || cleanPath.includes("..")) {
+  if (!cleanPath || hasUnsafePathSegment(cleanPath)) {
     return {
       ok: false,
       outcome: "failed",
@@ -9815,7 +10345,7 @@ function parseUnifiedDiffToFiles(diffText) {
       const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
       if (m?.[1]) {
         const clean = m[1].replace(/^\/+/, "").replace(/\\/g, "/");
-        if (clean && !clean.includes("..") && clean !== "/dev/null") {
+        if (clean && !hasUnsafePathSegment(clean) && clean !== "/dev/null") {
           currentPath = clean;
           if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
           if (!changedLinesMap.has(currentPath)) changedLinesMap.set(currentPath, []);
@@ -9825,7 +10355,7 @@ function parseUnifiedDiffToFiles(diffText) {
     }
     if (line.startsWith("+++ ")) {
       const rawTarget = line.slice(4).trim().replace(/^b\//, "");
-      if (rawTarget && rawTarget !== "/dev/null" && !rawTarget.includes("..")) {
+      if (rawTarget && rawTarget !== "/dev/null" && !hasUnsafePathSegment(rawTarget)) {
         currentPath = rawTarget.replace(/^\/+/, "").replace(/\\/g, "/");
         if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
         if (!changedLinesMap.has(currentPath)) changedLinesMap.set(currentPath, []);
@@ -9884,11 +10414,11 @@ function verifyGitHubWebhookSignature(rawBody, signatureHeader, secret) {
   if (!secret || !signatureHeader || !signatureHeader.startsWith("sha256=")) {
     return false;
   }
-  const expected = `sha256=${crypto8.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+  const expected = `sha256=${crypto9.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
   const a = Buffer.from(signatureHeader, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
-  return crypto8.timingSafeEqual(a, b);
+  return crypto9.timingSafeEqual(a, b);
 }
 async function publishGitHubPrReview(params) {
   if (!params.humanApproved) {
@@ -10097,6 +10627,7 @@ var init_codeAnalysisEngine = __esm({
     init_contextBuilder();
     init_specialistAgents();
     init_coordinator();
+    init_n8nService();
     init_agentDiagnosticsStore();
     init_aiProviderChain();
     init_aiProviderRegistry();
@@ -10495,7 +11026,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto9 from "node:crypto";
+import crypto10 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -10563,7 +11094,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto9.createVerify("RSA-SHA256");
+  const verifier = crypto10.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -10634,7 +11165,7 @@ var init_auth = __esm({
 });
 
 // server/teamDocsStore.ts
-import crypto10 from "node:crypto";
+import crypto11 from "node:crypto";
 import fs6 from "node:fs";
 import path7 from "node:path";
 function getEnvEmailsForMember(key) {
@@ -10790,7 +11321,7 @@ function persistToDisk3(store) {
       fs6.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
     }
     const payload = serializeStore3(store);
-    const tmpFile = `${resolvedDb}.${crypto10.randomBytes(6).toString("hex")}.tmp`;
+    const tmpFile = `${resolvedDb}.${crypto11.randomBytes(6).toString("hex")}.tmp`;
     fs6.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
     fs6.renameSync(tmpFile, resolvedDb);
   } catch {
@@ -13683,7 +14214,7 @@ var init_teamRoutes = __esm({
 });
 
 // server/githubConnectionStore.ts
-import crypto11 from "node:crypto";
+import crypto12 from "node:crypto";
 import fs8 from "node:fs";
 import path9 from "node:path";
 function getStore4() {
@@ -13718,7 +14249,7 @@ function ensureDataDir(dir) {
 function getTokenEncryptionKey() {
   const configured = (process.env["AUTH_SECRET"] || "").trim();
   if (configured.length >= 16) {
-    return crypto11.createHash("sha256").update(`prism-github-token-enc-v1:${configured}`, "utf8").digest();
+    return crypto12.createHash("sha256").update(`prism-github-token-enc-v1:${configured}`, "utf8").digest();
   }
   const store = getStore4();
   if (store.fallbackKey) {
@@ -13735,20 +14266,20 @@ function getTokenEncryptionKey() {
           return store.fallbackKey;
         }
       }
-      const generated = crypto11.randomBytes(32);
+      const generated = crypto12.randomBytes(32);
       fs8.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
       store.fallbackKey = generated;
       return generated;
     } catch {
     }
   }
-  store.fallbackKey = crypto11.randomBytes(32);
+  store.fallbackKey = crypto12.randomBytes(32);
   return store.fallbackKey;
 }
 function encryptSecretToken(plaintext) {
   const key = getTokenEncryptionKey();
-  const iv = crypto11.randomBytes(12);
-  const cipher = crypto11.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto12.randomBytes(12);
+  const cipher = crypto12.createCipheriv("aes-256-gcm", key, iv);
   const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return `ght1.${iv.toString("base64url")}.${authTag.toString("base64url")}.${ciphertext.toString("base64url")}`;
@@ -13762,7 +14293,7 @@ function decryptSecretToken(encrypted) {
     const iv = Buffer.from(parts[1], "base64url");
     const authTag = Buffer.from(parts[2], "base64url");
     const ciphertext = Buffer.from(parts[3], "base64url");
-    const decipher = crypto11.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto12.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(authTag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   } catch {
@@ -13770,12 +14301,12 @@ function decryptSecretToken(encrypted) {
   }
 }
 function sha256Hex2(value) {
-  return crypto11.createHash("sha256").update(value, "utf8").digest("hex");
+  return crypto12.createHash("sha256").update(value, "utf8").digest("hex");
 }
 function constantTimeEqualHex2(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
-    return crypto11.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+    return crypto12.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
   } catch {
     return false;
   }
@@ -13952,8 +14483,8 @@ function createGitHubConnectState(prismUserId, redirectUri) {
     if (!oldest) break;
     store.consumedJtis.delete(oldest);
   }
-  const jti = crypto11.randomBytes(16).toString("hex");
-  const nonce = crypto11.randomBytes(32).toString("hex");
+  const jti = crypto12.randomBytes(16).toString("hex");
+  const nonce = crypto12.randomBytes(32).toString("hex");
   const nonceHash = sha256Hex2(nonce);
   const payload = {
     v: 1,
@@ -14369,7 +14900,7 @@ var init_githubPushSecurity = __esm({
 });
 
 // server/githubService.ts
-import crypto12 from "node:crypto";
+import crypto13 from "node:crypto";
 function detectCodeLanguage(filePath) {
   const lower = filePath.toLowerCase();
   if (lower.endsWith(".tsx")) return "tsx";
@@ -14759,7 +15290,7 @@ function createGitHubAppJwt(appId, privateKeyPem, nowSec) {
     "utf8"
   ).toString("base64url");
   const signingInput = `${header}.${payload}`;
-  const signer = crypto12.createSign("RSA-SHA256");
+  const signer = crypto13.createSign("RSA-SHA256");
   signer.update(signingInput);
   signer.end();
   const signature = signer.sign(privateKeyPem).toString("base64url");
@@ -15560,7 +16091,7 @@ async function streamImportGitHubRepository(params) {
         continue;
       }
       totalImportedBytes += contentBytes;
-      const sha256 = crypto12.createHash("sha256").update(decoded.content, "utf8").digest("hex");
+      const sha256 = crypto13.createHash("sha256").update(decoded.content, "utf8").digest("hex");
       const fileName = target.path.split("/").pop() || target.path;
       importedFiles.push({
         path: target.path,
@@ -15635,7 +16166,7 @@ async function streamImportGitHubRepository(params) {
   emitProgress(
     "preparing_studio",
     7,
-    "Preparing PRISM AI Studio",
+    "Preparing PRISM AI",
     `Ready with ${importedFiles.length} files from ${metadata.owner}/${metadata.repo}@${branch}.`
   );
   onProgress({
@@ -15643,7 +16174,7 @@ async function streamImportGitHubRepository(params) {
     stage: "preparing_studio",
     stageIndex: 7,
     totalStages: 7,
-    label: "Preparing PRISM AI Studio",
+    label: "Preparing PRISM AI",
     detail: `Imported ${importedFiles.length} files across ${foldersCreated} folders.`,
     filesDiscovered,
     filesDownloaded,
@@ -16389,10 +16920,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto13 from "node:crypto";
+import crypto14 from "node:crypto";
 import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto13.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto14.randomBytes(8).toString("hex")}`;
 }
 function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
@@ -16722,8 +17253,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto13.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto13.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto14.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto14.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -17136,7 +17667,7 @@ function createAuthApp() {
     if (rawProvider === "github") {
       res.status(410).json({
         code: "GITHUB_LOGIN_DISABLED",
-        error: "GitHub account sign-in is disabled. Sign in with Google or Email, then connect GitHub inside PRISM AI Studio."
+        error: "GitHub account sign-in is disabled. Sign in with Google or Email, then connect GitHub inside PRISM AI."
       });
       return;
     }
@@ -17184,7 +17715,7 @@ function createAuthApp() {
         renderOAuthCallbackHtml(
           false,
           "google",
-          "GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio."
+          "GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI."
         )
       );
       return;
@@ -17729,7 +18260,7 @@ This link expires in 30 minutes.`,
     const signInProvider = decoded.firebase?.sign_in_provider;
     if (signInProvider === "github.com") {
       res.status(401).json({
-        error: "GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI Studio."
+        error: "GitHub account sign-in is disabled. Please sign in with Google or Email, then connect GitHub inside PRISM AI."
       });
       return;
     }
@@ -18497,6 +19028,7 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       const report = await analyzeCodeProject({
         files,
         sourceLabel,
+        userId: user.id,
         includeAiSummary,
         signal: abortController.signal
       });
@@ -18507,7 +19039,12 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         durationMs: report.durationMs,
         filesScanned: report.filesScanned,
         summaryCounts: report.summaryCounts,
-        ...report.aiSummary ? { aiSummary: report.aiSummary } : {}
+        ...report.aiSummary ? { aiSummary: report.aiSummary } : {},
+        scanStatus: report.scanStatus || "completed",
+        executionSource: report.executionMetadata?.executionSource || "prism-local",
+        languageReport: report.languageReport,
+        filePaths: files.map((f) => f.path).slice(0, 120),
+        snapshotReport: report
       });
       res.json({ ok: true, report });
     } catch (err) {
@@ -18558,13 +19095,19 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
 
 `);
     };
+    const streamStartedAt = Date.now();
+    let capturedScanId = `scan_abort_${Date.now().toString(36)}`;
     try {
       const report = await analyzeCodeProject({
         files,
         sourceLabel,
+        userId: user.id,
         includeAiSummary,
         signal: abortController.signal,
         onEvent: (event) => {
+          if (event.type === "started" && event.scanId) {
+            capturedScanId = event.scanId;
+          }
           writeSse(event);
         }
       });
@@ -18575,17 +19118,44 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
         durationMs: report.durationMs,
         filesScanned: report.filesScanned,
         summaryCounts: report.summaryCounts,
-        ...report.aiSummary ? { aiSummary: report.aiSummary } : {}
+        ...report.aiSummary ? { aiSummary: report.aiSummary } : {},
+        scanStatus: report.scanStatus || "completed",
+        executionSource: report.executionMetadata?.executionSource || "prism-local",
+        languageReport: report.languageReport,
+        filePaths: files.map((f) => f.path).slice(0, 120),
+        snapshotReport: report
       });
       if (!streamClosed && !res.writableEnded) {
         res.end();
       }
     } catch (err) {
       if (abortController.signal.aborted || streamClosed) {
+        await saveUserCodeReview(user.id, {
+          scanId: capturedScanId,
+          sourceLabel,
+          analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+          durationMs: Date.now() - streamStartedAt,
+          filesScanned: files.length,
+          summaryCounts: { critical: 0, high: 0, medium: 0, low: 0 },
+          scanStatus: "cancelled",
+          filePaths: files.map((f) => f.path).slice(0, 120)
+        }).catch(() => {
+        });
         if (!res.writableEnded) res.end();
         return;
       }
       console.error("Code analysis stream error:", err);
+      await saveUserCodeReview(user.id, {
+        scanId: capturedScanId,
+        sourceLabel,
+        analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        durationMs: Date.now() - streamStartedAt,
+        filesScanned: files.length,
+        summaryCounts: { critical: 0, high: 0, medium: 0, low: 0 },
+        scanStatus: "failed",
+        filePaths: files.map((f) => f.path).slice(0, 120)
+      }).catch(() => {
+      });
       writeSse({
         type: "error",
         error: sanitizeProviderErrorForUser(
@@ -18611,6 +19181,10 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const attempt = Number.isFinite(Number(req.body?.attempt)) ? Math.max(1, Math.min(10, Math.round(Number(req.body.attempt)))) : void 0;
     if (!filePath || !fileContent || !finding || typeof finding["title"] !== "string") {
       res.status(400).json({ error: "File content and finding details are required to generate a fix." });
+      return;
+    }
+    if (/(^|\/)\.\.(\/|$)/.test(filePath.replace(/\\/g, "/"))) {
+      res.status(400).json({ error: "Invalid file path outside workspace.", code: "INVALID_PATH" });
       return;
     }
     const validSeverities = ["critical", "high", "medium", "low"];
@@ -18668,6 +19242,10 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       res.status(400).json({ error: "File path, repaired content, and finding metadata are required." });
       return;
     }
+    if (/(^|\/)\.\.(\/|$)/.test(filePath.replace(/\\/g, "/"))) {
+      res.status(400).json({ error: "Invalid file path outside workspace.", code: "INVALID_PATH" });
+      return;
+    }
     const validSeverities = ["critical", "high", "medium", "low"];
     const severity = validSeverities.includes(finding["severity"]) ? finding["severity"] : "medium";
     const abortController = new AbortController();
@@ -18701,6 +19279,9 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       console.error("Code repair verification error:", err);
       res.status(500).json({ error: "Unable to verify code repair right now." });
     }
+  });
+  app.get("/api/n8n/status", requireAuth, (_req, res) => {
+    res.json({ ok: true, status: getN8nIntegrationStatus() });
   });
   app.get("/api/code/reviews", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
@@ -19780,6 +20361,7 @@ var init_createAuthApp = __esm({
     init_agentDiagnosticsStore();
     init_githubConnectionStore();
     init_githubService();
+    init_n8nService();
     sqlRepoPromise = null;
   }
 });

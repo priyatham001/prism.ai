@@ -147,6 +147,7 @@ import {
   streamImportGitHubRepository,
   verifyGitHubAccountWithToken,
 } from './githubService.ts';
+import { getN8nIntegrationStatus } from './n8nService.ts';
 
 let sqlRepoPromise: Promise<typeof WorkspaceRepoModule> | null = null;
 function getSqlRepo(): Promise<typeof WorkspaceRepoModule> {
@@ -2083,6 +2084,7 @@ export function createAuthApp(): Express {
       const report = await analyzeCodeProject({
         files,
         sourceLabel,
+        userId: user.id,
         includeAiSummary,
         signal: abortController.signal,
       });
@@ -2095,6 +2097,11 @@ export function createAuthApp(): Express {
         filesScanned: report.filesScanned,
         summaryCounts: report.summaryCounts,
         ...(report.aiSummary ? { aiSummary: report.aiSummary } : {}),
+        scanStatus: report.scanStatus || 'completed',
+        executionSource: report.executionMetadata?.executionSource || 'prism-local',
+        languageReport: report.languageReport,
+        filePaths: files.map((f: { path: string }) => f.path).slice(0, 120),
+        snapshotReport: report,
       });
 
       res.json({ ok: true, report });
@@ -2162,13 +2169,20 @@ export function createAuthApp(): Express {
       res.write(`data: ${JSON.stringify(payload)}\n\n`);
     };
 
+    const streamStartedAt = Date.now();
+    let capturedScanId = `scan_abort_${Date.now().toString(36)}`;
+
     try {
       const report = await analyzeCodeProject({
         files,
         sourceLabel,
+        userId: user.id,
         includeAiSummary,
         signal: abortController.signal,
         onEvent: (event) => {
+          if (event.type === 'started' && event.scanId) {
+            capturedScanId = event.scanId;
+          }
           writeSse(event);
         },
       });
@@ -2181,6 +2195,11 @@ export function createAuthApp(): Express {
         filesScanned: report.filesScanned,
         summaryCounts: report.summaryCounts,
         ...(report.aiSummary ? { aiSummary: report.aiSummary } : {}),
+        scanStatus: report.scanStatus || 'completed',
+        executionSource: report.executionMetadata?.executionSource || 'prism-local',
+        languageReport: report.languageReport,
+        filePaths: files.map((f: { path: string }) => f.path).slice(0, 120),
+        snapshotReport: report,
       });
 
       if (!streamClosed && !res.writableEnded) {
@@ -2188,10 +2207,30 @@ export function createAuthApp(): Express {
       }
     } catch (err) {
       if (abortController.signal.aborted || streamClosed) {
+        await saveUserCodeReview(user.id, {
+          scanId: capturedScanId,
+          sourceLabel,
+          analyzedAt: new Date().toISOString(),
+          durationMs: Date.now() - streamStartedAt,
+          filesScanned: files.length,
+          summaryCounts: { critical: 0, high: 0, medium: 0, low: 0 },
+          scanStatus: 'cancelled',
+          filePaths: files.map((f: { path: string }) => f.path).slice(0, 120),
+        }).catch(() => {});
         if (!res.writableEnded) res.end();
         return;
       }
       console.error('Code analysis stream error:', err);
+      await saveUserCodeReview(user.id, {
+        scanId: capturedScanId,
+        sourceLabel,
+        analyzedAt: new Date().toISOString(),
+        durationMs: Date.now() - streamStartedAt,
+        filesScanned: files.length,
+        summaryCounts: { critical: 0, high: 0, medium: 0, low: 0 },
+        scanStatus: 'failed',
+        filePaths: files.map((f: { path: string }) => f.path).slice(0, 120),
+      }).catch(() => {});
       writeSse({
         type: 'error',
         error: sanitizeProviderErrorForUser(
@@ -2229,6 +2268,10 @@ export function createAuthApp(): Express {
 
     if (!filePath || !fileContent || !finding || typeof finding['title'] !== 'string') {
       res.status(400).json({ error: 'File content and finding details are required to generate a fix.' });
+      return;
+    }
+    if (/(^|\/)\.\.(\/|$)/.test(filePath.replace(/\\/g, '/'))) {
+      res.status(400).json({ error: 'Invalid file path outside workspace.', code: 'INVALID_PATH' });
       return;
     }
 
@@ -2298,6 +2341,10 @@ export function createAuthApp(): Express {
       res.status(400).json({ error: 'File path, repaired content, and finding metadata are required.' });
       return;
     }
+    if (/(^|\/)\.\.(\/|$)/.test(filePath.replace(/\\/g, '/'))) {
+      res.status(400).json({ error: 'Invalid file path outside workspace.', code: 'INVALID_PATH' });
+      return;
+    }
 
     const validSeverities: CodeFindingSeverity[] = ['critical', 'high', 'medium', 'low'];
     const severity: CodeFindingSeverity = validSeverities.includes(finding['severity'] as CodeFindingSeverity)
@@ -2337,6 +2384,10 @@ export function createAuthApp(): Express {
       console.error('Code repair verification error:', err);
       res.status(500).json({ error: 'Unable to verify code repair right now.' });
     }
+  });
+
+  app.get('/api/n8n/status', requireAuth, (_req, res) => {
+    res.json({ ok: true, status: getN8nIntegrationStatus() });
   });
 
   app.get('/api/code/reviews', requireAuth, async (_req, res) => {

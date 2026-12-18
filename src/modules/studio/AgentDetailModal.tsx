@@ -232,7 +232,9 @@ export const AgentDetailModal: React.FC<AgentDetailModalProps> = ({
           {/* Metrics Row */}
           <div className="grid grid-cols-3 gap-2 text-center">
             <div className="rounded-xl border border-zinc-200/80 dark:border-[#242A34] bg-white dark:bg-[#11151C] p-2.5">
-              <p className="text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">Findings</p>
+              <p className="text-[10.5px] text-zinc-500 dark:text-[#8E98A8]">
+                {agentId === 'coordinator' ? 'Retained' : 'Findings'}
+              </p>
               <p className="text-base font-semibold text-zinc-950 dark:text-[#F4F6F8] tabular-nums mt-0.5">
                 {details.agentFindings.length}
               </p>
@@ -256,6 +258,58 @@ export const AgentDetailModal: React.FC<AgentDetailModalProps> = ({
               </p>
             </div>
           </div>
+
+          {agentId === 'coordinator' && report && (
+            <div
+              data-testid="coordinator-consolidation-breakdown"
+              className="rounded-xl border border-violet-500/25 bg-violet-500/[0.05] p-3.5 space-y-2"
+            >
+              <p className="text-[10.5px] font-semibold uppercase tracking-wider text-violet-700 dark:text-violet-300">
+                Coordinator Consolidation Breakdown
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px]">
+                <div className="rounded-lg border border-zinc-200/75 dark:border-[#242A34] bg-white/80 dark:bg-[#11151C] px-2.5 py-1.5">
+                  <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px]">Duplicates Removed</span>
+                  <strong className="text-zinc-950 dark:text-[#F4F6F8] tabular-nums">
+                    {report.duplicatesRemoved ?? 0}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-zinc-200/75 dark:border-[#242A34] bg-white/80 dark:bg-[#11151C] px-2.5 py-1.5">
+                  <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px]">Dismissed Low-Signal</span>
+                  <strong className="text-zinc-950 dark:text-[#F4F6F8] tabular-nums">
+                    {report.dismissedFindingsCount ?? 0}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-zinc-200/75 dark:border-[#242A34] bg-white/80 dark:bg-[#11151C] px-2.5 py-1.5">
+                  <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px]">Root-Cause Groups</span>
+                  <strong className="text-zinc-950 dark:text-[#F4F6F8] tabular-nums">
+                    {report.rootCauseGroups?.length ?? 0}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-zinc-200/75 dark:border-[#242A34] bg-white/80 dark:bg-[#11151C] px-2.5 py-1.5">
+                  <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px]">Languages Scanned</span>
+                  <strong className="text-zinc-950 dark:text-[#F4F6F8] tabular-nums">
+                    {report.languageReport?.detectedLanguages.length ?? report.filesScanned}
+                  </strong>
+                </div>
+                <div className="rounded-lg border border-zinc-200/75 dark:border-[#242A34] bg-white/80 dark:bg-[#11151C] px-2.5 py-1.5 col-span-2">
+                  <span className="text-zinc-500 dark:text-[#8E98A8] block text-[10px]">Execution Engine</span>
+                  <strong className="text-zinc-950 dark:text-[#F4F6F8]">
+                    {report.executionMetadata?.executionSource === 'n8n'
+                      ? 'n8n Multi-Agent Workflow'
+                      : report.executionMetadata?.executionSource === 'local-fallback'
+                        ? 'PRISM Local Pipeline (n8n fallback)'
+                        : report.providerBadge || 'PRISM AI Pipeline'}
+                  </strong>
+                </div>
+              </div>
+              {report.executionMetadata?.fallbackReason && (
+                <p className="text-[10.5px] text-amber-700 dark:text-amber-300">
+                  Fallback Note: {report.executionMetadata.fallbackReason}
+                </p>
+              )}
+            </div>
+          )}
 
           {details.error && (
             <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-rose-700 dark:text-rose-200 flex items-start gap-2">

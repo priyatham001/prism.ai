@@ -4130,6 +4130,18 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   reviews={reviewHistory}
                   onLoadReview={(entry) => {
                     setSourceLabel(entry.sourceLabel);
+                    setAnalysisError(null);
+                    if (entry.snapshotReport) {
+                      setCodeReport(entry.snapshotReport);
+                      const firstFinding = entry.snapshotReport.findings[0] || null;
+                      setSelectedFinding(firstFinding);
+                      if (
+                        firstFinding &&
+                        codeFiles.some((f) => f.path === firstFinding.filePath)
+                      ) {
+                        openFileTab(firstFinding.filePath, firstFinding.startLine);
+                      }
+                    }
                     setActiveTab('workspace');
                   }}
                   onDeleteReview={(scanId) => {

@@ -6,6 +6,7 @@ import {
   Circle,
   FileCode2,
   FolderGit2,
+  GitBranch,
   Loader2,
   ShieldAlert,
   Sparkles,
@@ -18,7 +19,7 @@ import type {
   CodeProjectFile,
   CodeReviewReport,
 } from '../../types/contracts';
-import type { EndgameVisualSession } from './uploadMetadata';
+import type { EndgameVisualSession, ProjectDependencyEdge } from './uploadMetadata';
 import {
   collectDroppedFilesFromDataTransfer,
   type UploadProgressState,
@@ -233,6 +234,7 @@ function getFileTypeVisual(fileName: string): FileTypeVisual {
 interface FileConstellationPanelProps {
   sourceLabel: string;
   files: CodeProjectFile[];
+  edges?: ProjectDependencyEdge[];
   activeFilePath: string | null;
   analyzing: boolean;
   report: CodeReviewReport | null;
@@ -242,12 +244,13 @@ interface FileConstellationPanelProps {
 export const FileConstellationPanel: React.FC<FileConstellationPanelProps> = ({
   sourceLabel,
   files,
+  edges = [],
   activeFilePath,
   analyzing,
   report,
   onSelectFile,
 }) => {
-  const { folderGroups, findingCountsByFile } = useMemo(() => {
+  const { folderGroups, findingCountsByFile, activeFileLinks } = useMemo(() => {
     const counts = new Map<string, { total: number; hasSecurityOrCritical: boolean }>();
     for (const finding of report?.findings || []) {
       const current = counts.get(finding.filePath) || { total: 0, hasSecurityOrCritical: false };
@@ -279,11 +282,22 @@ export const FileConstellationPanel: React.FC<FileConstellationPanelProps> = ({
       })
       .slice(0, 6);
 
+    const inbound = activeFilePath
+      ? edges.filter((e) => e.toPath === activeFilePath).map((e) => e.fromPath)
+      : [];
+    const outbound = activeFilePath
+      ? edges.filter((e) => e.fromPath === activeFilePath).map((e) => e.toPath)
+      : [];
+
     return {
       folderGroups: sortedGroups,
       findingCountsByFile: counts,
+      activeFileLinks: {
+        inbound: Array.from(new Set(inbound)),
+        outbound: Array.from(new Set(outbound)),
+      },
     };
-  }, [files, report]);
+  }, [activeFilePath, edges, files, report]);
 
   if (files.length === 0) return null;
 
@@ -429,6 +443,53 @@ export const FileConstellationPanel: React.FC<FileConstellationPanelProps> = ({
           Showing primary directories ({hiddenCount} additional workspace files remain accessible in File Explorer).
         </p>
       )}
+
+      {/* Real Indexed Import/Dependency Graph Edges */}
+      <div className="relative z-10 mt-3 pt-3 border-t border-zinc-200/80 dark:border-[#242A34] space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-zinc-700 dark:text-[#D5DCE6]">
+            <GitBranch className="w-3.5 h-3.5 text-cyan-500" />
+            <span>Repository Dependency Graph ({edges.length} indexed edges)</span>
+          </span>
+          {activeFilePath && (
+            <span className="text-[10.5px] font-mono-dev text-zinc-500 dark:text-[#8E98A8] truncate">
+              Focus: {activeFilePath} ({activeFileLinks.outbound.length} imports · {activeFileLinks.inbound.length} dependents)
+            </span>
+          )}
+        </div>
+        {edges.length === 0 ? (
+          <p className="text-[11px] text-zinc-500 dark:text-[#8E98A8]">
+            No local cross-file import edges detected among the imported source files.
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-1.5 max-h-32 overflow-y-auto">
+            {edges.slice(0, 18).map((edge, i) => (
+              <div
+                key={`${edge.fromPath}->${edge.toPath}-${i}`}
+                className="flex items-center gap-1 px-2 py-1 rounded-lg border border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/75 dark:bg-[#141923]/80 text-[10.5px] font-mono-dev min-w-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(edge.fromPath)}
+                  title={`Open ${edge.fromPath}`}
+                  className="truncate text-cyan-700 dark:text-cyan-300 hover:underline cursor-pointer"
+                >
+                  {edge.fromPath.split('/').pop()}
+                </button>
+                <span className="text-zinc-400 shrink-0">→</span>
+                <button
+                  type="button"
+                  onClick={() => onSelectFile(edge.toPath)}
+                  title={`Open ${edge.toPath}`}
+                  className="truncate text-indigo-700 dark:text-indigo-300 hover:underline cursor-pointer"
+                >
+                  {edge.toPath.split('/').pop()}
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
     </div>
   );
 };

@@ -371,7 +371,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [tabletLeftOpen, setTabletLeftOpen] = useState(false);
   const [tabletRightOpen, setTabletRightOpen] = useState(true);
   const [leftSplitPct, setLeftSplitPct] = useState(20);
-  const [rightSplitPct, setRightSplitPct] = useState(26);
+  const [rightSplitPct, setRightSplitPct] = useState(25);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
@@ -1089,6 +1089,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             <FileConstellationPanel
               sourceLabel={sourceLabel}
               files={files}
+              edges={projectStructure.edges}
               activeFilePath={activeFilePath}
               analyzing={analyzing}
               report={report}

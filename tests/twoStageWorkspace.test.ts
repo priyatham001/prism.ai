@@ -376,3 +376,154 @@ test('CodeEditorPane renders Stage 2 three-panel IDE workspace (Project Structur
   assert.match(html, /data-testid="mobile-tab-code"/);
   assert.match(html, /data-testid="mobile-tab-findings"/);
 });
+
+test('AgentDetailModal renders Coordinator consolidation breakdown and FindingsRepairPanel renders language intel & root-cause links', async () => {
+  const { AgentDetailModal } = await import('../src/modules/studio/AgentDetailModal');
+  const { FileConstellationPanel } = await import('../src/modules/studio/ProjectUploadVisuals');
+
+  const files = makeSampleFiles(4);
+  const report: CodeReviewReport = {
+    ...makeSampleReport(files),
+    duplicatesRemoved: 3,
+    dismissedFindingsCount: 2,
+    executionMetadata: {
+      executionSource: 'n8n',
+      n8nConfigured: true,
+      executionId: 'n8n_test_1',
+    },
+    languageReport: {
+      detectedLanguages: ['typescript', 'markdown'],
+      filesAnalyzedByLanguage: { typescript: 3, markdown: 1 },
+      analyzersExecuted: ['PRISM Static Analyzer'],
+      skippedFiles: [{ path: '../evil.ts', reason: 'invalid_path' }],
+      unsupportedExtensions: ['.png'],
+      analyzerFailures: [],
+    },
+    rootCauseGroups: [
+      {
+        id: 'rcg_test',
+        rootCause: 'sql_injection',
+        title: 'SQL injection via interpolation',
+        severity: 'critical',
+        category: 'Injection',
+        affectedFiles: ['src/auth/login.ts', 'src/db/client.ts'],
+        findingIds: ['f-sec-1', 'f-sec-2'],
+        primaryFindingId: 'f-sec-1',
+        recommendation: 'Use parameterized SQL queries.',
+      },
+    ],
+    findings: [
+      { ...sampleFindings[0], rootCauseGroupId: 'rcg_test', rootCauseTitle: 'SQL injection via interpolation' },
+      {
+        ...sampleFindings[0],
+        id: 'f-sec-2',
+        filePath: 'src/db/client.ts',
+        startLine: 1,
+        endLine: 1,
+        rootCauseGroupId: 'rcg_test',
+        rootCauseTitle: 'SQL injection via interpolation',
+      },
+    ],
+  };
+
+  const coordHtml = renderToString(
+    React.createElement(AgentDetailModal, {
+      agentId: 'coordinator',
+      analyzing: false,
+      report,
+      visualSession: null,
+      onClose: () => {},
+      onOpenFile: () => {},
+      onSelectFinding: () => {},
+    }),
+  ).replace(/<!--[\s\S]*?-->/g, '');
+
+  assert.match(coordHtml, /Coordinator Consolidation Breakdown/);
+  assert.match(coordHtml, /Duplicates Removed/);
+  assert.match(coordHtml, /Dismissed Low-Signal/);
+  assert.match(coordHtml, /n8n Multi-Agent Workflow/);
+
+  const panelHtml = renderToString(
+    React.createElement(FindingsRepairPanel, {
+      files,
+      projectEdges: [{ fromPath: 'src/auth/login.ts', toPath: 'src/db/client.ts', label: '../db/client' }],
+      repairedFilePaths: new Set<string>(),
+      report,
+      analyzing: false,
+      analysisError: null,
+      liveStream: null,
+      severityFilter: 'all',
+      onSeverityFilterChange: () => {},
+      agentFilter: 'all',
+      onAgentFilterChange: () => {},
+      selectedFinding: report.findings[0],
+      onSelectFinding: () => {},
+      decisions: {},
+      onSetDecision: () => {},
+      fixLedger: {},
+      generatingFixId: null,
+      fixError: null,
+      repairBatchProgress: null,
+      metrics: computeRepairDashboardMetrics(report, {}, new Set(), files),
+      githubMeta: null,
+      onRequestFix: () => {},
+      onConfirmApplyFix: () => {},
+      onAskAiAboutFinding: () => {},
+    }),
+  ).replace(/<!--[\s\S]*?-->/g, '');
+
+  assert.match(panelHtml, /data-testid="language-intel-toggle"/);
+  assert.match(panelHtml, /1 skipped/);
+  assert.match(panelHtml, /Root-Cause Group \(2 related occurrences\)/);
+
+  const graphHtml = renderToString(
+    React.createElement(FileConstellationPanel, {
+      sourceLabel: 'acme/demo-repo',
+      files,
+      edges: [{ fromPath: 'src/auth/login.ts', toPath: 'src/db/client.ts', label: '../db/client' }],
+      activeFilePath: 'src/auth/login.ts',
+      analyzing: false,
+      report,
+      onSelectFile: () => {},
+    }),
+  ).replace(/<!--[\s\S]*?-->/g, '');
+
+  assert.match(graphHtml, /Repository Dependency Graph \(1 indexed edges\)/);
+  assert.match(graphHtml, /login\.ts/);
+  assert.match(graphHtml, /client\.ts/);
+});
+
+test('buildRepairedProjectZipBytes strips unsafe traversal paths and preserves legitimate dotted filenames', async () => {
+  const { buildRepairedProjectZipBytes, extractFilesFromZipDetailed } = await import(
+    '../src/modules/studio/ImportModals'
+  );
+  const { strToU8, unzipSync, zipSync } = await import('fflate');
+
+  const safeBytes = buildRepairedProjectZipBytes([
+    { path: '../etc/passwd', name: 'passwd', content: 'bad', language: 'text', size: 3 },
+    { path: 'src/file..v2.ts', name: 'file..v2.ts', content: 'export const ok = 1;\n', language: 'typescript', size: 20 },
+  ]);
+  const unzipped = unzipSync(safeBytes);
+  assert.equal(unzipped['../etc/passwd'], undefined);
+  assert.ok(unzipped['src/file..v2.ts']);
+
+  const maliciousZip = zipSync({
+    '../escape.ts': strToU8('console.log(1);'),
+    'src/app.ts': strToU8('export const x = 42;\n'),
+  });
+  const mockFile = {
+    name: 'test.zip',
+    size: maliciousZip.byteLength,
+    arrayBuffer: async () =>
+      maliciousZip.buffer.slice(
+        maliciousZip.byteOffset,
+        maliciousZip.byteOffset + maliciousZip.byteLength,
+      ),
+  } as unknown as File;
+
+  const extracted = await extractFilesFromZipDetailed(mockFile);
+  assert.equal(extracted.files.length, 1);
+  assert.equal(extracted.files[0].path, 'src/app.ts');
+  assert.ok(extracted.skipped.some((s) => s.path === '../escape.ts'));
+});
+

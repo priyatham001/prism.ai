@@ -42,6 +42,7 @@ import type {
   ManagedProviderPublic,
   ManagedProviderTestResult,
   MultiProviderResponse,
+  N8nIntegrationPublicStatus,
   PrismProject,
   ProviderExecutionMode,
   RepairVerificationResult,
@@ -2021,6 +2022,14 @@ export async function createGitHubPullRequest(
       body: JSON.stringify(payload),
     },
   );
+}
+
+export async function fetchN8nStatus(): Promise<N8nIntegrationPublicStatus> {
+  const data = await requestWorkspaceApi<{ ok: boolean; status: N8nIntegrationPublicStatus }>(
+    '/api/n8n/status',
+    { timeoutMs: 12_000 },
+  );
+  return data.status;
 }
 
 

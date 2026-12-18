@@ -1,14 +1,16 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
+  Ban,
   BookOpen,
   CheckCircle2,
   Code2,
   ExternalLink,
   FileCode2,
   GitBranch,
+  GitCompare,
   GitPullRequest,
   Github,
   HelpCircle,
@@ -37,6 +39,7 @@ import {
   fetchGitHubConnection,
   getGitHubConnectUrl,
 } from '../../services/workspaceService';
+import { compareScanSnapshots } from './historyCompare';
 
 interface AnalysisHistoryViewProps {
   reviews: CodeReviewHistoryEntry[];
@@ -51,6 +54,54 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
   onDeleteReview,
   onRunNewScan,
 }) => {
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [baselineScanId, setBaselineScanId] = useState<string>(reviews[1]?.scanId || reviews[0]?.scanId || '');
+  const [targetScanId, setTargetScanId] = useState<string>(reviews[0]?.scanId || '');
+
+  useEffect(() => {
+    if (reviews.length >= 2) {
+      setBaselineScanId((prev) =>
+        reviews.some((r) => r.scanId === prev) ? prev : reviews[1].scanId,
+      );
+      setTargetScanId((prev) =>
+        reviews.some((r) => r.scanId === prev) ? prev : reviews[0].scanId,
+      );
+    } else if (reviews.length === 1) {
+      setBaselineScanId(reviews[0].scanId);
+      setTargetScanId(reviews[0].scanId);
+    }
+  }, [reviews]);
+
+  const comparison = useMemo(() => {
+    if (!compareOpen || reviews.length < 2) return null;
+    const base = reviews.find((r) => r.scanId === baselineScanId);
+    const target = reviews.find((r) => r.scanId === targetScanId);
+    if (!base || !target) return null;
+    return compareScanSnapshots(base, target);
+  }, [baselineScanId, compareOpen, reviews, targetScanId]);
+
+  const statusTone = (status?: CodeReviewHistoryEntry['scanStatus']) => {
+    if (status === 'cancelled') {
+      return {
+        label: 'Cancelled',
+        className: 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300',
+        Icon: Ban,
+      };
+    }
+    if (status === 'failed') {
+      return {
+        label: 'Failed',
+        className: 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300',
+        Icon: AlertCircle,
+      };
+    }
+    return {
+      label: 'Completed',
+      className: 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300',
+      Icon: CheckCircle2,
+    };
+  };
+
   return (
     <div className="h-full overflow-y-auto px-4 sm:px-6 lg:px-8 py-6 bg-transparent">
       <div className="max-w-5xl mx-auto space-y-5">
@@ -60,18 +111,198 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
               Analysis History
             </h1>
             <p className="text-xs text-zinc-500 dark:text-[#9BA4B0] mt-0.5">
-              Saved multi-agent scan snapshots with Coordinator triage, severity counts, and provider telemetry.
+              Saved multi-agent scan snapshots with Coordinator triage, execution telemetry, and cross-scan comparison.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onRunNewScan}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer"
-          >
-            <Play className="w-3.5 h-3.5" />
-            <span>Go to Code Workspace</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            {reviews.length >= 2 && (
+              <button
+                type="button"
+                data-testid="toggle-scan-compare-btn"
+                onClick={() => setCompareOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-medium cursor-pointer transition-colors ${
+                  compareOpen
+                    ? 'border-cyan-500/45 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300'
+                    : 'border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] text-zinc-800 dark:text-[#F4F6F8] hover:bg-zinc-100 dark:hover:bg-[#1B212E]'
+                }`}
+              >
+                <GitCompare className="w-3.5 h-3.5" />
+                <span>{compareOpen ? 'Hide Comparison' : 'Compare Scans'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onRunNewScan}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5" />
+              <span>Go to Code Workspace</span>
+            </button>
+          </div>
         </div>
+
+        {/* Scan Comparison Panel */}
+        {compareOpen && reviews.length >= 2 && (
+          <div
+            data-testid="scan-comparison-panel"
+            className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-4 space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <GitCompare className="w-4 h-4 text-cyan-500" />
+                <h2 className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8]">
+                  Compare Two Scans
+                </h2>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-xs">
+                <label className="flex items-center gap-1.5 text-zinc-600 dark:text-[#9BA4B0]">
+                  <span>Baseline:</span>
+                  <select
+                    value={baselineScanId}
+                    onChange={(e) => setBaselineScanId(e.target.value)}
+                    aria-label="Baseline scan"
+                    className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] text-zinc-900 dark:text-[#F4F6F8]"
+                  >
+                    {reviews.map((r) => (
+                      <option key={r.scanId} value={r.scanId}>
+                        {r.sourceLabel} ({new Date(r.analyzedAt).toLocaleString()} · {r.scanStatus ?? 'completed'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="flex items-center gap-1.5 text-zinc-600 dark:text-[#9BA4B0]">
+                  <span>Target:</span>
+                  <select
+                    value={targetScanId}
+                    onChange={(e) => setTargetScanId(e.target.value)}
+                    aria-label="Target scan"
+                    className="px-2.5 py-1 rounded-lg border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#0B0D10] text-zinc-900 dark:text-[#F4F6F8]"
+                  >
+                    {reviews.map((r) => (
+                      <option key={r.scanId} value={r.scanId}>
+                        {r.sourceLabel} ({new Date(r.analyzedAt).toLocaleString()} · {r.scanStatus ?? 'completed'})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            {comparison && (
+              <>
+                {comparison.reliabilityWarning && (
+                  <div
+                    role="alert"
+                    data-testid="scan-compare-incomplete-warning"
+                    className="rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-200 flex items-start gap-2"
+                  >
+                    <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <span>{comparison.reliabilityWarning}</span>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-center text-xs">
+                  <div className="rounded-xl border border-rose-500/25 bg-rose-500/[0.06] p-2.5">
+                    <span className="text-[10.5px] text-rose-700 dark:text-rose-300">New Issues</span>
+                    <p className="text-base font-semibold text-rose-800 dark:text-rose-200 tabular-nums mt-0.5">
+                      {comparison.newFindings.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/[0.06] p-2.5">
+                    <span className="text-[10.5px] text-emerald-700 dark:text-emerald-300">
+                      {comparison.resolutionReliable ? 'Resolved' : 'Resolved (Unconfirmed)'}
+                    </span>
+                    <p className="text-base font-semibold text-emerald-800 dark:text-emerald-200 tabular-nums mt-0.5">
+                      {comparison.resolutionReliable ? comparison.resolvedFindings.length : 0}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171C25] p-2.5">
+                    <span className="text-[10.5px] text-zinc-500 dark:text-[#9BA4B0]">Recurring</span>
+                    <p className="text-base font-semibold text-zinc-900 dark:text-[#F4F6F8] tabular-nums mt-0.5">
+                      {comparison.recurringFindings.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-amber-500/25 bg-amber-500/[0.06] p-2.5">
+                    <span className="text-[10.5px] text-amber-700 dark:text-amber-300">Severity Changes</span>
+                    <p className="text-base font-semibold text-amber-800 dark:text-amber-200 tabular-nums mt-0.5">
+                      {comparison.severityChanges.length}
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-cyan-500/25 bg-cyan-500/[0.06] p-2.5">
+                    <span className="text-[10.5px] text-cyan-700 dark:text-cyan-300">Changed Files</span>
+                    <p className="text-base font-semibold text-cyan-800 dark:text-cyan-200 tabular-nums mt-0.5">
+                      {comparison.changedFiles.length}
+                    </p>
+                  </div>
+                </div>
+
+                {(comparison.newFindings.length > 0 ||
+                  comparison.resolvedFindings.length > 0 ||
+                  comparison.severityChanges.length > 0 ||
+                  comparison.changedFiles.length > 0) && (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+                    {comparison.newFindings.length > 0 && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] p-3 space-y-1.5">
+                        <p className="font-semibold text-rose-600 dark:text-rose-400">
+                          New Findings ({comparison.newFindings.length})
+                        </p>
+                        <ul className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                          {comparison.newFindings.slice(0, 12).map((f) => (
+                            <li key={f.id} className="truncate font-mono-dev text-zinc-700 dark:text-[#D5DCE6]">
+                              [{f.severity.toUpperCase()}] {f.filePath}:{f.startLine} — {f.title}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {comparison.resolvedFindings.length > 0 && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] p-3 space-y-1.5">
+                        <p className="font-semibold text-emerald-600 dark:text-emerald-400">
+                          Resolved Findings ({comparison.resolvedFindings.length})
+                        </p>
+                        <ul className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                          {comparison.resolvedFindings.slice(0, 12).map((f) => (
+                            <li key={f.id} className="truncate font-mono-dev text-zinc-700 dark:text-[#D5DCE6]">
+                              [{f.severity.toUpperCase()}] {f.filePath}:{f.startLine} — {f.title}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {comparison.severityChanges.length > 0 && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] p-3 space-y-1.5">
+                        <p className="font-semibold text-amber-700 dark:text-amber-300">
+                          Severity Changes ({comparison.severityChanges.length})
+                        </p>
+                        <ul className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                          {comparison.severityChanges.map((sc) => (
+                            <li key={sc.findingKey} className="truncate font-mono-dev text-zinc-700 dark:text-[#D5DCE6]">
+                              {sc.filePath}:{sc.startLine} ({sc.fromSeverity} → {sc.toSeverity}) — {sc.title}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                    {comparison.changedFiles.length > 0 && (
+                      <div className="rounded-xl border border-zinc-200 dark:border-[#272D36] p-3 space-y-1.5">
+                        <p className="font-semibold text-cyan-700 dark:text-cyan-300">
+                          Changed Files ({comparison.changedFiles.length})
+                        </p>
+                        <ul className="space-y-1 max-h-36 overflow-y-auto text-[11px]">
+                          {comparison.changedFiles.slice(0, 15).map((fp) => (
+                            <li key={fp} className="truncate font-mono-dev text-zinc-700 dark:text-[#D5DCE6]">
+                              {fp}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+        )}
 
         {reviews.length === 0 ? (
           <div className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-8 text-center space-y-3">
@@ -85,62 +316,81 @@ export const AnalysisHistoryView: React.FC<AnalysisHistoryViewProps> = ({
           </div>
         ) : (
           <div className="space-y-2.5">
-            {reviews.map((entry) => (
-              <div
-                key={entry.scanId}
-                className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-4 flex flex-wrap items-center justify-between gap-3 hover:border-zinc-300 dark:hover:border-zinc-600 transition-colors"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
-                    <span className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
-                      {entry.sourceLabel}
-                    </span>
-                  </div>
-                  {entry.aiSummary && (
-                    <p className="text-xs text-zinc-600 dark:text-[#9BA4B0] line-clamp-1">
-                      {entry.aiSummary}
+            {reviews.map((entry) => {
+              const st = statusTone(entry.scanStatus);
+              const StatusIcon = st.Icon;
+              return (
+                <div
+                  key={entry.scanId}
+                  data-testid={`history-entry-${entry.scanId}`}
+                  className="rounded-2xl border border-zinc-200 dark:border-[#272D36] bg-white dark:bg-[#111419] p-4 flex flex-wrap items-center justify-between gap-3 hover:border-zinc-300 dark:hover:border-zinc-600 transition-colors"
+                >
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <ShieldAlert className="w-4 h-4 text-amber-500 shrink-0" />
+                      <span className="text-sm font-semibold text-zinc-950 dark:text-[#F4F6F8] truncate">
+                        {entry.sourceLabel}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${st.className}`}
+                      >
+                        <StatusIcon className="w-3 h-3" />
+                        <span>{st.label}</span>
+                      </span>
+                      {entry.executionSource && (
+                        <span className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#272D36] bg-zinc-50 dark:bg-[#171B22] text-[10px] font-mono-dev text-zinc-600 dark:text-[#9BA4B0]">
+                          {entry.executionSource}
+                        </span>
+                      )}
+                    </div>
+                    {entry.aiSummary && (
+                      <p className="text-xs text-zinc-600 dark:text-[#9BA4B0] line-clamp-1">
+                        {entry.aiSummary}
+                      </p>
+                    )}
+                    <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0]">
+                      {new Date(entry.analyzedAt).toLocaleString()} · {entry.filesScanned} files · {(entry.durationMs / 1000).toFixed(2)}s
+                      {entry.languageReport?.detectedLanguages?.length
+                        ? ` · ${entry.languageReport.detectedLanguages.slice(0, 3).join(', ')}`
+                        : ''}
                     </p>
-                  )}
-                  <p className="text-[11px] text-zinc-500 dark:text-[#9BA4B0]">
-                    {new Date(entry.analyzedAt).toLocaleString()} · {entry.filesScanned} files · {(entry.durationMs / 1000).toFixed(2)}s
-                  </p>
-                  <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
-                    <span className="text-rose-500 font-medium">
-                      Critical: {entry.summaryCounts.critical}
-                    </span>
-                    <span className="text-orange-500 font-medium">
-                      High: {entry.summaryCounts.high}
-                    </span>
-                    <span className="text-amber-500 font-medium">
-                      Medium: {entry.summaryCounts.medium}
-                    </span>
-                    <span className="text-sky-500 font-medium">
-                      Low: {entry.summaryCounts.low}
-                    </span>
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5 text-[11px]">
+                      <span className="text-rose-500 font-medium">
+                        Critical: {entry.summaryCounts.critical}
+                      </span>
+                      <span className="text-orange-500 font-medium">
+                        High: {entry.summaryCounts.high}
+                      </span>
+                      <span className="text-amber-500 font-medium">
+                        Medium: {entry.summaryCounts.medium}
+                      </span>
+                      <span className="text-sky-500 font-medium">
+                        Low: {entry.summaryCounts.low}
+                      </span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => onLoadReview(entry)}
+                      className="px-3 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer"
+                    >
+                      {entry.snapshotReport ? 'Open Report' : 'Open Workspace'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onDeleteReview(entry.scanId)}
+                      title="Delete scan snapshot"
+                      aria-label={`Delete scan ${entry.sourceLabel}`}
+                      className="p-2 rounded-xl border border-zinc-200 dark:border-[#272D36] text-zinc-500 dark:text-[#9BA4B0] hover:text-rose-500 hover:border-rose-500/40 cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
                   </div>
                 </div>
-
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => onLoadReview(entry)}
-                    className="px-3 py-1.5 rounded-xl bg-zinc-950 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-xs font-medium hover:opacity-90 cursor-pointer"
-                  >
-                    Open Report
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDeleteReview(entry.scanId)}
-                    title="Delete scan snapshot"
-                    aria-label={`Delete scan ${entry.sourceLabel}`}
-                    className="p-2 rounded-xl border border-zinc-200 dark:border-[#272D36] text-zinc-500 dark:text-[#9BA4B0] hover:text-rose-500 hover:border-rose-500/40 cursor-pointer"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

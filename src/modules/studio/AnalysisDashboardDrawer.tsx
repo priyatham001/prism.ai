@@ -235,6 +235,7 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
     modeAtStart: DashboardPanelMode;
     activated: boolean;
     pointerId: number;
+    captureEl: HTMLElement | null;
   } | null>(null);
   const lastPresentedKeyRef = useRef<string | null>(null);
   const drawerRef = useRef<HTMLDivElement | null>(null);
@@ -422,6 +423,15 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
     const onPointerEnd = (e: PointerEvent) => {
       const origin = dragOriginRef.current;
       if (!origin || e.pointerId !== origin.pointerId) return;
+      if (origin.captureEl) {
+        try {
+          if (origin.captureEl.hasPointerCapture?.(e.pointerId)) {
+            origin.captureEl.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore pointer capture release errors on detached elements
+        }
+      }
       const delta = e.clientY - origin.startY;
       const wasActivated = origin.activated;
       const modeAtStart = origin.modeAtStart;
@@ -463,12 +473,29 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
       const isDragHandle = Boolean(target.closest('[data-drag-handle="true"]'));
       if (interactive && !isDragHandle) return;
     }
+    const captureEl = e.currentTarget;
+    try {
+      captureEl.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Synthetic events or unsupported environments can fall back to window listeners
+    }
     dragOriginRef.current = {
       startY: e.clientY,
       modeAtStart,
       activated: false,
       pointerId: e.pointerId,
+      captureEl,
     };
+  };
+
+  const handleDragHandleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key === 'ArrowDown' && !isExpanded) {
+      e.preventDefault();
+      expandManual();
+    } else if (e.key === 'ArrowUp' && isExpanded) {
+      e.preventDefault();
+      collapseManual();
+    }
   };
 
   const transitionDuration = prefersReducedMotion ? 0.01 : 0.6;
@@ -569,6 +596,7 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
             data-testid="analysis-drawer-toggle-btn"
             aria-expanded={isExpanded}
             aria-label={isExpanded ? 'Collapse AI analysis dashboard' : 'Expand or drag AI analysis dashboard'}
+            onKeyDown={handleDragHandleKeyDown}
             onClick={() => {
               if (isExpanded) collapseManual();
               else expandManual();
@@ -676,6 +704,39 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
                           <span className="text-zinc-400">+{languageSummary.length - 4}</span>
                         )}
                       </span>
+                      {report?.executionMetadata && (
+                        <span
+                          data-testid="stage1-execution-source"
+                          title={
+                            report.executionMetadata.fallbackReason ||
+                            `Engine: ${report.executionMetadata.executionSource}`
+                          }
+                          className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border text-[10px] font-semibold uppercase tracking-wide ${
+                            report.executionMetadata.executionSource === 'n8n'
+                              ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                              : report.executionMetadata.executionSource === 'local-fallback'
+                                ? 'border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-300'
+                                : 'border-zinc-300/80 dark:border-[#2A313D] bg-zinc-100/80 dark:bg-[#171C25] text-zinc-600 dark:text-[#9BA4B0]'
+                          }`}
+                        >
+                          {report.executionMetadata.executionSource === 'n8n'
+                            ? 'n8n Workflow'
+                            : report.executionMetadata.executionSource === 'local-fallback'
+                              ? 'Local Fallback'
+                              : 'PRISM Local'}
+                        </span>
+                      )}
+                      {report?.languageReport && report.languageReport.skippedFiles.length > 0 && (
+                        <span
+                          title={report.languageReport.skippedFiles
+                            .slice(0, 5)
+                            .map((s) => `${s.path} (${s.reason})`)
+                            .join('\n')}
+                          className="text-[11px] text-amber-700 dark:text-amber-300"
+                        >
+                          · {report.languageReport.skippedFiles.length} skipped
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -893,6 +954,7 @@ export const AnalysisDashboardDrawer: React.FC<AnalysisDashboardDrawerProps> = (
                   <button
                     type="button"
                     data-drag-handle="true"
+                    onKeyDown={handleDragHandleKeyDown}
                     onClick={collapseManual}
                     className="inline-flex items-center gap-2 px-4 py-1 rounded-full border border-zinc-200/80 dark:border-[#242C3A] bg-zinc-100/90 dark:bg-[#131823] text-[10.5px] font-medium text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white transition-colors cursor-grab active:cursor-grabbing"
                   >

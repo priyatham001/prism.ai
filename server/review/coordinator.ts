@@ -9,6 +9,7 @@ import type {
   CoordinatorAssessment,
   ExternalAiProviderId,
   FindingVerificationStatus,
+  RootCauseGroup,
 } from '../../src/types/contracts.ts';
 import {
   PRISM_AI_MODEL,
@@ -242,6 +243,105 @@ function deterministicConsolidate(candidates: CodeFinding[]): CodeFinding[] {
   return merged;
 }
 
+function deriveRootCauseKey(finding: CodeFinding): {
+  key: string;
+  title: string;
+  rootCause: string;
+  category: string;
+} {
+  const rule = (finding.ruleId || '').trim();
+  if (rule && !rule.startsWith('AI-') && !rule.startsWith('N8N-')) {
+    return {
+      key: `rule:${rule}`,
+      title: finding.title,
+      rootCause: finding.description || finding.title,
+      category: finding.category || finding.agent,
+    };
+  }
+  const normCategory = (finding.category || finding.agent || 'general')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const normTitleTokens = finding.title
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length >= 4)
+    .slice(0, 4)
+    .join('-');
+  return {
+    key: `cat:${finding.agent}:${normCategory || normTitleTokens || 'issue'}`,
+    title: finding.title,
+    rootCause: finding.explanation || finding.description || finding.title,
+    category: finding.category || finding.agent,
+  };
+}
+
+function buildRootCauseGroups(findings: CodeFinding[]): {
+  findings: CodeFinding[];
+  groups: RootCauseGroup[];
+} {
+  const buckets = new Map<string, { meta: ReturnType<typeof deriveRootCauseKey>; items: CodeFinding[] }>();
+  for (const f of findings) {
+    const meta = deriveRootCauseKey(f);
+    const existing = buckets.get(meta.key);
+    if (existing) {
+      existing.items.push(f);
+    } else {
+      buckets.set(meta.key, { meta, items: [f] });
+    }
+  }
+
+  const groups: RootCauseGroup[] = [];
+  const findingGroupMap = new Map<string, { id: string; title: string }>();
+
+  let seq = 1;
+  for (const { meta, items } of buckets.values()) {
+    // Only form multi-item or high-value root cause groups backed by real findings
+    const primary = items[0];
+    const groupId = `rcg_${seq}_${primary.id.slice(0, 8)}`;
+    seq += 1;
+    const affectedFiles = Array.from(new Set(items.map((i) => i.filePath)));
+    const highestSeverity = items.reduce<CodeFindingSeverity>(
+      (best, cur) => (SEVERITY_RANK[cur.severity] < SEVERITY_RANK[best] ? cur.severity : best),
+      primary.severity,
+    );
+    groups.push({
+      id: groupId,
+      title: items.length > 1 ? `${meta.title} (${items.length} occurrences)` : meta.title,
+      rootCause: meta.rootCause.slice(0, 320),
+      severity: highestSeverity,
+      category: meta.category,
+      affectedFiles,
+      findingIds: items.map((i) => i.id),
+      primaryFindingId: primary.id,
+      recommendation: primary.recommendation,
+    });
+    if (items.length > 1) {
+      for (const item of items) {
+        findingGroupMap.set(item.id, { id: groupId, title: meta.title });
+      }
+    }
+  }
+
+  groups.sort((a, b) => {
+    const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sevDiff !== 0) return sevDiff;
+    return b.findingIds.length - a.findingIds.length;
+  });
+
+  const linkedFindings = findings.map((f) => {
+    const linked = findingGroupMap.get(f.id);
+    if (!linked) return f;
+    return {
+      ...f,
+      rootCauseGroupId: linked.id,
+      rootCauseTitle: linked.title,
+    };
+  });
+
+  return { findings: linkedFindings, groups };
+}
+
 /**
  * Bounded Cross-Agent Collaboration (max 1 follow-up round, strict timeout).
  * Triggers ONLY when genuine cross-file / cross-domain dependency signals exist.
@@ -381,6 +481,7 @@ export interface CoordinatedReviewResult {
   coordinatorStatus: AgentExecutionSummary;
   coordinatorAssessment: CoordinatorAssessment;
   collaborations: AgentCollaborationEvent[];
+  rootCauseGroups: RootCauseGroup[];
   overallSeverity: CodeFindingSeverity | 'none';
   overallConfidence: number;
   tokenUsage: {
@@ -400,6 +501,7 @@ export interface CoordinatedReviewResult {
 export async function coordinateMultiAgentFindings(params: {
   files: ReviewFileInput[];
   staticFindings: CodeFinding[];
+  extraFindings?: CodeFinding[];
   dependencyStatus: 'checked' | 'skipped' | 'unavailable';
   dependencyDurationMs: number;
   projectIndex?: ProjectIntelligenceIndex;
@@ -427,7 +529,7 @@ export async function coordinateMultiAgentFindings(params: {
     message: 'Collecting specialist findings and static baseline',
   });
 
-  const normalizedStatic = params.staticFindings
+  const normalizedStatic = [...params.staticFindings, ...(params.extraFindings || [])]
     .filter((f) => f.agent === 'dependencies' || filesByPath.has(f.filePath))
     .map((f) => toCodeFindingFromStatic(f, filesByPath));
 
@@ -819,7 +921,8 @@ export async function coordinateMultiAgentFindings(params: {
     return a.startLine - b.startLine;
   });
 
-  const capped = consolidated.slice(0, 200);
+  const cappedRaw = consolidated.slice(0, 200);
+  const { findings: capped, groups: rootCauseGroups } = buildRootCauseGroups(cappedRaw);
   const summaryCounts: Record<CodeFindingSeverity, number> = {
     critical: 0,
     high: 0,
@@ -1080,6 +1183,7 @@ export async function coordinateMultiAgentFindings(params: {
     coordinatorStatus: coordStatus,
     coordinatorAssessment,
     collaborations,
+    rootCauseGroups,
     overallSeverity,
     overallConfidence,
     tokenUsage: {

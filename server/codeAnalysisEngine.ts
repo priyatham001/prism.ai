@@ -12,6 +12,7 @@ import type {
   DependencyAdvisory,
   GitHubPrPublishCommentInput,
   GitHubPrPublishResult,
+  LanguageIntelligenceReport,
   RepairVerificationResult,
 } from '../src/types/contracts.ts';
 import {
@@ -30,6 +31,7 @@ import { extractJsonObjectFromText } from './review/agentSchemas.ts';
 import { buildProjectIntelligenceIndex } from './review/contextBuilder.ts';
 import { type ReviewAgentHooks, runSpecialistAiAgents } from './review/specialistAgents.ts';
 import { coordinateMultiAgentFindings } from './review/coordinator.ts';
+import { executeN8nWorkflowAnalysis } from './n8nService.ts';
 import {
   recordAgentExecutionDiagnostics,
   recordInternalAiRequest,
@@ -219,7 +221,14 @@ export function inferLanguageFromPath(filePath: string): string {
   return 'text';
 }
 
-function isSupportedCodePath(filePath: string): boolean {
+function hasUnsafePathSegment(rawPath: string): boolean {
+  const normalized = rawPath.replace(/\\/g, '/');
+  return /(^|\/)\.\.(\/|$)/.test(normalized) || normalized.includes('\u0000');
+}
+
+function classifyUnsupportedCodePathReason(
+  filePath: string,
+): 'ignored_path' | 'unsupported_extension' | null {
   const normalized = filePath.replace(/\\/g, '/').toLowerCase();
   if (
     normalized.includes('node_modules/') ||
@@ -234,10 +243,10 @@ function isSupportedCodePath(filePath: string): boolean {
     normalized.includes('__macosx/') ||
     normalized.includes('/vendor/')
   ) {
-    return false;
+    return 'ignored_path';
   }
   const base = normalized.split('/').pop() || '';
-  if (!base || base === '.ds_store') return false;
+  if (!base || base === '.ds_store') return 'ignored_path';
   if (
     base === 'package-lock.json' ||
     base === 'yarn.lock' ||
@@ -246,16 +255,20 @@ function isSupportedCodePath(filePath: string): boolean {
     normalized.endsWith('.min.css') ||
     normalized.endsWith('.map')
   ) {
-    return false;
+    return 'ignored_path';
   }
-  return (
+  const supported =
     /\.(ts|tsx|js|jsx|mjs|cjs|py|go|rs|java|kt|kts|cs|swift|scala|dart|c|h|cpp|cc|cxx|hpp|hh|rb|php|sql|json|jsonc|yaml|yml|html|htm|vue|svelte|css|scss|less|xml|gradle|sh|bash|env\.example|toml|ini|txt|md)$/i.test(
       base,
     ) ||
     base === 'dockerfile' ||
     base === 'makefile' ||
-    base === 'requirements.txt'
-  );
+    base === 'requirements.txt';
+  return supported ? null : 'unsupported_extension';
+}
+
+function isSupportedCodePath(filePath: string): boolean {
+  return classifyUnsupportedCodePathReason(filePath) === null;
 }
 
 function shannonEntropy(str: string): number {
@@ -1194,6 +1207,7 @@ async function scanDependenciesWithOsv(files: CodeInputFile[]): Promise<{
 export async function analyzeCodeProject(params: {
   files: CodeInputFile[];
   sourceLabel?: string;
+  userId?: string;
   includeAiSummary?: boolean;
   signal?: AbortSignal;
   hooks?: ReviewAgentHooks;
@@ -1218,28 +1232,55 @@ export async function analyzeCodeProject(params: {
     changedLines?: number[];
   }> = [];
 
+  const skippedFiles: LanguageIntelligenceReport['skippedFiles'] = [];
+  const unsupportedExtensionsSet = new Set<string>();
+  const filesAnalyzedByLanguage: Record<string, number> = {};
+
   let totalChars = 0;
   const sortedInputs = [...params.files].sort((a, b) => Number(Boolean(b.changed)) - Number(Boolean(a.changed)));
 
   for (const f of sortedInputs) {
     if (!f || typeof f.path !== 'string' || typeof f.content !== 'string') continue;
     const cleanPath = f.path.replace(/^\/+/, '').replace(/\\/g, '/').slice(0, 260);
-    if (!cleanPath || cleanPath.includes('..') || !isSupportedCodePath(cleanPath)) continue;
+    if (!cleanPath || hasUnsafePathSegment(cleanPath)) {
+      if (cleanPath) skippedFiles.push({ path: cleanPath, reason: 'invalid_path' });
+      continue;
+    }
+    const skipReason = classifyUnsupportedCodePathReason(cleanPath);
+    if (skipReason) {
+      skippedFiles.push({ path: cleanPath, reason: skipReason });
+      if (skipReason === 'unsupported_extension') {
+        const baseName = cleanPath.split('/').pop() || '';
+        const dotIdx = baseName.lastIndexOf('.');
+        if (dotIdx > 0 && dotIdx < baseName.length - 1) {
+          unsupportedExtensionsSet.add(baseName.slice(dotIdx).toLowerCase());
+        }
+      }
+      continue;
+    }
+    if (normalizedFiles.length >= MAX_ANALYZE_FILES) {
+      skippedFiles.push({ path: cleanPath, reason: 'limit_reached' });
+      continue;
+    }
     const clippedContent = f.content.slice(0, MAX_FILE_CHARS);
-    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) continue;
+    if (totalChars + clippedContent.length > MAX_TOTAL_CHARS) {
+      skippedFiles.push({ path: cleanPath, reason: 'oversized' });
+      continue;
+    }
     totalChars += clippedContent.length;
+    const lang = inferLanguageFromPath(cleanPath);
+    filesAnalyzedByLanguage[lang] = (filesAnalyzedByLanguage[lang] || 0) + 1;
     const cleanChangedLines = Array.isArray(f.changedLines)
       ? f.changedLines.filter((n): n is number => typeof n === 'number' && Number.isInteger(n) && n > 0)
       : undefined;
     normalizedFiles.push({
       path: cleanPath,
       content: clippedContent,
-      language: inferLanguageFromPath(cleanPath),
+      language: lang,
       sha256: sha256Text(clippedContent),
       changed: Boolean(f.changed),
       ...(cleanChangedLines && cleanChangedLines.length > 0 ? { changedLines: cleanChangedLines } : {}),
     });
-    if (normalizedFiles.length >= MAX_ANALYZE_FILES) break;
   }
 
   const projectIndex = buildProjectIntelligenceIndex(normalizedFiles);
@@ -1487,6 +1528,18 @@ export async function analyzeCodeProject(params: {
     throw new DOMException('Aborted', 'AbortError');
   }
 
+  // Stage B2: Optional server-side n8n webhook workflow execution with automatic fallback
+  const n8nResult = await executeN8nWorkflowAnalysis({
+    scanId,
+    userId: params.userId,
+    sourceLabel,
+    files: normalizedFiles,
+    signal: params.signal,
+  });
+  if (n8nResult.executed && n8nResult.findings.length > 0) {
+    emit({ type: 'findings_batch', agent: 'coordinator', findings: n8nResult.findings });
+  }
+
   // Stage C: Coordinator validates, runs bounded cross-agent checks, deduplicates, and summarizes
   emit({
     type: 'agent_stage',
@@ -1496,11 +1549,14 @@ export async function analyzeCodeProject(params: {
     assignedTask: 'Consolidate specialist findings, resolve conflicts, and validate evidence.',
     filesInspected: normalizedFiles.map((f) => f.path).slice(0, 12),
     analysisCategories: ['Context Routing', 'Deduplication', 'Conflict Resolution', 'Evidence Validation'],
-    message: 'Coordinating specialist results and cross-file context',
+    message: n8nResult.executed
+      ? 'Consolidating n8n workflow and local specialist results'
+      : 'Coordinating specialist results and cross-file context',
   });
   const coordinated = await coordinateMultiAgentFindings({
     files: normalizedFiles,
     staticFindings,
+    extraFindings: n8nResult.findings,
     dependencyStatus: depResult.status,
     dependencyDurationMs,
     projectIndex,
@@ -1550,6 +1606,49 @@ export async function analyzeCodeProject(params: {
     coordinated.findings.reduce((sum, f) => sum + Math.max(0, (f.mergedFindingIds?.length || 1) - 1), 0);
   const coordinatorNote = `Coordinator consolidated Security, Performance, and Code Quality findings · resolved ${totalMergedDuplicates} overlap${totalMergedDuplicates === 1 ? '' : 's'}`;
 
+  const detectedLanguages = Object.keys(filesAnalyzedByLanguage).sort((a, b) => a.localeCompare(b));
+  const analyzersExecuted = [
+    'PRISM SAST & Secret Scanner',
+    'PRISM Performance Analyzer',
+    'PRISM Code Quality Analyzer',
+    ...(depResult.status === 'checked' ? ['PRISM Dependency Audit (OSV)'] : []),
+    ...(['security', 'performance', 'quality'] as const)
+      .filter((k) => specialistOutputs[k].status === 'completed')
+      .map((k) => `AI ${k.charAt(0).toUpperCase() + k.slice(1)} Specialist`),
+    ...(n8nResult.executed ? ['n8n Workflow Orchestrator'] : []),
+    'Coordinator Consolidation Engine',
+  ];
+  const analyzerFailures: LanguageIntelligenceReport['analyzerFailures'] = [];
+  if (depResult.status === 'unavailable') {
+    analyzerFailures.push({
+      analyzer: 'PRISM Dependency Audit (OSV)',
+      message: 'Advisory feed unavailable during scan.',
+    });
+  }
+  for (const agentKey of ['security', 'performance', 'quality'] as const) {
+    if (specialistOutputs[agentKey].status === 'failed') {
+      analyzerFailures.push({
+        analyzer: `AI ${agentKey.charAt(0).toUpperCase() + agentKey.slice(1)} Specialist`,
+        message: sanitizeProviderErrorForUser(specialistOutputs[agentKey].error || 'Deep reasoning failed; static baseline preserved.'),
+      });
+    }
+  }
+  if (n8nResult.metadata.executionSource === 'local-fallback' && n8nResult.metadata.fallbackReason) {
+    analyzerFailures.push({
+      analyzer: 'n8n Webhook Integration',
+      message: `Fell back to local analyzers (${n8nResult.metadata.fallbackReason}).`,
+    });
+  }
+
+  const languageReport: LanguageIntelligenceReport = {
+    detectedLanguages,
+    filesAnalyzedByLanguage,
+    analyzersExecuted,
+    skippedFiles: skippedFiles.slice(0, 60),
+    unsupportedExtensions: Array.from(unsupportedExtensionsSet).sort(),
+    analyzerFailures,
+  };
+
   const durationMs = Date.now() - startedAt;
   const internalCoordModel =
     coordinated.internalTelemetry.agentStatuses.find((a) => a.agent === 'coordinator')?.model ||
@@ -1591,13 +1690,20 @@ export async function analyzeCodeProject(params: {
     duplicatesRemoved: totalMergedDuplicates,
     coordinatorNote,
     providerId: 'prism',
-    providerBadge: 'PRISM Multi-Agent Intelligence',
+    providerBadge:
+      n8nResult.executed
+        ? 'PRISM Multi-Agent + n8n Workflow'
+        : 'PRISM Multi-Agent Intelligence',
     summaryCounts: coordinated.summaryCounts,
     byAgent: coordinated.byAgent,
     findings: coordinated.findings,
     dependencyAdvisories: depResult.advisories,
-    ...(coordinated.aiSummary ? { aiSummary: coordinated.aiSummary } : {}),
-    ...(coordinated.aiPriorities ? { aiPriorities: coordinated.aiPriorities } : {}),
+    ...(coordinated.aiSummary || n8nResult.aiSummary
+      ? { aiSummary: coordinated.aiSummary || n8nResult.aiSummary }
+      : {}),
+    ...(coordinated.aiPriorities || n8nResult.aiPriorities
+      ? { aiPriorities: coordinated.aiPriorities || n8nResult.aiPriorities }
+      : {}),
     dependencyCheckStatus: depResult.status,
     agentStatuses: coordinated.agentStatuses,
     coordinatorStatus: coordinated.coordinatorStatus,
@@ -1610,6 +1716,10 @@ export async function analyzeCodeProject(params: {
     aiAnalysisAvailable: coordinated.aiAnalysisAvailable,
     ...(coordinated.aiNotice ? { aiNotice: coordinated.aiNotice } : {}),
     dismissedFindingsCount: coordinated.dismissedFindingsCount,
+    scanStatus: 'completed',
+    languageReport,
+    rootCauseGroups: coordinated.rootCauseGroups,
+    executionMetadata: n8nResult.metadata,
   };
   emit({ type: 'complete', report: finalReport });
   return finalReport;
@@ -2077,7 +2187,7 @@ Return STRICT JSON only (no markdown fences) with exact keys:
     required: ['explanation', 'startLine', 'endLine', 'fixedSnippet'],
   };
 
-  if (params.filePath.includes('..')) {
+  if (hasUnsafePathSegment(params.filePath)) {
     throw new AiServiceError('Invalid file path outside workspace.', 400, 'INVALID_PATH');
   }
 
@@ -2283,7 +2393,7 @@ export async function verifyAppliedCodeRepair(params: {
 }): Promise<RepairVerificationResult> {
   const verifiedAt = new Date().toISOString();
   const cleanPath = params.filePath.replace(/^\/+/, '').replace(/\\/g, '/');
-  if (!cleanPath || cleanPath.includes('..')) {
+  if (!cleanPath || hasUnsafePathSegment(cleanPath)) {
     return {
       ok: false,
       outcome: 'failed',
@@ -2881,7 +2991,7 @@ export function parseUnifiedDiffToFiles(diffText: string): Array<{
       const m = line.match(/^diff --git a\/.+ b\/(.+)$/);
       if (m?.[1]) {
         const clean = m[1].replace(/^\/+/, '').replace(/\\/g, '/');
-        if (clean && !clean.includes('..') && clean !== '/dev/null') {
+        if (clean && !hasUnsafePathSegment(clean) && clean !== '/dev/null') {
           currentPath = clean;
           if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
           if (!changedLinesMap.has(currentPath)) changedLinesMap.set(currentPath, []);
@@ -2892,7 +3002,7 @@ export function parseUnifiedDiffToFiles(diffText: string): Array<{
 
     if (line.startsWith('+++ ')) {
       const rawTarget = line.slice(4).trim().replace(/^b\//, '');
-      if (rawTarget && rawTarget !== '/dev/null' && !rawTarget.includes('..')) {
+      if (rawTarget && rawTarget !== '/dev/null' && !hasUnsafePathSegment(rawTarget)) {
         currentPath = rawTarget.replace(/^\/+/, '').replace(/\\/g, '/');
         if (!filesMap.has(currentPath)) filesMap.set(currentPath, []);
         if (!changedLinesMap.has(currentPath)) changedLinesMap.set(currentPath, []);

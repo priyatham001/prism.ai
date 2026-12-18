@@ -272,9 +272,53 @@ export interface CodeFinding {
   verificationStatus?: FindingVerificationStatus;
   contributingAgents?: CodeFindingAgent[];
   mergedFindingIds?: string[];
+  rootCauseGroupId?: string;
+  rootCauseTitle?: string;
   repairStatus?: RepairVerificationOutcome;
   repairEligibility?: RepairEligibility;
   repairEligibilityReason?: string;
+}
+
+export type ScanExecutionStatus = 'completed' | 'failed' | 'cancelled';
+
+export interface LanguageIntelligenceReport {
+  detectedLanguages: string[];
+  filesAnalyzedByLanguage: Record<string, number>;
+  analyzersExecuted: string[];
+  skippedFiles: Array<{
+    path: string;
+    reason: 'unsupported_extension' | 'ignored_path' | 'oversized' | 'invalid_path' | 'limit_reached';
+  }>;
+  unsupportedExtensions: string[];
+  analyzerFailures: Array<{ analyzer: string; message: string }>;
+}
+
+export interface RootCauseGroup {
+  id: string;
+  title: string;
+  rootCause: string;
+  severity: CodeFindingSeverity;
+  category: string;
+  affectedFiles: string[];
+  findingIds: string[];
+  primaryFindingId: string;
+  recommendation: string;
+}
+
+export interface N8nExecutionMetadata {
+  executionSource: 'n8n' | 'local-fallback' | 'prism-local';
+  n8nConfigured: boolean;
+  executionId?: string;
+  fallbackReason?: string;
+  latencyMs?: number;
+}
+
+export interface N8nIntegrationPublicStatus {
+  configured: boolean;
+  enabled: boolean;
+  timeoutMs: number;
+  maxRetries: number;
+  activeExecutionsCount: number;
 }
 
 export interface DependencyAdvisory {
@@ -322,6 +366,10 @@ export interface CodeReviewReport {
   aiAnalysisAvailable?: boolean;
   aiNotice?: string;
   dismissedFindingsCount?: number;
+  scanStatus?: ScanExecutionStatus;
+  languageReport?: LanguageIntelligenceReport;
+  rootCauseGroups?: RootCauseGroup[];
+  executionMetadata?: N8nExecutionMetadata;
 }
 
 export type CodeAnalyzeStreamAgent =
@@ -916,6 +964,11 @@ export interface CodeReviewHistoryEntry {
   filesScanned: number;
   summaryCounts: Record<CodeFindingSeverity, number>;
   aiSummary?: string;
+  scanStatus?: ScanExecutionStatus;
+  executionSource?: 'n8n' | 'local-fallback' | 'prism-local';
+  languageReport?: LanguageIntelligenceReport;
+  filePaths?: string[];
+  snapshotReport?: CodeReviewReport;
 }
 
 /**

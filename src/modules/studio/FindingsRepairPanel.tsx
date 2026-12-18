@@ -52,6 +52,9 @@ import type { UploadProgressState } from './ImportModals';
 
 export type RepairStatusFilter =
   | 'all'
+  | 'unverified'
+  | 'ready'
+  | 'approved'
   | 'pending'
   | 'accepted'
   | 'rejected'
@@ -194,6 +197,29 @@ function sanitizeAgentToolLabel(value?: string): string {
   return value;
 }
 
+function getSurroundingSourceLines(
+  files: CodeProjectFile[],
+  filePath: string,
+  startLine: number,
+  radius = 2,
+): Array<{ lineNumber: number; text: string; isTarget: boolean }> {
+  const file = files.find((f) => f.path === filePath);
+  if (!file || !file.content) return [];
+  const lines = file.content.replace(/\r\n/g, '\n').split('\n');
+  const safeLine = Math.max(1, Math.min(lines.length, startLine || 1));
+  const from = Math.max(1, safeLine - radius);
+  const to = Math.min(lines.length, safeLine + radius);
+  const out: Array<{ lineNumber: number; text: string; isTarget: boolean }> = [];
+  for (let ln = from; ln <= to; ln += 1) {
+    out.push({
+      lineNumber: ln,
+      text: lines[ln - 1] ?? '',
+      isTarget: ln === safeLine,
+    });
+  }
+  return out;
+}
+
 export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   files,
   projectEdges = [],
@@ -244,12 +270,29 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
   );
   const [diffViewMode, setDiffViewMode] = useState<'unified' | 'split'>('unified');
   const [showInlineDiff, setShowInlineDiff] = useState(true);
+  const [langIntelOpen, setLangIntelOpen] = useState(false);
   const [prDrawerOpen, setPrDrawerOpen] = useState(false);
   const [prToken, setPrToken] = useState('');
   const [prPublishing, setPrPublishing] = useState(false);
   const [prPublishError, setPrPublishError] = useState<string | null>(null);
   const [prPublishResult, setPrPublishResult] = useState<GitHubPrPublishResult | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+
+  const findingsById = useMemo(() => {
+    const map = new Map<string, CodeFinding>();
+    for (const f of report?.findings || []) {
+      map.set(f.id, f);
+    }
+    return map;
+  }, [report?.findings]);
+
+  const rootCauseById = useMemo(() => {
+    const map = new Map<string, NonNullable<CodeReviewReport['rootCauseGroups']>[number]>();
+    for (const grp of report?.rootCauseGroups || []) {
+      map.set(grp.id, grp);
+    }
+    return map;
+  }, [report?.rootCauseGroups]);
 
   useEffect(() => {
     if (selectedFinding?.id) {
@@ -325,6 +368,13 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
         : classifyFindingForRepair(f, files, report?.dependencyAdvisories);
 
       if (statusFilter !== 'all') {
+        if (statusFilter === 'unverified' && (repairStatus !== 'unverified' || Boolean(ledger?.fix))) {
+          return false;
+        }
+        if (statusFilter === 'ready' && ledger?.status !== 'ready') return false;
+        if (statusFilter === 'approved' && !(ledger?.status === 'ready' && ledger?.approved !== false)) {
+          return false;
+        }
         if (statusFilter === 'pending' && decision !== 'pending') return false;
         if (statusFilter === 'accepted' && decision !== 'accepted') return false;
         if (statusFilter === 'rejected' && decision !== 'rejected') return false;
@@ -699,6 +749,83 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
             </div>
           )}
 
+          {report?.languageReport && (
+            <div className="px-3.5 py-1.5 border-b border-zinc-200/75 dark:border-[#242A34] bg-zinc-50/40 dark:bg-[#0A0D13] text-[11px] shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-zinc-600 dark:text-[#9BA4B0]">
+                  <span className="font-semibold text-zinc-800 dark:text-[#E5E9F0]">
+                    Languages:
+                  </span>
+                  <span>
+                    {report.languageReport.detectedLanguages.length > 0
+                      ? report.languageReport.detectedLanguages.slice(0, 4).join(', ')
+                      : 'None'}
+                  </span>
+                  {report.languageReport.skippedFiles.length > 0 && (
+                    <span className="text-amber-700 dark:text-amber-300">
+                      · {report.languageReport.skippedFiles.length} skipped
+                    </span>
+                  )}
+                  {report.languageReport.unsupportedExtensions.length > 0 && (
+                    <span className="text-zinc-500 dark:text-[#8E98A8]">
+                      · {report.languageReport.unsupportedExtensions.length} unsupported ext
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  data-testid="language-intel-toggle"
+                  onClick={() => setLangIntelOpen((v) => !v)}
+                  className="text-[10.5px] font-medium text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+                >
+                  {langIntelOpen ? 'Hide Language Report' : 'Language Report'}
+                </button>
+              </div>
+              {langIntelOpen && (
+                <div
+                  data-testid="language-intelligence-details"
+                  className="mt-2 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-white dark:bg-[#11151C] p-2.5 space-y-1.5 text-[10.5px]"
+                >
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(report.languageReport.filesAnalyzedByLanguage).map(([lang, count]) => (
+                      <span
+                        key={lang}
+                        className="px-1.5 py-0.5 rounded border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0D1016] font-mono-dev text-zinc-700 dark:text-[#D5DCE6]"
+                      >
+                        {lang}: {count}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-zinc-600 dark:text-[#9BA4B0]">
+                    <strong>Analyzers Executed:</strong>{' '}
+                    {report.languageReport.analyzersExecuted.join(', ') || 'PRISM Static Analyzer'}
+                  </p>
+                  {report.languageReport.skippedFiles.length > 0 && (
+                    <p className="text-amber-700 dark:text-amber-300">
+                      <strong>Skipped Files:</strong>{' '}
+                      {report.languageReport.skippedFiles
+                        .slice(0, 6)
+                        .map((s) => `${s.path} (${s.reason})`)
+                        .join(', ')}
+                    </p>
+                  )}
+                  {report.languageReport.unsupportedExtensions.length > 0 && (
+                    <p className="text-zinc-500 dark:text-[#8E98A8]">
+                      <strong>Unsupported Extensions:</strong>{' '}
+                      {report.languageReport.unsupportedExtensions.join(', ')}
+                    </p>
+                  )}
+                  {report.languageReport.analyzerFailures.length > 0 && (
+                    <p className="text-rose-600 dark:text-rose-400">
+                      <strong>Analyzer Warnings:</strong>{' '}
+                      {report.languageReport.analyzerFailures.map((a) => `${a.analyzer}: ${a.message}`).join('; ')}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
           {report?.aiNotice && (
             <div className="px-3.5 py-1.5 text-[11px] text-amber-800 dark:text-amber-200 bg-amber-500/[0.08] border-b border-amber-500/20 flex items-center gap-1.5 shrink-0">
               <Info className="w-3.5 h-3.5 shrink-0" />
@@ -819,6 +946,9 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                 className="px-2 py-1 rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-50 dark:bg-[#11151C] text-zinc-800 dark:text-[#F4F6F8] focus:outline-none truncate"
               >
                 <option value="all">All Statuses</option>
+                <option value="unverified">Not Started</option>
+                <option value="ready">Generated</option>
+                <option value="approved">Approved</option>
                 <option value="pending">Pending Review</option>
                 <option value="accepted">Accepted</option>
                 <option value="rejected">Dismissed</option>
@@ -1086,6 +1216,36 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                       </div>
                                     </div>
                                   )}
+                                  {finding.rootCauseGroupId && (() => {
+                                    const grp = rootCauseById.get(finding.rootCauseGroupId);
+                                    if (!grp || grp.findingIds.length <= 1) return null;
+                                    const siblingIds = grp.findingIds.filter((id) => id !== finding.id);
+                                    return (
+                                      <div data-testid={`root-cause-group-${grp.id}`}>
+                                        <p className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-300">
+                                          Root-Cause Group ({grp.findingIds.length} related occurrences)
+                                        </p>
+                                        <div className="mt-1 flex flex-wrap gap-1">
+                                          {siblingIds.slice(0, 4).map((sibId) => {
+                                            const sib = findingsById.get(sibId);
+                                            if (!sib) return null;
+                                            return (
+                                              <button
+                                                key={sibId}
+                                                type="button"
+                                                onClick={() => onSelectFinding(sib)}
+                                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-[10.5px] font-mono-dev text-indigo-700 dark:text-indigo-300 cursor-pointer"
+                                              >
+                                                <span>
+                                                  {sib.filePath.split('/').pop()}:{sib.startLine}
+                                                </span>
+                                              </button>
+                                            );
+                                          })}
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
                                   <div>
                                     <p className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-[#8E98A8]">
                                       Suggested Correction
@@ -1096,12 +1256,58 @@ export const FindingsRepairPanel: React.FC<FindingsRepairPanelProps> = ({
                                   </div>
                                 </div>
 
-                                {/* Vulnerable Evidence */}
-                                {(finding.evidence || finding.snippet) && (
-                                  <pre className="rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-950 text-zinc-100 p-2.5 font-mono-dev text-[11px] overflow-x-auto leading-relaxed">
-                                    <code>{finding.evidence || finding.snippet}</code>
-                                  </pre>
-                                )}
+                                {/* Surrounding Source Context + Vulnerable Evidence */}
+                                {(() => {
+                                  const contextLines = getSurroundingSourceLines(
+                                    files,
+                                    finding.filePath,
+                                    finding.startLine,
+                                    2,
+                                  );
+                                  if (contextLines.length > 0) {
+                                    return (
+                                      <div className="rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-950 text-zinc-100 overflow-hidden">
+                                        <div className="px-2.5 py-1 border-b border-zinc-800 bg-zinc-900/90 flex items-center justify-between text-[10px] text-zinc-400">
+                                          <span className="font-mono-dev truncate">
+                                            Context · {finding.filePath}:{finding.startLine}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={() => onSelectFinding(finding)}
+                                            className="text-cyan-400 hover:underline cursor-pointer shrink-0"
+                                          >
+                                            View Code
+                                          </button>
+                                        </div>
+                                        <pre className="p-2 font-mono-dev text-[11px] overflow-x-auto leading-relaxed">
+                                          {contextLines.map((ln) => (
+                                            <div
+                                              key={ln.lineNumber}
+                                              className={
+                                                ln.isTarget
+                                                  ? 'bg-rose-500/20 text-rose-100 -mx-2 px-2'
+                                                  : 'text-zinc-300'
+                                              }
+                                            >
+                                              <span className="inline-block w-8 select-none text-zinc-500 tabular-nums">
+                                                {ln.lineNumber}
+                                              </span>
+                                              <span>{ln.text}</span>
+                                            </div>
+                                          ))}
+                                        </pre>
+                                      </div>
+                                    );
+                                  }
+                                  if (finding.evidence || finding.snippet) {
+                                    return (
+                                      <pre className="rounded-lg border border-zinc-200 dark:border-[#242A34] bg-zinc-950 text-zinc-100 p-2.5 font-mono-dev text-[11px] overflow-x-auto leading-relaxed">
+                                        <code>{finding.evidence || finding.snippet}</code>
+                                      </pre>
+                                    );
+                                  }
+                                  return null;
+                                })()}
 
                                 {isManual && (
                                   <div className="rounded-lg border border-amber-500/30 bg-amber-500/[0.08] px-2.5 py-2 text-[11px] text-amber-800 dark:text-amber-200">

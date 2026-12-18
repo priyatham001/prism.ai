@@ -19,6 +19,8 @@ export const MAX_IMPORT_FILES = 60;
 export const MAX_SINGLE_FILE_BYTES = 90_000;
 export const MAX_TOTAL_IMPORT_BYTES = 1_500_000;
 export const MAX_ZIP_ARCHIVE_BYTES = 15_000_000;
+export const MAX_ZIP_ENTRIES = 1_500;
+export const MAX_ZIP_UNCOMPRESSED_BYTES = 15_000_000;
 
 export interface UploadProgressState {
   active: boolean;
@@ -89,8 +91,14 @@ function normalizeRelativePath(raw: string): string {
   return raw.replace(/\\/g, '/').replace(/^(\.?\/)+/, '').trim();
 }
 
+function hasUnsafePathSegment(cleanPath: string): boolean {
+  if (!cleanPath || cleanPath.includes('\u0000')) return true;
+  const normalized = cleanPath.replace(/\\/g, '/');
+  return normalized.startsWith('/') || /(^|\/)\.\.(\/|$)/.test(normalized);
+}
+
 function classifyPathRejection(cleanPath: string): UploadSkipReason | null {
-  if (!cleanPath || cleanPath.includes('..') || IGNORED_PATH_RE.test(cleanPath)) {
+  if (hasUnsafePathSegment(cleanPath) || IGNORED_PATH_RE.test(cleanPath)) {
     return 'ignored_folder';
   }
   const base = cleanPath.split('/').pop()?.toLowerCase() || '';
@@ -134,14 +142,26 @@ export async function extractFilesFromZipDetailed(
     throw new Error(`"${file.name}" is not a valid or readable ZIP archive.`);
   }
   const entries = Object.entries(unzipped).filter(([rawPath]) => !rawPath.endsWith('/'));
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(
+      `ZIP archive "${file.name}" contains ${entries.length} entries, exceeding the ${MAX_ZIP_ENTRIES}-entry safety limit.`,
+    );
+  }
   const decoder = new TextDecoder('utf-8', { fatal: false });
   const extracted: CodeProjectFile[] = [];
   const skipped: Array<{ path: string; reason: UploadSkipReason }> = [];
   let totalBytes = 0;
+  let totalUncompressedZipBytes = 0;
   const totalEntries = Math.max(1, entries.length);
 
   for (let i = 0; i < entries.length; i += 1) {
     const [rawPath, bytes] = entries[i];
+    totalUncompressedZipBytes += bytes.byteLength;
+    if (totalUncompressedZipBytes > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error(
+        `ZIP archive "${file.name}" decompressed payload exceeded the ${(MAX_ZIP_UNCOMPRESSED_BYTES / 1_000_000).toFixed(0)} MB safety limit.`,
+      );
+    }
     const cleanPath = normalizeRelativePath(rawPath);
     if (!cleanPath) continue;
     if (i === 0 || (i + 1) % 20 === 0 || i === entries.length - 1) {
@@ -796,12 +816,10 @@ export function downloadSingleCodeFile(
 export function buildRepairedProjectZipBytes(files: CodeProjectFile[]): Uint8Array {
   const entries: Record<string, Uint8Array> = {};
   for (const file of files) {
-    const cleanRelPath = file.path
-      .replace(/\\/g, '/')
-      .replace(/^\/+/, '')
-      .replace(/\.\.\//g, '')
-      .trim();
-    if (!cleanRelPath) continue;
+    const cleanRelPath = file.path.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!cleanRelPath || /(^|\/)\.\.(\/|$)/.test(cleanRelPath) || cleanRelPath.includes('\u0000')) {
+      continue;
+    }
     entries[cleanRelPath] = strToU8(file.content);
   }
   return zipSync(entries, { level: 6 });
