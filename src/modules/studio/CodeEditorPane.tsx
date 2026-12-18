@@ -138,7 +138,7 @@ interface CodeEditorPaneProps {
   onToggleApproveFix?: (findingId: string, approved: boolean) => void;
   onDiscardFix: () => void;
   onPreviewStoredFix?: (fix: CodeFixSuggestion) => void;
-  onRepairAllFindings?: () => void;
+  onRepairAllFindings?: (selectedFindingIds?: string[]) => void;
   onCancelRepairBatch?: () => void;
   onApplyBatchFixes?: (fixes: CodeFixSuggestion[]) => Promise<void> | void;
   onRevertFileToOriginal?: (path: string) => void;
@@ -371,7 +371,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   const [tabletLeftOpen, setTabletLeftOpen] = useState(false);
   const [tabletRightOpen, setTabletRightOpen] = useState(true);
   const [leftSplitPct, setLeftSplitPct] = useState(20);
-  const [rightSplitPct, setRightSplitPct] = useState(25);
+  const [rightPanelWidthPx, setRightPanelWidthPx] = useState(420);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [rightCollapsed, setRightCollapsed] = useState(false);
   const [localBatchModalOpen, setLocalBatchModalOpen] = useState(false);
@@ -553,7 +553,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     const onMove = (moveEv: PointerEvent) => {
       const relX = moveEv.clientX - rect.left;
       const pct = (relX / rect.width) * 100;
-      const maxLeft = Math.max(18, Math.min(32, 100 - (rightCollapsed ? 6 : rightSplitPct) - 34));
+      const rightReservePct = rightCollapsed ? 4 : Math.min(48, (rightPanelWidthPx / rect.width) * 100);
+      const maxLeft = Math.max(16, Math.min(28, 100 - rightReservePct - 32));
       setLeftSplitPct(Math.min(maxLeft, Math.max(14, Math.round(pct * 10) / 10)));
     };
     const onUp = () => {
@@ -574,10 +575,11 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
     if (rect.width <= 0) return;
 
     const onMove = (moveEv: PointerEvent) => {
-      const rightPx = rect.right - moveEv.clientX;
-      const pct = (rightPx / rect.width) * 100;
-      const maxRight = Math.max(22, Math.min(42, 100 - (leftCollapsed ? 6 : leftSplitPct) - 34));
-      setRightSplitPct(Math.min(maxRight, Math.max(18, Math.round(pct * 10) / 10)));
+      const rawPx = rect.right - moveEv.clientX;
+      const leftReservePx = leftCollapsed ? 36 : (leftSplitPct / 100) * rect.width;
+      const maxAllowedByViewport = Math.max(340, rect.width - leftReservePx - 320);
+      const maxPx = Math.min(560, maxAllowedByViewport);
+      setRightPanelWidthPx(Math.min(maxPx, Math.max(340, Math.round(rawPx))));
     };
     const onUp = () => {
       window.removeEventListener('pointermove', onMove);
@@ -1195,7 +1197,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
           >
             <ShieldAlert className="w-3.5 h-3.5" />
             <span>
-              Findings ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
+              Issues ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
             </span>
           </button>
         </div>
@@ -1204,7 +1206,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
         <div
           ref={splitContainerRef}
           data-testid="stage2-ide-workspace"
-          className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden bg-white dark:bg-[#080B10]"
+          className="relative flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden bg-white dark:bg-[#080B10]"
         >
           {/* LEFT PANEL: PROJECT STRUCTURE (~20% Desktop, collapsible & resizable) */}
           {leftCollapsed ? (
@@ -1522,7 +1524,7 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                 </div>
               )}
 
-              {fixPreview && (
+              {fixPreview && rightCollapsed && (
                 <FixDiffPreviewCard
                   fix={fixPreview}
                   regenerating={generatingFixId === fixPreview.findingId}
@@ -1555,41 +1557,44 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
               onPointerDown={startRightResize}
               role="separator"
               aria-orientation="vertical"
-              aria-label="Resize editor and findings panels"
-              title="Drag horizontally to resize Findings & AI Repair"
-              className="hidden lg:flex w-1 shrink-0 items-center justify-center bg-zinc-200/60 dark:bg-[#161C26] hover:bg-cyan-500/70 transition-colors cursor-col-resize select-none"
+              aria-label="Resize editor and issues panels"
+              title="Drag horizontally to resize Issues & AI Fix"
+              className="hidden lg:flex w-1 shrink-0 items-center justify-center bg-zinc-200/70 dark:bg-[#1A202B] hover:bg-cyan-500/70 transition-colors cursor-col-resize select-none"
             />
           )}
 
-          {/* RIGHT PANEL: FINDINGS & AI REPAIR (~25% Desktop, collapsible & resizable) */}
+          {/* RIGHT PANEL: ISSUES & AI FIX (340-560px, default 420px desktop; slide-over drawer on tablet) */}
           {rightCollapsed ? (
-            <div className="hidden lg:flex w-9 shrink-0 flex-col items-center py-2.5 gap-2 border-l border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50 dark:bg-[#0A0E14]">
+            <div className="hidden lg:flex w-10 shrink-0 flex-col items-center py-3 gap-2 border-l border-zinc-200/80 dark:border-[#1E2532] bg-zinc-50 dark:bg-[#0A0E14]">
               <button
                 type="button"
                 onClick={() => setRightCollapsed(false)}
-                title="Expand Findings & AI Repair panel"
-                aria-label="Expand Findings & AI Repair panel"
+                title="Expand Issues & AI Fix panel"
+                aria-label="Expand Issues & AI Fix panel"
                 className="p-1.5 rounded-md text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-200/70 dark:hover:bg-[#171D28] cursor-pointer"
               >
                 <PanelRightOpen className="w-4 h-4" />
               </button>
               <span className="[writing-mode:vertical-rl] text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-[#7E899B] select-none tabular-nums">
-                Findings ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
+                Issues ({analyzing ? visualSession?.liveFindings.length || 0 : metrics.totalUnresolved})
               </span>
             </div>
           ) : (
             <aside
               data-testid="ide-right-findings-panel"
-              aria-label="Findings & AI Repair"
-              style={{ ['--right-w' as string]: `${rightSplitPct}%` }}
+              aria-label="Issues & AI Fix"
+              style={{ ['--right-w' as string]: `${rightPanelWidthPx}px` }}
               className={`${
                 mobilePane === 'findings' ? 'flex' : 'hidden'
               } ${
-                tabletRightOpen ? 'md:flex md:w-[310px]' : 'md:hidden'
-              } lg:flex lg:w-[var(--right-w)] lg:min-w-[260px] flex-1 md:flex-none min-w-0 min-h-0 flex-col overflow-hidden border-l border-zinc-200/80 dark:border-[#1E2532]`}
+                tabletRightOpen
+                  ? 'md:flex md:absolute md:right-0 md:inset-y-0 md:z-30 md:w-[min(420px,90vw)] md:shadow-2xl'
+                  : 'md:hidden'
+              } lg:relative lg:flex lg:shadow-none lg:w-[var(--right-w)] lg:min-w-[340px] lg:max-w-[560px] flex-1 lg:flex-none min-w-0 min-h-0 flex-col overflow-hidden border-l border-zinc-200/80 dark:border-[#1E2532] bg-white dark:bg-[#0D1016]`}
             >
               <FindingsRepairPanel
                 files={files}
+                dirtyPaths={dirtyPaths}
                 projectEdges={projectStructure.edges}
                 repairedFilePaths={repairedFilePaths}
                 report={report}
@@ -1609,7 +1614,10 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                   onSelectTab(fp);
                   setMobilePane('editor');
                 }}
-                onCollapsePanel={() => setRightCollapsed(true)}
+                onCollapsePanel={() => {
+                  setRightCollapsed(true);
+                  setTabletRightOpen(false);
+                }}
                 decisions={decisions}
                 onSetDecision={handleSetDecision}
                 fixLedger={fixLedger}
@@ -1621,6 +1629,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
                 githubMeta={githubMeta}
                 onRequestFix={onRequestFix}
                 onConfirmApplyFix={onConfirmApplyFix}
+                onApplyBatchFixes={onApplyBatchFixes}
+                onToggleApproveFix={onToggleApproveFix}
                 onVerifyFix={onVerifyFix}
                 onRejectFix={onRejectFix}
                 onDiscardFixError={onDiscardFix}

@@ -174,8 +174,8 @@ function makeSampleReport(files: CodeProjectFile[]): CodeReviewReport {
   };
 }
 
-test('Stage 1 AI Analysis Dashboard enforces exact 5500ms constant and renders repo + 4 agents across states', () => {
-  assert.equal(INITIAL_PRESENTATION_DURATION_MS, 5500);
+test('Stage 1 AI Analysis Dashboard enforces exact 4500ms constant and renders repo + 4 agents across states', () => {
+  assert.equal(INITIAL_PRESENTATION_DURATION_MS, 4500);
 
   const files = makeSampleFiles(4);
   const runningSession: EndgameVisualSession = {
@@ -326,16 +326,16 @@ test('FindingsRepairPanel streams live findings with severity quick filters and 
     }),
   ).replace(/<!--[\s\S]*?-->/g, '');
 
-  assert.match(streamingHtml, /Findings &amp; AI Repair/);
-  assert.match(streamingHtml, /Background analysis running/);
-  assert.match(streamingHtml, /All \(1\)/);
-  assert.match(streamingHtml, /Critical \(1\)/);
-  assert.match(streamingHtml, /Why Issue Exists/);
-  assert.match(streamingHtml, /Related Files/);
+  assert.match(streamingHtml, /Issues &amp; AI Fix/);
+  assert.match(streamingHtml, /Analysis running/);
+  assert.match(streamingHtml, /data-testid="severity-filter-all"/);
+  assert.match(streamingHtml, /data-testid="severity-filter-critical"/);
+  assert.match(streamingHtml, /What is wrong/);
+  assert.match(streamingHtml, /Related files:/);
   assert.match(streamingHtml, /src\/db\/client\.ts/);
-  assert.match(streamingHtml, /Suggested Correction/);
-  assert.match(streamingHtml, /View Code/);
-  assert.match(streamingHtml, /Generate Fix/);
+  assert.match(streamingHtml, /Recommended correction/);
+  assert.match(streamingHtml, /Open in editor/);
+  assert.match(streamingHtml, /Generate AI Fix/);
 });
 
 test('FindingsRepairPanel collapses Coordinator Assessment and Finding cards by default and bounds large lists', () => {
@@ -385,16 +385,14 @@ test('FindingsRepairPanel collapses Coordinator Assessment and Finding cards by 
   ).replace(/<!--[\s\S]*?-->/g, '');
 
   assert.match(collapsedHtml, /data-testid="findings-severity-summary"/);
-  assert.match(collapsedHtml, /data-testid="repair-lifecycle-summary"/);
-  assert.match(collapsedHtml, /Approved:/);
-  assert.match(collapsedHtml, /Applied:/);
-  assert.match(collapsedHtml, /Verified:/);
+  assert.match(collapsedHtml, /data-testid="tab-findings"/);
+  assert.match(collapsedHtml, /data-testid="tab-ai-repair"/);
   assert.match(collapsedHtml, /data-testid="toggle-coordinator-assessment"/);
-  assert.match(collapsedHtml, /View assessment/);
+  assert.match(collapsedHtml, /View Full Assessment/);
   assert.doesNotMatch(collapsedHtml, /data-testid="consolidated-agent-report"/);
   assert.doesNotMatch(collapsedHtml, /Coordinator narrative should stay hidden until expanded\./);
   assert.match(collapsedHtml, /View Details/);
-  assert.doesNotMatch(collapsedHtml, /Why Issue Exists/);
+  assert.doesNotMatch(collapsedHtml, /What is wrong/);
 
   // Bounded large-list rendering (> 60 findings)
   const manyFindings: CodeFinding[] = Array.from({ length: 75 }, (_, i) => ({
@@ -442,7 +440,7 @@ test('FindingsRepairPanel collapses Coordinator Assessment and Finding cards by 
   assert.match(largeHtml, /data-testid="load-more-findings"/);
 });
 
-test('CodeEditorPane renders Stage 2 three-panel IDE workspace (Project Structure, Code Editor, Findings & AI Repair)', () => {
+test('CodeEditorPane renders Stage 2 three-panel IDE workspace (Project Explorer, Code Editor, Issues & AI Fix)', () => {
   const files = makeSampleFiles(4);
   const report = makeSampleReport(files);
 
@@ -591,7 +589,7 @@ test('AgentDetailModal renders Coordinator consolidation breakdown and FindingsR
 
   assert.match(panelHtml, /data-testid="language-intel-toggle"/);
   assert.match(panelHtml, /1 skipped/);
-  assert.match(panelHtml, /Root-Cause Group \(2 related occurrences\)/);
+  assert.match(panelHtml, /Related occurrences \(2\):/);
 
   const graphHtml = renderToString(
     React.createElement(FileConstellationPanel, {

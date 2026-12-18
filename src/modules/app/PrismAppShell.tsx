@@ -274,11 +274,15 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     return 268;
   });
   const [isResizingSidebar, setIsResizingSidebar] = useState(false);
+  const [workspaceNavHidden, setWorkspaceNavHidden] = useState(false);
   const [railTooltip, setRailTooltip] = useState<{ label: string; top: number; left: number } | null>(
     null,
   );
   const sidebarScrollRef = useRef<HTMLDivElement | null>(null);
   const sidebarScrollTopRef = useRef(0);
+  const workspaceNavTimerRef = useRef<number | null>(null);
+  const workspaceNavUserControlledRef = useRef(false);
+  const prevWorkspaceOpenRef = useRef(false);
   const [assistantView, setAssistantView] = useState<FloatingAssistantView>('closed');
   const [mainChatActive, setMainChatActive] = useState(false);
   const [assistantStreaming, setAssistantStreaming] = useState(false);
@@ -2120,15 +2124,21 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
   };
 
-  const handleRepairAllFindings = async () => {
+  const handleRepairAllFindings = async (selectedFindingIds?: string[]) => {
     if (!codeReport || codeReport.findings.length === 0) return;
+
+    const selectedSet =
+      selectedFindingIds && selectedFindingIds.length > 0 ? new Set(selectedFindingIds) : null;
+    const scopedFindings = selectedSet
+      ? codeReport.findings.filter((f) => selectedSet.has(f.id))
+      : codeReport.findings;
 
     // Step 1: Collect & classify eligible auto-fixable findings vs manual-review exclusions
     setFixError(null);
     setRepairBatchProgress({
       active: true,
       phase: 'collecting',
-      total: codeReport.findings.length,
+      total: scopedFindings.length,
       completed: 0,
       succeeded: 0,
       failed: 0,
@@ -2140,7 +2150,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     let manualCount = 0;
     const manualUpdates: Record<string, CodeFixItemState> = {};
 
-    for (const f of codeReport.findings) {
+    for (const f of scopedFindings) {
       const existing = fixLedger[f.id];
       if (
         existing?.verificationOutcome === 'verified_fixed' ||
@@ -2864,10 +2874,63 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     [analyzingCode, codeFiles.length, codeReport, handleRunCodeReview],
   );
 
+  const isCodeAnalysisWorkspaceOpen = activeTab === 'workspace' && codeFiles.length > 0;
+  const isSidebarHiddenInWorkspace = isCodeAnalysisWorkspaceOpen && workspaceNavHidden;
+
+  useEffect(() => {
+    const wasOpen = prevWorkspaceOpenRef.current;
+    prevWorkspaceOpenRef.current = isCodeAnalysisWorkspaceOpen;
+
+    if (isCodeAnalysisWorkspaceOpen && !wasOpen) {
+      workspaceNavUserControlledRef.current = false;
+      setWorkspaceNavHidden(false);
+      if (workspaceNavTimerRef.current !== null) {
+        window.clearTimeout(workspaceNavTimerRef.current);
+      }
+      workspaceNavTimerRef.current = window.setTimeout(() => {
+        workspaceNavTimerRef.current = null;
+        if (!workspaceNavUserControlledRef.current) {
+          setRailTooltip(null);
+          setWorkspaceNavHidden(true);
+        }
+      }, 5500);
+    } else if (!isCodeAnalysisWorkspaceOpen && wasOpen) {
+      if (workspaceNavTimerRef.current !== null) {
+        window.clearTimeout(workspaceNavTimerRef.current);
+        workspaceNavTimerRef.current = null;
+      }
+      workspaceNavUserControlledRef.current = false;
+      setWorkspaceNavHidden(false);
+    }
+  }, [isCodeAnalysisWorkspaceOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (workspaceNavTimerRef.current !== null) {
+        window.clearTimeout(workspaceNavTimerRef.current);
+        workspaceNavTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleManualToggleSidebar = useCallback(() => {
     setRailTooltip(null);
+    if (isCodeAnalysisWorkspaceOpen) {
+      if (workspaceNavTimerRef.current !== null) {
+        window.clearTimeout(workspaceNavTimerRef.current);
+        workspaceNavTimerRef.current = null;
+      }
+      workspaceNavUserControlledRef.current = true;
+      if (workspaceNavHidden) {
+        setWorkspaceNavHidden(false);
+        setSidebarOpen(true);
+      } else {
+        setWorkspaceNavHidden(true);
+      }
+      return;
+    }
     setSidebarOpen((prev) => !prev);
-  }, []);
+  }, [isCodeAnalysisWorkspaceOpen, workspaceNavHidden]);
 
   const showRailTooltip = useCallback(
     (e: React.SyntheticEvent<HTMLElement>, label: string, compact: boolean) => {
@@ -3854,10 +3917,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         className="hidden"
       />
 
-      {/* Unified Desktop Sidebar (Strict User-Controlled Collapse/Expand + LocalStorage Persisted) */}
+      {/* Unified Desktop Sidebar (Strict User-Controlled Collapse/Expand + 5.5s Auto-Hide in Code Analysis Workspace) */}
       <aside
         aria-label={sidebarOpen ? 'Primary Navigation Sidebar' : 'Compact Navigation Rail'}
-        style={{ width: sidebarOpen ? `${sidebarWidth}px` : '68px' }}
+        aria-hidden={isSidebarHiddenInWorkspace}
+        style={{
+          width: isSidebarHiddenInWorkspace ? '0px' : sidebarOpen ? `${sidebarWidth}px` : '68px',
+        }}
         onMouseLeave={hideRailTooltip}
         onBlurCapture={(e) => {
           if (!e.currentTarget.contains(e.relatedTarget as Node)) {
@@ -3865,26 +3931,32 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           }
         }}
         className={`hidden lg:block shrink-0 h-full relative z-20 ${
+          isSidebarHiddenInWorkspace
+            ? '-translate-x-full opacity-0 pointer-events-none overflow-hidden'
+            : 'translate-x-0 opacity-100'
+        } ${
           isResizingSidebar
             ? 'transition-none'
-            : 'transition-[width] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)]'
+            : 'transition-[width,transform,opacity] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]'
         }`}
       >
         {renderSidebar(!sidebarOpen, false)}
       </aside>
 
       {/* Flush Edge Drag-Resize Handle (Drag Only — Zero Accidental Toggle Overlay) */}
-      <div
-        onPointerDown={startSidebarResize}
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="Drag to resize sidebar"
-        title="Drag to resize sidebar"
-        className="hidden lg:block relative z-30 w-1.5 -ml-[3px] h-full shrink-0 cursor-col-resize bg-transparent hover:bg-sky-400/35 active:bg-sky-400/55 transition-colors select-none"
-      />
+      {!isSidebarHiddenInWorkspace && (
+        <div
+          onPointerDown={startSidebarResize}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Drag to resize sidebar"
+          title="Drag to resize sidebar"
+          className="hidden lg:block relative z-30 w-1.5 -ml-[3px] h-full shrink-0 cursor-col-resize bg-transparent hover:bg-sky-400/35 active:bg-sky-400/55 transition-colors select-none"
+        />
+      )}
 
       {/* Unclipped Floating Tooltip for Compact Rail */}
-      {!sidebarOpen && railTooltip && (
+      {!isSidebarHiddenInWorkspace && !sidebarOpen && railTooltip && (
         <div
           role="tooltip"
           style={{ left: `${railTooltip.left}px`, top: `${railTooltip.top}px` }}
@@ -3924,6 +3996,19 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
             >
               <Menu className="w-5 h-5" />
             </button>
+
+            {isSidebarHiddenInWorkspace && (
+              <button
+                type="button"
+                data-testid="reopen-nav-sidebar"
+                onClick={handleManualToggleSidebar}
+                aria-label="Show navigation sidebar"
+                title="Show navigation sidebar"
+                className="hidden lg:inline-flex items-center justify-center p-2 rounded-lg text-zinc-600 dark:text-[#9BA4B0] hover:text-zinc-950 dark:hover:text-white hover:bg-zinc-100 dark:hover:bg-[#171B22] transition-colors cursor-pointer"
+              >
+                <PanelLeftOpen className="w-4 h-4" />
+              </button>
+            )}
 
             {activeTab === 'workspace' ? (
               <div className="relative" ref={modelMenuRef}>
@@ -4182,7 +4267,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                     setFixPreview(fix);
                     openFileTab(fix.filePath, fix.startLine);
                   }}
-                  onRepairAllFindings={() => void handleRepairAllFindings()}
+                  onRepairAllFindings={(ids) => void handleRepairAllFindings(ids)}
                   onCancelRepairBatch={handleCancelRepairBatch}
                   onApplyBatchFixes={(fixes) => handleApplyBatchFixes(fixes)}
                   onRevertFileToOriginal={handleRevertFileToOriginal}
@@ -4425,7 +4510,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               aria-hidden={assistantView !== 'open'}
               className={
                 assistantView === 'open'
-                  ? 'fixed z-40 bottom-[60px] left-3 right-3 sm:left-auto sm:right-5 lg:bottom-5 h-[min(520px,calc(100dvh-7.5rem))] sm:w-[384px] rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] shadow-[0_20px_50px_rgba(0,0,0,0.2)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-all duration-150'
+                  ? `fixed z-40 bottom-[60px] left-3 right-3 ${
+                      isCodeAnalysisWorkspaceOpen
+                        ? 'sm:w-[384px] sm:right-auto lg:left-4 lg:bottom-4'
+                        : 'sm:left-auto sm:right-5 lg:bottom-5 sm:w-[384px]'
+                    } h-[min(520px,calc(100dvh-7.5rem))] rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#0B0D10] shadow-[0_20px_50px_rgba(0,0,0,0.2)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-all duration-150`
                   : 'hidden pointer-events-none'
               }
             >
@@ -4460,7 +4549,13 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
           )}
 
           {assistantView !== 'open' && (
-            <div className="fixed z-40 bottom-[60px] right-4 lg:bottom-5 lg:right-5 group">
+            <div
+              className={`fixed z-40 bottom-[60px] ${
+                isCodeAnalysisWorkspaceOpen
+                  ? 'left-4 right-auto lg:bottom-4 lg:left-4 lg:right-auto'
+                  : 'right-4 lg:bottom-5 lg:right-5'
+              } group`}
+            >
               <button
                 type="button"
                 data-testid="floating-assistant-trigger"
@@ -4480,7 +4575,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               </button>
               <span
                 role="tooltip"
-                className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 hidden sm:block absolute right-14 top-1/2 -translate-y-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium shadow-lg"
+                className={`pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 hidden sm:block absolute ${
+                  isCodeAnalysisWorkspaceOpen ? 'left-14' : 'right-14'
+                } top-1/2 -translate-y-1/2 whitespace-nowrap px-2.5 py-1 rounded-lg bg-zinc-900 dark:bg-[#F4F6F8] text-white dark:text-[#0B0D10] text-[11px] font-medium shadow-lg`}
               >
                 {assistantView === 'minimized' ? 'Resume PRISM AI' : 'Ask PRISM AI'}
               </span>
