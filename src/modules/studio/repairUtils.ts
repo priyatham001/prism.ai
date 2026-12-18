@@ -6,6 +6,7 @@ import type {
   CodeProjectFile,
   CodeReviewReport,
   DependencyAdvisory,
+  IndependentVerificationReportUi,
   RepairEligibility,
   RepairVerificationOutcome,
 } from '../../types/contracts';
@@ -310,7 +311,8 @@ export function applyNonConflictingPatches(params: {
     }
 
     if (!fileChanged) return file;
-    const nextContent = lines.join('\n');
+    const lineEnding = file.content.includes('\r\n') ? '\r\n' : '\n';
+    const nextContent = lines.join(lineEnding);
     modifiedFilePaths.push(file.path);
     return {
       ...file,
@@ -461,4 +463,191 @@ export function formatRepairOutcomeLabel(outcome: RepairVerificationOutcome): st
     default:
       return 'UNVERIFIED';
   }
+}
+
+
+export interface MatchedCandidateFix {
+  candidateId: string;
+  fix: CodeFixSuggestion;
+  matchMode: 'exact_id' | 'strict_line_overlap';
+}
+
+/**
+ * Deterministically pairs Phase 7 planned fixes with coordinator/review findings in two strict passes:
+ * Pass 1 binds exact `findingId` matches across all candidates first so adjacent lines cannot hijack
+ * an exact match. Pass 2 falls back only to unclaimed patches on the same file with strict range overlap.
+ */
+export function matchPlannedFixesToCandidates(params: {
+  candidates: CodeFinding[];
+  fixSuggestions: CodeFixSuggestion[];
+}): {
+  matchedByCandidateId: Record<string, MatchedCandidateFix>;
+  matchedCandidateIds: string[];
+  unmatchedCandidateIds: string[];
+  unmatchedSuggestionsCount: number;
+} {
+  const matchedByCandidateId: Record<string, MatchedCandidateFix> = {};
+  const matchedCandidateIds: string[] = [];
+  const usedFixIndices = new Set<number>();
+
+  // Pass 1: Exact findingId binding first
+  for (const candidate of params.candidates) {
+    const exactIdx = params.fixSuggestions.findIndex(
+      (fx, idx) => !usedFixIndices.has(idx) && fx.findingId === candidate.id,
+    );
+    if (exactIdx >= 0) {
+      usedFixIndices.add(exactIdx);
+      matchedByCandidateId[candidate.id] = {
+        candidateId: candidate.id,
+        fix: { ...params.fixSuggestions[exactIdx], findingId: candidate.id },
+        matchMode: 'exact_id',
+      };
+      matchedCandidateIds.push(candidate.id);
+    }
+  }
+
+  // Pass 2: Strict same-file line-range intersection (no +/-1 neighbor bleeding) for remaining candidates
+  const unmatchedCandidateIds: string[] = [];
+  for (const candidate of params.candidates) {
+    if (matchedByCandidateId[candidate.id]) continue;
+    const cPath = normalizeWorkspacePath(candidate.filePath);
+    const cEnd = candidate.endLine || candidate.startLine;
+
+    const overlapIdx = params.fixSuggestions.findIndex((fx, idx) => {
+      if (usedFixIndices.has(idx)) return false;
+      if (normalizeWorkspacePath(fx.filePath) !== cPath) return false;
+      return rangesOverlap(fx.startLine, fx.endLine, candidate.startLine, cEnd);
+    });
+
+    if (overlapIdx >= 0) {
+      usedFixIndices.add(overlapIdx);
+      matchedByCandidateId[candidate.id] = {
+        candidateId: candidate.id,
+        fix: { ...params.fixSuggestions[overlapIdx], findingId: candidate.id },
+        matchMode: 'strict_line_overlap',
+      };
+      matchedCandidateIds.push(candidate.id);
+    } else {
+      unmatchedCandidateIds.push(candidate.id);
+    }
+  }
+
+  return {
+    matchedByCandidateId,
+    matchedCandidateIds,
+    unmatchedCandidateIds,
+    unmatchedSuggestionsCount: params.fixSuggestions.length - usedFixIndices.size,
+  };
+}
+
+export function selectApprovedDeterministicPlans<
+  TPlan extends { repairId: string; sourceFindingIds: string[]; status?: string },
+>(params: {
+  plans: TPlan[];
+  appliedFindingIds: string[];
+  findingToPlanIdMap?: Record<string, string>;
+}): TPlan[] {
+  const appliedSet = new Set(params.appliedFindingIds);
+  const directPlanIds = new Set<string>();
+  if (params.findingToPlanIdMap) {
+    for (const fid of params.appliedFindingIds) {
+      const pid = params.findingToPlanIdMap[fid];
+      if (pid) directPlanIds.add(pid);
+    }
+  }
+
+  return params.plans.filter(
+    (plan) =>
+      plan.status !== 'conflict' &&
+      (directPlanIds.has(plan.repairId) ||
+        plan.sourceFindingIds.some((id) => appliedSet.has(id))),
+  );
+}
+
+export interface BatchRepairSummaryCounts {
+  planned: number;
+  approved: number;
+  applied: number;
+  rejected: number;
+  failed: number;
+  conflicts: number;
+  verified: number;
+  partiallyVerified: number;
+  inconclusive: number;
+  blocked: number;
+}
+
+export function reconcileBatchVerificationOutcome(params: {
+  counts: {
+    planned: number;
+    approved: number;
+    applied: number;
+    rejected: number;
+    conflicts: number;
+    legacyVerified: number;
+    legacyUnverified: number;
+    legacyFailed: number;
+  };
+  modifiedFilesCount: number;
+  independentReport: IndependentVerificationReportUi | null;
+}): {
+  tone: 'success' | 'warning' | 'error';
+  title: string;
+  detail: string;
+  summaryCounts: BatchRepairSummaryCounts;
+} {
+  const rep = params.independentReport;
+  const verdict = rep?.overallVerdict ?? null;
+
+  const verified = rep ? rep.verifiedRepairs : params.counts.legacyVerified;
+  const failed = rep ? rep.failedRepairs : params.counts.legacyFailed;
+  const inconclusive = rep ? rep.inconclusiveRepairs : 0;
+  const partiallyVerified = rep ? rep.partiallyVerifiedRepairs : 0;
+  const blocked = rep ? rep.blockedRepairs : 0;
+  const unverified = rep
+    ? partiallyVerified + inconclusive + blocked
+    : params.counts.legacyUnverified;
+
+  const isStrictlyVerified = rep
+    ? verdict === 'verified' && verified > 0 && failed === 0 && unverified === 0
+    : verified > 0 && unverified === 0 && failed === 0;
+
+  const tone: 'success' | 'warning' | 'error' = isStrictlyVerified
+    ? 'success'
+    : verdict === 'failed' || verdict === 'blocked' || failed > 0 || blocked > 0
+      ? 'error'
+      : 'warning';
+
+  const summaryCounts: BatchRepairSummaryCounts = {
+    planned: params.counts.planned,
+    approved: params.counts.approved,
+    applied: params.counts.applied,
+    rejected: params.counts.rejected,
+    failed,
+    conflicts: params.counts.conflicts,
+    verified,
+    partiallyVerified,
+    inconclusive,
+    blocked,
+  };
+
+  const parts = [
+    `${summaryCounts.planned} Planned`,
+    `${summaryCounts.approved} Approved`,
+    `${summaryCounts.applied} Applied`,
+    `${summaryCounts.verified} Verified`,
+  ];
+  if (summaryCounts.rejected > 0) parts.push(`${summaryCounts.rejected} Rejected`);
+  if (summaryCounts.conflicts > 0) parts.push(`${summaryCounts.conflicts} Conflict(s)`);
+  if (summaryCounts.partiallyVerified > 0) parts.push(`${summaryCounts.partiallyVerified} Partial`);
+  if (summaryCounts.inconclusive > 0) parts.push(`${summaryCounts.inconclusive} Inconclusive`);
+  if (summaryCounts.failed > 0) parts.push(`${summaryCounts.failed} Failed`);
+  if (summaryCounts.blocked > 0) parts.push(`${summaryCounts.blocked} Blocked`);
+
+  return {
+    tone,
+    title: `Applied ${summaryCounts.applied}/${summaryCounts.approved} approved repair(s) across ${params.modifiedFilesCount} file(s)${verdict ? ` · Independent verdict: ${verdict.toUpperCase()}` : ''}`,
+    detail: parts.join(' · '),
+    summaryCounts,
+  };
 }

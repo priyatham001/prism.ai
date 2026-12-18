@@ -96,6 +96,29 @@ import {
   getAllAiProviderStatuses,
   orchestrateAiProviders,
 } from './aiProviders.ts';
+import { analyzeWorkspaceFiles } from './intelligence/index.ts';
+import { analyzeSecurity } from './agents/security/index.ts';
+import { analyzePerformance } from './agents/performance/index.ts';
+import { analyzeCodeQuality } from './agents/quality/index.ts';
+import { analyzeDependencies } from './agents/dependency/index.ts';
+import {
+  analyzeWithDeterministicCoordinator,
+  toLegacyCodeFindings,
+  type CoordinatedDeterministicReport,
+} from './agents/coordinator/index.ts';
+import {
+  applyDeterministicRepairPlan,
+  createDeterministicRepairPlan,
+  getRepairWorkspaceStatus,
+  revertDeterministicRepair,
+  toLegacyCodeFixSuggestions,
+  type RepairPlanBatch,
+  type RepairResult,
+} from './agents/repair/index.ts';
+import {
+  getStoredVerificationReport,
+  verifyRepairsIndependently,
+} from './agents/verification/index.ts';
 import {
   CodeFindingSeverity,
   DEMO_VULNERABLE_FILES,
@@ -1810,6 +1833,490 @@ export function createAuthApp(): Express {
     res.json({ ok: true, files });
   });
 
+  app.post('/api/code/intelligence', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_intel:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many repository intelligence requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to inspect.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+
+    const intelligence = analyzeWorkspaceFiles(files, { rootLabel });
+    res.json({ ok: true, intelligence });
+  });
+
+  app.post('/api/code/security/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_security:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many security analysis requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to analyze.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const result = await analyzeSecurity({
+      files,
+      rootLabel,
+      signal: abortController.signal,
+    });
+    res.json({ ok: true, security: result.security, intelligenceMetrics: result.intelligence.metrics });
+  });
+
+  app.post('/api/code/performance/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_perf:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many performance analysis requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to analyze.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const result = await analyzePerformance({
+      files,
+      rootLabel,
+      signal: abortController.signal,
+    });
+    res.json({
+      ok: true,
+      performance: result.performance,
+      intelligenceMetrics: result.intelligence.metrics,
+    });
+  });
+
+  app.post('/api/code/quality/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_quality:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many code quality analysis requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to analyze.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const result = await analyzeCodeQuality({
+      files,
+      rootLabel,
+      signal: abortController.signal,
+    });
+    res.json({
+      ok: true,
+      quality: result.quality,
+      intelligenceMetrics: result.intelligence.metrics,
+    });
+  });
+
+  app.post('/api/code/dependency/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_dependency:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many dependency analysis requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to analyze.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+
+    const allowNetworkAdvisoryLookup =
+      typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
+        ? req.body.allowNetworkAdvisoryLookup
+        : true;
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const result = await analyzeDependencies({
+      files,
+      rootLabel,
+      allowNetworkAdvisoryLookup,
+      signal: abortController.signal,
+    });
+    res.json({
+      ok: true,
+      dependency: result.dependency,
+      intelligenceMetrics: result.intelligence.metrics,
+    });
+  });
+
+  app.post('/api/code/coordinator/analyze', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_coord:${user.id}`, 40, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many coordinated analysis requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to analyze.' });
+      return;
+    }
+
+    const rootLabel =
+      typeof req.body?.rootLabel === 'string' && req.body.rootLabel.trim()
+        ? req.body.rootLabel.trim().slice(0, 120)
+        : 'workspace';
+    const allowNetworkAdvisoryLookup =
+      typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
+        ? req.body.allowNetworkAdvisoryLookup
+        : true;
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const result = await analyzeWithDeterministicCoordinator({
+      files,
+      rootLabel,
+      dependencyOptions: { allowNetworkAdvisoryLookup },
+      signal: abortController.signal,
+    });
+    res.json({
+      ok: true,
+      coordinator: result.coordinator,
+      securityMetrics: result.security?.metrics ?? null,
+      performanceMetrics: result.performance?.metrics ?? null,
+      qualityMetrics: result.quality?.metrics ?? null,
+      dependencyMetrics: result.dependency?.metrics ?? null,
+    });
+  });
+
+  app.post('/api/code/coordinator/analyze/stream', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    await syncWorkspaceFromRemote();
+
+    if (!checkRateLimit(`code_scan:${user.id}`, 40, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many code review scans. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; changed?: boolean; changedLines?: number[] } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Import or open at least one code file before running review.' });
+      return;
+    }
+
+    const sourceLabel =
+      typeof req.body?.sourceLabel === 'string' && req.body.sourceLabel.trim()
+        ? req.body.sourceLabel.trim().slice(0, 120)
+        : 'Active Workspace';
+    const allowNetworkAdvisoryLookup =
+      typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
+        ? req.body.allowNetworkAdvisoryLookup
+        : true;
+
+    res.status(200);
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let streamClosed = false;
+    res.on('close', () => {
+      streamClosed = true;
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const writeSse = (payload: unknown) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}\n\n`);
+    };
+
+    const scanId = `det-scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    writeSse({ type: 'started', scanId, filesCount: files.length, sourceLabel });
+    for (const stageAgent of ['security', 'performance', 'quality', 'dependencies'] as const) {
+      writeSse({ type: 'agent_stage', agent: stageAgent, phase: 'started' });
+    }
+
+    try {
+      const result = await analyzeWithDeterministicCoordinator({
+        files,
+        rootLabel: sourceLabel,
+        dependencyOptions: { allowNetworkAdvisoryLookup },
+        signal: abortController.signal,
+      });
+
+      const coord = result.coordinator;
+      const legacyFindings = toLegacyCodeFindings(coord.findings);
+      const mapAgentKey = (id: 'security' | 'performance' | 'quality' | 'dependency') =>
+        id === 'dependency' ? ('dependencies' as const) : id;
+
+      for (const st of coord.agentStatuses) {
+        const uiAgent = mapAgentKey(st.agentId);
+        writeSse({
+          type: 'agent_stage',
+          agent: uiAgent,
+          phase: 'completed',
+          status: st.status === 'failed' ? 'failed' : st.status === 'partial' ? 'partial' : 'completed',
+          durationMs: st.durationMs,
+          findingsCount: st.findingsCount,
+          provider: 'prism-deterministic',
+          model: st.engineVersion,
+          ...(st.error ? { error: st.error } : {}),
+        });
+        const agentFindings = legacyFindings.filter((f) => f.agent === uiAgent);
+        if (agentFindings.length > 0) {
+          writeSse({ type: 'findings_batch', agent: uiAgent, findings: agentFindings });
+        }
+      }
+
+      writeSse({ type: 'agent_stage', agent: 'coordinator', phase: 'started' });
+
+      const summaryCounts: Record<CodeFindingSeverity, number> = {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0,
+      };
+      const byAgent = { security: 0, performance: 0, quality: 0, dependencies: 0 };
+      for (const f of legacyFindings) {
+        summaryCounts[f.severity] += 1;
+        byAgent[f.agent] += 1;
+      }
+
+      const depAdvisories = (result.dependency?.findings ?? [])
+        .filter((f) => f.category === 'vulnerability' || f.ruleId === 'DEP-VULN-001' || f.ruleId === 'DEP-TRANSITIVE-001')
+        .map((f) => ({
+          packageName: f.packageName,
+          ecosystem: f.ecosystem,
+          currentVersion: f.resolvedVersion || f.declaredVersion || 'unknown',
+          filePath: f.manifestPath || f.lockfilePath || 'workspace',
+          vulnerabilityId: f.advisoryId || f.ruleId,
+          summary: f.title,
+          severity: (f.severity === 'informational' ? 'low' : f.severity) as CodeFindingSeverity,
+          ...(f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}),
+        }));
+
+      const depStatus: 'checked' | 'skipped' | 'unavailable' =
+        result.dependency?.advisoryStatus === 'unavailable'
+          ? 'unavailable'
+          : 'checked';
+
+      const report = {
+        scanId,
+        analyzedAt: new Date().toISOString(),
+        durationMs: coord.metrics.durationMs,
+        sourceLabel,
+        filesScanned: files.length,
+        changedFilesPrioritized: files.filter((f: { changed?: boolean }) => f.changed).length,
+        cacheHits: 0,
+        duplicatesRemoved: coord.metrics.deduplicatedCount,
+        coordinatorNote: coord.summary,
+        summaryCounts,
+        byAgent,
+        findings: legacyFindings,
+        dependencyAdvisories: depAdvisories,
+        aiSummary: coord.summary,
+        aiPriorities: coord.priorities.map(
+          (a) => `${a.severity.toUpperCase()} · ${a.title} (${a.filePath || 'workspace'}:${a.startLine ?? 1})`,
+        ),
+        dependencyCheckStatus: depStatus,
+        agentStatuses: coord.agentStatuses.map((s) => ({
+          agent: mapAgentKey(s.agentId),
+          status: s.status === 'failed' ? 'failed' : s.status === 'partial' ? 'partial' : 'completed',
+          durationMs: s.durationMs,
+          findingsCount: s.findingsCount,
+          provider: 'prism-deterministic',
+          model: s.engineVersion,
+        })),
+        coordinatorStatus: {
+          agent: 'coordinator' as const,
+          status: 'completed' as const,
+          durationMs: coord.metrics.durationMs,
+          findingsCount: legacyFindings.length,
+          provider: 'prism-deterministic',
+          model: coord.engineVersion,
+        },
+        overallSeverity: coord.overallSeverity === 'informational' ? 'low' : coord.overallSeverity,
+        overallConfidence: coord.overallConfidence,
+        aiAnalysisAvailable: false,
+        aiNotice: 'Self-developed deterministic multi-agent analysis completed (externalLlmUsed: false).',
+        dismissedFindingsCount: coord.metrics.rejectedUnverifiedCount,
+        externalLlmUsed: false as const,
+        deterministicSummary: {
+          engineVersion: coord.engineVersion,
+          externalLlmUsed: false as const,
+          overallHealthScore: coord.scores.overallHealthScore,
+          securityScore: coord.scores.securityScore,
+          performanceScore: coord.scores.performanceScore,
+          qualityScore: coord.scores.qualityScore,
+          dependencyScore: coord.scores.dependencyScore,
+          deduplicatedCount: coord.metrics.deduplicatedCount,
+          rejectedCount: coord.metrics.rejectedUnverifiedCount,
+          hotspots: coord.hotspots.slice(0, 8),
+        },
+      };
+
+      writeSse({
+        type: 'agent_stage',
+        agent: 'coordinator',
+        phase: 'completed',
+        status: 'completed',
+        durationMs: coord.metrics.durationMs,
+        findingsCount: legacyFindings.length,
+        provider: 'prism-deterministic',
+        model: coord.engineVersion,
+      });
+
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        aiSummary: report.aiSummary,
+      });
+
+      writeSse({ type: 'complete', report });
+      if (!streamClosed && !res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || streamClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error('Deterministic coordinator stream error:', err);
+      writeSse({
+        type: 'error',
+        error: err instanceof Error ? err.message : 'Unable to complete deterministic code review scan.',
+      });
+      if (!streamClosed && !res.writableEnded) res.end();
+    }
+  });
+
   app.post('/api/code/analyze', requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals['user'] as PublicUser;
     await syncWorkspaceFromRemote();
@@ -2098,6 +2605,319 @@ export function createAuthApp(): Express {
       console.error('Code repair verification error:', err);
       res.status(500).json({ error: 'Unable to verify code repair right now.' });
     }
+  });
+
+  app.post('/api/code/repair/deterministic/plan', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_det_repair_plan:${user.id}`, 80, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many deterministic repair plan requests. Please pause a moment.' });
+      return;
+    }
+
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; language?: string } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (files.length === 0) {
+      res.status(400).json({ error: 'Supply at least one workspace file to plan repairs.' });
+      return;
+    }
+
+    const workspaceId =
+      typeof req.body?.workspaceId === 'string' && req.body.workspaceId.trim()
+        ? req.body.workspaceId.trim().slice(0, 120)
+        : undefined;
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    let coordinatorReport = req.body?.coordinatorReport as CoordinatedDeterministicReport | undefined;
+    if (!coordinatorReport || coordinatorReport.agentId !== 'coordinator') {
+      const coordOut = await analyzeWithDeterministicCoordinator({
+        files,
+        rootLabel: workspaceId || 'workspace',
+        dependencyOptions: {
+          allowNetworkAdvisoryLookup:
+            typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
+              ? req.body.allowNetworkAdvisoryLookup
+              : false,
+        },
+        signal: abortController.signal,
+      });
+      coordinatorReport = coordOut.coordinator;
+    }
+
+    const planBatch = createDeterministicRepairPlan({
+      coordinatorReport,
+      files,
+      workspaceId,
+      signal: abortController.signal,
+    });
+    const fixSuggestions = toLegacyCodeFixSuggestions(planBatch, files);
+
+    res.json({
+      ok: true,
+      externalLlmUsed: false,
+      planBatch,
+      coordinatorReport,
+      fixSuggestions,
+    });
+  });
+
+  app.post('/api/code/repair/deterministic/apply', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_det_repair_apply:${user.id}`, 80, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many deterministic repair apply requests. Please pause a moment.' });
+      return;
+    }
+
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId.trim() : '';
+    const planBatch = req.body?.planBatch as RepairPlanBatch | undefined;
+    const approvedRepairIds = Array.isArray(req.body?.approvedRepairIds)
+      ? (req.body.approvedRepairIds as unknown[]).filter((x): x is string => typeof x === 'string')
+      : [];
+    const explicitApproval = req.body?.explicitApproval === true;
+    const rawFiles = Array.isArray(req.body?.originalFiles) ? req.body.originalFiles : [];
+    const originalFiles = rawFiles
+      .filter(
+        (f: unknown): f is { path: string; content: string; language?: string } =>
+          typeof f === 'object' &&
+          f !== null &&
+          typeof (f as Record<string, unknown>)['path'] === 'string' &&
+          typeof (f as Record<string, unknown>)['content'] === 'string',
+      )
+      .slice(0, 500);
+
+    if (!workspaceId || !planBatch || !Array.isArray(planBatch.plans) || originalFiles.length === 0) {
+      res.status(400).json({ error: 'workspaceId, planBatch, and originalFiles are required.' });
+      return;
+    }
+
+    if (!explicitApproval || approvedRepairIds.length === 0) {
+      res.status(400).json({
+        error: 'Explicit human approval (explicitApproval: true and approvedRepairIds) is required.',
+      });
+      return;
+    }
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    const applied = applyDeterministicRepairPlan({
+      workspaceId,
+      ownerUserId: user.id,
+      planBatch,
+      approvedRepairIds,
+      explicitApproval,
+      originalFiles,
+      signal: abortController.signal,
+    });
+
+    res.json({ ok: applied.status !== 'blocked', ...applied });
+  });
+
+  app.post('/api/code/repair/deterministic/revert', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_det_repair_revert:${user.id}`, 80, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many revert requests. Please pause a moment.' });
+      return;
+    }
+
+    const workspaceId = typeof req.body?.workspaceId === 'string' ? req.body.workspaceId.trim() : '';
+    const repairId = typeof req.body?.repairId === 'string' ? req.body.repairId.trim() : '';
+    const currentFileContent =
+      typeof req.body?.currentFileContent === 'string' ? req.body.currentFileContent : undefined;
+
+    if (!workspaceId || !repairId) {
+      res.status(400).json({ error: 'workspaceId and repairId are required to revert a repair.' });
+      return;
+    }
+
+    const out = revertDeterministicRepair({
+      ownerUserId: user.id,
+      workspaceId,
+      repairId,
+      currentFileContent,
+    });
+
+    if (!out.ok) {
+      const codeStatus = out.code === 'NOT_FOUND' ? 404 : 409;
+      res.status(codeStatus).json({ ok: false, error: out.error, code: out.code });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      filePath: out.filePath,
+      restoredContent: out.restoredContent,
+      restoredHash: out.restoredHash,
+      workspace: out.workspace,
+    });
+  });
+
+  app.get('/api/code/repair/deterministic/status', requireAuth, (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const workspaceId = typeof req.query?.workspaceId === 'string' ? req.query.workspaceId.trim() : '';
+    if (!workspaceId) {
+      res.status(400).json({ error: 'workspaceId query parameter is required.' });
+      return;
+    }
+    const workspace = getRepairWorkspaceStatus(user.id, workspaceId);
+    if (!workspace) {
+      res.status(404).json({ ok: false, error: 'Deterministic repair workspace not found.' });
+      return;
+    }
+    res.json({ ok: true, workspace });
+  });
+
+  app.post('/api/code/verification/deterministic/run', requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    if (!checkRateLimit(`code_det_verify:${user.id}`, 60, 5 * 60 * 1000)) {
+      res.status(429).json({ error: 'Too many independent verification requests. Please pause a moment.' });
+      return;
+    }
+
+    const filterValidFiles = (rawList: unknown) =>
+      (Array.isArray(rawList) ? rawList : [])
+        .filter(
+          (f: unknown): f is { path: string; content: string; language?: string } =>
+            typeof f === 'object' &&
+            f !== null &&
+            typeof (f as Record<string, unknown>)['path'] === 'string' &&
+            typeof (f as Record<string, unknown>)['content'] === 'string',
+        )
+        .slice(0, 500);
+
+    const originalFiles = filterValidFiles(req.body?.originalFiles);
+    const repairedFiles = filterValidFiles(req.body?.repairedFiles);
+    const repairPlanBatch = req.body?.repairPlanBatch as RepairPlanBatch | undefined;
+    const repairResults = Array.isArray(req.body?.repairResults)
+      ? (req.body.repairResults as RepairResult[])
+      : [];
+    const approvedRepairIds = Array.isArray(req.body?.approvedRepairIds)
+      ? (req.body.approvedRepairIds as unknown[]).filter((x): x is string => typeof x === 'string')
+      : [];
+
+    if (!repairPlanBatch || originalFiles.length === 0 || repairedFiles.length === 0) {
+      res.status(400).json({
+        error: 'originalFiles, repairedFiles, and repairPlanBatch are required for independent verification.',
+      });
+      return;
+    }
+
+    // Strict owner verification: reject attempts to verify another user's workspace
+    const requestedOwner =
+      typeof req.body?.ownerUserId === 'string' ? req.body.ownerUserId.trim() : user.id;
+
+    const originalWorkspaceId =
+      typeof req.body?.originalWorkspaceId === 'string' && req.body.originalWorkspaceId.trim()
+        ? req.body.originalWorkspaceId.trim().slice(0, 120)
+        : 'original';
+    const repairedWorkspaceId =
+      typeof req.body?.repairedWorkspaceId === 'string' && req.body.repairedWorkspaceId.trim()
+        ? req.body.repairedWorkspaceId.trim().slice(0, 120)
+        : 'repaired';
+
+    const abortController = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+
+    try {
+      const report = await verifyRepairsIndependently({
+        originalWorkspaceId,
+        repairedWorkspaceId,
+        ownerUserId: requestedOwner,
+        requestOwnerUserId: user.id,
+        repairPlanBatch,
+        repairResults,
+        approvedRepairIds,
+        originalFiles,
+        repairedFiles,
+        executeTests: Boolean(req.body?.executeTests),
+        isolatedTestFiles: Array.isArray(req.body?.isolatedTestFiles)
+          ? (req.body.isolatedTestFiles as unknown[]).filter((x): x is string => typeof x === 'string')
+          : [],
+        requestedTestCommand:
+          typeof req.body?.requestedTestCommand === 'string' ? req.body.requestedTestCommand : undefined,
+        dependencyOptions: {
+          allowNetworkAdvisoryLookup:
+            typeof req.body?.allowNetworkAdvisoryLookup === 'boolean'
+              ? req.body.allowNetworkAdvisoryLookup
+              : false,
+        },
+        signal: abortController.signal,
+      });
+
+      if (report.overallVerdict === 'blocked' && !report.patchIntegrity.ownershipValid) {
+        res.status(403).json({ ok: false, error: 'Cross-user workspace verification denied.', report });
+        return;
+      }
+
+      res.json({ ok: true, externalLlmUsed: false, report });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error('Independent verification error:', err);
+      res.status(500).json({ error: 'Unable to run independent verification right now.' });
+    }
+  });
+
+  app.get('/api/code/verification/deterministic/:verificationId', requireAuth, (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const verificationId = String(req.params['verificationId'] || '').trim();
+    if (!verificationId) {
+      res.status(400).json({ error: 'verificationId parameter is required.' });
+      return;
+    }
+    const report = getStoredVerificationReport(user.id, verificationId);
+    if (!report) {
+      res.status(404).json({ ok: false, error: 'Verification report not found for active user.' });
+      return;
+    }
+    res.json({ ok: true, report });
+  });
+
+  app.get('/api/code/verification/deterministic/:verificationId/status', requireAuth, (req, res) => {
+    const user = res.locals['user'] as PublicUser;
+    const verificationId = String(req.params['verificationId'] || '').trim();
+    if (!verificationId) {
+      res.status(400).json({ error: 'verificationId parameter is required.' });
+      return;
+    }
+    const report = getStoredVerificationReport(user.id, verificationId);
+    if (!report) {
+      res.status(404).json({ ok: false, error: 'Verification status not found for active user.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      verificationId: report.verificationId,
+      status: report.status,
+      overallVerdict: report.overallVerdict,
+      readOnlyVerified: report.readOnlyVerified,
+      verifiedRepairs: report.verifiedRepairs,
+      partiallyVerifiedRepairs: report.partiallyVerifiedRepairs,
+      failedRepairs: report.failedRepairs,
+      inconclusiveRepairs: report.inconclusiveRepairs,
+      regressionsDetected: report.regressionsDetected,
+      findingsResolved: report.findingsResolved,
+      findingsRemaining: report.findingsRemaining,
+      externalLlmUsed: false,
+    });
   });
 
   app.get('/api/code/reviews', requireAuth, async (_req, res) => {

@@ -5511,10 +5511,2031 @@ var init_aiProviders = __esm({
   }
 });
 
-// server/teamUtils.ts
-import crypto6 from "node:crypto";
-import fs5 from "node:fs";
+// server/intelligence/astParser.ts
+import { parse as babelParse } from "@babel/parser";
 import path5 from "node:path";
+function parseRawAstProgram(language, content, filePath = "<memory>") {
+  const syntaxErrors = [];
+  if (language !== "typescript" && language !== "tsx" && language !== "javascript" && language !== "jsx") {
+    return { program: null, syntaxErrors };
+  }
+  try {
+    const astResult = babelParse(content, {
+      sourceType: "unambiguous",
+      plugins: getBabelPluginsForLanguage(language),
+      errorRecovery: true,
+      allowReturnOutsideFunction: true
+    });
+    if (Array.isArray(astResult?.errors) && astResult.errors.length > 0) {
+      for (const rawErr of astResult.errors) {
+        const loc = rawErr["loc"];
+        syntaxErrors.push({
+          filePath,
+          message: typeof rawErr["message"] === "string" ? rawErr["message"] : "Syntax error recovered",
+          line: Number(loc?.line) || 1,
+          column: (Number(loc?.column) || 0) + 1,
+          fatal: false
+        });
+      }
+    }
+    return { program: astResult?.program ?? null, syntaxErrors };
+  } catch (err) {
+    const rec = err;
+    syntaxErrors.push({
+      filePath,
+      message: rec.message || "Fatal syntax parse error",
+      line: Number(rec.loc?.line) || 1,
+      column: (Number(rec.loc?.column) || 0) + 1,
+      fatal: true
+    });
+    return { program: null, syntaxErrors };
+  }
+}
+function toRange(node) {
+  const sLine = Number(node.loc?.start?.line) || 1;
+  const sCol = (Number(node.loc?.start?.column) || 0) + 1;
+  const eLine = Number(node.loc?.end?.line) || sLine;
+  const eCol = (Number(node.loc?.end?.column) || 0) + 1;
+  return {
+    start: {
+      line: sLine,
+      column: sCol,
+      ...typeof node.start === "number" ? { offset: node.start } : {}
+    },
+    end: {
+      line: eLine,
+      column: eCol,
+      ...typeof node.end === "number" ? { offset: node.end } : {}
+    }
+  };
+}
+function sliceNodeSource(code, node) {
+  if (!node || typeof node !== "object") return null;
+  const n = node;
+  if (typeof n.start === "number" && typeof n.end === "number" && n.end >= n.start) {
+    return code.slice(n.start, n.end).trim();
+  }
+  return null;
+}
+function extractCalleeName(node, code) {
+  if (!node || typeof node !== "object") {
+    return { callee: "unknown", rootIdentifier: "unknown" };
+  }
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") {
+    return { callee: n["name"], rootIdentifier: n["name"] };
+  }
+  if (n.type === "Super") {
+    return { callee: "super", rootIdentifier: "super" };
+  }
+  if (n.type === "ThisExpression") {
+    return { callee: "this", rootIdentifier: "this" };
+  }
+  if (n.type === "Import") {
+    return { callee: "import", rootIdentifier: "import" };
+  }
+  if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+    const obj = extractCalleeName(n["object"], code);
+    const prop = n["property"];
+    const propName = prop?.type === "Identifier" && typeof prop["name"] === "string" ? prop["name"] : prop?.type === "PrivateName" && typeof prop["id"]?.["name"] === "string" ? `#${String(prop["id"]["name"])}` : prop ? sliceNodeSource(code, prop) || "expr" : "unknown";
+    return {
+      callee: `${obj.callee}.${propName}`.slice(0, 120),
+      rootIdentifier: obj.rootIdentifier
+    };
+  }
+  const raw = sliceNodeSource(code, n);
+  return {
+    callee: (raw || n.type || "call").slice(0, 120),
+    rootIdentifier: (raw || n.type || "call").split(/[.(\s]/)[0] || "call"
+  };
+}
+function extractTypeText(typeAnnotationNode, code) {
+  if (!typeAnnotationNode || typeof typeAnnotationNode !== "object") return null;
+  const n = typeAnnotationNode;
+  const inner = n.type === "TSTypeAnnotation" ? n["typeAnnotation"] : n;
+  const raw = sliceNodeSource(code, inner);
+  return raw ? raw.replace(/\s+/g, " ").slice(0, 160) : null;
+}
+function extractPatternName(param, code) {
+  if (param.type === "Identifier" && typeof param["name"] === "string") {
+    return param["name"];
+  }
+  if (param.type === "RestElement" && param["argument"] && typeof param["argument"] === "object") {
+    return `...${extractPatternName(param["argument"], code)}`;
+  }
+  if (param.type === "AssignmentPattern" && param["left"] && typeof param["left"] === "object") {
+    return extractPatternName(param["left"], code);
+  }
+  if (param.type === "TSParameterProperty" && param["parameter"] && typeof param["parameter"] === "object") {
+    return extractPatternName(param["parameter"], code);
+  }
+  return (sliceNodeSource(code, param) || "param").replace(/\s+/g, " ").slice(0, 80);
+}
+function extractParameters(rawParams, code) {
+  if (!Array.isArray(rawParams)) return [];
+  const out = [];
+  for (const item of rawParams) {
+    if (!item || typeof item !== "object") continue;
+    let node = item;
+    if (node.type === "TSParameterProperty" && node["parameter"] && typeof node["parameter"] === "object") {
+      node = node["parameter"];
+    }
+    let rest = false;
+    let defaultValue = null;
+    let targetNode = node;
+    if (node.type === "RestElement" && node["argument"] && typeof node["argument"] === "object") {
+      rest = true;
+      targetNode = node["argument"];
+    } else if (node.type === "AssignmentPattern" && node["left"] && typeof node["left"] === "object") {
+      targetNode = node["left"];
+      defaultValue = sliceNodeSource(code, node["right"])?.slice(0, 80) ?? null;
+    }
+    const name = extractPatternName(targetNode, code);
+    const typeAnnotation = extractTypeText(node["typeAnnotation"], code) ?? extractTypeText(targetNode["typeAnnotation"], code);
+    const optional = Boolean(node["optional"] || targetNode["optional"] || defaultValue !== null);
+    out.push({
+      name,
+      typeAnnotation,
+      optional,
+      rest,
+      defaultValue
+    });
+  }
+  return out;
+}
+function getBabelPluginsForLanguage(language) {
+  const base = ["decorators-legacy", "importAttributes"];
+  if (language === "typescript") {
+    return ["typescript", ...base];
+  }
+  if (language === "tsx") {
+    return ["typescript", "jsx", ...base];
+  }
+  return ["jsx", ...base];
+}
+function parseJsonManifest(filePath, content) {
+  const baseName = path5.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const syntaxErrors = [];
+  const dependencies = [];
+  const variables = [];
+  try {
+    const parsed = JSON.parse(content);
+    const lines = content.split(/\r?\n/);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const obj = parsed;
+      for (const key of Object.keys(obj)) {
+        const lineIdx = lines.findIndex((ln) => ln.includes(`"${key}"`));
+        const lineNum = lineIdx >= 0 ? lineIdx + 1 : 1;
+        variables.push({
+          name: key,
+          declarationKind: "const",
+          typeAnnotation: Array.isArray(obj[key]) ? "array" : typeof obj[key],
+          initializerKind: Array.isArray(obj[key]) ? "ArrayExpression" : typeof obj[key],
+          range: { start: { line: lineNum, column: 1 }, end: { line: lineNum, column: 1 } },
+          exported: true,
+          parentSymbol: null
+        });
+      }
+      if (baseName === "package.json") {
+        const sections = ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"];
+        for (const section of sections) {
+          const block = obj[section];
+          if (!block || typeof block !== "object" || Array.isArray(block)) continue;
+          for (const [pkgName, ver] of Object.entries(block)) {
+            if (typeof ver !== "string") continue;
+            const lineIdx = lines.findIndex(
+              (ln) => ln.includes(`"${pkgName}"`) && ln.includes(ver)
+            );
+            dependencies.push({
+              manifestPath: filePath,
+              ecosystem: "npm",
+              packageName: pkgName,
+              versionSpec: ver,
+              section,
+              line: lineIdx >= 0 ? lineIdx + 1 : 1
+            });
+          }
+        }
+      }
+    }
+    return {
+      filePath,
+      language: "json",
+      status: "supported",
+      parserUsed: "json-parser",
+      functions: [],
+      classes: [],
+      methods: [],
+      variables,
+      imports: [],
+      exports: [],
+      calls: [],
+      syntaxErrors,
+      dependencies
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Invalid JSON syntax";
+    const posMatch = msg.match(/line\s+(\d+)\s+column\s+(\d+)/i);
+    syntaxErrors.push({
+      filePath,
+      message: msg,
+      line: posMatch ? Number(posMatch[1]) : 1,
+      column: posMatch ? Number(posMatch[2]) : 1,
+      fatal: true
+    });
+    return {
+      filePath,
+      language: "json",
+      status: "parse_failed",
+      parserUsed: "json-parser",
+      functions: [],
+      classes: [],
+      methods: [],
+      variables: [],
+      imports: [],
+      exports: [],
+      calls: [],
+      syntaxErrors,
+      dependencies: []
+    };
+  }
+}
+function parseRequirementsTxt(filePath, content) {
+  const dependencies = [];
+  const lines = content.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const clean = lines[i].split("#")[0].trim();
+    if (!clean || clean.startsWith("-")) continue;
+    const match = clean.match(/^([a-zA-Z0-9_.-]+)\s*(?:(==|>=|<=|~=|!=|>|<)\s*([^\s;]+))?/);
+    if (!match) continue;
+    dependencies.push({
+      manifestPath: filePath,
+      ecosystem: "pypi",
+      packageName: match[1],
+      versionSpec: match[2] && match[3] ? `${match[2]}${match[3]}` : "*",
+      section: "requirements",
+      line: i + 1
+    });
+  }
+  return {
+    filePath,
+    language: "python",
+    status: "partially_supported",
+    parserUsed: "manifest-parser",
+    functions: [],
+    classes: [],
+    methods: [],
+    variables: [],
+    imports: [],
+    exports: [],
+    calls: [],
+    syntaxErrors: [],
+    dependencies
+  };
+}
+function parseSourceFileAst(entry) {
+  const content = entry.content ?? "";
+  if (entry.skipped) {
+    return {
+      filePath: entry.path,
+      language: entry.language,
+      status: entry.languageStatus,
+      parserUsed: "none",
+      functions: [],
+      classes: [],
+      methods: [],
+      variables: [],
+      imports: [],
+      exports: [],
+      calls: [],
+      syntaxErrors: [],
+      dependencies: []
+    };
+  }
+  if (entry.language === "json") {
+    return parseJsonManifest(entry.path, content);
+  }
+  if (path5.posix.basename(entry.path).toLowerCase().startsWith("requirements") && entry.path.endsWith(".txt")) {
+    return parseRequirementsTxt(entry.path, content);
+  }
+  if (entry.language !== "typescript" && entry.language !== "tsx" && entry.language !== "javascript" && entry.language !== "jsx") {
+    return {
+      filePath: entry.path,
+      language: entry.language,
+      status: entry.languageStatus,
+      parserUsed: "none",
+      functions: [],
+      classes: [],
+      methods: [],
+      variables: [],
+      imports: [],
+      exports: [],
+      calls: [],
+      syntaxErrors: [],
+      dependencies: []
+    };
+  }
+  const functions = [];
+  const classes = [];
+  const methods = [];
+  const variables = [];
+  const imports = [];
+  const exportsList = [];
+  const calls = [];
+  const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
+  if (!program) {
+    return {
+      filePath: entry.path,
+      language: entry.language,
+      status: "parse_failed",
+      parserUsed: "babel-ts-js-ast",
+      functions,
+      classes,
+      methods,
+      variables,
+      imports,
+      exports: exportsList,
+      calls,
+      syntaxErrors,
+      dependencies: []
+    };
+  }
+  const visited = /* @__PURE__ */ new Set();
+  const scopeStack = [];
+  const classStack = [];
+  const exportNodes = /* @__PURE__ */ new WeakMap();
+  const functionExprNames = /* @__PURE__ */ new WeakMap();
+  const currentParent = () => scopeStack.length > 0 ? scopeStack[scopeStack.length - 1] : null;
+  const collectDeclaredNames = (idNode) => {
+    if (!idNode || typeof idNode !== "object") return [];
+    const n = idNode;
+    if (n.type === "Identifier" && typeof n["name"] === "string") {
+      return [n["name"]];
+    }
+    if (n.type === "ObjectPattern" && Array.isArray(n["properties"])) {
+      const out = [];
+      for (const prop of n["properties"]) {
+        if (!prop || typeof prop !== "object") continue;
+        const p = prop;
+        if (p.type === "RestElement") out.push(...collectDeclaredNames(p["argument"]));
+        else out.push(...collectDeclaredNames(p["value"] ?? p["key"]));
+      }
+      return out;
+    }
+    if (n.type === "ArrayPattern" && Array.isArray(n["elements"])) {
+      const out = [];
+      for (const el of n["elements"]) {
+        if (el) out.push(...collectDeclaredNames(el));
+      }
+      return out;
+    }
+    return [];
+  };
+  function visit(node) {
+    if (!node || typeof node !== "object") return;
+    if (visited.has(node)) return;
+    visited.add(node);
+    const n = node;
+    const type = n.type || "";
+    let pushedScope = false;
+    let pushedClass = false;
+    if (type === "ExportNamedDeclaration") {
+      const decl = n["declaration"];
+      if (decl && typeof decl === "object") {
+        exportNodes.set(decl, "named");
+      }
+      const sourceNode = n["source"];
+      const sourceVal = sourceNode?.type === "StringLiteral" && typeof sourceNode["value"] === "string" ? sourceNode["value"] : null;
+      const specifiers = Array.isArray(n["specifiers"]) ? n["specifiers"] : [];
+      if (sourceVal) {
+        const specNames = specifiers.map((s) => {
+          const exp = s["exported"];
+          return exp?.type === "Identifier" ? String(exp["name"]) : exp?.type === "StringLiteral" ? String(exp["value"]) : "*";
+        }).filter(Boolean);
+        imports.push({
+          source: sourceVal,
+          relationship: "reexport",
+          specifiers: specNames,
+          isTypeOnly: n["exportKind"] === "type",
+          range: toRange(n)
+        });
+        for (const s of specifiers) {
+          const exp = s["exported"];
+          const loc = s["local"];
+          const expName = exp?.type === "Identifier" ? String(exp["name"]) : sliceNodeSource(content, exp) || "reexport";
+          exportsList.push({
+            name: expName,
+            localName: loc?.type === "Identifier" ? String(loc["name"]) : null,
+            kind: "reexport",
+            source: sourceVal,
+            range: toRange(s)
+          });
+        }
+      } else {
+        for (const s of specifiers) {
+          const exp = s["exported"];
+          const loc = s["local"];
+          exportsList.push({
+            name: exp?.type === "Identifier" ? String(exp["name"]) : sliceNodeSource(content, exp) || "export",
+            localName: loc?.type === "Identifier" ? String(loc["name"]) : null,
+            kind: "named",
+            source: null,
+            range: toRange(s)
+          });
+        }
+        if (decl) {
+          if ((decl.type === "FunctionDeclaration" || decl.type === "ClassDeclaration") && typeof decl["id"]?.["name"] === "string") {
+            const nm = String(decl["id"]["name"]);
+            exportsList.push({
+              name: nm,
+              localName: nm,
+              kind: "named",
+              source: null,
+              range: toRange(decl)
+            });
+          } else if (decl.type === "VariableDeclaration" && Array.isArray(decl["declarations"])) {
+            for (const vd of decl["declarations"]) {
+              for (const nm of collectDeclaredNames(vd["id"])) {
+                exportsList.push({
+                  name: nm,
+                  localName: nm,
+                  kind: "named",
+                  source: null,
+                  range: toRange(vd)
+                });
+              }
+            }
+          }
+        }
+      }
+    } else if (type === "ExportDefaultDeclaration") {
+      const decl = n["declaration"];
+      if (decl && typeof decl === "object") {
+        exportNodes.set(decl, "default");
+      }
+      const localName = decl?.type === "Identifier" ? String(decl["name"]) : typeof decl?.["id"]?.["name"] === "string" ? String((decl?.["id"])["name"]) : null;
+      exportsList.push({
+        name: "default",
+        localName,
+        kind: "default",
+        source: null,
+        range: toRange(n)
+      });
+    } else if (type === "ExportAllDeclaration") {
+      const src = n["source"];
+      const srcVal = src?.type === "StringLiteral" ? String(src["value"]) : null;
+      if (srcVal) {
+        imports.push({
+          source: srcVal,
+          relationship: "reexport",
+          specifiers: ["*"],
+          isTypeOnly: n["exportKind"] === "type",
+          range: toRange(n)
+        });
+        exportsList.push({
+          name: "*",
+          localName: null,
+          kind: "all",
+          source: srcVal,
+          range: toRange(n)
+        });
+      }
+    } else if (type === "ImportDeclaration") {
+      const src = n["source"];
+      const srcVal = src?.type === "StringLiteral" ? String(src["value"]) : "";
+      if (srcVal) {
+        const specs = Array.isArray(n["specifiers"]) ? n["specifiers"] : [];
+        const specNames = specs.map((sp) => {
+          if (sp.type === "ImportDefaultSpecifier") return "default";
+          if (sp.type === "ImportNamespaceSpecifier") {
+            return `* as ${String(sp["local"]?.["name"] || "ns")}`;
+          }
+          const imported = sp["imported"];
+          return imported?.type === "Identifier" ? String(imported["name"]) : String(sp["local"]?.["name"] || "specifier");
+        });
+        imports.push({
+          source: srcVal,
+          relationship: "es_import",
+          specifiers: specNames,
+          isTypeOnly: n["importKind"] === "type",
+          range: toRange(n)
+        });
+      }
+    } else if (type === "FunctionDeclaration") {
+      const exportKind = exportNodes.get(n) || "none";
+      const id = n["id"];
+      const name = id?.type === "Identifier" && typeof id["name"] === "string" ? id["name"] : exportKind === "default" ? "default" : "anonymous";
+      functions.push({
+        name,
+        range: toRange(n),
+        parameters: extractParameters(n["params"], content),
+        returnType: extractTypeText(n["returnType"], content),
+        isAsync: Boolean(n["async"]),
+        isGenerator: Boolean(n["generator"]),
+        isArrow: false,
+        exported: exportKind !== "none",
+        exportKind,
+        parentSymbol: currentParent()
+      });
+      scopeStack.push(name);
+      pushedScope = true;
+    } else if (type === "ClassDeclaration" || type === "ClassExpression") {
+      const exportKind = exportNodes.get(n) || "none";
+      const id = n["id"];
+      const name = id?.type === "Identifier" && typeof id["name"] === "string" ? id["name"] : exportKind === "default" ? "default" : "AnonymousClass";
+      const superName = n["superClass"] ? extractCalleeName(n["superClass"], content).callee : null;
+      const bodyObj = n["body"];
+      const bodyItems = Array.isArray(bodyObj?.["body"]) ? bodyObj["body"] : [];
+      const methodNames = [];
+      for (const m of bodyItems) {
+        if (m.type === "ClassMethod" || m.type === "ClassPrivateMethod" || m.type === "ClassProperty") {
+          const key = m["key"];
+          const mName = key?.type === "Identifier" && typeof key["name"] === "string" ? key["name"] : sliceNodeSource(content, key);
+          if (mName) methodNames.push(mName);
+        }
+      }
+      classes.push({
+        name,
+        range: toRange(n),
+        superClass: superName,
+        exported: exportKind !== "none",
+        exportKind,
+        methods: methodNames
+      });
+      classStack.push(name);
+      scopeStack.push(name);
+      pushedClass = true;
+      pushedScope = true;
+    } else if (type === "ClassMethod" || type === "ClassPrivateMethod") {
+      const clsName = classStack[classStack.length - 1] || "AnonymousClass";
+      const key = n["key"];
+      const name = key?.type === "Identifier" && typeof key["name"] === "string" ? key["name"] : key?.type === "PrivateName" && typeof key["id"]?.["name"] === "string" ? `#${String(key["id"]["name"])}` : sliceNodeSource(content, key) || "method";
+      const kind = n["kind"] === "constructor" || n["kind"] === "get" || n["kind"] === "set" ? n["kind"] : "method";
+      const acc = n["accessibility"];
+      const accessibility = acc === "public" || acc === "private" || acc === "protected" ? acc : null;
+      methods.push({
+        name,
+        className: clsName,
+        kind,
+        range: toRange(n),
+        parameters: extractParameters(n["params"], content),
+        returnType: extractTypeText(n["returnType"], content),
+        isStatic: Boolean(n["static"]),
+        isAsync: Boolean(n["async"]),
+        accessibility
+      });
+      scopeStack.push(`${clsName}.${name}`);
+      pushedScope = true;
+    } else if (type === "VariableDeclaration") {
+      const exportKind = exportNodes.get(n) || "none";
+      const declKind = n["kind"] === "const" || n["kind"] === "let" || n["kind"] === "var" ? n["kind"] : "const";
+      const decls = Array.isArray(n["declarations"]) ? n["declarations"] : [];
+      for (const d of decls) {
+        if (!d || typeof d !== "object") continue;
+        const init = d["init"];
+        const initType = init?.type || null;
+        const idNode = d["id"];
+        const names = collectDeclaredNames(idNode);
+        for (const varName of names) {
+          variables.push({
+            name: varName,
+            declarationKind: declKind,
+            typeAnnotation: extractTypeText(idNode?.["typeAnnotation"], content),
+            initializerKind: initType,
+            range: toRange(d),
+            exported: exportKind !== "none",
+            parentSymbol: currentParent()
+          });
+        }
+        if (names.length === 1 && init && (init.type === "ArrowFunctionExpression" || init.type === "FunctionExpression")) {
+          functionExprNames.set(init, names[0]);
+          functions.push({
+            name: names[0],
+            range: toRange(d),
+            parameters: extractParameters(init["params"], content),
+            returnType: extractTypeText(init["returnType"], content),
+            isAsync: Boolean(init["async"]),
+            isGenerator: Boolean(init["generator"]),
+            isArrow: init.type === "ArrowFunctionExpression",
+            exported: exportKind !== "none",
+            exportKind,
+            parentSymbol: currentParent()
+          });
+        }
+      }
+    } else if (type === "ArrowFunctionExpression" || type === "FunctionExpression") {
+      const assignedName = functionExprNames.get(n);
+      if (assignedName) {
+        scopeStack.push(assignedName);
+        pushedScope = true;
+      }
+    } else if (type === "CallExpression" || type === "NewExpression") {
+      const calleeNode = n["callee"];
+      const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+      const { callee, rootIdentifier } = extractCalleeName(calleeNode, content);
+      if (type === "CallExpression" && callee === "require" && args.length >= 1) {
+        const arg0 = args[0];
+        if (arg0?.type === "StringLiteral" && typeof arg0["value"] === "string") {
+          imports.push({
+            source: arg0["value"],
+            relationship: "commonjs_require",
+            specifiers: ["default"],
+            isTypeOnly: false,
+            range: toRange(n)
+          });
+        }
+      } else if (type === "CallExpression" && calleeNode?.type === "Import" && args.length >= 1) {
+        const arg0 = args[0];
+        if (arg0?.type === "StringLiteral" && typeof arg0["value"] === "string") {
+          imports.push({
+            source: arg0["value"],
+            relationship: "dynamic_import",
+            specifiers: ["*"],
+            isTypeOnly: false,
+            range: toRange(n)
+          });
+        }
+      }
+      calls.push({
+        callee,
+        rootIdentifier,
+        argumentCount: args.length,
+        isConstructorCall: type === "NewExpression",
+        callerSymbol: currentParent(),
+        range: toRange(n)
+      });
+    }
+    for (const [k, val] of Object.entries(n)) {
+      if (CHILD_SKIP_KEYS.has(k) || !val) continue;
+      if (Array.isArray(val)) {
+        for (const child of val) {
+          if (child && typeof child === "object") {
+            visit(child);
+          }
+        }
+      } else if (typeof val === "object") {
+        visit(val);
+      }
+    }
+    if (pushedScope) scopeStack.pop();
+    if (pushedClass) classStack.pop();
+  }
+  visit(program);
+  return {
+    filePath: entry.path,
+    language: entry.language,
+    status: syntaxErrors.length > 0 ? "parse_failed" : "supported",
+    parserUsed: "babel-ts-js-ast",
+    functions,
+    classes,
+    methods,
+    variables,
+    imports,
+    exports: exportsList,
+    calls,
+    syntaxErrors,
+    dependencies: []
+  };
+}
+var CHILD_SKIP_KEYS;
+var init_astParser = __esm({
+  "server/intelligence/astParser.ts"() {
+    CHILD_SKIP_KEYS = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments", "innerComments"]);
+  }
+});
+
+// server/intelligence/importGraph.ts
+import path6 from "node:path";
+function extractExternalPackageName(specifier) {
+  const clean = specifier.trim();
+  if (clean.startsWith("node:")) return clean;
+  if (clean.startsWith("@")) {
+    const parts = clean.split("/");
+    return parts.length >= 2 ? `${parts[0]}/${parts[1]}` : clean;
+  }
+  return clean.split("/")[0] || clean;
+}
+function resolveInternalModulePath(sourceFile, importedModule, scannedPaths) {
+  const raw = importedModule.trim();
+  if (!raw) return null;
+  const isRelative = raw.startsWith("./") || raw.startsWith("../") || raw === "." || raw === "..";
+  const isRootSlash = raw.startsWith("/");
+  if (!isRelative && !isRootSlash) {
+    return null;
+  }
+  const baseDir = path6.posix.dirname(sourceFile);
+  const joined = isRootSlash ? path6.posix.normalize(raw).replace(/^\/+/, "") : path6.posix.normalize(path6.posix.join(baseDir === "." ? "" : baseDir, raw));
+  if (!joined || joined.startsWith("..")) {
+    return null;
+  }
+  if (scannedPaths.has(joined)) {
+    return joined;
+  }
+  const mappedJsExt = joined.match(/^(.*)\.(m?js|c?js|jsx)$/i);
+  if (mappedJsExt) {
+    const stem = mappedJsExt[1];
+    const tsCandidates = mappedJsExt[2].toLowerCase() === "jsx" ? [`${stem}.tsx`, `${stem}.jsx`] : mappedJsExt[2].toLowerCase() === "mjs" ? [`${stem}.mts`, `${stem}.mjs`] : mappedJsExt[2].toLowerCase() === "cjs" ? [`${stem}.cts`, `${stem}.cjs`] : [`${stem}.ts`, `${stem}.tsx`];
+    for (const candidate of tsCandidates) {
+      if (scannedPaths.has(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  for (const ext of RESOLVABLE_EXTENSIONS) {
+    const withExt = `${joined}${ext}`;
+    if (scannedPaths.has(withExt)) {
+      return withExt;
+    }
+  }
+  for (const ext of RESOLVABLE_EXTENSIONS) {
+    const indexCandidate = path6.posix.join(joined, `index${ext}`);
+    if (scannedPaths.has(indexCandidate)) {
+      return indexCandidate;
+    }
+  }
+  return null;
+}
+function buildImportGraph(files, parsedFiles) {
+  const scannedPaths = new Set(files.filter((f) => !f.skipped).map((f) => f.path));
+  const edges = [];
+  const adjacencySets = /* @__PURE__ */ new Map();
+  const reverseSets = /* @__PURE__ */ new Map();
+  const sortedParsed = [...parsedFiles].sort((a, b) => a.filePath.localeCompare(b.filePath));
+  for (const parsed of sortedParsed) {
+    for (const imp of parsed.imports) {
+      const spec = imp.source.trim();
+      const isInternalSyntax = spec.startsWith("./") || spec.startsWith("../") || spec.startsWith("/") || spec === "." || spec === "..";
+      if (isInternalSyntax) {
+        const resolved = resolveInternalModulePath(parsed.filePath, spec, scannedPaths);
+        edges.push({
+          sourceFile: parsed.filePath,
+          importedModule: spec,
+          resolvedInternalFile: resolved,
+          externalPackage: null,
+          importedSpecifiers: [...imp.specifiers],
+          relationship: imp.relationship,
+          resolutionStatus: resolved ? "resolved_internal" : "unresolved",
+          line: imp.range.start.line
+        });
+        if (resolved) {
+          if (!adjacencySets.has(parsed.filePath)) adjacencySets.set(parsed.filePath, /* @__PURE__ */ new Set());
+          adjacencySets.get(parsed.filePath).add(resolved);
+          if (!reverseSets.has(resolved)) reverseSets.set(resolved, /* @__PURE__ */ new Set());
+          reverseSets.get(resolved).add(parsed.filePath);
+        }
+      } else {
+        edges.push({
+          sourceFile: parsed.filePath,
+          importedModule: spec,
+          resolvedInternalFile: null,
+          externalPackage: extractExternalPackageName(spec),
+          importedSpecifiers: [...imp.specifiers],
+          relationship: imp.relationship,
+          resolutionStatus: "external_package",
+          line: imp.range.start.line
+        });
+      }
+    }
+  }
+  const adjacency = {};
+  for (const [k, set] of Array.from(adjacencySets.entries()).sort(
+    (a, b) => a[0].localeCompare(b[0])
+  )) {
+    adjacency[k] = Array.from(set).sort();
+  }
+  const reverseAdjacency = {};
+  for (const [k, set] of Array.from(reverseSets.entries()).sort(
+    (a, b) => a[0].localeCompare(b[0])
+  )) {
+    reverseAdjacency[k] = Array.from(set).sort();
+  }
+  return { edges, adjacency, reverseAdjacency };
+}
+var RESOLVABLE_EXTENSIONS;
+var init_importGraph = __esm({
+  "server/intelligence/importGraph.ts"() {
+    RESOLVABLE_EXTENSIONS = [
+      ".ts",
+      ".tsx",
+      ".mts",
+      ".cts",
+      ".js",
+      ".jsx",
+      ".mjs",
+      ".cjs",
+      ".json"
+    ];
+  }
+});
+
+// server/intelligence/languageDetector.ts
+import path7 from "node:path";
+function hasBinarySignature(filePath, sample) {
+  const ext = path7.posix.extname(filePath.toLowerCase());
+  if (BINARY_EXTENSIONS.has(ext)) {
+    return true;
+  }
+  if (!sample) return false;
+  if (Buffer.isBuffer(sample)) {
+    const inspectLen = Math.min(sample.length, 8192);
+    if (inspectLen === 0) return false;
+    let suspiciousControl = 0;
+    for (let i = 0; i < inspectLen; i += 1) {
+      const byte = sample[i];
+      if (byte === 0) return true;
+      if (byte < 7 || byte > 13 && byte < 32 && byte !== 27) {
+        suspiciousControl += 1;
+      }
+    }
+    return suspiciousControl / inspectLen > 0.12;
+  }
+  const slice = sample.slice(0, 8192);
+  if (slice.includes("\0")) return true;
+  let ctrl = 0;
+  for (let i = 0; i < slice.length; i += 1) {
+    const code = slice.charCodeAt(i);
+    if (code < 7 || code > 13 && code < 32 && code !== 27) {
+      ctrl += 1;
+    }
+  }
+  return slice.length > 0 && ctrl / slice.length > 0.12;
+}
+function getLanguageSupportStatus(language, hasParseError = false) {
+  if (hasParseError) {
+    return "parse_failed";
+  }
+  if (FULL_AST_SUPPORTED_LANGUAGES.has(language)) {
+    return "supported";
+  }
+  if (PARTIAL_SUPPORTED_LANGUAGES.has(language)) {
+    return "partially_supported";
+  }
+  return "unsupported";
+}
+function detectLanguage(filePath, contentSample) {
+  const normalized = filePath.replace(/\\/g, "/");
+  const baseName = path7.posix.basename(normalized).toLowerCase();
+  const ext = path7.posix.extname(baseName);
+  if (hasBinarySignature(normalized, contentSample)) {
+    return {
+      language: "binary",
+      extension: ext,
+      isBinary: true,
+      reason: "binary_signature",
+      supportStatus: "unsupported"
+    };
+  }
+  if (baseName === "dockerfile" || baseName.startsWith("dockerfile.")) {
+    return {
+      language: "dockerfile",
+      extension: ext,
+      isBinary: false,
+      reason: "filename",
+      supportStatus: getLanguageSupportStatus("dockerfile")
+    };
+  }
+  if (baseName === "package.json" || baseName === "tsconfig.json" || baseName === ".eslintrc.json") {
+    return {
+      language: "json",
+      extension: ext || ".json",
+      isBinary: false,
+      reason: "filename",
+      supportStatus: getLanguageSupportStatus("json")
+    };
+  }
+  if (baseName === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(baseName)) {
+    return {
+      language: "python",
+      extension: ext || ".txt",
+      isBinary: false,
+      reason: "filename",
+      supportStatus: "partially_supported"
+    };
+  }
+  if (ext && EXTENSION_LANGUAGE_MAP[ext]) {
+    const language = EXTENSION_LANGUAGE_MAP[ext];
+    return {
+      language,
+      extension: ext,
+      isBinary: false,
+      reason: "extension",
+      supportStatus: getLanguageSupportStatus(language)
+    };
+  }
+  const textSample = typeof contentSample === "string" ? contentSample.slice(0, 512) : Buffer.isBuffer(contentSample) ? contentSample.subarray(0, 512).toString("utf8") : "";
+  if (textSample.startsWith("#!")) {
+    const firstLine = textSample.split(/\r?\n/)[0].toLowerCase();
+    if (firstLine.includes("node") || firstLine.includes("deno") || firstLine.includes("bun")) {
+      return {
+        language: "javascript",
+        extension: ext,
+        isBinary: false,
+        reason: "content_indicator",
+        supportStatus: getLanguageSupportStatus("javascript")
+      };
+    }
+    if (firstLine.includes("tsx") || firstLine.includes("ts-node")) {
+      return {
+        language: "typescript",
+        extension: ext,
+        isBinary: false,
+        reason: "content_indicator",
+        supportStatus: getLanguageSupportStatus("typescript")
+      };
+    }
+    if (firstLine.includes("python")) {
+      return {
+        language: "python",
+        extension: ext,
+        isBinary: false,
+        reason: "content_indicator",
+        supportStatus: getLanguageSupportStatus("python")
+      };
+    }
+    if (firstLine.includes("sh") || firstLine.includes("bash") || firstLine.includes("zsh")) {
+      return {
+        language: "bash",
+        extension: ext,
+        isBinary: false,
+        reason: "content_indicator",
+        supportStatus: getLanguageSupportStatus("bash")
+      };
+    }
+  }
+  return {
+    language: "unknown",
+    extension: ext,
+    isBinary: false,
+    reason: "extension",
+    supportStatus: "unsupported"
+  };
+}
+var BINARY_EXTENSIONS, EXTENSION_LANGUAGE_MAP, FULL_AST_SUPPORTED_LANGUAGES, PARTIAL_SUPPORTED_LANGUAGES;
+var init_languageDetector = __esm({
+  "server/intelligence/languageDetector.ts"() {
+    BINARY_EXTENSIONS = /* @__PURE__ */ new Set([
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".webp",
+      ".ico",
+      ".bmp",
+      ".tiff",
+      ".svgz",
+      ".woff",
+      ".woff2",
+      ".ttf",
+      ".otf",
+      ".eot",
+      ".mp3",
+      ".mp4",
+      ".wav",
+      ".avi",
+      ".mov",
+      ".webm",
+      ".pdf",
+      ".zip",
+      ".gz",
+      ".tar",
+      ".tgz",
+      ".rar",
+      ".7z",
+      ".jar",
+      ".war",
+      ".exe",
+      ".dll",
+      ".so",
+      ".dylib",
+      ".bin",
+      ".dat",
+      ".wasm",
+      ".pyc",
+      ".class",
+      ".o",
+      ".a",
+      ".sqlite",
+      ".db",
+      ".DS_Store"
+    ]);
+    EXTENSION_LANGUAGE_MAP = {
+      ".ts": "typescript",
+      ".mts": "typescript",
+      ".cts": "typescript",
+      ".tsx": "tsx",
+      ".js": "javascript",
+      ".mjs": "javascript",
+      ".cjs": "javascript",
+      ".jsx": "jsx",
+      ".json": "json",
+      ".jsonc": "json",
+      ".py": "python",
+      ".pyw": "python",
+      ".sql": "sql",
+      ".html": "html",
+      ".htm": "html",
+      ".vue": "html",
+      ".svelte": "html",
+      ".css": "css",
+      ".scss": "css",
+      ".less": "css",
+      ".yml": "yaml",
+      ".yaml": "yaml",
+      ".md": "markdown",
+      ".mdx": "markdown",
+      ".sh": "bash",
+      ".bash": "bash",
+      ".zsh": "bash",
+      ".xml": "xml",
+      ".toml": "toml",
+      ".go": "go",
+      ".rs": "rust",
+      ".java": "java",
+      ".kt": "kotlin",
+      ".kts": "kotlin",
+      ".cs": "csharp",
+      ".swift": "swift",
+      ".scala": "scala",
+      ".dart": "dart",
+      ".rb": "ruby",
+      ".php": "php",
+      ".c": "c",
+      ".h": "c",
+      ".cpp": "cpp",
+      ".cc": "cpp",
+      ".cxx": "cpp",
+      ".hpp": "cpp",
+      ".hh": "cpp",
+      ".txt": "text",
+      ".env": "text"
+    };
+    FULL_AST_SUPPORTED_LANGUAGES = /* @__PURE__ */ new Set([
+      "typescript",
+      "tsx",
+      "javascript",
+      "jsx",
+      "json"
+    ]);
+    PARTIAL_SUPPORTED_LANGUAGES = /* @__PURE__ */ new Set([
+      "python",
+      "sql",
+      "html",
+      "css",
+      "yaml",
+      "markdown",
+      "bash",
+      "dockerfile",
+      "xml",
+      "text",
+      "toml"
+    ]);
+  }
+});
+
+// server/intelligence/repositoryScanner.ts
+import crypto6 from "node:crypto";
+import fs5 from "node:fs/promises";
+import path8 from "node:path";
+function normalizePosixPath(rawPath) {
+  if (!rawPath || rawPath.includes("\0")) return null;
+  if (/^[a-zA-Z]:/.test(rawPath)) return null;
+  const slashNorm = rawPath.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!slashNorm) return null;
+  const parts = slashNorm.split("/").filter((seg) => seg.length > 0 && seg !== ".");
+  if (parts.length === 0 || parts.some((seg) => seg === "..")) {
+    return null;
+  }
+  return parts.join("/");
+}
+function isIgnoredPath(relPosixPath, extraIgnoredDirs, includeLockfiles = false) {
+  const parts = relPosixPath.split("/");
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    const segLower = parts[i].toLowerCase();
+    if (DEFAULT_IGNORED_DIRS.has(segLower) || extraIgnoredDirs?.has(segLower)) {
+      return true;
+    }
+  }
+  const baseLower = (parts[parts.length - 1] || "").toLowerCase();
+  if (!baseLower) return true;
+  if (IGNORED_FILENAMES.has(baseLower)) return true;
+  if (!includeLockfiles && LOCKFILE_FILENAMES.has(baseLower)) return true;
+  if (baseLower.endsWith(".min.js") || baseLower.endsWith(".min.css") || baseLower.endsWith(".map")) {
+    return true;
+  }
+  return false;
+}
+function sha256BufferOrString(input) {
+  return crypto6.createHash("sha256").update(input).digest("hex");
+}
+function countLines(text2) {
+  if (!text2) return 0;
+  return text2.split(/\r\n|\r|\n/).length;
+}
+async function scanDirectoryRepository(rootDir, options = {}) {
+  const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_FILES);
+  const maxFileBytes = Math.max(1024, options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
+  const maxTotalBytes = Math.max(maxFileBytes, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES);
+  const extraIgnoredDirs = new Set(
+    (options.extraIgnoredDirs || []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+  );
+  const warnings = [];
+  const entries = [];
+  let truncated = false;
+  let ignoredFiles = 0;
+  let binaryFilesSkipped = 0;
+  let oversizedFilesSkipped = 0;
+  let unreadableFiles = 0;
+  let totalLoadedBytes = 0;
+  let realRoot;
+  try {
+    realRoot = await fs5.realpath(rootDir);
+    const rootStat = await fs5.stat(realRoot);
+    if (!rootStat.isDirectory()) {
+      return {
+        rootLabel: options.rootLabel || path8.basename(rootDir) || "repository",
+        mode: "directory",
+        entries: [],
+        truncated: false,
+        warnings: [`Target path "${rootDir}" is not a directory.`],
+        ignoredFiles: 0,
+        binaryFilesSkipped: 0,
+        oversizedFilesSkipped: 0,
+        unreadableFiles: 1
+      };
+    }
+  } catch (err) {
+    return {
+      rootLabel: options.rootLabel || path8.basename(rootDir) || "repository",
+      mode: "directory",
+      entries: [],
+      truncated: false,
+      warnings: [
+        `Unable to open repository root: ${err instanceof Error ? err.message : "unknown error"}`
+      ],
+      ignoredFiles: 0,
+      binaryFilesSkipped: 0,
+      oversizedFilesSkipped: 0,
+      unreadableFiles: 1
+    };
+  }
+  const rootLabel = options.rootLabel || path8.basename(realRoot) || "repository";
+  const isInsideRoot = (candidateRealPath) => {
+    const normRoot = realRoot.endsWith(path8.sep) ? realRoot : `${realRoot}${path8.sep}`;
+    return candidateRealPath === realRoot || candidateRealPath.startsWith(normRoot);
+  };
+  async function walk(currentDir, relPrefix) {
+    if (entries.length >= maxFiles) {
+      truncated = true;
+      return;
+    }
+    let dirents;
+    try {
+      dirents = await fs5.readdir(currentDir, { withFileTypes: true });
+    } catch (err) {
+      unreadableFiles += 1;
+      warnings.push(
+        `Unreadable directory "${relPrefix || "."}": ${err instanceof Error ? err.message : "permission denied"}`
+      );
+      return;
+    }
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const dirent of dirents) {
+      if (entries.length >= maxFiles) {
+        truncated = true;
+        break;
+      }
+      const relPath = relPrefix ? `${relPrefix}/${dirent.name}` : dirent.name;
+      const absPath = path8.join(currentDir, dirent.name);
+      const nameLower = dirent.name.toLowerCase();
+      if (dirent.isSymbolicLink()) {
+        try {
+          const resolvedLink = await fs5.realpath(absPath);
+          if (!isInsideRoot(resolvedLink)) {
+            ignoredFiles += 1;
+            warnings.push(`Skipped symlink escaping repository boundary: "${relPath}"`);
+            continue;
+          }
+        } catch {
+          unreadableFiles += 1;
+          warnings.push(`Broken or unreadable symlink skipped: "${relPath}"`);
+          continue;
+        }
+      }
+      if (dirent.isDirectory()) {
+        if (DEFAULT_IGNORED_DIRS.has(nameLower) || extraIgnoredDirs.has(nameLower)) {
+          ignoredFiles += 1;
+          continue;
+        }
+        await walk(absPath, relPath);
+        continue;
+      }
+      if (!dirent.isFile() && !dirent.isSymbolicLink()) {
+        continue;
+      }
+      if (isIgnoredPath(relPath, extraIgnoredDirs, Boolean(options.includeLockfiles))) {
+        ignoredFiles += 1;
+        continue;
+      }
+      const normRel = normalizePosixPath(relPath);
+      if (!normRel) {
+        ignoredFiles += 1;
+        warnings.push(`Rejected unsafe path "${relPath}"`);
+        continue;
+      }
+      let stat;
+      try {
+        stat = await fs5.stat(absPath);
+        const resolvedFile = await fs5.realpath(absPath);
+        if (!isInsideRoot(resolvedFile)) {
+          ignoredFiles += 1;
+          warnings.push(`Blocked path traversal outside root for "${normRel}"`);
+          continue;
+        }
+      } catch (err) {
+        unreadableFiles += 1;
+        entries.push({
+          path: normRel,
+          name: path8.posix.basename(normRel),
+          extension: path8.posix.extname(normRel).toLowerCase(),
+          directory: path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel),
+          sizeBytes: 0,
+          lineCount: 0,
+          sha256: "",
+          language: "unknown",
+          languageStatus: "unsupported",
+          detectionReason: "unreadable",
+          isBinary: false,
+          skipped: true,
+          skipReason: "Unreadable file metadata",
+          readError: err instanceof Error ? err.message : "Unable to stat file"
+        });
+        continue;
+      }
+      const base = path8.posix.basename(normRel);
+      const dir = path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel);
+      const ext = path8.posix.extname(normRel).toLowerCase();
+      if (hasBinarySignature(normRel)) {
+        binaryFilesSkipped += 1;
+        entries.push({
+          path: normRel,
+          name: base,
+          extension: ext,
+          directory: dir,
+          sizeBytes: stat.size,
+          lineCount: 0,
+          sha256: "",
+          language: "binary",
+          languageStatus: "unsupported",
+          detectionReason: "binary_signature",
+          isBinary: true,
+          skipped: true,
+          skipReason: "Binary file excluded by extension signature"
+        });
+        continue;
+      }
+      if (stat.size > maxFileBytes) {
+        oversizedFilesSkipped += 1;
+        const langProbe = detectLanguage(normRel);
+        entries.push({
+          path: normRel,
+          name: base,
+          extension: ext,
+          directory: dir,
+          sizeBytes: stat.size,
+          lineCount: 0,
+          sha256: "",
+          language: langProbe.language,
+          languageStatus: langProbe.supportStatus,
+          detectionReason: "oversized",
+          isBinary: false,
+          skipped: true,
+          skipReason: `File size (${stat.size} bytes) exceeds limit (${maxFileBytes} bytes)`
+        });
+        continue;
+      }
+      if (totalLoadedBytes + stat.size > maxTotalBytes) {
+        truncated = true;
+        warnings.push(`Reached maxTotalBytes (${maxTotalBytes}); remaining files truncated.`);
+        break;
+      }
+      let rawBuffer;
+      try {
+        rawBuffer = await fs5.readFile(absPath);
+      } catch (err) {
+        unreadableFiles += 1;
+        const langProbe = detectLanguage(normRel);
+        entries.push({
+          path: normRel,
+          name: base,
+          extension: ext,
+          directory: dir,
+          sizeBytes: stat.size,
+          lineCount: 0,
+          sha256: "",
+          language: langProbe.language,
+          languageStatus: langProbe.supportStatus,
+          detectionReason: "unreadable",
+          isBinary: false,
+          skipped: true,
+          skipReason: "Failed to read file contents",
+          readError: err instanceof Error ? err.message : "Read failed"
+        });
+        continue;
+      }
+      const detected = detectLanguage(normRel, rawBuffer);
+      if (detected.isBinary) {
+        binaryFilesSkipped += 1;
+        entries.push({
+          path: normRel,
+          name: base,
+          extension: ext,
+          directory: dir,
+          sizeBytes: rawBuffer.length,
+          lineCount: 0,
+          sha256: sha256BufferOrString(rawBuffer),
+          language: "binary",
+          languageStatus: "unsupported",
+          detectionReason: "binary_signature",
+          isBinary: true,
+          skipped: true,
+          skipReason: "Binary byte signature detected"
+        });
+        continue;
+      }
+      const textContent = rawBuffer.toString("utf8");
+      totalLoadedBytes += rawBuffer.length;
+      entries.push({
+        path: normRel,
+        name: base,
+        extension: ext,
+        directory: dir,
+        sizeBytes: rawBuffer.length,
+        lineCount: countLines(textContent),
+        sha256: sha256BufferOrString(rawBuffer),
+        language: detected.language,
+        languageStatus: detected.supportStatus,
+        detectionReason: detected.reason,
+        isBinary: false,
+        skipped: false,
+        content: textContent
+      });
+    }
+  }
+  await walk(realRoot, "");
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return {
+    rootLabel,
+    mode: "directory",
+    entries,
+    truncated,
+    warnings,
+    ignoredFiles,
+    binaryFilesSkipped,
+    oversizedFilesSkipped,
+    unreadableFiles
+  };
+}
+function scanMemoryFiles(files, options = {}) {
+  const maxFiles = Math.max(1, options.maxFiles ?? DEFAULT_MAX_FILES);
+  const maxFileBytes = Math.max(1024, options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES);
+  const maxTotalBytes = Math.max(maxFileBytes, options.maxTotalBytes ?? DEFAULT_MAX_TOTAL_BYTES);
+  const extraIgnoredDirs = new Set(
+    (options.extraIgnoredDirs || []).map((d) => d.trim().toLowerCase()).filter(Boolean)
+  );
+  const warnings = [];
+  const entries = [];
+  const seenPaths = /* @__PURE__ */ new Set();
+  let truncated = false;
+  let ignoredFiles = 0;
+  let binaryFilesSkipped = 0;
+  let oversizedFilesSkipped = 0;
+  let unreadableFiles = 0;
+  let totalLoadedBytes = 0;
+  const sortedInputs = [...files].sort(
+    (a, b) => String(a?.path || "").localeCompare(String(b?.path || ""))
+  );
+  for (const raw of sortedInputs) {
+    if (!raw || typeof raw.path !== "string") {
+      unreadableFiles += 1;
+      warnings.push("Skipped malformed file input missing path.");
+      continue;
+    }
+    const normRel = normalizePosixPath(raw.path);
+    if (!normRel) {
+      ignoredFiles += 1;
+      warnings.push(`Rejected unsafe path "${raw.path}"`);
+      continue;
+    }
+    if (seenPaths.has(normRel)) {
+      continue;
+    }
+    seenPaths.add(normRel);
+    if (isIgnoredPath(normRel, extraIgnoredDirs, Boolean(options.includeLockfiles))) {
+      ignoredFiles += 1;
+      continue;
+    }
+    if (entries.length >= maxFiles) {
+      truncated = true;
+      break;
+    }
+    const base = path8.posix.basename(normRel);
+    const dir = path8.posix.dirname(normRel) === "." ? "" : path8.posix.dirname(normRel);
+    const ext = path8.posix.extname(normRel).toLowerCase();
+    if (typeof raw.content !== "string" && !Buffer.isBuffer(raw.content)) {
+      unreadableFiles += 1;
+      entries.push({
+        path: normRel,
+        name: base,
+        extension: ext,
+        directory: dir,
+        sizeBytes: 0,
+        lineCount: 0,
+        sha256: "",
+        language: "unknown",
+        languageStatus: "unsupported",
+        detectionReason: "unreadable",
+        isBinary: false,
+        skipped: true,
+        skipReason: "Unsupported non-text file payload",
+        readError: "File content is neither string nor Buffer"
+      });
+      continue;
+    }
+    const rawBuf = Buffer.isBuffer(raw.content) ? raw.content : Buffer.from(raw.content, "utf8");
+    const sizeBytes = rawBuf.length;
+    const detected = detectLanguage(normRel, raw.content);
+    if (detected.isBinary) {
+      binaryFilesSkipped += 1;
+      entries.push({
+        path: normRel,
+        name: base,
+        extension: ext,
+        directory: dir,
+        sizeBytes,
+        lineCount: 0,
+        sha256: sha256BufferOrString(rawBuf),
+        language: "binary",
+        languageStatus: "unsupported",
+        detectionReason: "binary_signature",
+        isBinary: true,
+        skipped: true,
+        skipReason: "Binary file excluded from source parsing"
+      });
+      continue;
+    }
+    if (sizeBytes > maxFileBytes) {
+      oversizedFilesSkipped += 1;
+      entries.push({
+        path: normRel,
+        name: base,
+        extension: ext,
+        directory: dir,
+        sizeBytes,
+        lineCount: 0,
+        sha256: "",
+        language: detected.language,
+        languageStatus: detected.supportStatus,
+        detectionReason: "oversized",
+        isBinary: false,
+        skipped: true,
+        skipReason: `File size (${sizeBytes} bytes) exceeds limit (${maxFileBytes} bytes)`
+      });
+      continue;
+    }
+    if (totalLoadedBytes + sizeBytes > maxTotalBytes) {
+      truncated = true;
+      warnings.push(`Reached maxTotalBytes (${maxTotalBytes}); remaining files truncated.`);
+      break;
+    }
+    const textContent = Buffer.isBuffer(raw.content) ? rawBuf.toString("utf8") : raw.content;
+    totalLoadedBytes += sizeBytes;
+    entries.push({
+      path: normRel,
+      name: base,
+      extension: ext,
+      directory: dir,
+      sizeBytes,
+      lineCount: countLines(textContent),
+      sha256: sha256BufferOrString(rawBuf),
+      language: detected.language,
+      languageStatus: detected.supportStatus,
+      detectionReason: detected.reason,
+      isBinary: false,
+      skipped: false,
+      content: textContent,
+      ...typeof raw.changed === "boolean" ? { changed: raw.changed } : {},
+      ...Array.isArray(raw.changedLines) ? { changedLines: raw.changedLines } : {}
+    });
+  }
+  return {
+    rootLabel: options.rootLabel || "workspace",
+    mode: "in_memory",
+    entries,
+    truncated,
+    warnings,
+    ignoredFiles,
+    binaryFilesSkipped,
+    oversizedFilesSkipped,
+    unreadableFiles
+  };
+}
+var DEFAULT_IGNORED_DIRS, LOCKFILE_FILENAMES, IGNORED_FILENAMES, DEFAULT_MAX_FILES, DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_TOTAL_BYTES;
+var init_repositoryScanner = __esm({
+  "server/intelligence/repositoryScanner.ts"() {
+    init_languageDetector();
+    DEFAULT_IGNORED_DIRS = /* @__PURE__ */ new Set([
+      "node_modules",
+      ".git",
+      "dist",
+      "build",
+      ".next",
+      ".nuxt",
+      ".svelte-kit",
+      ".output",
+      ".vercel",
+      "coverage",
+      "__pycache__",
+      "__macosx",
+      "vendor",
+      ".venv",
+      "venv",
+      "target",
+      ".turbo",
+      ".cache",
+      "out"
+    ]);
+    LOCKFILE_FILENAMES = /* @__PURE__ */ new Set([
+      "package-lock.json",
+      "npm-shrinkwrap.json",
+      "yarn.lock",
+      "pnpm-lock.yaml",
+      "bun.lockb",
+      "poetry.lock",
+      "pipfile.lock"
+    ]);
+    IGNORED_FILENAMES = /* @__PURE__ */ new Set([
+      ".ds_store",
+      "thumbs.db"
+    ]);
+    DEFAULT_MAX_FILES = 500;
+    DEFAULT_MAX_FILE_BYTES = 512 * 1024;
+    DEFAULT_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
+  }
+});
+
+// server/intelligence/symbolIndex.ts
+import crypto7 from "node:crypto";
+function makeSymbolId(filePath, kind, parentSymbol, name, line) {
+  const hash = crypto7.createHash("sha1").update(`${filePath}::${kind}::${parentSymbol || ""}::${name}::${line}`).digest("hex").slice(0, 12);
+  return `sym_${hash}`;
+}
+function buildSymbolIndex(parsedFiles, importGraph) {
+  const symbols = [];
+  const byId = {};
+  const byName = {};
+  const byFile = {};
+  const parsedByPath = new Map(parsedFiles.map((p) => [p.filePath, p]));
+  const sortedParsed = [...parsedFiles].sort((a, b) => a.filePath.localeCompare(b.filePath));
+  const exportedLookupByFile = /* @__PURE__ */ new Map();
+  const registerSymbol = (record) => {
+    symbols.push(record);
+    Object.defineProperty(byId, record.id, {
+      value: record,
+      enumerable: true,
+      writable: true,
+      configurable: true
+    });
+    if (!Object.hasOwn(byName, record.name)) {
+      Object.defineProperty(byName, record.name, {
+        value: [],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
+    }
+    byName[record.name].push(record.id);
+    if (!Object.hasOwn(byFile, record.filePath)) {
+      Object.defineProperty(byFile, record.filePath, {
+        value: [],
+        enumerable: true,
+        writable: true,
+        configurable: true
+      });
+    }
+    byFile[record.filePath].push(record.id);
+    if (record.exportStatus !== "internal") {
+      if (!exportedLookupByFile.has(record.filePath)) {
+        exportedLookupByFile.set(record.filePath, /* @__PURE__ */ new Map());
+      }
+      const expMap = exportedLookupByFile.get(record.filePath);
+      if (record.exportStatus === "default_export") {
+        expMap.set("default", record);
+      }
+      expMap.set(record.name, record);
+    }
+  };
+  for (const parsed of sortedParsed) {
+    const namedExportSet = /* @__PURE__ */ new Set();
+    const defaultExportSet = /* @__PURE__ */ new Set();
+    for (const exp of parsed.exports) {
+      if (exp.kind === "default" && exp.localName) {
+        defaultExportSet.add(exp.localName);
+      } else if (exp.kind === "named") {
+        if (exp.localName) namedExportSet.add(exp.localName);
+        if (exp.name && exp.name !== "default") namedExportSet.add(exp.name);
+      }
+    }
+    const resolveExportStatus = (explicitKind, name) => {
+      if (explicitKind === "default" || defaultExportSet.has(name)) return "default_export";
+      if (explicitKind === "named" || namedExportSet.has(name)) return "named_export";
+      return "internal";
+    };
+    const functionKeysCovered = /* @__PURE__ */ new Set();
+    for (const fn of parsed.functions) {
+      const exportStatus = resolveExportStatus(fn.exportKind, fn.name);
+      const id = makeSymbolId(
+        parsed.filePath,
+        "function",
+        fn.parentSymbol,
+        fn.name,
+        fn.range.start.line
+      );
+      if (byId[id]) continue;
+      functionKeysCovered.add(`${fn.name}:${fn.range.start.line}`);
+      registerSymbol({
+        id,
+        name: fn.name,
+        kind: "function",
+        filePath: parsed.filePath,
+        range: fn.range,
+        parentSymbol: fn.parentSymbol,
+        exportStatus,
+        parameters: fn.parameters,
+        returnType: fn.returnType,
+        references: []
+      });
+    }
+    for (const cls of parsed.classes) {
+      const exportStatus = resolveExportStatus(cls.exportKind, cls.name);
+      const id = makeSymbolId(parsed.filePath, "class", null, cls.name, cls.range.start.line);
+      if (byId[id]) continue;
+      registerSymbol({
+        id,
+        name: cls.name,
+        kind: "class",
+        filePath: parsed.filePath,
+        range: cls.range,
+        parentSymbol: null,
+        exportStatus,
+        references: []
+      });
+    }
+    for (const m of parsed.methods) {
+      const id = makeSymbolId(
+        parsed.filePath,
+        "method",
+        m.className,
+        m.name,
+        m.range.start.line
+      );
+      if (byId[id]) continue;
+      registerSymbol({
+        id,
+        name: m.name,
+        kind: "method",
+        filePath: parsed.filePath,
+        range: m.range,
+        parentSymbol: m.className,
+        exportStatus: "internal",
+        parameters: m.parameters,
+        returnType: m.returnType,
+        references: []
+      });
+    }
+    for (const v of parsed.variables) {
+      if (functionKeysCovered.has(`${v.name}:${v.range.start.line}`)) {
+        continue;
+      }
+      const exportStatus = resolveExportStatus(v.exported ? "named" : "none", v.name);
+      const id = makeSymbolId(
+        parsed.filePath,
+        "variable",
+        v.parentSymbol,
+        v.name,
+        v.range.start.line
+      );
+      if (byId[id]) continue;
+      registerSymbol({
+        id,
+        name: v.name,
+        kind: "variable",
+        filePath: parsed.filePath,
+        range: v.range,
+        parentSymbol: v.parentSymbol,
+        exportStatus,
+        returnType: v.typeAnnotation,
+        references: []
+      });
+    }
+    const fileSymbols = (byFile[parsed.filePath] || []).map((id) => byId[id]);
+    const localLookup = /* @__PURE__ */ new Map();
+    for (const s of fileSymbols) {
+      if (!localLookup.has(s.name)) localLookup.set(s.name, s);
+    }
+    for (const call of parsed.calls) {
+      const target = localLookup.get(call.rootIdentifier);
+      if (target) {
+        addUniqueRef(target.references, {
+          filePath: parsed.filePath,
+          line: call.range.start.line,
+          column: call.range.start.column,
+          kind: "call",
+          callerSymbol: call.callerSymbol
+        });
+      }
+    }
+  }
+  for (const edge of importGraph.edges) {
+    if (edge.resolutionStatus !== "resolved_internal" || !edge.resolvedInternalFile) {
+      continue;
+    }
+    const targetExports = exportedLookupByFile.get(edge.resolvedInternalFile);
+    if (!targetExports) continue;
+    const importerParsed = parsedByPath.get(edge.sourceFile);
+    for (const rawSpec of edge.importedSpecifiers) {
+      if (rawSpec.startsWith("* as ")) {
+        const nsName = rawSpec.slice(5).trim();
+        for (const exportedSym of new Set(targetExports.values())) {
+          addUniqueRef(exportedSym.references, {
+            filePath: edge.sourceFile,
+            line: edge.line,
+            column: 1,
+            kind: edge.relationship === "reexport" ? "reexport" : "import",
+            callerSymbol: null
+          });
+          if (importerParsed && nsName) {
+            for (const call of importerParsed.calls) {
+              if (call.callee === `${nsName}.${exportedSym.name}`) {
+                addUniqueRef(exportedSym.references, {
+                  filePath: edge.sourceFile,
+                  line: call.range.start.line,
+                  column: call.range.start.column,
+                  kind: "call",
+                  callerSymbol: call.callerSymbol
+                });
+              }
+            }
+          }
+        }
+        continue;
+      }
+      if (rawSpec === "*") {
+        for (const exportedSym of new Set(targetExports.values())) {
+          addUniqueRef(exportedSym.references, {
+            filePath: edge.sourceFile,
+            line: edge.line,
+            column: 1,
+            kind: edge.relationship === "reexport" ? "reexport" : "import",
+            callerSymbol: null
+          });
+        }
+        continue;
+      }
+      const targetSym = targetExports.get(rawSpec);
+      if (!targetSym) continue;
+      addUniqueRef(targetSym.references, {
+        filePath: edge.sourceFile,
+        line: edge.line,
+        column: 1,
+        kind: edge.relationship === "reexport" ? "reexport" : "import",
+        callerSymbol: null
+      });
+      if (importerParsed) {
+        for (const call of importerParsed.calls) {
+          if (call.rootIdentifier === targetSym.name || rawSpec === "default" && call.rootIdentifier === targetSym.name) {
+            addUniqueRef(targetSym.references, {
+              filePath: edge.sourceFile,
+              line: call.range.start.line,
+              column: call.range.start.column,
+              kind: "call",
+              callerSymbol: call.callerSymbol
+            });
+          }
+        }
+      }
+    }
+  }
+  symbols.sort(
+    (a, b) => a.filePath !== b.filePath ? a.filePath.localeCompare(b.filePath) : a.range.start.line - b.range.start.line || a.name.localeCompare(b.name)
+  );
+  for (const sym of symbols) {
+    sym.references.sort(
+      (a, b) => a.filePath !== b.filePath ? a.filePath.localeCompare(b.filePath) : a.line - b.line || a.column - b.column
+    );
+  }
+  return { symbols, byId, byName, byFile };
+}
+function addUniqueRef(list, ref) {
+  const exists = list.some(
+    (r) => r.filePath === ref.filePath && r.line === ref.line && r.column === ref.column && r.kind === ref.kind
+  );
+  if (!exists) {
+    list.push(ref);
+  }
+}
+var init_symbolIndex = __esm({
+  "server/intelligence/symbolIndex.ts"() {
+  }
+});
+
+// server/intelligence/types.ts
+var init_types = __esm({
+  "server/intelligence/types.ts"() {
+  }
+});
+
+// server/intelligence/index.ts
+function buildIntelligenceResult(scan, startedAt, includeContentInInventory = false) {
+  const parsedFiles = [];
+  const parsedByPath = /* @__PURE__ */ new Map();
+  const dependencies = [];
+  const parsingErrors = [];
+  for (const entry of scan.entries) {
+    if (entry.skipped) continue;
+    const parsed = parseSourceFileAst(entry);
+    parsedFiles.push(parsed);
+    parsedByPath.set(entry.path, parsed);
+    if (parsed.dependencies.length > 0) {
+      dependencies.push(...parsed.dependencies);
+    }
+    if (parsed.syntaxErrors.length > 0) {
+      for (const err of parsed.syntaxErrors) {
+        parsingErrors.push({
+          filePath: err.filePath,
+          language: parsed.language,
+          message: err.message,
+          line: err.line,
+          column: err.column,
+          fatal: err.fatal
+        });
+      }
+    }
+  }
+  const files = scan.entries.map((entry) => {
+    const parsed = parsedByPath.get(entry.path);
+    const updatedStatus = parsed ? parsed.status : entry.languageStatus;
+    const baseEntry = {
+      ...entry,
+      languageStatus: updatedStatus
+    };
+    if (!includeContentInInventory) {
+      delete baseEntry.content;
+    }
+    return baseEntry;
+  });
+  const importGraph = buildImportGraph(files, parsedFiles);
+  const symbolIndex = buildSymbolIndex(parsedFiles, importGraph);
+  const languageCounts = {};
+  const languageStats = {};
+  const unsupportedFiles = [];
+  let supportedFiles = 0;
+  let partiallySupportedFiles = 0;
+  let unsupportedCount = 0;
+  let failedFiles = 0;
+  let parsedSuccessCount = 0;
+  for (const f of files) {
+    languageCounts[f.language] = (languageCounts[f.language] || 0) + 1;
+    if (!languageStats[f.language]) {
+      languageStats[f.language] = {
+        files: 0,
+        bytes: 0,
+        supported: 0,
+        partiallySupported: 0,
+        unsupported: 0,
+        parseFailed: 0
+      };
+    }
+    const stat = languageStats[f.language];
+    stat.files += 1;
+    stat.bytes += f.sizeBytes;
+    if (f.languageStatus === "supported") {
+      stat.supported += 1;
+      if (!f.skipped) supportedFiles += 1;
+    } else if (f.languageStatus === "partially_supported") {
+      stat.partiallySupported += 1;
+      if (!f.skipped) {
+        partiallySupportedFiles += 1;
+        unsupportedFiles.push({
+          path: f.path,
+          language: f.language,
+          status: "partially_supported",
+          reason: `Language "${f.language}" uses structural/manifest handling without full AST parsing.`,
+          sizeBytes: f.sizeBytes
+        });
+      }
+    } else if (f.languageStatus === "parse_failed") {
+      stat.parseFailed += 1;
+      failedFiles += 1;
+    } else {
+      stat.unsupported += 1;
+      if (!f.skipped) {
+        unsupportedCount += 1;
+        unsupportedFiles.push({
+          path: f.path,
+          language: f.language,
+          status: "unsupported",
+          reason: `Language "${f.language}" is unsupported by the AST parser.`,
+          sizeBytes: f.sizeBytes
+        });
+      }
+    }
+  }
+  for (const p of parsedFiles) {
+    if (p.parserUsed !== "none" && p.status !== "parse_failed") {
+      parsedSuccessCount += 1;
+    }
+  }
+  dependencies.sort(
+    (a, b) => a.manifestPath !== b.manifestPath ? a.manifestPath.localeCompare(b.manifestPath) : a.line - b.line || a.packageName.localeCompare(b.packageName)
+  );
+  let totalCrossFileReferences = 0;
+  for (const sym of symbolIndex.symbols) {
+    for (const ref of sym.references) {
+      if (ref.filePath !== sym.filePath) {
+        totalCrossFileReferences += 1;
+      }
+    }
+  }
+  const metrics = {
+    totalFilesDiscovered: files.length + scan.ignoredFiles,
+    totalFilesScanned: files.filter((f) => !f.skipped).length,
+    supportedFiles,
+    partiallySupportedFiles,
+    parsedFiles: parsedSuccessCount,
+    failedFiles,
+    unsupportedFiles: unsupportedCount,
+    ignoredFiles: scan.ignoredFiles,
+    binaryFilesSkipped: scan.binaryFilesSkipped,
+    oversizedFilesSkipped: scan.oversizedFilesSkipped,
+    unreadableFiles: scan.unreadableFiles,
+    totalSymbols: symbolIndex.symbols.length,
+    totalImports: importGraph.edges.length,
+    totalInternalEdges: importGraph.edges.filter(
+      (e) => e.resolutionStatus === "resolved_internal"
+    ).length,
+    totalExternalDependencies: dependencies.length,
+    totalCrossFileReferences,
+    scanDurationMs: Math.max(0, Date.now() - startedAt)
+  };
+  return {
+    schemaVersion: "1.0.0",
+    repository: {
+      rootLabel: scan.rootLabel,
+      mode: scan.mode,
+      truncated: scan.truncated,
+      warnings: scan.warnings,
+      languageCounts
+    },
+    files,
+    languageStats,
+    parsedFiles,
+    symbolIndex,
+    importGraph,
+    dependencies,
+    parsingErrors,
+    unsupportedFiles,
+    metrics
+  };
+}
+async function analyzeRepositoryDirectory(rootDir, options = {}) {
+  const startedAt = Date.now();
+  const scan = await scanDirectoryRepository(rootDir, options);
+  return buildIntelligenceResult(scan, startedAt, Boolean(options.includeContentInInventory));
+}
+function analyzeWorkspaceFiles(files, options = {}) {
+  const startedAt = Date.now();
+  const scan = scanMemoryFiles(files, options);
+  return buildIntelligenceResult(scan, startedAt, Boolean(options.includeContentInInventory));
+}
+var init_intelligence = __esm({
+  "server/intelligence/index.ts"() {
+    init_astParser();
+    init_importGraph();
+    init_repositoryScanner();
+    init_symbolIndex();
+    init_types();
+    init_languageDetector();
+    init_repositoryScanner();
+    init_astParser();
+    init_importGraph();
+    init_symbolIndex();
+  }
+});
+
+// server/teamUtils.ts
+import crypto8 from "node:crypto";
+import fs6 from "node:fs";
+import path9 from "node:path";
 import { unzipSync } from "fflate";
 function isValidTeamMemberKey(value) {
   return value === "priyatham" || value === "sujith" || value === "avinash" || value === "vikas";
@@ -5530,10 +7551,10 @@ function buildMemberFolderPath(memberKey, subfolder) {
   return `${TEAM_DOCS_ROOT_NAME}/${meta.folderName}/${subfolder}`;
 }
 function makeTeamId(prefix) {
-  return `${prefix}_${Date.now().toString(36)}_${crypto6.randomBytes(6).toString("hex")}`;
+  return `${prefix}_${Date.now().toString(36)}_${crypto8.randomBytes(6).toString("hex")}`;
 }
 function sanitizeFileName(rawName, fallback = "document.md") {
-  const base = path5.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
+  const base = path9.basename(rawName || fallback).replace(/[^a-zA-Z0-9._-]+/g, "_");
   const trimmed = base.replace(/^_+|_+$/g, "").slice(0, 120);
   return trimmed || fallback;
 }
@@ -5586,29 +7607,29 @@ function redactSecretsInText(input) {
 }
 function getTeamFilesystemBaseDir() {
   const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel7 ? path5.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path5.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
+  return isVercel7 ? path9.join("/tmp/prism-ai-data", TEAM_DOCS_ROOT_NAME) : path9.resolve(process.cwd(), TEAM_DOCS_ROOT_NAME);
 }
 function getTeamBlobDir() {
   const isVercel7 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-  return isVercel7 ? "/tmp/prism-ai-data/team-blobs" : path5.resolve(process.cwd(), ".data", "prism-team-blobs");
+  return isVercel7 ? "/tmp/prism-ai-data/team-blobs" : path9.resolve(process.cwd(), ".data", "prism-team-blobs");
 }
 function ensureTeamDirectoryStructure() {
   const rootDir = getTeamFilesystemBaseDir();
   try {
-    if (!fs5.existsSync(rootDir)) {
-      fs5.mkdirSync(rootDir, { recursive: true, mode: 488 });
+    if (!fs6.existsSync(rootDir)) {
+      fs6.mkdirSync(rootDir, { recursive: true, mode: 488 });
     }
     for (const member of TEAM_MEMBERS) {
-      const memberDir = path5.resolve(rootDir, member.folderName);
-      if (!memberDir.startsWith(rootDir + path5.sep)) continue;
-      if (!fs5.existsSync(memberDir)) {
-        fs5.mkdirSync(memberDir, { recursive: true, mode: 488 });
+      const memberDir = path9.resolve(rootDir, member.folderName);
+      if (!memberDir.startsWith(rootDir + path9.sep)) continue;
+      if (!fs6.existsSync(memberDir)) {
+        fs6.mkdirSync(memberDir, { recursive: true, mode: 488 });
       }
       for (const sub of TEAM_SUBFOLDERS) {
-        const subDir = path5.resolve(memberDir, sub);
-        if (!subDir.startsWith(memberDir + path5.sep)) continue;
-        if (!fs5.existsSync(subDir)) {
-          fs5.mkdirSync(subDir, { recursive: true, mode: 488 });
+        const subDir = path9.resolve(memberDir, sub);
+        if (!subDir.startsWith(memberDir + path9.sep)) continue;
+        if (!fs6.existsSync(subDir)) {
+          fs6.mkdirSync(subDir, { recursive: true, mode: 488 });
         }
       }
     }
@@ -5620,12 +7641,12 @@ function mirrorDocumentToDisk(memberKey, subfolder, fileName, data) {
   try {
     const rootDir = ensureTeamDirectoryStructure();
     const meta = getMemberMeta(memberKey);
-    const targetDir = path5.resolve(rootDir, meta.folderName, subfolder);
-    if (!targetDir.startsWith(rootDir + path5.sep)) return;
+    const targetDir = path9.resolve(rootDir, meta.folderName, subfolder);
+    if (!targetDir.startsWith(rootDir + path9.sep)) return;
     const safeFile = sanitizeFileName(fileName);
-    const targetPath = path5.resolve(targetDir, safeFile);
-    if (!targetPath.startsWith(targetDir + path5.sep)) return;
-    fs5.writeFileSync(targetPath, data, { mode: 416 });
+    const targetPath = path9.resolve(targetDir, safeFile);
+    if (!targetPath.startsWith(targetDir + path9.sep)) return;
+    fs6.writeFileSync(targetPath, data, { mode: 416 });
   } catch {
   }
 }
@@ -5656,7 +7677,7 @@ function mirrorPromptArchiveToDisk(record) {
   mirrorDocumentToDisk(record.memberKey, "Prompts", `${record.id}.md`, md);
 }
 function detectAllowedDocType(fileName, buffer) {
-  const ext = path5.extname(fileName).toLowerCase();
+  const ext = path9.extname(fileName).toLowerCase();
   if (ext === ".pdf") {
     if (buffer.subarray(0, 4).toString("ascii") !== "%PDF") {
       return null;
@@ -5750,9 +7771,13442 @@ var init_teamUtils = __esm({
   }
 });
 
+// server/agents/security/rules.ts
+function getSecurityRule(ruleId) {
+  const rule = SECURITY_RULES_BY_ID.get(ruleId);
+  if (!rule) {
+    throw new Error(`Unknown security rule ID: ${ruleId}`);
+  }
+  return rule;
+}
+var SECURITY_ENGINE_VERSION, SECURITY_RULES, SECURITY_RULES_BY_ID;
+var init_rules = __esm({
+  "server/agents/security/rules.ts"() {
+    SECURITY_ENGINE_VERSION = "2026.12-sec-v2";
+    SECURITY_RULES = [
+      {
+        ruleId: "SEC-SECRET-001",
+        version: "2.0.0",
+        title: "Hardcoded private key or provider API token",
+        category: "secrets",
+        description: "High-entropy credential prefix or PEM private key literal detected directly in source code.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python", "json", "yaml", "env"],
+        severity: "critical",
+        detectionMethod: "context_secret_scan",
+        requiredEvidence: "Redacted credential assignment or PEM header literal outside placeholder examples.",
+        baseConfidence: 0.96,
+        remediationGuidance: "Revoke the exposed credential immediately and load secrets exclusively from server environment variables or a secret manager.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-SECRET-002",
+        version: "2.0.0",
+        title: "Hardcoded password or cryptographic signing secret",
+        category: "secrets",
+        description: "Non-placeholder password, JWT secret, or signing key literal assigned directly in source code.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python", "json", "yaml"],
+        severity: "high",
+        detectionMethod: "context_secret_scan",
+        requiredEvidence: "Sensitive identifier assignment with non-placeholder string literal.",
+        baseConfidence: 0.88,
+        remediationGuidance: "Move credentials and signing keys to runtime environment configuration and fail closed when missing.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-SQLI-001",
+        version: "2.0.0",
+        title: "SQL injection via tainted input flowing into query execution",
+        category: "sql_injection",
+        description: "Untrusted request/external data propagates through string concatenation or template interpolation into a database query execution sink.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "critical",
+        detectionMethod: "ast_taint_flow",
+        requiredEvidence: "AST source-to-sink trace connecting untrusted input to non-parameterized SQL sink.",
+        baseConfidence: 0.95,
+        remediationGuidance: "Use parameterized prepared statements ($1, ?, %s placeholders) with bound parameter arrays instead of interpolating strings.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-SQLI-002",
+        version: "2.0.0",
+        title: "Dynamic SQL query constructed via string interpolation or concatenation",
+        category: "sql_injection",
+        description: "A SQL statement is dynamically constructed with interpolated variables before execution without an observable sanitizer or parameterized bind.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Dynamic SQL template/concatenation expression inside a query sink or variable.",
+        baseConfidence: 0.84,
+        remediationGuidance: "Replace string interpolation with parameterized queries and strict allowlists for dynamic identifiers.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-XSS-001",
+        version: "2.0.0",
+        title: "Cross-site scripting (XSS) via unsafe HTML/DOM rendering sink",
+        category: "xss",
+        description: "Unsanitized dynamic HTML or untrusted data flows into innerHTML, outerHTML, document.write, dangerouslySetInnerHTML, or raw HTML response output.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "high",
+        detectionMethod: "ast_taint_flow",
+        requiredEvidence: "DOM/HTML sink receiving non-literal expression without recognized sanitizer (DOMPurify/escapeHtml).",
+        baseConfidence: 0.91,
+        remediationGuidance: "Render plain text with textContent or JSX text nodes, or sanitize HTML strictly with DOMPurify before rendering.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-CMD-001",
+        version: "2.0.0",
+        title: "Command injection via shell execution sink",
+        category: "command_injection",
+        description: "Dynamic or untrusted data reaches child_process shell execution (exec/execSync/shell:true) or Python shell=True/os.system.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "critical",
+        detectionMethod: "ast_taint_flow",
+        requiredEvidence: "Command execution sink invoked with interpolated string or shell invocation.",
+        baseConfidence: 0.94,
+        remediationGuidance: "Use execFile/spawn or subprocess.run with an argument array and shell: false, validating arguments against strict allowlists.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-PATH-001",
+        version: "2.0.0",
+        title: "Path traversal via unvalidated filesystem path construction",
+        category: "path_traversal",
+        description: "User-controlled or dynamic path segments reach filesystem read/write APIs without path normalization and root containment verification.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_taint_flow",
+        requiredEvidence: "Path flow into fs.*/sendFile/open without path.basename or base-directory prefix verification.",
+        baseConfidence: 0.89,
+        remediationGuidance: "Resolve canonical paths with path.resolve/realpath and verify the target starts with the permitted root directory plus separator.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-DESER-001",
+        version: "2.0.0",
+        title: "Unsafe deserialization of untrusted payloads",
+        category: "unsafe_deserialization",
+        description: "Dangerous object deserialization API (pickle.loads, yaml.load without SafeLoader, node-serialize) can trigger arbitrary code execution.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "critical",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Call to known unsafe deserialization API without safe loader option.",
+        baseConfidence: 0.92,
+        remediationGuidance: "Use JSON.parse for structured data or yaml.safe_load / SafeLoader in Python instead of arbitrary object deserializers.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-CRYPTO-001",
+        version: "2.0.0",
+        title: "Weak cryptographic primitive or non-cryptographic randomness",
+        category: "weak_cryptography",
+        description: "Use of broken hash algorithms (MD5/SHA-1), weak ECB cipher modes, hardcoded IVs, or Math.random() in security/token contexts.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "medium",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "AST call to createHash/hashlib with md5/sha1, createCipheriv with static IV/ECB, or Math.random() in token helper.",
+        baseConfidence: 0.87,
+        remediationGuidance: "Use SHA-256+, AES-256-GCM with fresh crypto.randomBytes IVs, scrypt/Argon2 for passwords, and crypto.randomBytes for tokens.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-TLS-001",
+        version: "2.0.0",
+        title: "TLS certificate validation disabled",
+        category: "insecure_tls",
+        description: "Disabling TLS certificate verification (rejectUnauthorized: false, verify=False, NODE_TLS_REJECT_UNAUTHORIZED=0) exposes connections to MitM attacks.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Explicit TLS verification bypass property or environment flag assignment.",
+        baseConfidence: 0.96,
+        remediationGuidance: "Remove TLS verification bypass flags and configure trusted CA certificates properly.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-EXEC-001",
+        version: "2.0.0",
+        title: "Dangerous dynamic code execution (eval / new Function)",
+        category: "code_execution",
+        description: "Dynamic evaluation of strings via eval(), new Function(), or string-based timers enables code injection when any input influences the string.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Direct call to eval(), new Function(...), or exec(...) on non-constant input.",
+        baseConfidence: 0.93,
+        remediationGuidance: "Replace dynamic evaluation with JSON.parse, explicit lookup tables, or structured expression evaluators.",
+        autoFixSupported: true
+      },
+      {
+        ruleId: "SEC-UPLOAD-001",
+        version: "2.0.0",
+        title: "Unrestricted file upload configuration or unsafe original filename path",
+        category: "insecure_upload",
+        description: "File upload handler configures multer without file size/type limits or constructs target paths from user-controlled file.originalname.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Upload call missing limits/fileFilter or filesystem write referencing originalname.",
+        baseConfidence: 0.85,
+        remediationGuidance: "Enforce strict fileFilter MIME/extension allowlists, explicit size limits, and generated UUID filenames rather than originalname.",
+        autoFixSupported: false
+      },
+      {
+        ruleId: "SEC-AUTH-001",
+        version: "2.0.0",
+        title: "Sensitive/mutating Express route handler missing authentication middleware",
+        category: "missing_authentication",
+        description: "Express state-changing or privileged route registers handler without an identifiable authentication middleware or token/session verification check.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "app/router.post|put|patch|delete on privileged/mutating route lacking auth middleware argument and req.user/session check.",
+        baseConfidence: 0.78,
+        remediationGuidance: "Attach authentication/authorization middleware (e.g., requireAuth, verifySession) before privileged route handlers.",
+        autoFixSupported: false
+      }
+    ];
+    SECURITY_RULES_BY_ID = new Map(
+      SECURITY_RULES.map((rule) => [rule.ruleId, rule])
+    );
+  }
+});
+
+// server/agents/security/secretScanner.ts
+import crypto9 from "node:crypto";
+function isPlaceholderSecretValue(rawVal) {
+  const val = rawVal.trim();
+  if (!val || val.length < 6) return true;
+  if (PLACEHOLDER_VALUE_RE.test(val)) return true;
+  if (val.includes("[REDACTED")) return true;
+  if (/\s+/.test(val) && val.split(/\s+/).length >= 3 && !val.startsWith("-----BEGIN")) {
+    return true;
+  }
+  if (/^(.)\1+$/.test(val)) return true;
+  if (/^[A-Z0-9_]+$/.test(val) && (val.endsWith("_KEY") || val.endsWith("_SECRET") || val.endsWith("_TOKEN"))) {
+    return true;
+  }
+  return false;
+}
+function maskSecretForEvidence(line, matchedSecret) {
+  let masked = line;
+  if (matchedSecret && matchedSecret.length >= 6 && !matchedSecret.startsWith("-----BEGIN")) {
+    const prefix = matchedSecret.slice(0, Math.min(4, matchedSecret.length));
+    masked = masked.split(matchedSecret).join(`${prefix}***[REDACTED]`);
+  }
+  masked = redactSecretsInText(masked).text;
+  return masked.trim().slice(0, 220);
+}
+function makeSecretFindingId(ruleId, filePath, line) {
+  const hash = crypto9.createHash("sha1").update(`${ruleId}::${filePath}::${line}`).digest("hex").slice(0, 12);
+  return `sec_${hash}`;
+}
+function scanEntryForSecrets(entry, options = {}) {
+  if (entry.skipped || typeof entry.content !== "string" || !entry.content) {
+    return [];
+  }
+  const isDocOrMockPath = DOC_OR_TEST_PATH_RE.test(entry.path);
+  if (!options.includeDocumentationAndFixtures && isDocOrMockPath) {
+    return [];
+  }
+  const tokenRule = getSecurityRule("SEC-SECRET-001");
+  const assignRule = getSecurityRule("SEC-SECRET-002");
+  const findings = [];
+  const seenLines = /* @__PURE__ */ new Set();
+  const lines = entry.content.split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const lineNum = idx + 1;
+    const rawLine = lines[idx];
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let matchedToken = false;
+    for (const pat of SECRET_TOKEN_PATTERNS) {
+      const m = pat.regex.exec(rawLine);
+      if (!m) continue;
+      const val = m[0];
+      if (val.length < pat.minLength || isPlaceholderSecretValue(val)) continue;
+      if (trimmed.startsWith("/") && trimmed.includes("\\b")) continue;
+      const dedupKey = `SEC-SECRET-001:${lineNum}`;
+      if (!seenLines.has(dedupKey)) {
+        seenLines.add(dedupKey);
+        findings.push({
+          findingId: makeSecretFindingId("SEC-SECRET-001", entry.path, lineNum),
+          ruleId: tokenRule.ruleId,
+          ruleVersion: tokenRule.version,
+          agentId: "security",
+          title: `${tokenRule.title} (${pat.name})`,
+          category: tokenRule.category,
+          severity: tokenRule.severity,
+          confidence: tokenRule.baseConfidence,
+          filePath: entry.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          startColumn: Math.max(1, m.index + 1),
+          evidence: maskSecretForEvidence(rawLine, val),
+          explanation: `Detected ${pat.name} literal directly in source line ${lineNum}. Exposed credentials allow unauthorized access if committed or shared.`,
+          remediationGuidance: tokenRule.remediationGuidance,
+          repairEligible: tokenRule.autoFixSupported,
+          detectionMethod: tokenRule.detectionMethod
+        });
+        matchedToken = true;
+      }
+      break;
+    }
+    if (matchedToken) continue;
+    if (trimmed.startsWith("//") || trimmed.startsWith("#") || trimmed.startsWith("*")) {
+      continue;
+    }
+    ASSIGNMENT_SECRET_RE.lastIndex = 0;
+    let assignMatch;
+    while ((assignMatch = ASSIGNMENT_SECRET_RE.exec(rawLine)) !== null) {
+      const identName = assignMatch[1];
+      const secretVal = assignMatch[3];
+      if (isPlaceholderSecretValue(secretVal)) continue;
+      if (/^(placeholder|label|ariaLabel|errorMessage|helperText)$/i.test(identName)) continue;
+      const dedupKey = `SEC-SECRET-002:${lineNum}`;
+      if (seenLines.has(dedupKey)) continue;
+      seenLines.add(dedupKey);
+      findings.push({
+        findingId: makeSecretFindingId("SEC-SECRET-002", entry.path, lineNum),
+        ruleId: assignRule.ruleId,
+        ruleVersion: assignRule.version,
+        agentId: "security",
+        title: `${assignRule.title} ("${identName}")`,
+        category: assignRule.category,
+        severity: assignRule.severity,
+        confidence: assignRule.baseConfidence,
+        filePath: entry.path,
+        startLine: lineNum,
+        endLine: lineNum,
+        startColumn: Math.max(1, assignMatch.index + 1),
+        evidence: maskSecretForEvidence(rawLine, secretVal),
+        explanation: `Sensitive identifier "${identName}" is assigned a non-placeholder literal value at line ${lineNum}.`,
+        remediationGuidance: assignRule.remediationGuidance,
+        repairEligible: assignRule.autoFixSupported,
+        detectionMethod: assignRule.detectionMethod
+      });
+    }
+  }
+  return findings;
+}
+var DOC_OR_TEST_PATH_RE, PLACEHOLDER_VALUE_RE, SECRET_TOKEN_PATTERNS, ASSIGNMENT_SECRET_RE;
+var init_secretScanner = __esm({
+  "server/agents/security/secretScanner.ts"() {
+    init_teamUtils();
+    init_rules();
+    DOC_OR_TEST_PATH_RE = /(^|\/)(docs?|documentation|examples?|samples?|fixtures?|__mocks__|__tests__)(\/|$)|\.md$|\.mdx$|\.example$/i;
+    PLACEHOLDER_VALUE_RE = /^(your[-_ ]?.*|example[-_ ]?.*|placeholder.*|changeme|change[-_ ]?me.*|dummy.*|sample.*|replace[-_ ]?with.*|insert[-_ ]?.*|enter[-_ ]?.*|todo.*|fixme.*|test[-_ ]?only.*|mock[-_ ]?.*|fake[-_ ]?.*|<[^>]+>|\$\{[^}]+\}|\*+|[xX]{4,}|redacted.*)$/i;
+    SECRET_TOKEN_PATTERNS = [
+      { name: "PEM Private Key Block", regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/, minLength: 20 },
+      { name: "AWS Access Key ID", regex: /\bAKIA[0-9A-Z]{16}\b/, minLength: 20 },
+      { name: "Google API Key", regex: /\bAIza[0-9A-Za-z_-]{35}\b/, minLength: 39 },
+      { name: "GitHub Token", regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/, minLength: 24 },
+      { name: "GitHub Fine-Grained Token", regex: /\bgithub_pat_[A-Za-z0-9_]{24,}\b/, minLength: 35 },
+      { name: "Groq API Key", regex: /\bgsk_[A-Za-z0-9_-]{20,}\b/, minLength: 24 },
+      { name: "OpenAI / Provider Secret Key", regex: /\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b/, minLength: 23 },
+      { name: "Slack Token", regex: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/, minLength: 20 }
+    ];
+    ASSIGNMENT_SECRET_RE = /\b([A-Za-z0-9_]*(?:password|passwd|pwd|secret|api_key|apikey|signing_key|private_key|jwt_secret|auth_token|access_token|client_secret|db_pass)[A-Za-z0-9_]*)\b\s*(?:=|:)\s*(['"`])([^\n'"`]{8,160})\2/gi;
+  }
+});
+
+// server/agents/security/taintAnalyzer.ts
+import crypto10 from "node:crypto";
+function makeFindingId(ruleId, filePath, line, extra) {
+  const hash = crypto10.createHash("sha1").update(`${ruleId}::${filePath}::${line}::${extra}`).digest("hex").slice(0, 12);
+  return `sec_${hash}`;
+}
+function getLine(node) {
+  return Number(node.loc?.start?.line) || 1;
+}
+function getCol(node) {
+  return (Number(node.loc?.start?.column) || 0) + 1;
+}
+function getEndLine(node) {
+  return Number(node.loc?.end?.line) || getLine(node);
+}
+function getEndCol(node) {
+  return (Number(node.loc?.end?.column) || 0) + 1;
+}
+function srcSlice(code, node) {
+  if (!node || typeof node !== "object") return "";
+  const n = node;
+  if (typeof n.start === "number" && typeof n.end === "number" && n.end >= n.start) {
+    return code.slice(n.start, n.end).trim();
+  }
+  return "";
+}
+function calleePath(node, code) {
+  if (!node || typeof node !== "object") return "";
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") return n["name"];
+  if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+    const obj = calleePath(n["object"], code);
+    const prop = n["property"];
+    const pName = prop?.type === "Identifier" && typeof prop["name"] === "string" ? prop["name"] : prop?.type === "StringLiteral" && typeof prop["value"] === "string" ? prop["value"] : "";
+    return obj && pName ? `${obj}.${pName}` : obj || pName;
+  }
+  return srcSlice(code, n).slice(0, 100);
+}
+function extractStringLiteral(node) {
+  if (!node || typeof node !== "object") return null;
+  const n = node;
+  if (n.type === "StringLiteral" && typeof n["value"] === "string") {
+    return n["value"];
+  }
+  if (n.type === "TemplateLiteral" && Array.isArray(n["expressions"]) && n["expressions"].length === 0 && Array.isArray(n["quasis"]) && n["quasis"].length === 1) {
+    const q = n["quasis"][0];
+    const cooked = q["value"]?.["cooked"];
+    return typeof cooked === "string" ? cooked : null;
+  }
+  return null;
+}
+function collectIdentifiers(node, out = []) {
+  if (!node || typeof node !== "object") return out;
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") {
+    out.push(n["name"]);
+    return out;
+  }
+  if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+    collectIdentifiers(n["object"], out);
+    if (n["computed"]) collectIdentifiers(n["property"], out);
+    return out;
+  }
+  for (const [k, v] of Object.entries(n)) {
+    if (SKIP_KEYS.has(k) || !v) continue;
+    if (Array.isArray(v)) {
+      for (const ch of v) collectIdentifiers(ch, out);
+    } else if (typeof v === "object") {
+      collectIdentifiers(v, out);
+    }
+  }
+  return out;
+}
+function isDirectUntrustedSourceExpr(node, code) {
+  if (!node || typeof node !== "object") return null;
+  const exprText = calleePath(node, code);
+  for (const base of TAINT_ROOT_BASES) {
+    if (exprText === base || exprText.startsWith(`${base}.`) || exprText.startsWith(`${base}[`)) {
+      return exprText;
+    }
+  }
+  const n = node;
+  if (n.type === "CallExpression") {
+    const cp = calleePath(n["callee"], code);
+    if (cp.includes("URLSearchParams") && cp.endsWith(".get")) return `${cp}(...)`;
+  }
+  if (n.type === "NewExpression" && calleePath(n["callee"], code) === "URLSearchParams") {
+    return "new URLSearchParams(...)";
+  }
+  return null;
+}
+function detectSanitizerCategories(node, code) {
+  if (!node || typeof node !== "object") return [];
+  const n = node;
+  if (n.type !== "CallExpression") return [];
+  const cp = calleePath(n["callee"], code);
+  const lower = cp.toLowerCase();
+  if (cp === "Number" || cp === "parseInt" || cp === "parseFloat" || lower.includes("escapesql")) {
+    return ["sql_injection"];
+  }
+  if (lower.includes("dompurify.sanitize") || lower.includes("sanitizehtml") || lower.includes("escapehtml") || cp === "encodeURIComponent" || cp === "encodeURI") {
+    return ["xss"];
+  }
+  if (lower === "path.basename" || lower === "basename" || lower.includes("shellescape")) {
+    return ["path_traversal", "command_injection"];
+  }
+  return [];
+}
+function walkNodes(root, visitor) {
+  const seen = /* @__PURE__ */ new Set();
+  const stack = [];
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    const n = node;
+    visitor(n, stack);
+    stack.push(n);
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS.has(k) || !v) continue;
+      if (Array.isArray(v)) {
+        for (const ch of v) walk(ch);
+      } else if (typeof v === "object") {
+        walk(v);
+      }
+    }
+    stack.pop();
+  }
+  walk(root);
+}
+function resolveCalleeAcrossRepo(sourceFile, calleeName, parsedAsts, importGraph, symbolIndex) {
+  const cleanName = calleeName.split(".")[0];
+  const rootProgram = parsedAsts.get(sourceFile);
+  if (!rootProgram) return null;
+  const fileSymIds = symbolIndex.byFile[sourceFile] || [];
+  for (const sid of fileSymIds) {
+    const sym = symbolIndex.byId[sid];
+    if (sym && sym.kind === "function" && sym.name === cleanName) {
+      return { targetFile: sourceFile, targetName: cleanName };
+    }
+  }
+  const body = Array.isArray(rootProgram["body"]) ? rootProgram["body"] : [];
+  for (const stmt of body) {
+    if (stmt.type !== "ImportDeclaration") continue;
+    const modSrc = stmt["source"]?.["value"];
+    if (typeof modSrc !== "string") continue;
+    const specs = Array.isArray(stmt["specifiers"]) ? stmt["specifiers"] : [];
+    for (const sp of specs) {
+      const localName = sp["local"]?.["name"];
+      if (localName !== cleanName) continue;
+      const edge = importGraph.edges.find(
+        (e) => e.sourceFile === sourceFile && e.importedModule === modSrc && e.resolutionStatus === "resolved_internal" && e.resolvedInternalFile
+      );
+      if (!edge || !edge.resolvedInternalFile) return null;
+      const importedName = sp.type === "ImportDefaultSpecifier" ? "default" : String(sp["imported"]?.["name"] || localName);
+      return { targetFile: edge.resolvedInternalFile, targetName: importedName };
+    }
+  }
+  return null;
+}
+function exprUsesDynamicInterpolation(node, code) {
+  if (!node || typeof node !== "object") return false;
+  const n = node;
+  if (n.type === "TemplateLiteral") {
+    return Array.isArray(n["expressions"]) && n["expressions"].length > 0;
+  }
+  if (n.type === "BinaryExpression" && n["operator"] === "+") {
+    const leftLit = extractStringLiteral(n["left"]);
+    const rightLit = extractStringLiteral(n["right"]);
+    return leftLit === null || rightLit === null;
+  }
+  const txt = srcSlice(code, n);
+  return txt.includes("${") || txt.includes("+");
+}
+function hasObjectPropTruthy(objNode, propName) {
+  if (!objNode || typeof objNode !== "object") return false;
+  const n = objNode;
+  if (n.type !== "ObjectExpression" || !Array.isArray(n["properties"])) return false;
+  return n["properties"].some((prop) => {
+    if (prop.type !== "ObjectProperty" && prop.type !== "ObjectMethod") return false;
+    const key = prop["key"];
+    const kName = key?.type === "Identifier" ? String(key["name"]) : key?.type === "StringLiteral" ? String(key["value"]) : "";
+    return kName === propName;
+  });
+}
+function isPathContainmentGuardedInFunction(fnNode, varNames, code) {
+  const fnSource = srcSlice(code, fnNode);
+  if (!fnSource) return false;
+  const hasContainmentHelper = fnSource.includes("startsWith(") && (fnSource.includes("path.resolve") || fnSource.includes("realpath") || fnSource.includes("isInsideRoot"));
+  const hasTraversalCheck = fnSource.includes("includes('..')") || fnSource.includes('includes("..")') || fnSource.includes("path.basename(");
+  if (hasContainmentHelper || hasTraversalCheck) {
+    return varNames.length === 0 || varNames.some((v) => fnSource.includes(v));
+  }
+  return false;
+}
+function extractFunctionNodes(program, filePath) {
+  const out = [];
+  const fnExprName = /* @__PURE__ */ new WeakMap();
+  walkNodes(program, (n) => {
+    if (n.type === "VariableDeclarator") {
+      const id = n["id"];
+      const init = n["init"];
+      if (id?.type === "Identifier" && typeof id["name"] === "string" && init && (init.type === "ArrowFunctionExpression" || init.type === "FunctionExpression")) {
+        fnExprName.set(init, id["name"]);
+      }
+    }
+  });
+  walkNodes(program, (n, ancestors) => {
+    if (n.type !== "FunctionDeclaration" && n.type !== "ArrowFunctionExpression" && n.type !== "FunctionExpression" && n.type !== "ClassMethod") {
+      return;
+    }
+    let name = "anonymous";
+    if (n.type === "FunctionDeclaration") {
+      const id = n["id"];
+      const parent = ancestors[ancestors.length - 1];
+      name = id?.type === "Identifier" && typeof id["name"] === "string" ? id["name"] : parent?.type === "ExportDefaultDeclaration" ? "default" : "anonymous";
+    } else if (n.type === "ClassMethod") {
+      const key = n["key"];
+      name = key?.type === "Identifier" ? String(key["name"]) : "method";
+    } else {
+      name = fnExprName.get(n) || "anonymous";
+      const parent = ancestors[ancestors.length - 1];
+      if (name === "anonymous" && parent?.type === "ExportDefaultDeclaration") {
+        name = "default";
+      }
+    }
+    const rawParams = Array.isArray(n["params"]) ? n["params"] : [];
+    const params = rawParams.map((p) => {
+      let cur = p;
+      if (cur.type === "TSParameterProperty" && cur["parameter"]) cur = cur["parameter"];
+      if (cur.type === "AssignmentPattern" && cur["left"]) cur = cur["left"];
+      if (cur.type === "RestElement" && cur["argument"]) cur = cur["argument"];
+      return cur.type === "Identifier" && typeof cur["name"] === "string" ? cur["name"] : "";
+    });
+    out.push({ name, params, node: n });
+  });
+  void filePath;
+  return out;
+}
+function buildFunctionSummaries(ctx) {
+  for (const [filePath, program] of ctx.parsedAsts.entries()) {
+    const fileEntry = ctx.filesByPath.get(filePath);
+    const code = fileEntry?.content || "";
+    const fnMap = /* @__PURE__ */ new Map();
+    const fnNodes = extractFunctionNodes(program, filePath);
+    for (const fn of fnNodes) {
+      if (!fn.name || fn.name === "anonymous") continue;
+      const paramIndexMap = /* @__PURE__ */ new Map();
+      fn.params.forEach((p, idx) => {
+        if (p) paramIndexMap.set(p, idx);
+      });
+      if (paramIndexMap.size === 0) {
+        fnMap.set(fn.name, {
+          filePath,
+          name: fn.name,
+          params: fn.params,
+          returnsTaintedParams: /* @__PURE__ */ new Set(),
+          paramSinks: []
+        });
+        continue;
+      }
+      const taintedFromParam = /* @__PURE__ */ new Map();
+      for (const [pName, idx] of paramIndexMap.entries()) {
+        taintedFromParam.set(pName, idx);
+      }
+      const returnsTaintedParams = /* @__PURE__ */ new Set();
+      const paramSinks = [];
+      const findParamTaint = (expr, targetCategory) => {
+        const sanCats = detectSanitizerCategories(expr, code);
+        if (targetCategory && sanCats.includes(targetCategory)) return null;
+        if (!targetCategory && sanCats.length > 0) return null;
+        const ids = collectIdentifiers(expr);
+        for (const id of ids) {
+          if (taintedFromParam.has(id)) {
+            return taintedFromParam.get(id);
+          }
+        }
+        return null;
+      };
+      walkNodes(fn.node, (node) => {
+        if (node.type === "VariableDeclarator") {
+          const id = node["id"];
+          const init = node["init"];
+          if (id?.type === "Identifier" && typeof id["name"] === "string" && init) {
+            const pIdx = findParamTaint(init);
+            if (pIdx !== null) taintedFromParam.set(id["name"], pIdx);
+          }
+        } else if (node.type === "ReturnStatement" && node["argument"]) {
+          const pIdx = findParamTaint(node["argument"]);
+          if (pIdx !== null) returnsTaintedParams.add(pIdx);
+        } else if (node.type === "CallExpression") {
+          const cp = calleePath(node["callee"], code);
+          const method = cp.split(".").pop() || "";
+          const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+          if (SQL_SINK_METHODS.has(method) && args.length >= 1) {
+            const sqlText = srcSlice(code, args[0]);
+            const lit0 = extractStringLiteral(args[0]);
+            const isParameterized = lit0 !== null && args.length >= 2 && SQL_PARAMETER_PLACEHOLDER_RE.test(lit0);
+            if (!isParameterized && (SQL_KEYWORD_RE.test(sqlText) || /query|sql|stmt/i.test(sqlText))) {
+              const pIdx = findParamTaint(args[0], "sql_injection");
+              if (pIdx !== null) {
+                paramSinks.push({
+                  paramIndex: pIdx,
+                  ruleId: "SEC-SQLI-001",
+                  category: "sql_injection",
+                  sinkExpression: srcSlice(code, node).slice(0, 180),
+                  line: getLine(node),
+                  column: getCol(node)
+                });
+              }
+            }
+          } else if (cp === "exec" || cp === "execSync" || cp === "child_process.exec" || cp === "child_process.execSync" || (cp === "spawn" || cp === "spawnSync" || cp.endsWith(".spawn")) && args.length >= 3 && hasObjectPropTruthy(args[2], "shell")) {
+            if (args[0]) {
+              const pIdx = findParamTaint(args[0], "command_injection");
+              if (pIdx !== null) {
+                paramSinks.push({
+                  paramIndex: pIdx,
+                  ruleId: "SEC-CMD-001",
+                  category: "command_injection",
+                  sinkExpression: srcSlice(code, node).slice(0, 180),
+                  line: getLine(node),
+                  column: getCol(node)
+                });
+              }
+            }
+          } else if (FS_SINK_METHODS.has(method) && args.length >= 1) {
+            const pIdx = findParamTaint(args[0], "path_traversal");
+            if (pIdx !== null && !isPathContainmentGuardedInFunction(fn.node, [fn.params[pIdx] || ""], code)) {
+              paramSinks.push({
+                paramIndex: pIdx,
+                ruleId: "SEC-PATH-001",
+                category: "path_traversal",
+                sinkExpression: srcSlice(code, node).slice(0, 180),
+                line: getLine(node),
+                column: getCol(node)
+              });
+            }
+          }
+        }
+      });
+      fnMap.set(fn.name, {
+        filePath,
+        name: fn.name,
+        params: fn.params,
+        returnsTaintedParams,
+        paramSinks
+      });
+    }
+    ctx.functionSummaries.set(filePath, fnMap);
+  }
+}
+function analyzeAstFileSecurity(filePath, program, entry, ctx, findings, unresolvedFlows) {
+  const code = entry.content || "";
+  const lines = code.split(/\r?\n/);
+  const getEvidence = (line) => maskSecretForEvidence(lines[Math.max(0, line - 1)] || "");
+  const fnNodes = extractFunctionNodes(program, filePath);
+  const scopes = [
+    ...fnNodes.map((f) => ({ ...f, isTopLevel: false })),
+    { name: "<module>", params: [], node: program, isTopLevel: true }
+  ];
+  const visitedCallLines = /* @__PURE__ */ new Set();
+  const pushFinding = (f) => {
+    const key = `${f.ruleId}::${f.startLine}`;
+    if (visitedCallLines.has(key)) return;
+    visitedCallLines.add(key);
+    findings.push(f);
+  };
+  for (const scope of scopes) {
+    const varTaint = /* @__PURE__ */ new Map();
+    const sanitizedVars = /* @__PURE__ */ new Map();
+    const isExprSanitizedFor = (expr, category) => {
+      if (!expr || typeof expr !== "object") return false;
+      const n = expr;
+      if (detectSanitizerCategories(n, code).includes(category)) return true;
+      if (extractStringLiteral(n) !== null) return true;
+      if (n.type === "NumericLiteral" || n.type === "BooleanLiteral") return true;
+      if (n.type === "Identifier" && typeof n["name"] === "string") {
+        return Boolean(sanitizedVars.get(n["name"])?.has(category));
+      }
+      if (n.type === "TemplateLiteral" && Array.isArray(n["expressions"])) {
+        return n["expressions"].length > 0 && n["expressions"].every((sub) => isExprSanitizedFor(sub, category));
+      }
+      if (n.type === "BinaryExpression" && n["operator"] === "+") {
+        return isExprSanitizedFor(n["left"], category) && isExprSanitizedFor(n["right"], category);
+      }
+      return false;
+    };
+    const findEmbeddedDirectSource = (node, targetCategory) => {
+      if (!node || typeof node !== "object") return null;
+      const n = node;
+      const san = detectSanitizerCategories(n, code);
+      if (targetCategory && san.includes(targetCategory)) return null;
+      if (!targetCategory && san.length > 0) return null;
+      const direct = isDirectUntrustedSourceExpr(n, code);
+      if (direct) return { expression: direct, node: n };
+      if (n.type === "CallExpression" && Array.isArray(n["arguments"])) {
+        for (const arg of n["arguments"]) {
+          const hit = findEmbeddedDirectSource(arg, targetCategory);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (n.type === "TemplateLiteral" && Array.isArray(n["expressions"])) {
+        for (const sub of n["expressions"]) {
+          const hit = findEmbeddedDirectSource(sub, targetCategory);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      if (n.type === "BinaryExpression") {
+        return findEmbeddedDirectSource(n["left"], targetCategory) || findEmbeddedDirectSource(n["right"], targetCategory);
+      }
+      if (n.type === "ObjectExpression" && Array.isArray(n["properties"])) {
+        for (const prop of n["properties"]) {
+          const pVal = prop?.["value"];
+          const hit = findEmbeddedDirectSource(pVal, targetCategory);
+          if (hit) return hit;
+        }
+      }
+      if (n.type === "JSXExpressionContainer") {
+        return findEmbeddedDirectSource(n["expression"], targetCategory);
+      }
+      return null;
+    };
+    const inspectExprTaint = (expr, targetCategory) => {
+      if (!expr || typeof expr !== "object") return null;
+      const sanitized = detectSanitizerCategories(expr, code);
+      if (targetCategory && sanitized.includes(targetCategory)) {
+        return null;
+      }
+      if (targetCategory && isExprSanitizedFor(expr, targetCategory)) {
+        return null;
+      }
+      const embeddedDirect = findEmbeddedDirectSource(expr, targetCategory);
+      if (embeddedDirect) {
+        const step = {
+          filePath,
+          line: getLine(embeddedDirect.node),
+          column: getCol(embeddedDirect.node),
+          expression: embeddedDirect.expression,
+          kind: "source"
+        };
+        return { root: step, path: [step], sanitizedFor: new Set(sanitized) };
+      }
+      const n = expr;
+      if (n.type === "CallExpression") {
+        const cp = calleePath(n["callee"], code);
+        const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+        const resolved = resolveCalleeAcrossRepo(
+          filePath,
+          cp,
+          ctx.parsedAsts,
+          ctx.intelligence.importGraph,
+          ctx.intelligence.symbolIndex
+        );
+        if (resolved) {
+          const targetSummary = ctx.functionSummaries.get(resolved.targetFile)?.get(resolved.targetName);
+          if (targetSummary) {
+            for (let i = 0; i < args.length; i += 1) {
+              if (!targetSummary.returnsTaintedParams.has(i)) continue;
+              const argState = inspectExprTaint(args[i], targetCategory);
+              if (argState) {
+                const transferStep = {
+                  filePath: resolved.targetFile,
+                  line: getLine(n),
+                  column: getCol(n),
+                  symbol: `${resolved.targetName}(...)`,
+                  expression: srcSlice(code, n).slice(0, 120),
+                  kind: "call_transfer"
+                };
+                return {
+                  root: argState.root,
+                  path: [...argState.path, transferStep],
+                  sanitizedFor: argState.sanitizedFor
+                };
+              }
+            }
+          }
+        }
+      }
+      const ids = collectIdentifiers(expr);
+      for (const id of ids) {
+        const state = varTaint.get(id);
+        if (!state) continue;
+        if (targetCategory && (state.sanitizedFor.has(targetCategory) || sanitizedVars.get(id)?.has(targetCategory))) continue;
+        return state;
+      }
+      return null;
+    };
+    const scopeVisitor = (node, ancestors) => {
+      if (node !== scope.node && (node.type === "FunctionDeclaration" || node.type === "ArrowFunctionExpression" || node.type === "FunctionExpression" || node.type === "ClassMethod")) {
+        return;
+      }
+      const insideNestedFn = ancestors.some(
+        (a) => a !== scope.node && (a.type === "FunctionDeclaration" || a.type === "ArrowFunctionExpression" || a.type === "FunctionExpression" || a.type === "ClassMethod")
+      );
+      if (insideNestedFn) return;
+      if (node.type === "VariableDeclarator") {
+        const id = node["id"];
+        const init = node["init"];
+        if (!id || !init) return;
+        const targetNames = id.type === "Identifier" && typeof id["name"] === "string" ? [id["name"]] : id.type === "ObjectPattern" ? collectIdentifiers(id) : [];
+        const direct = isDirectUntrustedSourceExpr(init, code);
+        const sanCats = detectSanitizerCategories(init, code);
+        const inherited = sanCats.length === 0 ? inspectExprTaint(init) : null;
+        if (direct) {
+          const step = {
+            filePath,
+            line: getLine(node),
+            column: getCol(node),
+            symbol: targetNames[0] || null,
+            expression: direct,
+            kind: "source"
+          };
+          for (const nm of targetNames) {
+            varTaint.set(nm, { root: step, path: [step], sanitizedFor: /* @__PURE__ */ new Set() });
+          }
+        } else if (inherited) {
+          const assignStep = {
+            filePath,
+            line: getLine(node),
+            column: getCol(node),
+            symbol: targetNames[0] || null,
+            expression: srcSlice(code, node).slice(0, 140),
+            kind: "assignment"
+          };
+          for (const nm of targetNames) {
+            varTaint.set(nm, {
+              root: inherited.root,
+              path: [...inherited.path, assignStep],
+              sanitizedFor: new Set(inherited.sanitizedFor)
+            });
+          }
+        } else if (sanCats.length > 0) {
+          for (const nm of targetNames) {
+            const sanSet = new Set(sanitizedVars.get(nm) || []);
+            for (const c of sanCats) sanSet.add(c);
+            sanitizedVars.set(nm, sanSet);
+            const existing = varTaint.get(nm);
+            if (existing) {
+              const nextSet = new Set(existing.sanitizedFor);
+              for (const c of sanCats) nextSet.add(c);
+              varTaint.set(nm, { ...existing, sanitizedFor: nextSet });
+            }
+          }
+        }
+      } else if (node.type === "AssignmentExpression") {
+        const left = node["left"];
+        const right = node["right"];
+        if (!left || !right) return;
+        if (left.type === "MemberExpression") {
+          const prop = left["property"]?.["name"];
+          if (prop === "innerHTML" || prop === "outerHTML") {
+            const literalVal = extractStringLiteral(right);
+            const sanCats = detectSanitizerCategories(right, code);
+            if (literalVal === null && !sanCats.includes("xss")) {
+              const taint = inspectExprTaint(right, "xss");
+              const rule = getSecurityRule("SEC-XSS-001");
+              const line = getLine(node);
+              const sinkStep = {
+                filePath,
+                line,
+                column: getCol(node),
+                expression: `${calleePath(left, code)} = ...`,
+                kind: "sink"
+              };
+              const trace = taint ? {
+                status: "confirmed_flow",
+                category: "xss",
+                ruleId: rule.ruleId,
+                source: taint.root,
+                sink: sinkStep,
+                path: [...taint.path, sinkStep],
+                crossFile: taint.path.some((p) => p.filePath !== filePath)
+              } : void 0;
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, prop),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: `${rule.title} (.${prop})`,
+                category: rule.category,
+                severity: taint ? "critical" : rule.severity,
+                confidence: taint ? 0.96 : 0.85,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                endColumn: getEndCol(node),
+                evidence: getEvidence(line),
+                explanation: taint ? `Untrusted source (${taint.root.expression}) flows into DOM HTML sink .${prop} without sanitization.` : `Dynamic expression assigned directly to .${prop} without recognized HTML sanitization.`,
+                sourceSinkTrace: trace,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: taint ? "ast_taint_flow" : "ast_pattern"
+              });
+            }
+          }
+          const lhsText = calleePath(left, code);
+          if (lhsText.includes("NODE_TLS_REJECT_UNAUTHORIZED") && extractStringLiteral(right) === "0") {
+            const rule = getSecurityRule("SEC-TLS-001");
+            const line = getLine(node);
+            pushFinding({
+              findingId: makeFindingId(rule.ruleId, filePath, line, lhsText),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "security",
+              title: rule.title,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine: getEndLine(node),
+              startColumn: getCol(node),
+              evidence: getEvidence(line),
+              explanation: 'Global TLS certificate verification disabled via NODE_TLS_REJECT_UNAUTHORIZED="0".',
+              remediationGuidance: rule.remediationGuidance,
+              repairEligible: rule.autoFixSupported,
+              detectionMethod: "ast_pattern"
+            });
+          }
+        } else if (left.type === "Identifier" && typeof left["name"] === "string") {
+          const inherited = inspectExprTaint(right);
+          if (inherited) {
+            varTaint.set(left["name"], inherited);
+          }
+        }
+      } else if (node.type === "JSXAttribute") {
+        const attrName = node["name"]?.["name"];
+        if (attrName === "dangerouslySetInnerHTML") {
+          const valExpr = node["value"];
+          const jsxInnerExpr = valExpr?.["expression"];
+          const rawProps = jsxInnerExpr?.["properties"];
+          const firstPropVal = Array.isArray(rawProps) ? rawProps[0]?.["value"] : void 0;
+          const sanCats = detectSanitizerCategories(firstPropVal ?? valExpr, code);
+          if (!sanCats.includes("xss")) {
+            const rule = getSecurityRule("SEC-XSS-001");
+            const line = getLine(node);
+            const exprText = srcSlice(code, valExpr);
+            const propIds = collectIdentifiers(firstPropVal ?? valExpr);
+            const propVarSanitized = propIds.length > 0 && propIds.every((id) => Boolean(sanitizedVars.get(id)?.has("xss")));
+            const sanitizedInline = propVarSanitized || /DOMPurify\.sanitize|sanitizeHtml|escapeHtml/i.test(exprText);
+            if (!sanitizedInline) {
+              const taint = inspectExprTaint(valExpr, "xss");
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, "dangerouslySetInnerHTML"),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: `${rule.title} (dangerouslySetInnerHTML)`,
+                category: rule.category,
+                severity: taint ? "critical" : rule.severity,
+                confidence: taint ? 0.96 : 0.91,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: "React dangerouslySetInnerHTML bypasses automatic JSX escaping and renders raw HTML without DOMPurify sanitization.",
+                sourceSinkTrace: taint ? {
+                  status: "confirmed_flow",
+                  category: "xss",
+                  ruleId: rule.ruleId,
+                  source: taint.root,
+                  sink: {
+                    filePath,
+                    line,
+                    column: getCol(node),
+                    expression: "dangerouslySetInnerHTML",
+                    kind: "sink"
+                  },
+                  path: [
+                    ...taint.path,
+                    {
+                      filePath,
+                      line,
+                      column: getCol(node),
+                      expression: "dangerouslySetInnerHTML",
+                      kind: "sink"
+                    }
+                  ],
+                  crossFile: taint.path.some((p) => p.filePath !== filePath)
+                } : void 0,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: taint ? "ast_taint_flow" : "ast_pattern"
+              });
+            }
+          }
+        }
+      } else if (node.type === "ObjectProperty") {
+        const key = node["key"];
+        const kName = key?.type === "Identifier" ? String(key["name"]) : key?.type === "StringLiteral" ? String(key["value"]) : "";
+        const val = node["value"];
+        if (kName === "rejectUnauthorized" && val?.type === "BooleanLiteral" && val["value"] === false) {
+          const rule = getSecurityRule("SEC-TLS-001");
+          const line = getLine(node);
+          pushFinding({
+            findingId: makeFindingId(rule.ruleId, filePath, line, "rejectUnauthorized"),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "security",
+            title: rule.title,
+            category: rule.category,
+            severity: rule.severity,
+            confidence: rule.baseConfidence,
+            filePath,
+            startLine: line,
+            endLine: getEndLine(node),
+            startColumn: getCol(node),
+            evidence: getEvidence(line),
+            explanation: "TLS option rejectUnauthorized: false disables certificate chain validation.",
+            remediationGuidance: rule.remediationGuidance,
+            repairEligible: rule.autoFixSupported,
+            detectionMethod: "ast_pattern"
+          });
+        }
+      } else if (node.type === "CallExpression" || node.type === "NewExpression") {
+        const cp = calleePath(node["callee"], code);
+        const method = cp.split(".").pop() || "";
+        const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+        const line = getLine(node);
+        if (node.type === "CallExpression") {
+          const resolved = resolveCalleeAcrossRepo(
+            filePath,
+            cp,
+            ctx.parsedAsts,
+            ctx.intelligence.importGraph,
+            ctx.intelligence.symbolIndex
+          );
+          if (resolved) {
+            const summary = ctx.functionSummaries.get(resolved.targetFile)?.get(resolved.targetName);
+            if (summary && summary.paramSinks.length > 0) {
+              for (const sinkInfo of summary.paramSinks) {
+                const argNode = args[sinkInfo.paramIndex];
+                if (!argNode) continue;
+                const taint = inspectExprTaint(argNode, sinkInfo.category);
+                if (!taint) continue;
+                const rule = getSecurityRule(sinkInfo.ruleId);
+                const transferStep = {
+                  filePath,
+                  line,
+                  column: getCol(node),
+                  symbol: resolved.targetName,
+                  expression: srcSlice(code, node).slice(0, 120),
+                  kind: "call_transfer"
+                };
+                const sinkStep = {
+                  filePath: resolved.targetFile,
+                  line: sinkInfo.line,
+                  column: sinkInfo.column,
+                  symbol: resolved.targetName,
+                  expression: sinkInfo.sinkExpression,
+                  kind: "sink"
+                };
+                const crossFile = taint.root.filePath !== resolved.targetFile || filePath !== resolved.targetFile;
+                pushFinding({
+                  findingId: makeFindingId(
+                    rule.ruleId,
+                    resolved.targetFile,
+                    sinkInfo.line,
+                    `${filePath}:${line}`
+                  ),
+                  ruleId: rule.ruleId,
+                  ruleVersion: rule.version,
+                  agentId: "security",
+                  title: crossFile ? `${rule.title} (Cross-file taint flow)` : rule.title,
+                  category: rule.category,
+                  severity: rule.severity,
+                  confidence: 0.96,
+                  filePath: resolved.targetFile,
+                  startLine: sinkInfo.line,
+                  endLine: sinkInfo.line,
+                  startColumn: sinkInfo.column,
+                  evidence: maskSecretForEvidence(
+                    (ctx.filesByPath.get(resolved.targetFile)?.content || "").split(/\r?\n/)[Math.max(0, sinkInfo.line - 1)] || sinkInfo.sinkExpression
+                  ),
+                  explanation: `Confirmed cross-file taint flow: untrusted input (${taint.root.expression} at ${taint.root.filePath}:${taint.root.line}) passes via ${resolved.targetName}(...) into sink ${sinkInfo.sinkExpression} at ${resolved.targetFile}:${sinkInfo.line}.`,
+                  sourceSinkTrace: {
+                    status: "confirmed_flow",
+                    category: sinkInfo.category,
+                    ruleId: rule.ruleId,
+                    source: taint.root,
+                    sink: sinkStep,
+                    path: [...taint.path, transferStep, sinkStep],
+                    crossFile
+                  },
+                  remediationGuidance: rule.remediationGuidance,
+                  repairEligible: rule.autoFixSupported,
+                  detectionMethod: "ast_taint_flow"
+                });
+              }
+            }
+          } else {
+            const sanitizedCall = detectSanitizerCategories(node, code).length > 0;
+            const isKnownSafeStd = cp.startsWith("console.") || cp.startsWith("res.") || cp.startsWith("JSON.") || cp.startsWith("Object.") || cp.startsWith("Array.") || cp.startsWith("Math.") || cp.startsWith("String.") || cp.startsWith("crypto.") || cp.startsWith("path.") || cp.startsWith("fs.") || cp === "exec" || cp === "execSync" || cp === "spawn" || cp === "execFile" || cp === "eval" || cp === "String" || cp === "Boolean";
+            if (!sanitizedCall && !isKnownSafeStd && !SQL_SINK_METHODS.has(method) && !FS_SINK_METHODS.has(method)) {
+              for (const arg of args) {
+                const taint = inspectExprTaint(arg);
+                if (taint) {
+                  unresolvedFlows.push({
+                    status: "unresolved_flow",
+                    category: "sql_injection",
+                    ruleId: "UNRESOLVED_CALL",
+                    source: taint.root,
+                    sink: {
+                      filePath,
+                      line,
+                      column: getCol(node),
+                      symbol: cp,
+                      expression: srcSlice(code, node).slice(0, 140),
+                      kind: "call_transfer"
+                    },
+                    path: [
+                      ...taint.path,
+                      {
+                        filePath,
+                        line,
+                        column: getCol(node),
+                        symbol: cp,
+                        expression: srcSlice(code, node).slice(0, 140),
+                        kind: "call_transfer"
+                      }
+                    ],
+                    crossFile: false,
+                    limitationNote: `Tainted data passed to unresolved or external function "${cp}"; target body unavailable in workspace AST.`
+                  });
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (node.type === "CallExpression" && SQL_SINK_METHODS.has(method) && args.length >= 1) {
+          const arg0Text = srcSlice(code, args[0]);
+          const lit0 = extractStringLiteral(args[0]);
+          const isParameterized = lit0 !== null && args.length >= 2 && SQL_PARAMETER_PLACEHOLDER_RE.test(lit0);
+          if (!isParameterized) {
+            const taint = inspectExprTaint(args[0], "sql_injection");
+            const looksLikeSql = SQL_KEYWORD_RE.test(arg0Text) || taint && SQL_KEYWORD_RE.test(taint.path.map((p) => p.expression).join(" "));
+            const isDynamic = exprUsesDynamicInterpolation(args[0], code) || Boolean(taint && taint.path.some((s) => s.kind === "assignment"));
+            if (taint && looksLikeSql && isDynamic) {
+              const rule = getSecurityRule("SEC-SQLI-001");
+              const sinkStep = {
+                filePath,
+                line,
+                column: getCol(node),
+                expression: srcSlice(code, node).slice(0, 160),
+                kind: "sink"
+              };
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: rule.title,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: rule.baseConfidence,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: `Untrusted input (${taint.root.expression}) flows into non-parameterized SQL sink ${cp}(...) via dynamic string construction.`,
+                sourceSinkTrace: {
+                  status: "confirmed_flow",
+                  category: "sql_injection",
+                  ruleId: rule.ruleId,
+                  source: taint.root,
+                  sink: sinkStep,
+                  path: [...taint.path, sinkStep],
+                  crossFile: taint.path.some((p) => p.filePath !== filePath)
+                },
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_taint_flow"
+              });
+            } else if (looksLikeSql && exprUsesDynamicInterpolation(args[0], code) && !isExprSanitizedFor(args[0], "sql_injection")) {
+              const rule = getSecurityRule("SEC-SQLI-002");
+              const sinkStep = {
+                filePath,
+                line,
+                column: getCol(node),
+                expression: srcSlice(code, node).slice(0, 160),
+                kind: "sink"
+              };
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: rule.title,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: rule.baseConfidence,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: `SQL string passed to ${cp}(...) is dynamically built without parameter binding.`,
+                sourceSinkTrace: {
+                  status: "potential_flow",
+                  category: "sql_injection",
+                  ruleId: rule.ruleId,
+                  source: {
+                    filePath,
+                    line,
+                    column: getCol(args[0]),
+                    expression: arg0Text.slice(0, 140),
+                    kind: "assignment"
+                  },
+                  sink: sinkStep,
+                  path: [sinkStep],
+                  crossFile: false
+                },
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_pattern"
+              });
+            }
+          }
+        }
+        if (node.type === "CallExpression" && (cp === "exec" || cp === "execSync" || cp === "child_process.exec" || cp === "child_process.execSync" || (cp === "spawn" || cp === "spawnSync" || cp === "execFile" || cp.endsWith(".spawn")) && args.length >= 3 && hasObjectPropTruthy(args[2], "shell"))) {
+          const lit0 = extractStringLiteral(args[0]);
+          const taint = args[0] ? inspectExprTaint(args[0], "command_injection") : null;
+          if (lit0 === null || taint) {
+            const rule = getSecurityRule("SEC-CMD-001");
+            const sinkStep = {
+              filePath,
+              line,
+              column: getCol(node),
+              expression: srcSlice(code, node).slice(0, 160),
+              kind: "sink"
+            };
+            pushFinding({
+              findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "security",
+              title: rule.title,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: taint ? 0.96 : 0.88,
+              filePath,
+              startLine: line,
+              endLine: getEndLine(node),
+              startColumn: getCol(node),
+              evidence: getEvidence(line),
+              explanation: taint ? `Untrusted input (${taint.root.expression}) flows into shell command execution ${cp}(...).` : `Dynamic shell command executed via ${cp}(...) instead of argument-array spawn/execFile without shell.`,
+              sourceSinkTrace: taint ? {
+                status: "confirmed_flow",
+                category: "command_injection",
+                ruleId: rule.ruleId,
+                source: taint.root,
+                sink: sinkStep,
+                path: [...taint.path, sinkStep],
+                crossFile: taint.path.some((p) => p.filePath !== filePath)
+              } : void 0,
+              remediationGuidance: rule.remediationGuidance,
+              repairEligible: rule.autoFixSupported,
+              detectionMethod: taint ? "ast_taint_flow" : "ast_pattern"
+            });
+          }
+        }
+        if (node.type === "CallExpression" && FS_SINK_METHODS.has(method) && args.length >= 1) {
+          const arg0 = args[0];
+          const lit0 = extractStringLiteral(arg0);
+          if (lit0 === null) {
+            const taint = inspectExprTaint(arg0, "path_traversal");
+            const argIds = collectIdentifiers(arg0);
+            const guarded = isPathContainmentGuardedInFunction(scope.node, argIds, code);
+            if (taint && !guarded) {
+              const rule = getSecurityRule("SEC-PATH-001");
+              const sinkStep = {
+                filePath,
+                line,
+                column: getCol(node),
+                expression: srcSlice(code, node).slice(0, 160),
+                kind: "sink"
+              };
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: rule.title,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: rule.baseConfidence,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: `Untrusted path value (${taint.root.expression}) flows into filesystem call ${cp}(...) without path.basename or base-directory containment check.`,
+                sourceSinkTrace: {
+                  status: "confirmed_flow",
+                  category: "path_traversal",
+                  ruleId: rule.ruleId,
+                  source: taint.root,
+                  sink: sinkStep,
+                  path: [...taint.path, sinkStep],
+                  crossFile: taint.path.some((p) => p.filePath !== filePath)
+                },
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_taint_flow"
+              });
+            }
+          }
+        }
+        if (node.type === "CallExpression" && (cp === "res.send" || cp === "reply.send") && args.length >= 1) {
+          const exprTxt = srcSlice(code, args[0]);
+          const looksLikeHtml = /<(?:html|body|div|span|p|h[1-6]|script|iframe|svg)\b/i.test(exprTxt);
+          const sanCats = detectSanitizerCategories(args[0], code);
+          if (looksLikeHtml && !sanCats.includes("xss") && exprUsesDynamicInterpolation(args[0], code)) {
+            const taint = inspectExprTaint(args[0], "xss");
+            const rule = getSecurityRule("SEC-XSS-001");
+            pushFinding({
+              findingId: makeFindingId(rule.ruleId, filePath, line, "res.send"),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "security",
+              title: `${rule.title} (raw HTML response)`,
+              category: rule.category,
+              severity: taint ? "critical" : rule.severity,
+              confidence: taint ? 0.94 : 0.85,
+              filePath,
+              startLine: line,
+              endLine: getEndLine(node),
+              startColumn: getCol(node),
+              evidence: getEvidence(line),
+              explanation: "HTML response body interpolates dynamic/untrusted data directly in res.send().",
+              remediationGuidance: rule.remediationGuidance,
+              repairEligible: rule.autoFixSupported,
+              detectionMethod: taint ? "ast_taint_flow" : "ast_pattern"
+            });
+          }
+        }
+        if (node.type === "CallExpression" && (method === "unserialize" || cp === "yaml.load" && !/SafeLoader/i.test(srcSlice(code, node)))) {
+          const rule = getSecurityRule("SEC-DESER-001");
+          pushFinding({
+            findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "security",
+            title: rule.title,
+            category: rule.category,
+            severity: rule.severity,
+            confidence: rule.baseConfidence,
+            filePath,
+            startLine: line,
+            endLine: getEndLine(node),
+            startColumn: getCol(node),
+            evidence: getEvidence(line),
+            explanation: `Call to ${cp}(...) deserializes untrusted input without safe loader restrictions.`,
+            remediationGuidance: rule.remediationGuidance,
+            repairEligible: rule.autoFixSupported,
+            detectionMethod: "ast_pattern"
+          });
+        }
+        if (node.type === "CallExpression") {
+          if (method === "createHash" && args[0]) {
+            const alg = extractStringLiteral(args[0])?.toLowerCase();
+            if (alg === "md5" || alg === "sha1") {
+              const rule = getSecurityRule("SEC-CRYPTO-001");
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, alg),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: `${rule.title} (${alg.toUpperCase()})`,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: rule.baseConfidence,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: `${alg.toUpperCase()} is cryptographically broken for collision resistance and unsuitable for security hashing.`,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_pattern"
+              });
+            }
+          } else if (method === "createCipheriv" && args[0]) {
+            const alg = extractStringLiteral(args[0])?.toLowerCase() || "";
+            const staticIv = args[2] ? extractStringLiteral(args[2]) : null;
+            if (alg.includes("ecb") || alg.includes("rc4") || alg.includes("des") || staticIv !== null) {
+              const rule = getSecurityRule("SEC-CRYPTO-001");
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, "cipher"),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: `${rule.title} (${staticIv !== null ? "Static IV" : alg})`,
+                category: rule.category,
+                severity: "high",
+                confidence: 0.91,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: staticIv !== null ? "Hardcoded static IV reused across encryptions leaks plaintext patterns." : `Weak cipher mode/algorithm "${alg}" used in createCipheriv().`,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_pattern"
+              });
+            }
+          } else if (cp === "Math.random") {
+            const enclosingNames = [
+              scope.name,
+              ...ancestors.filter((a) => a.type === "VariableDeclarator").map((a) => a["id"]?.["name"] || "")
+            ].join(" ");
+            if (SECURITY_TOKEN_NAME_RE.test(enclosingNames)) {
+              const rule = getSecurityRule("SEC-CRYPTO-001");
+              pushFinding({
+                findingId: makeFindingId(rule.ruleId, filePath, line, "Math.random"),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "security",
+                title: `${rule.title} (Math.random in security context)`,
+                category: rule.category,
+                severity: "high",
+                confidence: 0.86,
+                filePath,
+                startLine: line,
+                endLine: getEndLine(node),
+                startColumn: getCol(node),
+                evidence: getEvidence(line),
+                explanation: `Math.random() is predictable PRNG output and unsafe inside security context "${enclosingNames.trim()}".`,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: rule.autoFixSupported,
+                detectionMethod: "ast_pattern"
+              });
+            }
+          }
+        }
+        if (node.type === "CallExpression" && cp === "eval" && args.length >= 1 && extractStringLiteral(args[0]) === null || node.type === "NewExpression" && cp === "Function" || node.type === "CallExpression" && (cp === "setTimeout" || cp === "setInterval") && args[0] && exprUsesDynamicInterpolation(args[0], code)) {
+          const rule = getSecurityRule("SEC-EXEC-001");
+          pushFinding({
+            findingId: makeFindingId(rule.ruleId, filePath, line, cp),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "security",
+            title: rule.title,
+            category: rule.category,
+            severity: rule.severity,
+            confidence: rule.baseConfidence,
+            filePath,
+            startLine: line,
+            endLine: getEndLine(node),
+            startColumn: getCol(node),
+            evidence: getEvidence(line),
+            explanation: `Dynamic code evaluation via ${node.type === "NewExpression" ? "new Function()" : `${cp}()`} risks arbitrary code execution.`,
+            remediationGuidance: rule.remediationGuidance,
+            repairEligible: rule.autoFixSupported,
+            detectionMethod: "ast_pattern"
+          });
+        }
+        if (node.type === "CallExpression" && cp === "multer") {
+          const optArg = args[0];
+          const hasLimits = optArg && hasObjectPropTruthy(optArg, "limits");
+          const hasFilter = optArg && hasObjectPropTruthy(optArg, "fileFilter");
+          if (!optArg || !hasLimits || !hasFilter) {
+            const rule = getSecurityRule("SEC-UPLOAD-001");
+            pushFinding({
+              findingId: makeFindingId(rule.ruleId, filePath, line, "multer"),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "security",
+              title: rule.title,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine: getEndLine(node),
+              startColumn: getCol(node),
+              evidence: getEvidence(line),
+              explanation: `multer() configured without ${!hasLimits && !hasFilter ? "size limits and fileFilter" : !hasLimits ? "size limits" : "fileFilter"}.`,
+              remediationGuidance: rule.remediationGuidance,
+              repairEligible: rule.autoFixSupported,
+              detectionMethod: "ast_pattern"
+            });
+          }
+        }
+        if (node.type === "CallExpression" && /^(app|router)\.(post|put|patch|delete)$/.test(cp) && args.length === 2) {
+          const routePath = extractStringLiteral(args[0]);
+          const handler2 = args[1];
+          const handlerSrc = srcSlice(code, handler2);
+          if (routePath && !PUBLIC_EXPRESS_ROUTE_RE.test(routePath) && /\.(query|execute|save|create|update|delete|writeFile|unlink|rm)\b/.test(handlerSrc) && !/req\.(user|session|auth)|requireAuth|verifyToken|authenticate|authorization/i.test(handlerSrc)) {
+            const rule = getSecurityRule("SEC-AUTH-001");
+            pushFinding({
+              findingId: makeFindingId(rule.ruleId, filePath, line, routePath),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "security",
+              title: `${rule.title} (${cp} "${routePath}")`,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine: getEndLine(node),
+              startColumn: getCol(node),
+              evidence: getEvidence(line),
+              explanation: `Route "${routePath}" executes a state-changing database or filesystem operation without authentication middleware or session verification in the handler.`,
+              remediationGuidance: rule.remediationGuidance,
+              repairEligible: rule.autoFixSupported,
+              detectionMethod: "ast_pattern"
+            });
+          }
+        }
+      }
+    };
+    walkNodes(scope.node, scopeVisitor);
+  }
+}
+function scanPythonSecurityRules(entry) {
+  const code = entry.content || "";
+  const lines = code.split(/\r?\n/);
+  const findings = [];
+  const taintedVars = /* @__PURE__ */ new Map();
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const rawLine = lines[i];
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (/^def\s+[a-zA-Z0-9_]+\s*\(([^)]*)\)/.test(trimmed)) {
+      taintedVars.clear();
+      const paramStr = trimmed.match(/^def\s+[a-zA-Z0-9_]+\s*\(([^)]*)\)/)?.[1] || "";
+      for (const p of paramStr.split(",")) {
+        const cleanParam = p.split(":")[0].split("=")[0].trim();
+        if (cleanParam && cleanParam !== "self" && cleanParam !== "cls") {
+          taintedVars.set(cleanParam, {
+            line: lineNum,
+            expr: `param:${cleanParam}`,
+            safeForPath: false,
+            safeForSql: false
+          });
+        }
+      }
+      continue;
+    }
+    const assign = trimmed.match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$/);
+    if (assign) {
+      const lhs = assign[1];
+      const rhs = assign[2];
+      const isHttpSource = /\brequest\.(args|form|json|values|headers)\b/.test(rhs);
+      const safeBasename = /\bos\.path\.basename\s*\(/.test(rhs);
+      const safeInt = /\bint\s*\(/.test(rhs);
+      if (isHttpSource) {
+        taintedVars.set(lhs, { line: lineNum, expr: rhs.slice(0, 120), safeForPath: false, safeForSql: false });
+      } else {
+        for (const [tv, tState] of taintedVars.entries()) {
+          if (new RegExp(`\\b${tv}\\b`).test(rhs)) {
+            taintedVars.set(lhs, {
+              line: tState.line,
+              expr: rhs.slice(0, 120),
+              safeForPath: tState.safeForPath || safeBasename,
+              safeForSql: tState.safeForSql || safeInt
+            });
+            break;
+          }
+        }
+      }
+    }
+    if (/\.(execute|executemany)\s*\(/.test(trimmed)) {
+      const isParameterized = /execute(?:many)?\s*\(\s*r?(['"])[^'"]*(?:\?|%s)\1\s*,/.test(trimmed);
+      if (!isParameterized && (SQL_KEYWORD_RE.test(trimmed) || [...taintedVars.keys()].some((k) => new RegExp(`\\b${k}\\b`).test(trimmed)))) {
+        const dynamicSql = /f(['"])|\+|%|\.format\(/.test(trimmed) || lines.slice(Math.max(0, i - 5), i).some((prev) => /(f['"]|\+|\.format\()/.test(prev) && SQL_KEYWORD_RE.test(prev));
+        if (dynamicSql) {
+          const rule = getSecurityRule("SEC-SQLI-001");
+          findings.push({
+            findingId: makeFindingId(rule.ruleId, entry.path, lineNum, "py-sql"),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "security",
+            title: rule.title,
+            category: rule.category,
+            severity: rule.severity,
+            confidence: 0.94,
+            filePath: entry.path,
+            startLine: lineNum,
+            endLine: lineNum,
+            evidence: maskSecretForEvidence(rawLine),
+            explanation: "Python SQL execution uses non-parameterized interpolated or concatenated query strings.",
+            remediationGuidance: rule.remediationGuidance,
+            repairEligible: rule.autoFixSupported,
+            detectionMethod: "deterministic_pattern"
+          });
+        }
+      }
+    }
+    if (/subprocess\.(?:run|Popen|call|check_output)\s*\(/.test(trimmed) && /shell\s*=\s*True/.test(trimmed) || /\bos\.system\s*\(/.test(trimmed)) {
+      const rule = getSecurityRule("SEC-CMD-001");
+      findings.push({
+        findingId: makeFindingId(rule.ruleId, entry.path, lineNum, "py-cmd"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "security",
+        title: rule.title,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath: entry.path,
+        startLine: lineNum,
+        endLine: lineNum,
+        evidence: maskSecretForEvidence(rawLine),
+        explanation: "Python subprocess/system executes commands through an OS shell.",
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: rule.autoFixSupported,
+        detectionMethod: "deterministic_pattern"
+      });
+    }
+    if (/\bpickle\.(?:loads|load)\s*\(/.test(trimmed) || /\byaml\.load\s*\(/.test(trimmed) && !/SafeLoader/.test(trimmed)) {
+      const rule = getSecurityRule("SEC-DESER-001");
+      findings.push({
+        findingId: makeFindingId(rule.ruleId, entry.path, lineNum, "py-deser"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "security",
+        title: rule.title,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath: entry.path,
+        startLine: lineNum,
+        endLine: lineNum,
+        evidence: maskSecretForEvidence(rawLine),
+        explanation: "Unsafe deserialization call in Python can execute arbitrary code on untrusted input.",
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: rule.autoFixSupported,
+        detectionMethod: "deterministic_pattern"
+      });
+    }
+    if (/\bhashlib\.(md5|sha1)\s*\(/.test(trimmed)) {
+      const rule = getSecurityRule("SEC-CRYPTO-001");
+      findings.push({
+        findingId: makeFindingId(rule.ruleId, entry.path, lineNum, "py-crypto"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "security",
+        title: rule.title,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath: entry.path,
+        startLine: lineNum,
+        endLine: lineNum,
+        evidence: maskSecretForEvidence(rawLine),
+        explanation: "MD5/SHA-1 hash algorithm used instead of SHA-256 or password KDF.",
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: rule.autoFixSupported,
+        detectionMethod: "deterministic_pattern"
+      });
+    }
+    if (/\brequests\.\w+\([^)]*verify\s*=\s*False/.test(trimmed)) {
+      const rule = getSecurityRule("SEC-TLS-001");
+      findings.push({
+        findingId: makeFindingId(rule.ruleId, filePathSafe(entry.path), lineNum, "py-tls"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "security",
+        title: rule.title,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath: entry.path,
+        startLine: lineNum,
+        endLine: lineNum,
+        evidence: maskSecretForEvidence(rawLine),
+        explanation: "HTTP request disables TLS certificate verification via verify=False.",
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: rule.autoFixSupported,
+        detectionMethod: "deterministic_pattern"
+      });
+    }
+  }
+  return findings;
+}
+function filePathSafe(p) {
+  return p;
+}
+function runTaintAndAstSecurityAnalysis(params) {
+  const ctx = {
+    intelligence: params.intelligence,
+    filesByPath: params.filesByPath,
+    parsedAsts: /* @__PURE__ */ new Map(),
+    functionSummaries: /* @__PURE__ */ new Map()
+  };
+  for (const parsed of params.intelligence.parsedFiles) {
+    if (params.signal?.aborted) {
+      return { findings: [], unresolvedFlows: [], filesAnalyzed: 0, cancelled: true };
+    }
+    if (parsed.language !== "typescript" && parsed.language !== "tsx" && parsed.language !== "javascript" && parsed.language !== "jsx") {
+      continue;
+    }
+    const entry = params.filesByPath.get(parsed.filePath);
+    if (!entry || entry.skipped || typeof entry.content !== "string") continue;
+    const { program } = parseRawAstProgram(parsed.language, entry.content, entry.path);
+    if (program) {
+      ctx.parsedAsts.set(parsed.filePath, program);
+    }
+  }
+  buildFunctionSummaries(ctx);
+  const findings = [];
+  const unresolvedFlows = [];
+  let filesAnalyzed = 0;
+  for (const parsed of params.intelligence.parsedFiles) {
+    if (params.signal?.aborted) {
+      return { findings, unresolvedFlows, filesAnalyzed, cancelled: true };
+    }
+    const entry = params.filesByPath.get(parsed.filePath);
+    if (!entry || entry.skipped || typeof entry.content !== "string") continue;
+    if (parsed.language === "python") {
+      filesAnalyzed += 1;
+      findings.push(...scanPythonSecurityRules(entry));
+      continue;
+    }
+    const program = ctx.parsedAsts.get(parsed.filePath);
+    if (!program) continue;
+    filesAnalyzed += 1;
+    analyzeAstFileSecurity(parsed.filePath, program, entry, ctx, findings, unresolvedFlows);
+  }
+  return { findings, unresolvedFlows, filesAnalyzed, cancelled: false };
+}
+var SKIP_KEYS, SQL_KEYWORD_RE, SQL_PARAMETER_PLACEHOLDER_RE, SQL_SINK_METHODS, FS_SINK_METHODS, TAINT_ROOT_BASES, SECURITY_TOKEN_NAME_RE, PUBLIC_EXPRESS_ROUTE_RE;
+var init_taintAnalyzer = __esm({
+  "server/agents/security/taintAnalyzer.ts"() {
+    init_intelligence();
+    init_secretScanner();
+    init_rules();
+    SKIP_KEYS = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments", "innerComments"]);
+    SQL_KEYWORD_RE = /\b(SELECT\s+.+\s+FROM|INSERT\s+INTO|UPDATE\s+.+\s+SET|DELETE\s+FROM|UNION\s+SELECT|DROP\s+TABLE|WHERE\s+)/i;
+    SQL_PARAMETER_PLACEHOLDER_RE = /(\?|\$\d+|@\w+|:\w+|%s)/;
+    SQL_SINK_METHODS = /* @__PURE__ */ new Set([
+      "query",
+      "execute",
+      "executeQuery",
+      "raw",
+      "$queryRawUnsafe",
+      "$executeRawUnsafe",
+      "all",
+      "get",
+      "run",
+      "prepare"
+    ]);
+    FS_SINK_METHODS = /* @__PURE__ */ new Set([
+      "readFile",
+      "readFileSync",
+      "writeFile",
+      "writeFileSync",
+      "createReadStream",
+      "createWriteStream",
+      "unlink",
+      "unlinkSync",
+      "rm",
+      "rmSync",
+      "readdir",
+      "readdirSync",
+      "sendFile",
+      "download",
+      "open"
+    ]);
+    TAINT_ROOT_BASES = /* @__PURE__ */ new Set([
+      "req.query",
+      "req.params",
+      "req.body",
+      "req.headers",
+      "req.cookies",
+      "request.args",
+      "request.form",
+      "request.json",
+      "ctx.query",
+      "ctx.params",
+      "ctx.request.body",
+      "window.location",
+      "document.location",
+      "location.search",
+      "location.hash",
+      "process.argv"
+    ]);
+    SECURITY_TOKEN_NAME_RE = /(token|secret|session|csrf|auth|salt|nonce|otp|password|apikey|api_key|key)/i;
+    PUBLIC_EXPRESS_ROUTE_RE = /\/(health|status|ping|login|signin|signup|register|guest|auth|oauth|callback|webhook|verify-email|forgot-password|reset-password)\b/i;
+  }
+});
+
+// server/agents/security/types.ts
+var init_types2 = __esm({
+  "server/agents/security/types.ts"() {
+  }
+});
+
+// server/agents/security/index.ts
+function deduplicateAndPrioritizeFindings(rawFindings) {
+  const sqliConfirmedLines = new Set(
+    rawFindings.filter((f) => f.ruleId === "SEC-SQLI-001").map((f) => `${f.filePath}::${f.startLine}`)
+  );
+  const uniqueMap = /* @__PURE__ */ new Map();
+  for (const finding of rawFindings) {
+    if (finding.ruleId === "SEC-SQLI-002" && sqliConfirmedLines.has(`${finding.filePath}::${finding.startLine}`)) {
+      continue;
+    }
+    const dedupKey = `${finding.ruleId}::${finding.filePath}::${finding.startLine}`;
+    const existing = uniqueMap.get(dedupKey);
+    if (!existing) {
+      uniqueMap.set(dedupKey, finding);
+      continue;
+    }
+    const sevDiff = SEVERITY_ORDER[finding.severity] - SEVERITY_ORDER[existing.severity];
+    if (sevDiff < 0 || sevDiff === 0 && finding.confidence > existing.confidence || sevDiff === 0 && !existing.sourceSinkTrace && Boolean(finding.sourceSinkTrace)) {
+      uniqueMap.set(dedupKey, finding);
+    }
+  }
+  return Array.from(uniqueMap.values()).sort((a, b) => {
+    const s = SEVERITY_ORDER[a.severity] - SEVERITY_ORDER[b.severity];
+    if (s !== 0) return s;
+    const fCmp = a.filePath.localeCompare(b.filePath);
+    if (fCmp !== 0) return fCmp;
+    return a.startLine - b.startLine || a.ruleId.localeCompare(b.ruleId);
+  });
+}
+function deduplicateUnresolvedFlows(flows) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const flow of flows) {
+    const k = `${flow.source.filePath}:${flow.source.line}->${flow.sink.filePath}:${flow.sink.line}:${flow.sink.symbol || ""}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(flow);
+  }
+  return out;
+}
+function redactFindingText(finding) {
+  return {
+    ...finding,
+    evidence: redactSecretsInText(finding.evidence).text,
+    explanation: redactSecretsInText(finding.explanation).text
+  };
+}
+function analyzeSecurityWithIntelligence(params) {
+  const startedAt = Date.now();
+  const warnings = [...params.intelligence.repository.warnings];
+  const filesByPath = /* @__PURE__ */ new Map();
+  for (const entry of params.intelligence.files) {
+    const suppliedContent = typeof entry.content === "string" ? entry.content : params.rawContentsByPath?.get(entry.path);
+    filesByPath.set(entry.path, {
+      ...entry,
+      ...typeof suppliedContent === "string" ? { content: suppliedContent } : {}
+    });
+  }
+  if (params.signal?.aborted) {
+    return buildCancelledReport(startedAt, warnings);
+  }
+  const secretFindings = [];
+  let filesScannedForSecrets = 0;
+  for (const entry of filesByPath.values()) {
+    if (params.signal?.aborted) {
+      return buildCancelledReport(startedAt, warnings);
+    }
+    if (entry.skipped || typeof entry.content !== "string") continue;
+    filesScannedForSecrets += 1;
+    secretFindings.push(
+      ...scanEntryForSecrets(entry, {
+        includeDocumentationAndFixtures: params.includeDocumentationAndFixtures
+      })
+    );
+  }
+  const taintResult = runTaintAndAstSecurityAnalysis({
+    intelligence: params.intelligence,
+    filesByPath,
+    signal: params.signal
+  });
+  if (taintResult.cancelled) {
+    return buildCancelledReport(startedAt, warnings);
+  }
+  const combined = deduplicateAndPrioritizeFindings([
+    ...secretFindings,
+    ...taintResult.findings
+  ]).map(redactFindingText);
+  const unresolvedFlows = deduplicateUnresolvedFlows(taintResult.unresolvedFlows);
+  const bySeverity = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0
+  };
+  const byCategory = {};
+  let confirmedFlows = 0;
+  let potentialFlows = 0;
+  for (const f of combined) {
+    bySeverity[f.severity] += 1;
+    byCategory[f.category] = (byCategory[f.category] || 0) + 1;
+    if (f.sourceSinkTrace?.status === "confirmed_flow") confirmedFlows += 1;
+    else if (f.sourceSinkTrace?.status === "potential_flow") potentialFlows += 1;
+  }
+  const filesSkippedOrFailed = params.intelligence.metrics.failedFiles + params.intelligence.metrics.binaryFilesSkipped + params.intelligence.metrics.oversizedFilesSkipped + params.intelligence.metrics.unreadableFiles;
+  if (params.intelligence.metrics.failedFiles > 0) {
+    warnings.push(
+      `${params.intelligence.metrics.failedFiles} file(s) had syntax errors; partial AST analysis was applied where recoverable.`
+    );
+  }
+  const metrics = {
+    totalFindings: combined.length,
+    bySeverity,
+    byCategory,
+    confirmedFlows,
+    potentialFlows,
+    unresolvedFlows: unresolvedFlows.length,
+    durationMs: Math.max(0, Date.now() - startedAt)
+  };
+  return {
+    agentId: "security",
+    engineVersion: SECURITY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: params.intelligence.metrics.failedFiles > 0 ? "partial" : "completed",
+    findings: combined,
+    unresolvedFlows,
+    rulesEvaluated: SECURITY_RULES.length,
+    filesAnalyzed: Math.max(filesScannedForSecrets, taintResult.filesAnalyzed),
+    filesSkippedOrFailed,
+    warnings,
+    metrics
+  };
+}
+function buildCancelledReport(startedAt, warnings) {
+  return {
+    agentId: "security",
+    engineVersion: SECURITY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: "cancelled",
+    findings: [],
+    unresolvedFlows: [],
+    rulesEvaluated: SECURITY_RULES.length,
+    filesAnalyzed: 0,
+    filesSkippedOrFailed: 0,
+    warnings: [...warnings, "Security analysis cancelled before completion."],
+    metrics: {
+      totalFindings: 0,
+      bySeverity: { critical: 0, high: 0, medium: 0, low: 0 },
+      byCategory: {},
+      confirmedFlows: 0,
+      potentialFlows: 0,
+      unresolvedFlows: 0,
+      durationMs: Math.max(0, Date.now() - startedAt)
+    }
+  };
+}
+async function analyzeSecurity(options) {
+  if (options.intelligence) {
+    const rawMap = /* @__PURE__ */ new Map();
+    if (options.files) {
+      for (const f of options.files) {
+        if (typeof f.path === "string" && typeof f.content === "string") {
+          rawMap.set(f.path.trim().replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+        }
+      }
+    }
+    const security2 = analyzeSecurityWithIntelligence({
+      intelligence: options.intelligence,
+      rawContentsByPath: rawMap,
+      signal: options.signal,
+      includeDocumentationAndFixtures: options.includeDocumentationAndFixtures
+    });
+    return { intelligence: options.intelligence, security: security2 };
+  }
+  if (options.rootDir) {
+    const intelligence2 = await analyzeRepositoryDirectory(options.rootDir, {
+      rootLabel: options.rootLabel,
+      includeContentInInventory: true
+    });
+    const security2 = analyzeSecurityWithIntelligence({
+      intelligence: intelligence2,
+      signal: options.signal,
+      includeDocumentationAndFixtures: options.includeDocumentationAndFixtures
+    });
+    return { intelligence: intelligence2, security: security2 };
+  }
+  const intelligence = analyzeWorkspaceFiles(options.files || [], {
+    rootLabel: options.rootLabel || "workspace",
+    includeContentInInventory: true
+  });
+  const security = analyzeSecurityWithIntelligence({
+    intelligence,
+    signal: options.signal,
+    includeDocumentationAndFixtures: options.includeDocumentationAndFixtures
+  });
+  return { intelligence, security };
+}
+var SEVERITY_ORDER;
+var init_security = __esm({
+  "server/agents/security/index.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_rules();
+    init_secretScanner();
+    init_taintAnalyzer();
+    init_types2();
+    init_rules();
+    init_secretScanner();
+    SEVERITY_ORDER = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3
+    };
+  }
+});
+
+// server/agents/performance/complexityAnalyzer.ts
+function astSlice(code, node) {
+  if (!node || typeof node !== "object") return "";
+  const n = node;
+  if (typeof n.start === "number" && typeof n.end === "number" && n.end >= n.start) {
+    return code.slice(n.start, n.end).trim();
+  }
+  return "";
+}
+function getNodeLine(node) {
+  return Number(node.loc?.start?.line) || 1;
+}
+function getNodeCol(node) {
+  return (Number(node.loc?.start?.column) || 0) + 1;
+}
+function getNodeEndLine(node) {
+  return Number(node.loc?.end?.line) || getNodeLine(node);
+}
+function isArrayIterationCall(node) {
+  if (node.type !== "CallExpression") return false;
+  const callee = node["callee"];
+  if (!callee || callee.type !== "MemberExpression" && callee.type !== "OptionalMemberExpression") {
+    return false;
+  }
+  const prop = callee["property"];
+  const mName = prop?.type === "Identifier" ? String(prop["name"]) : "";
+  if (!ARRAY_ITER_METHODS.has(mName)) return false;
+  const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+  if (args.length === 0) return false;
+  const cb = args[0];
+  return cb.type === "ArrowFunctionExpression" || cb.type === "FunctionExpression";
+}
+function getArrayIterTarget(node, code) {
+  const callee = node["callee"];
+  const obj = callee?.["object"];
+  if (!obj) return { target: null, fixedSmall: false };
+  if (obj.type === "ArrayExpression") {
+    const elems = Array.isArray(obj["elements"]) ? obj["elements"] : [];
+    return { target: "[literal]", fixedSmall: elems.length <= MAX_SMALL_FIXED_BOUND };
+  }
+  if (obj.type === "CallExpression") {
+    const objSrc = astSlice(code, obj);
+    const sliceMatch = objSrc.match(/\.slice\s*\(\s*0\s*,\s*(\d+)\s*\)$/);
+    if (sliceMatch && Number(sliceMatch[1]) <= MAX_SMALL_FIXED_BOUND) {
+      return { target: objSrc, fixedSmall: true };
+    }
+  }
+  return { target: astSlice(code, obj).slice(0, 80) || null, fixedSmall: false };
+}
+function evaluateLoopNode(node, code) {
+  const nodeSrc = astSlice(code, node);
+  const hasHalvingStep = /\/=\s*2\b|>>=\s*1\b|>>>=\s*1\b|Math\.(?:floor|trunc|ceil)\s*\([^;\n]+\/\s*2\s*\)|\(\s*\w+\s*\+\s*\w+\s*\)\s*>>>?\s*1\b/.test(
+    nodeSrc
+  );
+  if (node.type === "ForStatement") {
+    let loopVar = null;
+    let initStart = 0;
+    const init = node["init"];
+    if (init?.type === "VariableDeclaration" && Array.isArray(init["declarations"])) {
+      const d0 = init["declarations"][0];
+      if (d0) {
+        const d0Id = d0["id"];
+        const d0Init = d0["init"];
+        if (d0Id?.type === "Identifier") {
+          loopVar = String(d0Id["name"]);
+        }
+        if (d0Init?.type === "NumericLiteral") {
+          initStart = Number(d0Init["value"]);
+        }
+      }
+    }
+    const test = node["test"];
+    let isFixedSmallBound = false;
+    let targetCollection = null;
+    if (test?.type === "BinaryExpression") {
+      const right = test["right"];
+      if (right?.type === "NumericLiteral") {
+        const limit = Number(right["value"]);
+        if (Number.isFinite(limit) && limit - initStart <= MAX_SMALL_FIXED_BOUND && limit >= initStart) {
+          isFixedSmallBound = true;
+        }
+      } else {
+        targetCollection = astSlice(code, right).replace(/\.length$/, "").slice(0, 80) || null;
+      }
+    }
+    return { isFixedSmallBound, targetCollection, hasHalvingStep, loopVar };
+  }
+  if (node.type === "ForOfStatement" || node.type === "ForInStatement") {
+    const right = node["right"];
+    let loopVar = null;
+    const left = node["left"];
+    if (left?.type === "VariableDeclaration" && Array.isArray(left["declarations"])) {
+      const d0 = left["declarations"][0];
+      const d0Id = d0?.["id"];
+      if (d0Id?.type === "Identifier") {
+        loopVar = String(d0Id["name"]);
+      }
+    }
+    if (right?.type === "ArrayExpression") {
+      const elems = Array.isArray(right["elements"]) ? right["elements"] : [];
+      return {
+        isFixedSmallBound: elems.length <= MAX_SMALL_FIXED_BOUND,
+        targetCollection: "[literal]",
+        hasHalvingStep,
+        loopVar
+      };
+    }
+    const targetSrc = astSlice(code, right);
+    const sliceMatch = targetSrc.match(/\.slice\s*\(\s*0\s*,\s*(\d+)\s*\)$/);
+    return {
+      isFixedSmallBound: Boolean(sliceMatch && Number(sliceMatch[1]) <= MAX_SMALL_FIXED_BOUND),
+      targetCollection: targetSrc.slice(0, 80) || null,
+      hasHalvingStep,
+      loopVar
+    };
+  }
+  if (node.type === "CallExpression") {
+    const { target, fixedSmall } = getArrayIterTarget(node, code);
+    return { isFixedSmallBound: fixedSmall, targetCollection: target, hasHalvingStep: false, loopVar: null };
+  }
+  return { isFixedSmallBound: false, targetCollection: null, hasHalvingStep, loopVar: null };
+}
+function extractAllFunctionScopes(program) {
+  const out = [];
+  const fnNames = /* @__PURE__ */ new WeakMap();
+  const seen = /* @__PURE__ */ new Set();
+  function walk(node, parent, className) {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    const n = node;
+    let nextClass = className;
+    if (n.type === "VariableDeclarator") {
+      const id = n["id"];
+      const init = n["init"];
+      if (id?.type === "Identifier" && typeof id["name"] === "string" && init && (init.type === "ArrowFunctionExpression" || init.type === "FunctionExpression")) {
+        fnNames.set(init, id["name"]);
+      }
+    }
+    if (n.type === "ClassDeclaration" || n.type === "ClassExpression") {
+      const id = n["id"];
+      nextClass = id?.type === "Identifier" ? String(id["name"]) : "Class";
+    }
+    if (n.type === "FunctionDeclaration" || n.type === "ArrowFunctionExpression" || n.type === "FunctionExpression" || n.type === "ClassMethod") {
+      let name = "anonymous";
+      if (n.type === "FunctionDeclaration") {
+        const id = n["id"];
+        name = id?.type === "Identifier" ? String(id["name"]) : parent?.type === "ExportDefaultDeclaration" ? "default" : "anonymous";
+      } else if (n.type === "ClassMethod") {
+        const key = n["key"];
+        const mName = key?.type === "Identifier" ? String(key["name"]) : "method";
+        name = className ? `${className}.${mName}` : mName;
+      } else {
+        name = fnNames.get(n) || (parent?.type === "ExportDefaultDeclaration" ? "default" : "anonymous");
+      }
+      const isIterCallback = parent && parent.type === "CallExpression" && isArrayIterationCall(parent);
+      if (!isIterCallback) {
+        out.push({
+          name,
+          startLine: getNodeLine(n),
+          endLine: getNodeEndLine(n),
+          node: n
+        });
+      }
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS2.has(k) || !v) continue;
+      if (Array.isArray(v)) {
+        for (const ch of v) walk(ch, n, nextClass);
+      } else if (typeof v === "object") {
+        walk(v, n, nextClass);
+      }
+    }
+  }
+  walk(program, null, null);
+  return out;
+}
+function analyzeFunctionAstComplexity(fnName, fnNode, code) {
+  const loops = [];
+  const seen = /* @__PURE__ */ new Set();
+  let topLevelSequentialLoops = 0;
+  let maxDepth = 0;
+  let maxNonFixedDepth = 0;
+  let allFixed = true;
+  let hasAnyLoop = false;
+  let hasHalvingStep = false;
+  let recursiveCalls = 0;
+  let hasConditionalEarlyReturn = false;
+  let sawConditionalBeforeRec = false;
+  const bareFnName = fnName.includes(".") ? fnName.split(".").pop() : fnName;
+  function walk(node, loopDepth, nonFixedDepth, afterGuard) {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    const n = node;
+    if (n !== fnNode && (n.type === "FunctionDeclaration" || n.type === "ClassDeclaration")) {
+      return;
+    }
+    let nextAfterGuard = afterGuard;
+    if (n.type === "IfStatement") {
+      const consequent = astSlice(code, n["consequent"]);
+      if (/\b(return|throw|break)\b/.test(consequent) && (!bareFnName || !consequent.includes(`${bareFnName}(`))) {
+        hasConditionalEarlyReturn = true;
+        nextAfterGuard = true;
+      }
+    } else if (n.type === "ConditionalExpression") {
+      const testClean = astSlice(code, n);
+      if (testClean.includes("?")) {
+        hasConditionalEarlyReturn = true;
+        nextAfterGuard = true;
+      }
+    }
+    if (n.type === "CallExpression" && bareFnName && bareFnName !== "anonymous" && bareFnName !== "default") {
+      const callee = n["callee"];
+      const directSelf = callee?.type === "Identifier" && String(callee["name"]) === bareFnName;
+      const methodSelf = fnName.includes(".") && callee?.type === "MemberExpression" && callee["object"]?.type === "ThisExpression" && callee["property"]?.["name"] === bareFnName;
+      if (directSelf || methodSelf) {
+        recursiveCalls += 1;
+        if (nextAfterGuard) sawConditionalBeforeRec = true;
+      }
+    }
+    const isLoop = n.type === "ForStatement" || n.type === "ForInStatement" || n.type === "ForOfStatement" || n.type === "WhileStatement" || n.type === "DoWhileStatement" || isArrayIterationCall(n);
+    let nextLoopDepth = loopDepth;
+    let nextNonFixedDepth = nonFixedDepth;
+    if (isLoop) {
+      hasAnyLoop = true;
+      const meta = evaluateLoopNode(n, code);
+      if (meta.hasHalvingStep) hasHalvingStep = true;
+      if (!meta.isFixedSmallBound) allFixed = false;
+      nextLoopDepth = loopDepth + 1;
+      nextNonFixedDepth = meta.isFixedSmallBound ? nonFixedDepth : nonFixedDepth + 1;
+      if (loopDepth === 0 && !meta.isFixedSmallBound) {
+        topLevelSequentialLoops += 1;
+      }
+      if (nextLoopDepth > maxDepth) maxDepth = nextLoopDepth;
+      if (nextNonFixedDepth > maxNonFixedDepth) maxNonFixedDepth = nextNonFixedDepth;
+      loops.push({
+        node: n,
+        line: getNodeLine(n),
+        column: getNodeCol(n),
+        endLine: getNodeEndLine(n),
+        depth: nextLoopDepth,
+        nonFixedDepth: nextNonFixedDepth,
+        isFixedSmallBound: meta.isFixedSmallBound,
+        targetCollection: meta.targetCollection,
+        hasHalvingStep: meta.hasHalvingStep,
+        loopVar: meta.loopVar
+      });
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS2.has(k) || !v) continue;
+      if (Array.isArray(v)) {
+        for (const ch of v) walk(ch, nextLoopDepth, nextNonFixedDepth, nextAfterGuard);
+      } else if (typeof v === "object") {
+        walk(v, nextLoopDepth, nextNonFixedDepth, nextAfterGuard);
+      }
+    }
+  }
+  walk(fnNode, 0, 0, false);
+  const recursive = recursiveCalls > 0;
+  const hasIdentifiableBaseCase = recursive && (hasConditionalEarlyReturn || sawConditionalBeforeRec);
+  let bigO = "O(1)";
+  let certainty = "confirmed_structural";
+  let details = "Constant-time statement structure with no loops or recursion.";
+  if (recursive) {
+    if (recursiveCalls >= 2) {
+      bigO = "O(2^n)";
+      certainty = "potential";
+      details = `${recursiveCalls} recursive self-calls without memoization indicate potential exponential branching.`;
+    } else if (!hasIdentifiableBaseCase) {
+      bigO = "Unknown (unbounded recursion)";
+      certainty = "unknown";
+      details = "Recursive call found without a clear base-case early return guard.";
+    } else if (maxNonFixedDepth >= 1) {
+      bigO = "O(n^2)";
+      certainty = "estimated";
+      details = "Linear recursion combined with an inner loop.";
+    } else {
+      bigO = "O(n)";
+      certainty = "estimated";
+      details = "Single recursive step with an identifiable early termination guard.";
+    }
+  } else if (!hasAnyLoop) {
+    bigO = "O(1)";
+    certainty = "confirmed_structural";
+  } else if (allFixed) {
+    bigO = "O(1)";
+    certainty = "confirmed_structural";
+    details = `Fixed constant-bounded loop(s) (depth ${maxDepth}, <= ${MAX_SMALL_FIXED_BOUND} iterations).`;
+  } else if (maxNonFixedDepth >= 3) {
+    bigO = `O(n^${maxNonFixedDepth})`;
+    certainty = "potential";
+    details = `${maxNonFixedDepth} levels of nested non-constant iteration detected.`;
+  } else if (maxNonFixedDepth === 2) {
+    bigO = "O(n^2)";
+    certainty = "potential";
+    details = "Two levels of nested dynamic iteration detected.";
+  } else if (hasHalvingStep && maxNonFixedDepth === 1) {
+    bigO = "O(log n)";
+    certainty = "estimated";
+    details = "Single loop reduces index/search interval by half per iteration.";
+  } else {
+    bigO = "O(n)";
+    certainty = topLevelSequentialLoops > 1 ? "estimated" : "confirmed_structural";
+    details = topLevelSequentialLoops > 1 ? `${topLevelSequentialLoops} sequential linear loops at depth 1.` : "Single linear iteration over input.";
+  }
+  return {
+    loops,
+    complexity: {
+      bigO,
+      certainty,
+      loopDepth: maxDepth,
+      fixedBoundOnly: hasAnyLoop && allFixed,
+      sequentialLoops: topLevelSequentialLoops,
+      hasHalvingStep,
+      recursive,
+      recursiveBranchingFactor: recursiveCalls,
+      hasIdentifiableBaseCase,
+      details
+    }
+  };
+}
+function profileFileComplexities(filePath, program, code) {
+  const scopes = extractAllFunctionScopes(program);
+  const functions = [];
+  const profiles = [];
+  for (const sc of scopes) {
+    const { loops, complexity } = analyzeFunctionAstComplexity(sc.name, sc.node, code);
+    functions.push({
+      name: sc.name,
+      startLine: sc.startLine,
+      endLine: sc.endLine,
+      node: sc.node,
+      loops,
+      complexity
+    });
+    profiles.push({
+      filePath,
+      functionName: sc.name,
+      startLine: sc.startLine,
+      endLine: sc.endLine,
+      complexity
+    });
+  }
+  return { functions, profiles };
+}
+var SKIP_KEYS2, ARRAY_ITER_METHODS, MAX_SMALL_FIXED_BOUND;
+var init_complexityAnalyzer = __esm({
+  "server/agents/performance/complexityAnalyzer.ts"() {
+    SKIP_KEYS2 = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments", "innerComments"]);
+    ARRAY_ITER_METHODS = /* @__PURE__ */ new Set(["forEach", "map", "filter", "reduce", "some", "every", "find", "flatMap"]);
+    MAX_SMALL_FIXED_BOUND = 20;
+  }
+});
+
+// server/agents/performance/rules.ts
+function getPerformanceRule(ruleId) {
+  const r = PERFORMANCE_RULES_BY_ID.get(ruleId);
+  if (!r) throw new Error(`Unknown performance rule ID: ${ruleId}`);
+  return r;
+}
+var PERFORMANCE_ENGINE_VERSION, PERFORMANCE_RULES, PERFORMANCE_RULES_BY_ID;
+var init_rules2 = __esm({
+  "server/agents/performance/rules.ts"() {
+    PERFORMANCE_ENGINE_VERSION = "2026.12-perf-v3";
+    PERFORMANCE_RULES = [
+      {
+        ruleId: "PERF-COMPLEXITY-001",
+        version: "3.0.0",
+        title: "Unbounded nested loop with super-linear time complexity",
+        category: "complexity",
+        description: "Nested loops over dynamic collections or non-fixed bounds exhibit quadratic O(n^2) or cubic O(n^3)+ structural scaling.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "medium",
+        detectionMethod: "ast_complexity",
+        requiredEvidence: "AST nesting depth >= 2 excluding small constant bounds (<= 20 iterations).",
+        baseConfidence: 0.87,
+        explanation: "Each outer iteration executes an inner collection traversal, multiplying execution time quadratically or cubically with input size.",
+        remediationGuidance: "Index the inner dataset into a Map or Set before iterating so lookups execute in O(1) amortized time.",
+        repairEligible: true,
+        repairRisk: "medium",
+        suggestedTransformation: "Pre-index inner lookup keys into a Map/Set prior to the outer loop."
+      },
+      {
+        ruleId: "PERF-COMPLEXITY-002",
+        version: "3.0.0",
+        title: "Multiple sequential linear passes over identical collection",
+        category: "complexity",
+        description: "Chained or consecutive array passes (e.g. .filter(...).map(...).filter(...) or repeated loops over the same identifier) allocate intermediate arrays and traverse elements multiple times.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "low",
+        detectionMethod: "ast_complexity",
+        requiredEvidence: "Three or more chained array iterations or >= 3 sequential loops iterating the same target identifier.",
+        baseConfidence: 0.78,
+        explanation: "Multiple passes allocate transient intermediate arrays and increase GC pressure on large lists.",
+        remediationGuidance: "Consolidate sequential transformations/aggregations into a single for...of or reduce pass when readability permits.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Fuse consecutive loops/chained .filter/.map passes over the same array."
+      },
+      {
+        ruleId: "PERF-RECURSION-001",
+        version: "3.0.0",
+        title: "Exponential branching recursion or missing identifiable base case",
+        category: "recursion",
+        description: "Function either invokes itself in two or more un-memoized recursive branches (potential O(2^n)) or lacks an identifiable early termination guard.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_complexity",
+        requiredEvidence: "AST function body calling itself >= 2 times without memoization, or recursive call with no early conditional return/throw.",
+        baseConfidence: 0.89,
+        explanation: "Exponential recursion recalculates overlapping subproblems repeatedly, while missing base conditions risk stack overflow.",
+        remediationGuidance: "Add explicit memoization (Map cache) or convert recursive traversal into an iterative dynamic programming loop with clear termination.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Convert multi-branch recursion to memoized DP or iterative state loop."
+      },
+      {
+        ruleId: "PERF-LOOP-001",
+        version: "3.0.0",
+        title: "Repeated linear collection search inside loop",
+        category: "loop_inefficiency",
+        description: "Array linear scan (.find, .includes, .indexOf, .some, .filter) executes inside an enclosing loop, creating O(n * m) lookup overhead.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "medium",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "AST call to linear search method inside a non-constant loop body.",
+        baseConfidence: 0.9,
+        explanation: "Linear scans inside loops scan the target array from index 0 on every iteration instead of O(1) hash lookup.",
+        remediationGuidance: "Build a Set (for .includes/.some) or Map (for .find/.filter by key) once before entering the loop.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Hoist target array into Set/Map outside the enclosing loop."
+      },
+      {
+        ruleId: "PERF-LOOP-002",
+        version: "3.0.0",
+        title: "Repeated sorting inside loop iteration",
+        category: "loop_inefficiency",
+        description: "Invoking Array.prototype.sort() or Python sorted() inside an enclosing loop adds O(m log m) overhead per outer element.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Call to .sort() inside an enclosing loop without small constant bound.",
+        baseConfidence: 0.92,
+        explanation: "Sorting inside a loop repeatedly re-orders collections; invariant data should be sorted once before iterating.",
+        remediationGuidance: "Hoist invariant sorting before the loop or maintain a pre-sorted/heap structure outside the iteration.",
+        repairEligible: false,
+        repairRisk: "high",
+        suggestedTransformation: "Hoist invariant sort operation before the outer loop."
+      },
+      {
+        ruleId: "PERF-DB-001",
+        version: "3.0.0",
+        title: "Database query executed inside loop or repeated identically",
+        category: "n_plus_one",
+        description: "A database query/ORM call is executed per loop iteration (potential N+1 query pattern) or an identical query repeats sequentially.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_call_graph",
+        requiredEvidence: "Database method call inside loop AST (directly or via resolved cross-file helper) or duplicate query calls in one scope.",
+        baseConfidence: 0.91,
+        explanation: "Issuing N separate database round trips linearly inflates tail latency and connection-pool saturation.",
+        remediationGuidance: "Batch IDs into a single WHERE id IN (...) / $1 = ANY(...) query or JOIN before processing results in memory.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Collect lookup keys and execute a single batched IN/$1=ANY query before iterating."
+      },
+      {
+        ruleId: "PERF-IO-001",
+        version: "3.0.0",
+        title: "Outbound HTTP/API request executed sequentially inside loop",
+        category: "repeated_io",
+        description: "Repeated network requests (fetch, axios) run inside a loop body, compounding network round-trip latency linearly.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_call_graph",
+        requiredEvidence: "fetch/axios/requests call enclosed in loop AST (directly or via resolved helper).",
+        baseConfidence: 0.9,
+        explanation: "Sequential per-item HTTP round trips stall request completion proportionally to collection size and risk upstream rate limits.",
+        remediationGuidance: "Use a bulk endpoint if available or execute independent requests in bounded concurrent batches (e.g. concurrency limit 5).",
+        repairEligible: true,
+        repairRisk: "medium",
+        suggestedTransformation: "Replace sequential awaited network calls inside loop with bounded concurrency pool or batch API."
+      },
+      {
+        ruleId: "PERF-ASYNC-001",
+        version: "3.0.0",
+        title: "Sequential independent await operations serializing latency",
+        category: "async_waterfall",
+        description: "Consecutive awaited async calls in the same block have no data dependency between them and execute serially instead of concurrently.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "medium",
+        detectionMethod: "ast_data_dependency",
+        requiredEvidence: "Two or more adjacent awaited statements whose RHS expressions do not reference bindings from prior awaited statements.",
+        baseConfidence: 0.85,
+        explanation: "Serializing independent async tasks sums their latencies instead of running them concurrently in the max duration.",
+        remediationGuidance: "Run independent async operations concurrently with Promise.all([...]).",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Combine independent consecutive await declarations into const [a, b] = await Promise.all([...])."
+      },
+      {
+        ruleId: "PERF-ARRAY-001",
+        version: "3.0.0",
+        title: "Quadratic array accumulation via spread or concat inside loop",
+        category: "array_operation",
+        description: "Reassigning an array via [...arr, item] or arr.concat(item) on each loop iteration copies the full prefix repeatedly (O(n^2) memory writes).",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "medium",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Loop body reassigning arr = [...arr, ...] or arr = arr.concat(...).",
+        baseConfidence: 0.92,
+        explanation: "Copying the accumulated array on every iteration turns linear O(n) accumulation into O(n^2) allocations.",
+        remediationGuidance: "Mutate a local accumulator via arr.push(...) (or flatMap) inside the loop and copy once if immutability is needed.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Replace acc = [...acc, item] inside loop with acc.push(item)."
+      },
+      {
+        ruleId: "PERF-BLOCKING-001",
+        version: "3.0.0",
+        title: "Synchronous filesystem or subprocess call in server request path",
+        category: "blocking_io",
+        description: "Blocking *Sync I/O call executed inside server/route/API handler blocks the single-threaded Node.js event loop for all concurrent requests.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "high",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "readFileSync/writeFileSync/execSync/statSync inside non-CLI server/handler context.",
+        baseConfidence: 0.89,
+        explanation: "Blocking the Node.js event loop stalls concurrent API handlers until the synchronous OS call completes.",
+        remediationGuidance: "Switch to async fs/promises APIs (await readFile/writeFile/stat) or async child_process helpers inside server handlers.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Replace blocking *Sync API with async fs/promises equivalent and await."
+      },
+      {
+        ruleId: "PERF-MEMORY-001",
+        version: "3.0.0",
+        title: "Potential unbounded memory growth, uncleaned timer/listener, or large buffered I/O",
+        category: "memory_resource",
+        description: "Detected unbounded collection push at module scope, registerListener/setInterval without clear/remove call in module, or full file buffer loading inside server route.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "low",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "Timer/listener registration without corresponding cleanup symbol or unbounded module-level collection accumulation.",
+        baseConfidence: 0.72,
+        explanation: "Retained event listeners, intervals, or uncapped caches can gradually increase heap footprint under sustained server traffic.",
+        remediationGuidance: "Pair addEventListener/setInterval with cleanup hooks, bound caches with a max size, or stream large files instead of full buffering.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Add bounded capacity eviction, stream piping, or explicit cleanup lifecycle hook."
+      },
+      {
+        ruleId: "PERF-STRING-001",
+        version: "3.0.0",
+        title: "Repeated string concatenation, JSON round-trip cloning, or regex compilation in loop",
+        category: "string_object",
+        description: "Detected JSON.parse(JSON.stringify(...)) serialization cloning, loop string += concatenation, or new RegExp() instantiation inside a loop.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "medium",
+        detectionMethod: "ast_pattern",
+        requiredEvidence: "JSON.parse(JSON.stringify(...)) call, loop += string accumulator, or new RegExp() inside a loop.",
+        baseConfidence: 0.88,
+        explanation: "Repeated serialization/regex compilation or loop concatenation wastes CPU cycles and allocates transient heap objects.",
+        remediationGuidance: 'Use structuredClone(), push string parts to an array and .join(""), or hoist constant RegExp compilation outside the loop.',
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedTransformation: "Hoist RegExp out of loop, replace JSON clone with structuredClone(), or join string chunks."
+      }
+    ];
+    PERFORMANCE_RULES_BY_ID = new Map(
+      PERFORMANCE_RULES.map((r) => [r.ruleId, r])
+    );
+  }
+});
+
+// server/agents/performance/astAnalyzer.ts
+import crypto11 from "node:crypto";
+function makeFindingId2(ruleId, filePath, line, extra) {
+  const hash = crypto11.createHash("sha1").update(`${ruleId}::${filePath}::${line}::${extra}`).digest("hex").slice(0, 12);
+  return `perf_${hash}`;
+}
+function safeEvidenceLine(lines, line) {
+  const raw = (lines[Math.max(0, line - 1)] || "").trim();
+  return redactSecretsInText(raw).text.slice(0, 220);
+}
+function getCalleePath(node, code) {
+  if (!node || typeof node !== "object") return "";
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") return n["name"];
+  if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+    const obj = getCalleePath(n["object"], code);
+    const prop = n["property"];
+    const pName = prop?.type === "Identifier" && typeof prop["name"] === "string" ? prop["name"] : "";
+    return obj && pName ? `${obj}.${pName}` : obj || pName;
+  }
+  return astSlice(code, n).slice(0, 90);
+}
+function collectIdentNames(node, out = /* @__PURE__ */ new Set()) {
+  if (!node || typeof node !== "object") return out;
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") {
+    out.add(n["name"]);
+    return out;
+  }
+  for (const [k, v] of Object.entries(n)) {
+    if (SKIP_KEYS3.has(k) || !v) continue;
+    if (Array.isArray(v)) {
+      for (const ch of v) collectIdentNames(ch, out);
+    } else if (typeof v === "object") {
+      collectIdentNames(v, out);
+    }
+  }
+  return out;
+}
+function walkSubtree(root, visitor) {
+  const seen = /* @__PURE__ */ new Set();
+  const stack = [];
+  function walk(node) {
+    if (!node || typeof node !== "object" || seen.has(node)) return;
+    seen.add(node);
+    const n = node;
+    visitor(n, stack);
+    stack.push(n);
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS3.has(k) || !v) continue;
+      if (Array.isArray(v)) {
+        for (const ch of v) walk(ch);
+      } else if (typeof v === "object") {
+        walk(v);
+      }
+    }
+    stack.pop();
+  }
+  walk(root);
+}
+function isDatabaseCall(cp, node, code) {
+  const parts = cp.split(".");
+  const method = parts[parts.length - 1] || "";
+  if (!DB_METHOD_RE.test(method)) return false;
+  if (parts.length < 2) return false;
+  const receiver = parts[parts.length - 2] || "";
+  if (DB_RECEIVER_RE.test(receiver) || /prisma\./i.test(cp)) return true;
+  const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+  if (args[0]) {
+    const argSrc = astSlice(code, args[0]);
+    if (/\b(SELECT|INSERT|UPDATE|DELETE)\b/i.test(argSrc)) return true;
+  }
+  return false;
+}
+function resolveHelperCall(sourceFile, cp, ctx, importGraph, symbolIndex) {
+  const bare = cp.split(".")[0];
+  if (!bare) return null;
+  const localFns = ctx.summariesByFile.get(sourceFile);
+  if (localFns?.has(bare)) {
+    return { targetFile: sourceFile, targetName: bare, internalImport: true, externalImport: false };
+  }
+  const program = ctx.parsedAsts.get(sourceFile);
+  if (!program) return null;
+  const body = Array.isArray(program["body"]) ? program["body"] : [];
+  for (const stmt of body) {
+    if (stmt.type !== "ImportDeclaration") continue;
+    const modSrc = stmt["source"]?.["value"];
+    if (typeof modSrc !== "string") continue;
+    const specs = Array.isArray(stmt["specifiers"]) ? stmt["specifiers"] : [];
+    for (const sp of specs) {
+      const localName = sp["local"]?.["name"];
+      if (localName !== bare) continue;
+      const edge = importGraph.edges.find(
+        (e) => e.sourceFile === sourceFile && e.importedModule === modSrc
+      );
+      if (!edge) continue;
+      if (edge.resolutionStatus === "resolved_internal" && edge.resolvedInternalFile) {
+        const importedName = sp.type === "ImportDefaultSpecifier" ? "default" : String(sp["imported"]?.["name"] || localName);
+        return {
+          targetFile: edge.resolvedInternalFile,
+          targetName: importedName,
+          internalImport: true,
+          externalImport: false
+        };
+      }
+      if (edge.resolutionStatus === "unresolved") {
+        return {
+          targetFile: modSrc,
+          targetName: bare,
+          internalImport: false,
+          externalImport: false
+        };
+      }
+      return {
+        targetFile: modSrc,
+        targetName: bare,
+        internalImport: false,
+        externalImport: true
+      };
+    }
+  }
+  void symbolIndex;
+  return null;
+}
+function buildFunctionPerfSummaries(ctx) {
+  for (const [filePath, program] of ctx.parsedAsts.entries()) {
+    const code = ctx.filesByPath.get(filePath)?.content || "";
+    const { functions } = profileFileComplexities(filePath, program, code);
+    ctx.complexitiesByFile.set(filePath, functions);
+    const summaryMap = /* @__PURE__ */ new Map();
+    for (const fn of functions) {
+      let performsDbIo = false;
+      let dbSampleExpr = null;
+      let performsHttpIo = false;
+      let httpSampleExpr = null;
+      let performsSort = false;
+      walkSubtree(fn.node, (n) => {
+        if (n !== fn.node && (n.type === "FunctionDeclaration" || n.type === "ClassDeclaration")) {
+          return;
+        }
+        if (n.type === "CallExpression") {
+          const cp = getCalleePath(n["callee"], code);
+          const method = cp.split(".").pop() || "";
+          if (isDatabaseCall(cp, n, code)) {
+            performsDbIo = true;
+            if (!dbSampleExpr) dbSampleExpr = astSlice(code, n).slice(0, 120);
+          }
+          if (HTTP_CALLEE_RE.test(cp)) {
+            performsHttpIo = true;
+            if (!httpSampleExpr) httpSampleExpr = astSlice(code, n).slice(0, 120);
+          }
+          if (method === "sort") {
+            performsSort = true;
+          }
+        }
+      });
+      if (fn.name && fn.name !== "anonymous") {
+        summaryMap.set(fn.name, {
+          filePath,
+          name: fn.name,
+          complexity: fn.complexity,
+          performsDbIo,
+          dbSampleExpr,
+          performsHttpIo,
+          httpSampleExpr,
+          performsSort
+        });
+      }
+    }
+    ctx.summariesByFile.set(filePath, summaryMap);
+  }
+}
+function isServerHandlerContext(filePath, code, fnNode) {
+  if (code.startsWith("#!/") && !/\bapp\.(get|post|put|patch|delete)\b|createServer/.test(code)) {
+    return false;
+  }
+  if (CLI_OR_TOOL_PATH_RE.test(filePath) && !SERVER_OR_HANDLER_PATH_RE.test(filePath)) {
+    return false;
+  }
+  if (SERVER_OR_HANDLER_PATH_RE.test(filePath)) {
+    return true;
+  }
+  const fnSrc = astSlice(code, fnNode);
+  if (/\(\s*req\b[^)]*,\s*res\b/.test(fnSrc) || /\b(?:app|router)\.(?:get|post|put|patch|delete)\s*\(/.test(code)) {
+    return true;
+  }
+  if (/from\s+['"](?:express|fastify|koa|node:http)['"]/.test(code)) {
+    return true;
+  }
+  return false;
+}
+function analyzeAstFilePerformance(filePath, program, entry, ctx, findings, unresolvedLoopCalls) {
+  const code = entry.content || "";
+  const lines = code.split(/\r?\n/);
+  const fnList = ctx.complexitiesByFile.get(filePath) || [];
+  const dedupKeys = /* @__PURE__ */ new Set();
+  const pushFinding = (draft) => {
+    const f = {
+      ...draft,
+      remediationGuidance: draft.remediationGuidance ?? draft.suggestedOptimization
+    };
+    const k = `${f.ruleId}::${f.startLine}`;
+    if (dedupKeys.has(k)) return;
+    dedupKeys.add(k);
+    findings.push(f);
+  };
+  for (const fn of fnList) {
+    if (!fn.complexity.fixedBoundOnly && fn.complexity.loopDepth >= 2) {
+      const deepestLoop = fn.loops.reduce(
+        (best, cur) => !cur.isFixedSmallBound && (!best || cur.nonFixedDepth > best.nonFixedDepth) ? cur : best,
+        null
+      );
+      if (deepestLoop && deepestLoop.nonFixedDepth >= 2) {
+        const rule = getPerformanceRule("PERF-COMPLEXITY-001");
+        const severity = deepestLoop.nonFixedDepth >= 3 ? "high" : "medium";
+        pushFinding({
+          findingId: makeFindingId2(rule.ruleId, filePath, deepestLoop.line, fn.name),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "performance",
+          title: `${rule.title} (${fn.complexity.bigO})`,
+          category: rule.category,
+          severity,
+          confidence: deepestLoop.nonFixedDepth >= 3 ? 0.91 : rule.baseConfidence,
+          filePath,
+          startLine: deepestLoop.line,
+          endLine: deepestLoop.endLine,
+          startColumn: deepestLoop.column,
+          evidence: safeEvidenceLine(lines, deepestLoop.line),
+          explanation: `Function "${fn.name}" nests dynamic loops to depth ${deepestLoop.nonFixedDepth} (${fn.complexity.bigO} ${fn.complexity.certainty}). ${fn.complexity.details}`,
+          estimatedComplexity: fn.complexity,
+          detectionMethod: "ast_complexity",
+          performanceImpact: `Runtime degrades as ${fn.complexity.bigO} when input collections grow.`,
+          suggestedOptimization: rule.remediationGuidance,
+          repairEligible: rule.repairEligible,
+          repairRisk: rule.repairRisk,
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: deepestLoop.nonFixedDepth >= 3,
+          analysisLimitations: "Static AST complexity estimate assumes collection sizes are unbounded at runtime."
+        });
+      }
+    }
+    const topLoopsByTarget = /* @__PURE__ */ new Map();
+    for (const lp of fn.loops) {
+      if (lp.depth === 1 && !lp.isFixedSmallBound && lp.targetCollection && lp.targetCollection !== "[literal]") {
+        const list = topLoopsByTarget.get(lp.targetCollection) || [];
+        list.push(lp);
+        topLoopsByTarget.set(lp.targetCollection, list);
+      }
+    }
+    for (const [target, list] of topLoopsByTarget.entries()) {
+      if (list.length >= 3) {
+        const rule = getPerformanceRule("PERF-COMPLEXITY-002");
+        const first = list[0];
+        pushFinding({
+          findingId: makeFindingId2(rule.ruleId, filePath, first.line, target),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "performance",
+          title: `${rule.title} (${list.length} passes over "${target}")`,
+          category: rule.category,
+          severity: rule.severity,
+          confidence: rule.baseConfidence,
+          filePath,
+          startLine: first.line,
+          endLine: list[list.length - 1].endLine,
+          startColumn: first.column,
+          evidence: safeEvidenceLine(lines, first.line),
+          explanation: `Function "${fn.name}" traverses "${target}" in ${list.length} separate sequential loops (lines ${list.map((l) => l.line).join(", ")}).`,
+          estimatedComplexity: fn.complexity,
+          detectionMethod: "ast_complexity",
+          performanceImpact: "Multiple linear traversals increase CPU cache misses and loop overhead.",
+          suggestedOptimization: rule.suggestedTransformation,
+          repairEligible: rule.repairEligible,
+          repairRisk: rule.repairRisk,
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: false,
+          analysisLimitations: "Loop fusion requires preserving any side-effect ordering between passes."
+        });
+      }
+    }
+    if (fn.complexity.recursive && (fn.complexity.recursiveBranchingFactor >= 2 || !fn.complexity.hasIdentifiableBaseCase)) {
+      const rule = getPerformanceRule("PERF-RECURSION-001");
+      pushFinding({
+        findingId: makeFindingId2(rule.ruleId, filePath, fn.startLine, fn.name),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "performance",
+        title: fn.complexity.recursiveBranchingFactor >= 2 ? `Potential exponential multi-branch recursion in "${fn.name}" (${fn.complexity.bigO})` : `Recursive function "${fn.name}" lacks identifiable base-case return guard`,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath,
+        startLine: fn.startLine,
+        endLine: fn.endLine,
+        evidence: safeEvidenceLine(lines, fn.startLine),
+        explanation: fn.complexity.details,
+        estimatedComplexity: fn.complexity,
+        detectionMethod: "ast_complexity",
+        performanceImpact: fn.complexity.recursiveBranchingFactor >= 2 ? "Un-memoized multi-branch recursion grows exponentially (O(2^n)) cleanly exhausting CPU budgets." : "Recursion without an obvious base-case guard risks unbounded call-stack growth.",
+        suggestedOptimization: rule.remediationGuidance,
+        repairEligible: rule.repairEligible,
+        repairRisk: rule.repairRisk,
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Static AST inspection cannot guarantee whether indirect invariants terminate recursion inside called helpers."
+      });
+    }
+    const isServerCtx = isServerHandlerContext(filePath, code, fn.node);
+    const fnQueriesSeen = /* @__PURE__ */ new Map();
+    walkSubtree(fn.node, (n, ancestors) => {
+      if (n !== fn.node && (n.type === "FunctionDeclaration" || n.type === "ClassDeclaration")) {
+        return;
+      }
+      const enclosingNonFixedLoops = fn.loops.filter(
+        (lp) => !lp.isFixedSmallBound && lp.node !== n && ancestors.includes(lp.node)
+      );
+      const insideLoop = enclosingNonFixedLoops.length > 0;
+      const line = getNodeLine(n);
+      const endLine = getNodeEndLine(n);
+      const col = getNodeCol(n);
+      if (n.type === "CallExpression" && !(ancestors[ancestors.length - 1]?.type === "MemberExpression")) {
+        let chainLen = 0;
+        let cur = n;
+        while (cur && cur.type === "CallExpression") {
+          const ce = cur["callee"];
+          if (ce?.type !== "MemberExpression") break;
+          const m = ce["property"]?.["name"];
+          if (typeof m !== "string" || !["filter", "map", "flatMap", "reduce", "sort", "slice"].includes(m)) {
+            break;
+          }
+          chainLen += 1;
+          cur = ce["object"];
+        }
+        if (chainLen >= 3) {
+          const rule = getPerformanceRule("PERF-COMPLEXITY-002");
+          pushFinding({
+            findingId: makeFindingId2(rule.ruleId, filePath, line, `chain_${chainLen}`),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "performance",
+            title: `Chained array pipeline creates ${chainLen} intermediate array passes`,
+            category: "array_operation",
+            severity: "low",
+            confidence: 0.82,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine(lines, line),
+            explanation: `${chainLen} chained array methods allocate temporary arrays at each stage.`,
+            estimatedComplexity: fn.complexity,
+            detectionMethod: "ast_pattern",
+            performanceImpact: "Reduces memory locality and increases transient GC allocations on large arrays.",
+            suggestedOptimization: rule.remediationGuidance,
+            repairEligible: rule.repairEligible,
+            repairRisk: rule.repairRisk,
+            suggestedTransformation: rule.suggestedTransformation,
+            manualReviewRequired: false,
+            analysisLimitations: "Impact depends on runtime array length."
+          });
+        }
+      }
+      if (n.type === "CallExpression") {
+        const cp = getCalleePath(n["callee"], code);
+        const method = cp.split(".").pop() || "";
+        const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+        if (cp === "JSON.parse" && args[0]?.type === "CallExpression" && getCalleePath(args[0]["callee"], code) === "JSON.stringify") {
+          const rule = getPerformanceRule("PERF-STRING-001");
+          pushFinding({
+            findingId: makeFindingId2(rule.ruleId, filePath, line, "json_clone"),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "performance",
+            title: "Expensive JSON.parse(JSON.stringify(...)) deep clone",
+            category: rule.category,
+            severity: insideLoop ? "high" : rule.severity,
+            confidence: 0.94,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine(lines, line),
+            explanation: rule.explanation,
+            detectionMethod: "ast_pattern",
+            performanceImpact: "Full JSON serialize + parse blocks JS execution proportionally to object graph size.",
+            suggestedOptimization: "Use structuredClone() or shallow immutable updates.",
+            repairEligible: true,
+            repairRisk: "low",
+            suggestedTransformation: "Replace JSON.parse(JSON.stringify(x)) with structuredClone(x).",
+            manualReviewRequired: false,
+            analysisLimitations: "structuredClone skips functions/symbols just like JSON cloning."
+          });
+        }
+        if (BLOCKING_SYNC_APIS.has(method) && isServerCtx) {
+          const rule = getPerformanceRule("PERF-BLOCKING-001");
+          pushFinding({
+            findingId: makeFindingId2(rule.ruleId, filePath, line, method),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "performance",
+            title: `${rule.title} (${method})`,
+            category: rule.category,
+            severity: rule.severity,
+            confidence: rule.baseConfidence,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine(lines, line),
+            explanation: `Blocking synchronous API "${method}" called inside server/handler file "${filePath}".`,
+            detectionMethod: "ast_pattern",
+            performanceImpact: rule.explanation,
+            suggestedOptimization: rule.remediationGuidance,
+            repairEligible: rule.repairEligible,
+            repairRisk: rule.repairRisk,
+            suggestedTransformation: rule.suggestedTransformation,
+            manualReviewRequired: false,
+            analysisLimitations: "Startup-only configuration reads before app.listen() are lower risk than per-request handlers."
+          });
+        }
+        if (isDatabaseCall(cp, n, code) && args[0]) {
+          const sig = `${cp}:${astSlice(code, args[0]).slice(0, 100)}`;
+          if (!insideLoop && fnQueriesSeen.has(sig)) {
+            const rule = getPerformanceRule("PERF-DB-001");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, line, "dup_db"),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: "Repeated identical database query in same function",
+              category: rule.category,
+              severity: "medium",
+              confidence: 0.84,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine(lines, line),
+              explanation: `Database query (${sig}) already executed at line ${fnQueriesSeen.get(sig)} in "${fn.name}".`,
+              detectionMethod: "ast_pattern",
+              performanceImpact: "Redundant DB round trip adds latency and connection pool contention.",
+              suggestedOptimization: "Reuse the fetched result or cache within function scope.",
+              repairEligible: false,
+              repairRisk: "manual_only",
+              suggestedTransformation: "Reuse previously fetched result variable if row state did not mutate.",
+              manualReviewRequired: true,
+              analysisLimitations: "Intervening mutations could intentionally require re-reading fresh state."
+            });
+          } else {
+            fnQueriesSeen.set(sig, line);
+          }
+        }
+        if (insideLoop) {
+          if (LINEAR_SEARCH_WITH_CB.has(method)) {
+            const rule = getPerformanceRule("PERF-LOOP-001");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, line, method),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: `${rule.title} (.${method} inside loop)`,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine(lines, line),
+              explanation: `.${method}() executes inside loop line ${enclosingNonFixedLoops[0].line}, scaling as O(n * m).`,
+              estimatedComplexity: {
+                ...fn.complexity,
+                bigO: "O(n * m)",
+                certainty: "potential"
+              },
+              detectionMethod: "ast_pattern",
+              performanceImpact: rule.explanation,
+              suggestedOptimization: rule.remediationGuidance,
+              repairEligible: true,
+              repairRisk: "low",
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: false,
+              analysisLimitations: "Exact runtime speedup depends on inner collection cardinality."
+            });
+          } else if (LINEAR_SEARCH_VALUE_ARG.has(method) && args.length >= 1) {
+            const arg0Type = args[0].type;
+            const calleeObjSrc = astSlice(code, n["callee"]?.["object"]).toLowerCase();
+            const looksLikeStringObj = /(str|text|line|msg|content|path|name|sql|html)$/.test(calleeObjSrc);
+            if (!looksLikeStringObj && arg0Type !== "StringLiteral") {
+              const rule = getPerformanceRule("PERF-LOOP-001");
+              pushFinding({
+                findingId: makeFindingId2(rule.ruleId, filePath, line, method),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "performance",
+                title: `${rule.title} (.${method} inside loop)`,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: 0.86,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine(lines, line),
+                explanation: `.${method}() performs linear equality scan inside loop line ${enclosingNonFixedLoops[0].line}.`,
+                estimatedComplexity: {
+                  ...fn.complexity,
+                  bigO: "O(n * m)",
+                  certainty: "potential"
+                },
+                detectionMethod: "ast_pattern",
+                performanceImpact: rule.explanation,
+                suggestedOptimization: "Convert lookup array to a Set once outside the loop for O(1) .has() checks.",
+                repairEligible: true,
+                repairRisk: "low",
+                suggestedTransformation: rule.suggestedTransformation,
+                manualReviewRequired: false,
+                analysisLimitations: "Assumes receiver is an array rather than a dynamic string."
+              });
+            }
+          }
+          if (method === "sort") {
+            const rule = getPerformanceRule("PERF-LOOP-002");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, line, "sort"),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: rule.title,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine(lines, line),
+              explanation: `Array .sort() called inside loop line ${enclosingNonFixedLoops[0].line}.`,
+              estimatedComplexity: {
+                ...fn.complexity,
+                bigO: "O(n * m log m)",
+                certainty: "potential"
+              },
+              detectionMethod: "ast_pattern",
+              performanceImpact: rule.explanation,
+              suggestedOptimization: rule.remediationGuidance,
+              repairEligible: false,
+              repairRisk: "high",
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: true,
+              analysisLimitations: "Must verify whether the sorted array varies per outer iteration."
+            });
+          }
+          if (isDatabaseCall(cp, n, code)) {
+            const rule = getPerformanceRule("PERF-DB-001");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, line, cp),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: `${rule.title} (Potential N+1 query)`,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine(lines, line),
+              explanation: `Database operation "${cp}(...)" executes inside loop line ${enclosingNonFixedLoops[0].line} (potential N+1 query pattern).`,
+              detectionMethod: "ast_call_graph",
+              performanceImpact: rule.explanation,
+              suggestedOptimization: rule.remediationGuidance,
+              repairEligible: false,
+              repairRisk: "manual_only",
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: true,
+              analysisLimitations: "Database query inside a loop may be intentional for small bounded batches or ordered transactions."
+            });
+          }
+          if (HTTP_CALLEE_RE.test(cp)) {
+            const rule = getPerformanceRule("PERF-IO-001");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, line, cp),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: rule.title,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine(lines, line),
+              explanation: `Network request "${cp}(...)" executed inside loop line ${enclosingNonFixedLoops[0].line}.`,
+              detectionMethod: "ast_call_graph",
+              performanceImpact: rule.explanation,
+              suggestedOptimization: rule.remediationGuidance,
+              repairEligible: true,
+              repairRisk: "medium",
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: false,
+              analysisLimitations: "Rate-limited APIs may require bounded concurrency rather than unbounded Promise.all()."
+            });
+          }
+          const resolved = resolveHelperCall(
+            filePath,
+            cp,
+            ctx,
+            ctx.intelligence.importGraph,
+            ctx.intelligence.symbolIndex
+          );
+          if (resolved) {
+            if (resolved.internalImport) {
+              const targetSummary = ctx.summariesByFile.get(resolved.targetFile)?.get(resolved.targetName);
+              if (targetSummary) {
+                const chain = [`${filePath}:${fn.name}`, `${resolved.targetFile}:${resolved.targetName}`];
+                if (targetSummary.performsDbIo) {
+                  const rule = getPerformanceRule("PERF-DB-001");
+                  pushFinding({
+                    findingId: makeFindingId2(rule.ruleId, filePath, line, `xfile_db_${resolved.targetName}`),
+                    ruleId: rule.ruleId,
+                    ruleVersion: rule.version,
+                    agentId: "performance",
+                    title: `Potential cross-file N+1 DB call via ${resolved.targetName}() inside loop`,
+                    category: rule.category,
+                    severity: "high",
+                    confidence: 0.89,
+                    filePath,
+                    startLine: line,
+                    endLine,
+                    startColumn: col,
+                    evidence: safeEvidenceLine(lines, line),
+                    explanation: `Loop in "${fn.name}" calls "${resolved.targetName}()" (${resolved.targetFile}), which executes database operation (${targetSummary.dbSampleExpr}).`,
+                    detectionMethod: "ast_call_graph",
+                    performanceImpact: rule.explanation,
+                    suggestedOptimization: rule.remediationGuidance,
+                    repairEligible: false,
+                    repairRisk: "manual_only",
+                    suggestedTransformation: rule.suggestedTransformation,
+                    manualReviewRequired: true,
+                    analysisLimitations: "Cross-file static trace cannot confirm runtime loop iteration count.",
+                    crossFileCallChain: chain
+                  });
+                } else if (targetSummary.performsHttpIo) {
+                  const rule = getPerformanceRule("PERF-IO-001");
+                  pushFinding({
+                    findingId: makeFindingId2(rule.ruleId, filePath, line, `xfile_io_${resolved.targetName}`),
+                    ruleId: rule.ruleId,
+                    ruleVersion: rule.version,
+                    agentId: "performance",
+                    title: `Cross-file HTTP request via ${resolved.targetName}() inside loop`,
+                    category: rule.category,
+                    severity: "high",
+                    confidence: 0.88,
+                    filePath,
+                    startLine: line,
+                    endLine,
+                    startColumn: col,
+                    evidence: safeEvidenceLine(lines, line),
+                    explanation: `Loop calls "${resolved.targetName}()" (${resolved.targetFile}), which executes "${targetSummary.httpSampleExpr}".`,
+                    detectionMethod: "ast_call_graph",
+                    performanceImpact: rule.explanation,
+                    suggestedOptimization: rule.remediationGuidance,
+                    repairEligible: true,
+                    repairRisk: "medium",
+                    suggestedTransformation: rule.suggestedTransformation,
+                    manualReviewRequired: false,
+                    analysisLimitations: "Requires API server concurrency limits check.",
+                    crossFileCallChain: chain
+                  });
+                } else if (!targetSummary.complexity.fixedBoundOnly && targetSummary.complexity.loopDepth >= 1) {
+                  const rule = getPerformanceRule("PERF-COMPLEXITY-001");
+                  pushFinding({
+                    findingId: makeFindingId2(rule.ruleId, filePath, line, `xfile_loop_${resolved.targetName}`),
+                    ruleId: rule.ruleId,
+                    ruleVersion: rule.version,
+                    agentId: "performance",
+                    title: `Cross-file nested loop complexity via ${resolved.targetName}() inside loop`,
+                    category: rule.category,
+                    severity: targetSummary.complexity.loopDepth >= 2 ? "high" : "medium",
+                    confidence: 0.84,
+                    filePath,
+                    startLine: line,
+                    endLine,
+                    startColumn: col,
+                    evidence: safeEvidenceLine(lines, line),
+                    explanation: `Loop in "${fn.name}" invokes "${resolved.targetName}()" (${resolved.targetFile}, complexity ${targetSummary.complexity.bigO}), creating potential quadratic or higher scaling across functions.`,
+                    estimatedComplexity: {
+                      ...targetSummary.complexity,
+                      bigO: targetSummary.complexity.loopDepth >= 2 ? `O(n^${targetSummary.complexity.loopDepth + 1})` : "O(n^2)",
+                      certainty: "potential"
+                    },
+                    detectionMethod: "ast_call_graph",
+                    performanceImpact: "Nested cross-function traversal multiplies outer iterations by inner helper complexity.",
+                    suggestedOptimization: "Batch or pre-index inputs passed to the helper outside the loop.",
+                    repairEligible: false,
+                    repairRisk: "manual_only",
+                    suggestedTransformation: "Refactor helper to accept batched Map/Set lookup or bulk input.",
+                    manualReviewRequired: true,
+                    analysisLimitations: "Cross-file static complexity estimate assumes non-trivial input sizes at both call sites.",
+                    crossFileCallChain: chain
+                  });
+                }
+              }
+            } else if (!resolved.externalImport) {
+              unresolvedLoopCalls.push({
+                filePath,
+                caller: fn.name,
+                callee: cp,
+                line,
+                note: `Loop invokes unresolved imported helper "${cp}" (${resolved.targetFile}); target source unavailable in workspace AST.`
+              });
+            }
+          }
+        }
+      }
+      if (insideLoop) {
+        if (n.type === "AssignmentExpression" && n["operator"] === "+=") {
+          const lhs = n["left"];
+          const rhs = n["right"];
+          if (lhs?.type === "Identifier" && rhs) {
+            const rhsStr = astSlice(code, rhs);
+            const looksLikeStringConcat = rhs.type === "TemplateLiteral" || rhs.type === "StringLiteral" || rhs.type === "BinaryExpression" && rhs["operator"] === "+" && /['"`]/.test(rhsStr);
+            if (looksLikeStringConcat) {
+              const rule = getPerformanceRule("PERF-STRING-001");
+              pushFinding({
+                findingId: makeFindingId2(rule.ruleId, filePath, line, "str_concat"),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "performance",
+                title: "Repeated string += concatenation inside loop",
+                category: rule.category,
+                severity: "low",
+                confidence: 0.82,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine(lines, line),
+                explanation: `Repeated string concatenation (+=) on "${String(lhs["name"])}" inside loop line ${enclosingNonFixedLoops[0].line}.`,
+                detectionMethod: "ast_pattern",
+                performanceImpact: "Creates repeated intermediate string copies across large iterations.",
+                suggestedOptimization: 'Push chunks into an array and call .join("") after the loop.',
+                repairEligible: true,
+                repairRisk: "low",
+                suggestedTransformation: "Accumulate string fragments in string[] and join after loop.",
+                manualReviewRequired: false,
+                analysisLimitations: "V8 rope optimization mitigates small iterations; largest gains appear on large multi-thousand-line builders."
+              });
+            }
+          }
+        } else if (n.type === "AssignmentExpression" && n["operator"] === "=") {
+          const lhs = n["left"];
+          const rhs = n["right"];
+          if (lhs?.type === "Identifier" && rhs) {
+            const lhsName = String(lhs["name"]);
+            const isSpreadAccum = rhs.type === "ArrayExpression" && Array.isArray(rhs["elements"]) && rhs["elements"].some(
+              (el) => el?.type === "SpreadElement" && el["argument"]?.["name"] === lhsName
+            );
+            const isConcatAccum = rhs.type === "CallExpression" && getCalleePath(rhs["callee"], code) === `${lhsName}.concat`;
+            if (isSpreadAccum || isConcatAccum) {
+              const rule = getPerformanceRule("PERF-ARRAY-001");
+              pushFinding({
+                findingId: makeFindingId2(rule.ruleId, filePath, line, lhsName),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "performance",
+                title: rule.title,
+                category: rule.category,
+                severity: rule.severity,
+                confidence: rule.baseConfidence,
+                filePath,
+                startLine: line,
+                endLine,
+                startColumn: col,
+                evidence: safeEvidenceLine(lines, line),
+                explanation: `Reassigning "${lhsName}" via ${isSpreadAccum ? `[...${lhsName}, ...]` : `${lhsName}.concat(...)`} inside loop copies the growing prefix on every iteration (O(n^2)).`,
+                estimatedComplexity: { ...fn.complexity, bigO: "O(n^2)", certainty: "confirmed_structural" },
+                detectionMethod: "ast_pattern",
+                performanceImpact: rule.explanation,
+                suggestedOptimization: rule.remediationGuidance,
+                repairEligible: true,
+                repairRisk: "low",
+                suggestedTransformation: rule.suggestedTransformation,
+                manualReviewRequired: false,
+                analysisLimitations: "None on local accumulator arrays."
+              });
+            }
+          }
+        } else if (n.type === "NewExpression" && getCalleePath(n["callee"], code) === "RegExp" && argsInvariantLiteral(n, code)) {
+          const rule = getPerformanceRule("PERF-STRING-001");
+          pushFinding({
+            findingId: makeFindingId2(rule.ruleId, filePath, line, "regexp"),
+            ruleId: rule.ruleId,
+            ruleVersion: rule.version,
+            agentId: "performance",
+            title: "Repeated invariant new RegExp() compilation inside loop",
+            category: rule.category,
+            severity: "low",
+            confidence: 0.88,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine(lines, line),
+            explanation: "Compiling the same regular expression inside every loop iteration wastes CPU cycles.",
+            detectionMethod: "ast_pattern",
+            performanceImpact: "Re-parses and compiles regex state machine on every iteration.",
+            suggestedOptimization: "Hoist the RegExp literal or constructor outside the loop.",
+            repairEligible: true,
+            repairRisk: "low",
+            suggestedTransformation: "Hoist constant RegExp above the enclosing loop.",
+            manualReviewRequired: false,
+            analysisLimitations: "Do not hoist if global `/g` flag stateful `.lastIndex` is relied upon inside the loop without reset."
+          });
+        }
+      }
+      if (n.type === "BlockStatement" && Array.isArray(n["body"])) {
+        const stmts = n["body"];
+        let batchStartLine = null;
+        let batchBoundVars = /* @__PURE__ */ new Set();
+        let independentCount = 0;
+        let lastBatchEndLine = 0;
+        const flushAsyncBatch = () => {
+          if (independentCount >= 2 && batchStartLine !== null) {
+            const rule = getPerformanceRule("PERF-ASYNC-001");
+            pushFinding({
+              findingId: makeFindingId2(rule.ruleId, filePath, batchStartLine, "async_batch"),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "performance",
+              title: `${rule.title} (${independentCount} serial awaits)`,
+              category: rule.category,
+              severity: rule.severity,
+              confidence: rule.baseConfidence,
+              filePath,
+              startLine: batchStartLine,
+              endLine: lastBatchEndLine,
+              evidence: safeEvidenceLine(lines, batchStartLine),
+              explanation: `${independentCount} consecutive awaited declarations share no data dependency and execute sequentially.`,
+              detectionMethod: "ast_data_dependency",
+              performanceImpact: rule.explanation,
+              suggestedOptimization: rule.remediationGuidance,
+              repairEligible: rule.repairEligible,
+              repairRisk: rule.repairRisk,
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: false,
+              analysisLimitations: "Assumes the independent async operations have no hidden shared mutable side effects requiring strict order."
+            });
+          }
+          batchStartLine = null;
+          batchBoundVars = /* @__PURE__ */ new Set();
+          independentCount = 0;
+        };
+        for (const stmt of stmts) {
+          if (stmt.type === "VariableDeclaration" && Array.isArray(stmt["declarations"]) && stmt["declarations"].length === 1) {
+            const decl = stmt["declarations"][0];
+            const init = decl["init"];
+            if (init?.type === "AwaitExpression") {
+              const rhsRefs = collectIdentNames(init["argument"]);
+              const dependsOnBatch = Array.from(batchBoundVars).some((v) => rhsRefs.has(v));
+              if (dependsOnBatch) {
+                flushAsyncBatch();
+              }
+              const lhsNames = collectIdentNames(decl["id"]);
+              if (batchStartLine === null) batchStartLine = getNodeLine(stmt);
+              for (const nm of lhsNames) batchBoundVars.add(nm);
+              lastBatchEndLine = getNodeEndLine(stmt);
+              independentCount += 1;
+              continue;
+            }
+          }
+          flushAsyncBatch();
+        }
+        flushAsyncBatch();
+      }
+    });
+  }
+  const hasCleanup = /\b(clearInterval|clearTimeout|removeEventListener|\.off\(|cleanup|destroy|dispose|close)\b/.test(code);
+  if (!hasCleanup && /\bsetInterval\s*\(/.test(code)) {
+    const idx = lines.findIndex((ln) => /\bsetInterval\s*\(/.test(ln));
+    if (idx >= 0) {
+      const rule = getPerformanceRule("PERF-MEMORY-001");
+      pushFinding({
+        findingId: makeFindingId2(rule.ruleId, filePath, idx + 1, "setInterval"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "performance",
+        title: "Interval timer registered without identifiable clearInterval cleanup in module",
+        category: rule.category,
+        severity: rule.severity,
+        confidence: rule.baseConfidence,
+        filePath,
+        startLine: idx + 1,
+        endLine: idx + 1,
+        evidence: safeEvidenceLine(lines, idx + 1),
+        explanation: "setInterval() is invoked in this module without an observable clearInterval() or lifecycle cleanup hook.",
+        detectionMethod: "ast_pattern",
+        performanceImpact: "Uncleaned timers hold references to closed-over objects for the lifetime of the process/page.",
+        suggestedOptimization: rule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Cleanup may occur in a caller receiving the returned timer ID."
+      });
+    }
+  }
+}
+function argsInvariantLiteral(node, code) {
+  const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+  if (args.length === 0) return false;
+  return args[0].type === "StringLiteral" || astSlice(code, args[0]).startsWith("'") || astSlice(code, args[0]).startsWith('"');
+}
+function analyzePythonPerformanceRules(entry, findings) {
+  const pushPyFinding = (draft) => {
+    pushPyFinding({
+      ...draft,
+      remediationGuidance: draft.remediationGuidance ?? draft.suggestedOptimization
+    });
+  };
+  const code = entry.content || "";
+  const lines = code.split(/\r?\n/);
+  const loopStack = [];
+  let inDefName = "";
+  let inDefLine = 0;
+  let defRecCount = 0;
+  let defHasBaseGuard = false;
+  let sawConditionalBeforeRec = false;
+  const flushPyDef = () => {
+    if (inDefName && (defRecCount >= 2 || defRecCount >= 1 && !defHasBaseGuard)) {
+      const rule = getPerformanceRule("PERF-RECURSION-001");
+      pushPyFinding({
+        findingId: makeFindingId2(rule.ruleId, entry.path, inDefLine, inDefName),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "performance",
+        title: defRecCount >= 2 ? `Potential exponential recursion in Python function "${inDefName}"` : `Python recursive function "${inDefName}" lacks identifiable base-case return guard`,
+        category: rule.category,
+        severity: rule.severity,
+        confidence: 0.85,
+        filePath: entry.path,
+        startLine: inDefLine,
+        endLine: inDefLine,
+        evidence: safeEvidenceLine(lines, inDefLine),
+        explanation: defRecCount >= 2 ? `Function "${inDefName}" makes ${defRecCount} recursive calls without memoization.` : `Function "${inDefName}" calls itself recursively without a preceding conditional return guard.`,
+        estimatedComplexity: {
+          bigO: defRecCount >= 2 ? "O(2^n)" : "Unknown (unbounded recursion)",
+          certainty: defRecCount >= 2 ? "potential" : "unknown",
+          loopDepth: 0,
+          fixedBoundOnly: false,
+          sequentialLoops: 0,
+          hasHalvingStep: false,
+          recursive: true,
+          recursiveBranchingFactor: defRecCount,
+          hasIdentifiableBaseCase: defHasBaseGuard,
+          details: "Python structural recursion check."
+        },
+        detectionMethod: "deterministic_pattern",
+        performanceImpact: rule.explanation,
+        suggestedOptimization: rule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Python analysis uses line/indentation heuristics without full Python AST."
+      });
+    }
+    inDefName = "";
+    defRecCount = 0;
+    defHasBaseGuard = false;
+    sawConditionalBeforeRec = false;
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNum = i + 1;
+    const raw = lines[i];
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const indent = raw.search(/\S/);
+    while (loopStack.length > 0 && indent <= loopStack[loopStack.length - 1].indent) {
+      loopStack.pop();
+    }
+    const defMatch = trimmed.match(/^def\s+([a-zA-Z0-9_]+)\s*\(/);
+    if (defMatch) {
+      flushPyDef();
+      inDefName = defMatch[1];
+      inDefLine = lineNum;
+      continue;
+    }
+    if (inDefName) {
+      if (/^if\b/.test(trimmed) && (trimmed.includes("return") || lines[i + 1]?.trim().startsWith("return"))) {
+        defHasBaseGuard = true;
+        sawConditionalBeforeRec = true;
+      }
+      const recRe = new RegExp(`\\b${inDefName}\\s*\\(`, "g");
+      const hits = trimmed.match(recRe);
+      if (hits) {
+        defRecCount += hits.length;
+        if (sawConditionalBeforeRec) defHasBaseGuard = true;
+      }
+    }
+    if (/^(?:for\s+.+\s+in\s+.+:|while\s+.+:)$/.test(trimmed)) {
+      const rangeLit = trimmed.match(/range\s*\(\s*(\d+)\s*\)/);
+      const fixedSmall = Boolean(rangeLit && Number(rangeLit[1]) <= 20);
+      loopStack.push({ line: lineNum, indent, fixedSmall });
+      const nonFixed = loopStack.filter((l) => !l.fixedSmall);
+      if (nonFixed.length >= 2) {
+        const rule = getPerformanceRule("PERF-COMPLEXITY-001");
+        pushPyFinding({
+          findingId: makeFindingId2(rule.ruleId, entry.path, lineNum, `py_loop_${nonFixed.length}`),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "performance",
+          title: `${rule.title} (O(n^${nonFixed.length}))`,
+          category: rule.category,
+          severity: nonFixed.length >= 3 ? "high" : "medium",
+          confidence: 0.85,
+          filePath: entry.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          evidence: safeEvidenceLine(lines, lineNum),
+          explanation: `Nested Python loop at depth ${nonFixed.length} over non-fixed ranges.`,
+          estimatedComplexity: {
+            bigO: `O(n^${nonFixed.length})`,
+            certainty: "potential",
+            loopDepth: loopStack.length,
+            fixedBoundOnly: false,
+            sequentialLoops: 1,
+            hasHalvingStep: false,
+            recursive: false,
+            recursiveBranchingFactor: 0,
+            hasIdentifiableBaseCase: false,
+            details: `Python nested loop depth ${nonFixed.length}.`
+          },
+          detectionMethod: "deterministic_pattern",
+          performanceImpact: rule.explanation,
+          suggestedOptimization: rule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "medium",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: false,
+          analysisLimitations: "Python analysis relies on indentation nesting structure."
+        });
+      }
+    }
+    if (loopStack.some((l) => !l.fixedSmall)) {
+      if (/\.(execute|executemany)\s*\(/.test(trimmed)) {
+        const rule = getPerformanceRule("PERF-DB-001");
+        pushPyFinding({
+          findingId: makeFindingId2(rule.ruleId, entry.path, lineNum, "py_db"),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "performance",
+          title: `${rule.title} (Python loop)`,
+          category: rule.category,
+          severity: rule.severity,
+          confidence: 0.88,
+          filePath: entry.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          evidence: safeEvidenceLine(lines, lineNum),
+          explanation: "Database query executed inside Python loop.",
+          detectionMethod: "deterministic_pattern",
+          performanceImpact: rule.explanation,
+          suggestedOptimization: rule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: true,
+          analysisLimitations: "Single-file Python structural detection."
+        });
+      }
+      if (/\brequests\.(get|post|put|patch|delete)\s*\(/.test(trimmed)) {
+        const rule = getPerformanceRule("PERF-IO-001");
+        pushPyFinding({
+          findingId: makeFindingId2(rule.ruleId, entry.path, lineNum, "py_http"),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "performance",
+          title: `${rule.title} (Python requests in loop)`,
+          category: rule.category,
+          severity: rule.severity,
+          confidence: 0.88,
+          filePath: entry.path,
+          startLine: lineNum,
+          endLine: lineNum,
+          evidence: safeEvidenceLine(lines, lineNum),
+          explanation: "HTTP request executed inside Python loop.",
+          detectionMethod: "deterministic_pattern",
+          performanceImpact: rule.explanation,
+          suggestedOptimization: rule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "medium",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: false,
+          analysisLimitations: "Single-file Python structural detection."
+        });
+      }
+    }
+  }
+  flushPyDef();
+}
+function runAstPerformanceAnalysis(params) {
+  const ctx = {
+    intelligence: params.intelligence,
+    filesByPath: params.filesByPath,
+    parsedAsts: /* @__PURE__ */ new Map(),
+    complexitiesByFile: /* @__PURE__ */ new Map(),
+    summariesByFile: /* @__PURE__ */ new Map()
+  };
+  for (const parsed of params.intelligence.parsedFiles) {
+    if (params.signal?.aborted) {
+      return {
+        findings: [],
+        functionComplexities: [],
+        unresolvedLoopCalls: [],
+        filesAnalyzed: 0,
+        cancelled: true
+      };
+    }
+    if (parsed.language !== "typescript" && parsed.language !== "tsx" && parsed.language !== "javascript" && parsed.language !== "jsx") {
+      continue;
+    }
+    const entry = params.filesByPath.get(parsed.filePath);
+    if (!entry || entry.skipped || typeof entry.content !== "string") continue;
+    const { program } = parseRawAstProgram(parsed.language, entry.content, entry.path);
+    if (program) {
+      ctx.parsedAsts.set(parsed.filePath, program);
+    }
+  }
+  buildFunctionPerfSummaries(ctx);
+  const findings = [];
+  const functionComplexities = [];
+  const unresolvedLoopCalls = [];
+  let filesAnalyzed = 0;
+  for (const parsed of params.intelligence.parsedFiles) {
+    if (params.signal?.aborted) {
+      return {
+        findings,
+        functionComplexities,
+        unresolvedLoopCalls,
+        filesAnalyzed,
+        cancelled: true
+      };
+    }
+    const entry = params.filesByPath.get(parsed.filePath);
+    if (!entry || entry.skipped || typeof entry.content !== "string") continue;
+    if (parsed.language === "python") {
+      filesAnalyzed += 1;
+      analyzePythonPerformanceRules(entry, findings);
+      continue;
+    }
+    const program = ctx.parsedAsts.get(parsed.filePath);
+    if (!program) continue;
+    filesAnalyzed += 1;
+    const fns = ctx.complexitiesByFile.get(parsed.filePath) || [];
+    for (const f of fns) {
+      functionComplexities.push({
+        filePath: parsed.filePath,
+        functionName: f.name,
+        startLine: f.startLine,
+        endLine: f.endLine,
+        complexity: f.complexity
+      });
+    }
+    analyzeAstFilePerformance(
+      parsed.filePath,
+      program,
+      entry,
+      ctx,
+      findings,
+      unresolvedLoopCalls
+    );
+  }
+  return {
+    findings,
+    functionComplexities,
+    unresolvedLoopCalls,
+    filesAnalyzed,
+    cancelled: false
+  };
+}
+var SKIP_KEYS3, LINEAR_SEARCH_WITH_CB, LINEAR_SEARCH_VALUE_ARG, BLOCKING_SYNC_APIS, DB_RECEIVER_RE, DB_METHOD_RE, HTTP_CALLEE_RE, CLI_OR_TOOL_PATH_RE, SERVER_OR_HANDLER_PATH_RE;
+var init_astAnalyzer = __esm({
+  "server/agents/performance/astAnalyzer.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_complexityAnalyzer();
+    init_rules2();
+    SKIP_KEYS3 = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments", "innerComments"]);
+    LINEAR_SEARCH_WITH_CB = /* @__PURE__ */ new Set(["find", "filter", "some"]);
+    LINEAR_SEARCH_VALUE_ARG = /* @__PURE__ */ new Set(["includes", "indexOf"]);
+    BLOCKING_SYNC_APIS = /* @__PURE__ */ new Set([
+      "readFileSync",
+      "writeFileSync",
+      "readdirSync",
+      "statSync",
+      "appendFileSync",
+      "execSync",
+      "spawnSync",
+      "execFileSync"
+    ]);
+    DB_RECEIVER_RE = /(?:db|pool|conn|connection|client|prisma|knex|sequelize|mongoose|sqlite|cursor|repo|repository|store)$/i;
+    DB_METHOD_RE = /^(?:query|execute|executeQuery|raw|findMany|findFirst|findUnique|findOne|find|aggregate|insert|update|delete|save|create|all|get|run)$/i;
+    HTTP_CALLEE_RE = /^(?:fetch|axios(?:\.(?:get|post|put|patch|delete|request))?|got(?:\.(?:get|post|put|patch|delete))?|http\.(?:get|request)|https\.(?:get|request))$/;
+    CLI_OR_TOOL_PATH_RE = /(^|\/)(?:cli|bin|scripts|tools|migrations|seed|build)(?:\/|\.|$)|(?:vite|rollup|webpack|esbuild|jest|vitest)\.config\.|(?:^|\/)[^/]*cli[^/]*\.(?:ts|js|mjs|cjs)$/i;
+    SERVER_OR_HANDLER_PATH_RE = /(^|\/)(?:routes?|controllers?|handlers?|api|server|middleware|services?)(?:\/|$)/i;
+  }
+});
+
+// server/agents/performance/types.ts
+var init_types3 = __esm({
+  "server/agents/performance/types.ts"() {
+  }
+});
+
+// server/agents/performance/index.ts
+function deduplicateAndSortFindings(raw) {
+  const uniqueMap = /* @__PURE__ */ new Map();
+  for (const f of raw) {
+    const key = `${f.ruleId}::${f.filePath}::${f.startLine}`;
+    const existing = uniqueMap.get(key);
+    if (!existing) {
+      uniqueMap.set(key, f);
+      continue;
+    }
+    const sevDiff = SEVERITY_ORDER2[f.severity] - SEVERITY_ORDER2[existing.severity];
+    if (sevDiff < 0 || sevDiff === 0 && f.confidence > existing.confidence) {
+      uniqueMap.set(key, f);
+    }
+  }
+  return Array.from(uniqueMap.values()).sort((a, b) => {
+    const s = SEVERITY_ORDER2[a.severity] - SEVERITY_ORDER2[b.severity];
+    if (s !== 0) return s;
+    const fCmp = a.filePath.localeCompare(b.filePath);
+    if (fCmp !== 0) return fCmp;
+    return a.startLine - b.startLine || a.ruleId.localeCompare(b.ruleId);
+  });
+}
+function deduplicateUnresolved(raw) {
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  for (const u of raw) {
+    const k = `${u.filePath}:${u.line}:${u.callee}`;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(u);
+  }
+  return out.sort(
+    (a, b) => a.filePath !== b.filePath ? a.filePath.localeCompare(b.filePath) : a.line - b.line
+  );
+}
+function redactFinding(f) {
+  return {
+    ...f,
+    evidence: redactSecretsInText(f.evidence).text,
+    explanation: redactSecretsInText(f.explanation).text
+  };
+}
+function buildCancelledReport2(startedAt, warnings) {
+  return {
+    agentId: "performance",
+    engineVersion: PERFORMANCE_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: "cancelled",
+    findings: [],
+    functionComplexities: [],
+    unresolvedLoopCalls: [],
+    rulesEvaluated: PERFORMANCE_RULES.length,
+    filesAnalyzed: 0,
+    filesSkippedOrFailed: 0,
+    warnings: [...warnings, "Performance analysis cancelled before completion."],
+    metrics: {
+      totalFindings: 0,
+      bySeverity: { critical: 0, high: 0, medium: 0, low: 0, informational: 0 },
+      byCategory: {},
+      functionsProfiled: 0,
+      crossFileFindings: 0,
+      unresolvedLoopCalls: 0,
+      durationMs: Math.max(0, Date.now() - startedAt)
+    }
+  };
+}
+function analyzePerformanceWithIntelligence(params) {
+  const startedAt = Date.now();
+  const warnings = [...params.intelligence.repository.warnings];
+  const filesByPath = /* @__PURE__ */ new Map();
+  for (const entry of params.intelligence.files) {
+    const suppliedContent = typeof entry.content === "string" ? entry.content : params.rawContentsByPath?.get(entry.path);
+    filesByPath.set(entry.path, {
+      ...entry,
+      ...typeof suppliedContent === "string" ? { content: suppliedContent } : {}
+    });
+  }
+  if (params.signal?.aborted) {
+    return buildCancelledReport2(startedAt, warnings);
+  }
+  const astResult = runAstPerformanceAnalysis({
+    intelligence: params.intelligence,
+    filesByPath,
+    signal: params.signal
+  });
+  if (astResult.cancelled) {
+    return buildCancelledReport2(startedAt, warnings);
+  }
+  const findings = deduplicateAndSortFindings(astResult.findings).map(redactFinding);
+  const unresolvedLoopCalls = deduplicateUnresolved(astResult.unresolvedLoopCalls);
+  const bySeverity = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    informational: 0
+  };
+  const byCategory = {};
+  let crossFileFindings = 0;
+  for (const f of findings) {
+    bySeverity[f.severity] += 1;
+    byCategory[f.category] = (byCategory[f.category] || 0) + 1;
+    if (f.crossFileCallChain && f.crossFileCallChain.length > 0) {
+      crossFileFindings += 1;
+    }
+  }
+  const filesSkippedOrFailed = params.intelligence.metrics.failedFiles + params.intelligence.metrics.binaryFilesSkipped + params.intelligence.metrics.oversizedFilesSkipped + params.intelligence.metrics.unreadableFiles;
+  if (params.intelligence.metrics.failedFiles > 0) {
+    warnings.push(
+      `${params.intelligence.metrics.failedFiles} file(s) had syntax errors; partial performance AST profiling applied.`
+    );
+  }
+  const metrics = {
+    totalFindings: findings.length,
+    bySeverity,
+    byCategory,
+    functionsProfiled: astResult.functionComplexities.length,
+    crossFileFindings,
+    unresolvedLoopCalls: unresolvedLoopCalls.length,
+    durationMs: Math.max(0, Date.now() - startedAt)
+  };
+  return {
+    agentId: "performance",
+    engineVersion: PERFORMANCE_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: params.intelligence.metrics.failedFiles > 0 ? "partial" : "completed",
+    findings,
+    functionComplexities: astResult.functionComplexities,
+    unresolvedLoopCalls,
+    rulesEvaluated: PERFORMANCE_RULES.length,
+    filesAnalyzed: astResult.filesAnalyzed,
+    filesSkippedOrFailed,
+    warnings,
+    metrics
+  };
+}
+async function analyzePerformance(options) {
+  if (options.intelligence) {
+    const rawMap = /* @__PURE__ */ new Map();
+    if (options.files) {
+      for (const f of options.files) {
+        if (typeof f.path === "string" && typeof f.content === "string") {
+          rawMap.set(f.path.trim().replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+        }
+      }
+    }
+    const performance2 = analyzePerformanceWithIntelligence({
+      intelligence: options.intelligence,
+      rawContentsByPath: rawMap,
+      signal: options.signal
+    });
+    return { intelligence: options.intelligence, performance: performance2 };
+  }
+  if (options.rootDir) {
+    const intelligence2 = await analyzeRepositoryDirectory(options.rootDir, {
+      rootLabel: options.rootLabel,
+      includeContentInInventory: true
+    });
+    const performance2 = analyzePerformanceWithIntelligence({
+      intelligence: intelligence2,
+      signal: options.signal
+    });
+    return { intelligence: intelligence2, performance: performance2 };
+  }
+  const intelligence = analyzeWorkspaceFiles(options.files || [], {
+    rootLabel: options.rootLabel || "workspace",
+    includeContentInInventory: true
+  });
+  const performance = analyzePerformanceWithIntelligence({
+    intelligence,
+    signal: options.signal
+  });
+  return { intelligence, performance };
+}
+var SEVERITY_ORDER2;
+var init_performance = __esm({
+  "server/agents/performance/index.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_astAnalyzer();
+    init_rules2();
+    init_types3();
+    init_rules2();
+    init_complexityAnalyzer();
+    SEVERITY_ORDER2 = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3,
+      informational: 4
+    };
+  }
+});
+
+// server/agents/quality/rules.ts
+function getQualityRule(ruleId) {
+  const r = QUALITY_RULES_BY_ID.get(ruleId);
+  if (!r) throw new Error(`Unknown quality rule ID: ${ruleId}`);
+  return r;
+}
+var QUALITY_ENGINE_VERSION, QUALITY_RULES, QUALITY_RULES_BY_ID;
+var init_rules3 = __esm({
+  "server/agents/quality/rules.ts"() {
+    QUALITY_ENGINE_VERSION = "2026.12-qual-v4";
+    QUALITY_RULES = [
+      {
+        ruleId: "QUAL-ERR-001",
+        version: "4.0.0",
+        title: "Empty or swallowed error-handling block",
+        category: "error_handling",
+        description: "Try/catch handler either contains an empty catch block or catches an error binding without logging, wrapping, or rethrowing.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "high",
+        detectionMethod: "ast_structural",
+        requiredEvidence: "CatchClause with zero executable statements or an unreferenced caught error parameter.",
+        baseConfidence: 0.93,
+        explanation: "Silently swallowing exceptions masks runtime failures, corrupts application state, and turns production bugs into silent misbehavior.",
+        remediationGuidance: "Log structured failure context, return an explicit error result, or wrap and rethrow the caught error.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedRefactoring: "Handle, log, or rethrow the caught error explicitly inside the catch block."
+      },
+      {
+        ruleId: "QUAL-CMPLX-001",
+        version: "4.0.0",
+        title: "High cyclomatic complexity or excessive control-flow nesting",
+        category: "complexity_nesting",
+        description: "Function contains excessive branching paths (cyclomatic complexity >= 11) or deeply nested blocks (nesting depth >= 4).",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "medium",
+        detectionMethod: "ast_complexity",
+        requiredEvidence: "Measured AST cyclomatic complexity >= 11 or nesting depth >= 4 (excluding flat else-if ladders).",
+        baseConfidence: 0.91,
+        explanation: "High branch density and deep indentation exponentially increase cognitive load and defect probability during edits.",
+        remediationGuidance: "Apply guard clauses (early returns) to flatten nesting and extract cohesive helper functions for distinct branches.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedRefactoring: "Invert conditions into early returns and extract sub-branches into single-purpose helpers."
+      },
+      {
+        ruleId: "QUAL-MOD-001",
+        version: "4.0.0",
+        title: "Oversized unit, excessive parameter list, or monolithic module",
+        category: "modularity_coupling",
+        description: "Function exceeds 65 lines, accepts 6+ positional parameters, or module exceeds 450 source lines without decomposition.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "medium",
+        detectionMethod: "ast_structural",
+        requiredEvidence: "Function line span >= 65, parameter count >= 6, or non-empty module lines >= 450.",
+        baseConfidence: 0.88,
+        explanation: "Monolithic functions and wide positional signatures mix unrelated responsibilities and are fragile to test or extend.",
+        remediationGuidance: "Group positional parameters into a typed options interface and split cohesive responsibilities into focused functions/modules.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedRefactoring: "Introduce a named options parameter object and decompose sub-tasks into smaller exports."
+      },
+      {
+        ruleId: "QUAL-DUP-001",
+        version: "4.0.0",
+        title: "Structurally duplicated logic across functions",
+        category: "duplication",
+        description: "Two or more non-trivial function/method bodies share identical normalized AST structure after masking local identifiers and literals.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "medium",
+        detectionMethod: "ast_duplication",
+        requiredEvidence: "Normalized AST structural hash collision across distinct functions (>= 6 statements and >= 45 AST nodes).",
+        baseConfidence: 0.9,
+        explanation: "Copy-pasted logic forces bug fixes and rule changes to be applied in multiple places, creating divergence bugs.",
+        remediationGuidance: "Extract the shared algorithm into a single parameterized helper function imported by each call site.",
+        repairEligible: true,
+        repairRisk: "medium",
+        suggestedRefactoring: "Extract shared function into a reusable helper and replace duplicate definitions with calls."
+      },
+      {
+        ruleId: "QUAL-TYPE-001",
+        version: "4.0.0",
+        title: "Weak TypeScript type safety (explicit any, double cast, or TS suppression)",
+        category: "type_safety",
+        description: "TypeScript source uses explicit `any` type annotations/casts, unsafe `as unknown as` assertions, or `@ts-ignore` / `@ts-nocheck` directives.",
+        applicableLanguages: ["typescript", "tsx"],
+        severity: "medium",
+        detectionMethod: "ast_type_analysis",
+        requiredEvidence: "TSAnyKeyword, nested double TSAsExpression through unknown, or @ts-ignore/@ts-nocheck comment.",
+        baseConfidence: 0.92,
+        explanation: "Bypassing the TypeScript type checker hides API contract mismatches and nullability bugs until runtime.",
+        remediationGuidance: "Replace `any` with `unknown` + runtime narrowing or explicit domain interfaces; use `@ts-expect-error` with rationale only if unavoidable.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedRefactoring: "Replace `any` with `unknown` and narrow with type guards or concrete interface definitions."
+      },
+      {
+        ruleId: "QUAL-DEAD-001",
+        version: "4.0.0",
+        title: "Unreachable statement or unused non-exported function",
+        category: "dead_code",
+        description: "Executable statement follows an unconditional return/throw/break/continue in the same block, or an internal non-exported function has zero references in its file.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "low",
+        detectionMethod: "ast_structural",
+        requiredEvidence: "Statement after terminating control-flow statement (non-hoisted) or internal function identifier appearing only at declaration.",
+        baseConfidence: 0.94,
+        explanation: "Dead branches and unreferenced helpers bloat bundles, mislead readers about control flow, and accumulate bitrot.",
+        remediationGuidance: "Remove unreachable code after control-flow exits and delete or export unused internal helper functions.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedRefactoring: "Delete dead statements after early returns or remove unreferenced local helpers."
+      },
+      {
+        ruleId: "QUAL-CYCLE-001",
+        version: "4.0.0",
+        title: "Circular runtime import dependency cycle",
+        category: "modularity_coupling",
+        description: "Two or more modules form a closed runtime dependency loop (`A -> B -> ... -> A`) across non-type imports.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "high",
+        detectionMethod: "graph_coupling",
+        requiredEvidence: "Directed cycle across Phase 1 ImportGraph `resolved_internal` non-type edges.",
+        baseConfidence: 0.96,
+        explanation: "Runtime module cycles trigger partial module evaluation (`undefined` exports), fragile initialization ordering, and tight architectural coupling.",
+        remediationGuidance: "Extract shared types/constants into a lower-level module or use `import type` / dependency inversion to break the runtime edge.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedRefactoring: "Move shared contracts into a leaf module or convert type-only dependencies to `import type`."
+      },
+      {
+        ruleId: "QUAL-VAR-001",
+        version: "4.0.0",
+        title: "Legacy `var` binding or never-reassigned `let` declaration",
+        category: "maintainability",
+        description: "Code uses function-scoped `var` (prone to hoisting bugs) or declares `let` for a variable that is initialized and never reassigned.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "low",
+        detectionMethod: "ast_structural",
+        requiredEvidence: 'VariableDeclaration with kind === "var", or initialized local `let` with zero AssignmentExpression/UpdateExpression targets.',
+        baseConfidence: 0.89,
+        explanation: "Function-scoped `var` leaks across blocks and loops, while unnecessary `let` obscures whether a binding is intended to mutate.",
+        remediationGuidance: "Use `const` by default for non-reassigned bindings and `let` only when reassignment is required.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedRefactoring: "Convert `var` and invariant `let` bindings to `const`."
+      },
+      {
+        ruleId: "QUAL-DEBUG-001",
+        version: "4.0.0",
+        title: "Debug artifacts (`debugger`, production `console.log`, or TODO/FIXME debt)",
+        category: "debug_debt",
+        description: "Source file contains `debugger` statements, unstructured `console.log`/`console.debug` in non-CLI modules, or unresolved `TODO`/`FIXME`/`HACK` comments.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx", "python"],
+        severity: "low",
+        detectionMethod: "ast_structural",
+        requiredEvidence: "DebuggerStatement, console.log/debug in application code, or explicit TODO/FIXME/HACK marker comment.",
+        baseConfidence: 0.86,
+        explanation: "Leftover debug statements leak operational noise or halt execution, while deferred FIXME/HACK comments signal incomplete invariants.",
+        remediationGuidance: "Remove `debugger` and temporary `console.log` statements or switch to a structured logger, and resolve or ticket TODO/FIXME items.",
+        repairEligible: true,
+        repairRisk: "low",
+        suggestedRefactoring: "Remove stray debug statements and replace temporary console logs with structured logging."
+      },
+      {
+        ruleId: "QUAL-NAMING-001",
+        version: "4.0.0",
+        title: "Class naming violation or inner-scope variable shadowing",
+        category: "naming_conventions",
+        description: "Class identifier fails PascalCase convention or an inner block/callback redeclares a variable name already bound in an enclosing scope.",
+        applicableLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        severity: "low",
+        detectionMethod: "ast_structural",
+        requiredEvidence: "ClassDeclaration name not starting with A-Z, or nested binding shadowing an outer parameter/variable.",
+        baseConfidence: 0.85,
+        explanation: "Variable shadowing silently hides outer state inside nested callbacks, causing subtle wrong-variable bugs.",
+        remediationGuidance: "Rename classes to PascalCase and give inner variables/parameters distinct descriptive names.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedRefactoring: "Rename shadowed inner binding or rename class identifier to PascalCase."
+      }
+    ];
+    QUALITY_RULES_BY_ID = new Map(
+      QUALITY_RULES.map((r) => [r.ruleId, r])
+    );
+  }
+});
+
+// server/agents/quality/duplicationAndGraphAnalyzer.ts
+import { createHash } from "node:crypto";
+function serializeNormalizedAst(bodyNode) {
+  let nodeCount = 0;
+  let statementCount = 0;
+  function serialize(node) {
+    if (node === null || node === void 0) return "_";
+    if (typeof node !== "object") return String(node);
+    if (Array.isArray(node)) {
+      return "[" + node.map((item) => serialize(item)).join(",") + "]";
+    }
+    const n = node;
+    nodeCount += 1;
+    if (n.type && n.type !== "BlockStatement" && (n.type.endsWith("Statement") || n.type === "VariableDeclaration")) {
+      statementCount += 1;
+    }
+    switch (n.type) {
+      case "Identifier":
+      case "JSXIdentifier":
+        return "$ID";
+      case "StringLiteral":
+        return "$STR";
+      case "NumericLiteral":
+        return "$NUM";
+      case "BooleanLiteral":
+        return "$BOOL";
+      case "NullLiteral":
+        return "$NULL";
+      case "TemplateElement":
+        return "$TPL";
+      default:
+        break;
+    }
+    const keys = Object.keys(n).filter((k) => !NORMALIZE_SKIP_KEYS.has(k) && n[k] !== void 0 && n[k] !== null).sort();
+    const parts = [];
+    for (const k of keys) {
+      if (k === "type") continue;
+      parts.push(`${k}:${serialize(n[k])}`);
+    }
+    return `${n.type}(${parts.join(",")})`;
+  }
+  const signature = serialize(bodyNode);
+  return { signature, nodeCount, statementCount: Math.max(statementCount, 1) };
+}
+function makeGraphFindingId(ruleId, filePath, startLine, tag) {
+  const hash = createHash("sha256").update(`${ruleId}::${filePath}::${startLine}::${tag}`).digest("hex").slice(0, 12);
+  return `${ruleId}-${hash}`;
+}
+function safeEvidenceLine2(lines, lineNumber) {
+  return (lines[lineNumber - 1] ?? "").trim().slice(0, 180);
+}
+function detectDeadLocalFunctionsForFile(entry) {
+  const rule = getQualityRule("QUAL-DEAD-001");
+  const exportedLocals = /* @__PURE__ */ new Set();
+  if (entry.parsed) {
+    for (const fn of entry.parsed.functions) {
+      if (fn.exported) exportedLocals.add(fn.name);
+    }
+    for (const exp of entry.parsed.exports) {
+      exportedLocals.add(exp.name);
+      if (exp.localName) exportedLocals.add(exp.localName);
+    }
+  }
+  const candidates = [];
+  const declIdNodes = /* @__PURE__ */ new Set();
+  function collectCandidates(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const ch of node) collectCandidates(ch);
+      return;
+    }
+    const n = node;
+    if (n.type === "FunctionDeclaration" && n["id"] && typeof n["id"] === "object") {
+      const idNode = n["id"];
+      const fnName = typeof idNode["name"] === "string" ? idNode["name"] : "";
+      if (fnName && !exportedLocals.has(fnName) && !fnName.startsWith("_")) {
+        declIdNodes.add(idNode);
+        candidates.push({
+          name: fnName,
+          idNode,
+          declLine: getNodeLine(n),
+          endLine: getNodeEndLine(n)
+        });
+      }
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (k === "loc" || k === "start" || k === "end" || k === "extra" || k === "leadingComments" || k === "trailingComments") {
+        continue;
+      }
+      if (v && typeof v === "object") collectCandidates(v);
+    }
+  }
+  collectCandidates(entry.program);
+  if (candidates.length === 0) return { deadNames: [], findings: [] };
+  const candidateNameSet = new Set(candidates.map((c) => c.name));
+  const referenceCounts = /* @__PURE__ */ new Map();
+  function countIdentRefs(node, parentKey, parentNode) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const ch of node) countIdentRefs(ch, parentKey, parentNode);
+      return;
+    }
+    const n = node;
+    if ((n.type === "Identifier" || n.type === "JSXIdentifier") && typeof n["name"] === "string" && candidateNameSet.has(n["name"]) && !declIdNodes.has(n)) {
+      const isNonComputedProp = parentNode && (parentNode.type === "MemberExpression" || parentNode.type === "OptionalMemberExpression") && parentKey === "property" && !parentNode["computed"];
+      const isObjKeyOnly = parentNode?.type === "ObjectProperty" && parentKey === "key" && !parentNode["shorthand"];
+      if (!isNonComputedProp && !isObjKeyOnly) {
+        const name = n["name"];
+        referenceCounts.set(name, (referenceCounts.get(name) ?? 0) + 1);
+      }
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (k === "loc" || k === "start" || k === "end" || k === "extra" || k === "leadingComments" || k === "trailingComments") {
+        continue;
+      }
+      if (v && typeof v === "object") countIdentRefs(v, k, n);
+    }
+  }
+  countIdentRefs(entry.program);
+  const deadNames = [];
+  const findings = [];
+  for (const cand of candidates) {
+    const refs = referenceCounts.get(cand.name) ?? 0;
+    if (refs === 0) {
+      deadNames.push(cand.name);
+      findings.push({
+        findingId: makeGraphFindingId(rule.ruleId, entry.filePath, cand.declLine, `dead_fn:${cand.name}`),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "quality",
+        title: `Unused internal function \`${cand.name}()\``,
+        category: rule.category,
+        severity: "low",
+        confidence: 0.9,
+        filePath: entry.filePath,
+        startLine: cand.declLine,
+        endLine: cand.endLine,
+        evidence: safeEvidenceLine2(entry.lines, cand.declLine),
+        explanation: `Non-exported function \`${cand.name}\` is never referenced, called, passed as a callback, or exported in \`${entry.filePath}\`.`,
+        maintainabilityImpact: rule.explanation,
+        suggestedRefactoring: `Remove unused helper \`${cand.name}()\` or export it if intended for external consumption.`,
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: true,
+        repairRisk: "low",
+        detectionMethod: "ast_structural",
+        manualReviewRequired: false,
+        analysisLimitations: "Dynamic string-based lookups (e.g. eval or globalThis[name]) cannot be statically resolved."
+      });
+    }
+  }
+  return { deadNames, findings };
+}
+function normalizeCycleRotation(nodesInCycle) {
+  if (nodesInCycle.length === 0) return [];
+  let minIdx = 0;
+  for (let i = 1; i < nodesInCycle.length; i++) {
+    if (nodesInCycle[i].localeCompare(nodesInCycle[minIdx]) < 0) {
+      minIdx = i;
+    }
+  }
+  const rotated = [...nodesInCycle.slice(minIdx), ...nodesInCycle.slice(0, minIdx)];
+  return [...rotated, rotated[0]];
+}
+function analyzeDuplicationAndModuleGraph(parsedEntries, intelligence, signal) {
+  const findings = [];
+  const dupRule = getQualityRule("QUAL-DUP-001");
+  const cycleRule = getQualityRule("QUAL-CYCLE-001");
+  const candidatesByHash = /* @__PURE__ */ new Map();
+  for (const entry of parsedEntries) {
+    if (signal?.aborted) break;
+    const scopes = extractAllFunctionScopes(entry.program);
+    for (const sc of scopes) {
+      const body = sc.node["body"];
+      if (!body) continue;
+      const serialized = serializeNormalizedAst(body);
+      if (serialized.statementCount < 6 || serialized.nodeCount < 45) continue;
+      const hash = createHash("sha256").update(serialized.signature).digest("hex").slice(0, 16);
+      const list = candidatesByHash.get(hash) ?? [];
+      list.push({
+        filePath: entry.filePath,
+        functionName: sc.name,
+        startLine: sc.startLine,
+        endLine: sc.endLine,
+        hash,
+        nodeCount: serialized.nodeCount,
+        statementCount: serialized.statementCount,
+        evidence: safeEvidenceLine2(entry.lines, sc.startLine)
+      });
+      candidatesByHash.set(hash, list);
+    }
+  }
+  let duplicateClustersFound = 0;
+  for (const [hash, group] of candidatesByHash.entries()) {
+    if (group.length < 2) continue;
+    const sorted = [...group].sort(
+      (a, b) => a.filePath !== b.filePath ? a.filePath.localeCompare(b.filePath) : a.startLine - b.startLine
+    );
+    const primary = sorted[0];
+    const duplicates = sorted.slice(1).filter(
+      (d) => !(d.filePath === primary.filePath && d.startLine <= primary.endLine && d.endLine >= primary.startLine)
+    );
+    if (duplicates.length === 0) continue;
+    duplicateClustersFound += 1;
+    for (const dup of duplicates) {
+      const isCrossFile = dup.filePath !== primary.filePath;
+      findings.push({
+        findingId: makeGraphFindingId(dupRule.ruleId, dup.filePath, dup.startLine, hash),
+        ruleId: dupRule.ruleId,
+        ruleVersion: dupRule.version,
+        agentId: "quality",
+        title: isCrossFile ? `Cross-file structurally duplicate logic in \`${dup.functionName}()\` (matches \`${primary.filePath}\`)` : `Structurally duplicate logic in \`${dup.functionName}()\` (matches \`${primary.functionName}()\`)`,
+        category: dupRule.category,
+        severity: dupRule.severity,
+        confidence: dupRule.baseConfidence,
+        filePath: dup.filePath,
+        startLine: dup.startLine,
+        endLine: dup.endLine,
+        evidence: dup.evidence,
+        explanation: `Normalized AST signature of \`${dup.functionName}()\` (${dup.statementCount} statements, ${dup.nodeCount} AST nodes) is structurally identical to \`${primary.functionName}()\` in \`${primary.filePath}:${primary.startLine}\` despite identifier/literal variations.`,
+        maintainabilityImpact: dupRule.explanation,
+        suggestedRefactoring: dupRule.suggestedRefactoring,
+        remediationGuidance: `Extract shared logic from \`${primary.filePath}:${primary.startLine}\` and \`${dup.filePath}:${dup.startLine}\` into a reusable parameterized helper.`,
+        repairEligible: true,
+        repairRisk: "medium",
+        detectionMethod: "ast_duplication",
+        manualReviewRequired: false,
+        analysisLimitations: "Flags structural clones with >= 6 statements; subtle semantic differences in external side effects should be checked during refactoring.",
+        relatedFiles: [primary.filePath],
+        measuredMetrics: {
+          statementCount: dup.statementCount,
+          astNodeCount: dup.nodeCount
+        }
+      });
+    }
+  }
+  const parsedByPath = new Map(
+    intelligence.parsedFiles.map((pf) => [pf.filePath, pf])
+  );
+  const runtimeAdj = /* @__PURE__ */ new Map();
+  const efferentCounts = /* @__PURE__ */ new Map();
+  const afferentCounts = /* @__PURE__ */ new Map();
+  for (const edge of intelligence.importGraph.edges) {
+    efferentCounts.set(edge.sourceFile, (efferentCounts.get(edge.sourceFile) ?? 0) + 1);
+    if (edge.resolutionStatus !== "resolved_internal" || !edge.resolvedInternalFile) continue;
+    const srcParsed = parsedByPath.get(edge.sourceFile);
+    const matchingImp = srcParsed?.imports.find(
+      (imp) => imp.source === edge.importedModule && imp.range.start.line === edge.line
+    );
+    if (matchingImp?.isTypeOnly) {
+      continue;
+    }
+    const list = runtimeAdj.get(edge.sourceFile) ?? [];
+    list.push({
+      target: edge.resolvedInternalFile,
+      line: edge.line,
+      spec: edge.importedModule
+    });
+    runtimeAdj.set(edge.sourceFile, list);
+    afferentCounts.set(edge.resolvedInternalFile, (afferentCounts.get(edge.resolvedInternalFile) ?? 0) + 1);
+  }
+  const normalizedCycleKeys = /* @__PURE__ */ new Set();
+  const cycleEdgesReported = /* @__PURE__ */ new Set();
+  const fileCycles = /* @__PURE__ */ new Map();
+  const allNodes = Array.from(/* @__PURE__ */ new Set([...runtimeAdj.keys()])).sort();
+  const visitedGlobal = /* @__PURE__ */ new Set();
+  const onStack = /* @__PURE__ */ new Map();
+  const stack = [];
+  function dfsCycle(node) {
+    if (signal?.aborted) return;
+    visitedGlobal.add(node);
+    onStack.set(node, stack.length);
+    stack.push(node);
+    for (const edge of runtimeAdj.get(node) ?? []) {
+      const next = edge.target;
+      if (onStack.has(next)) {
+        const startIdx = onStack.get(next);
+        const rawCycle = stack.slice(startIdx);
+        const canonical = normalizeCycleRotation(rawCycle);
+        const cycleKey = canonical.join(" -> ");
+        for (const cyNode of rawCycle) {
+          if (!fileCycles.has(cyNode)) fileCycles.set(cyNode, canonical);
+        }
+        if (!normalizedCycleKeys.has(cycleKey)) {
+          normalizedCycleKeys.add(cycleKey);
+          const edgeReportKey = `${node}::${edge.line}::${next}`;
+          if (!cycleEdgesReported.has(edgeReportKey)) {
+            cycleEdgesReported.add(edgeReportKey);
+            const astEntry = parsedEntries.find((e) => e.filePath === node);
+            findings.push({
+              findingId: makeGraphFindingId(cycleRule.ruleId, node, edge.line, cycleKey),
+              ruleId: cycleRule.ruleId,
+              ruleVersion: cycleRule.version,
+              agentId: "quality",
+              title: `Circular runtime dependency detected (${canonical.length - 1}-module cycle)`,
+              category: cycleRule.category,
+              severity: cycleRule.severity,
+              confidence: cycleRule.baseConfidence,
+              filePath: node,
+              startLine: edge.line,
+              endLine: edge.line,
+              evidence: astEntry ? safeEvidenceLine2(astEntry.lines, edge.line) : `import ... from '${edge.spec}'`,
+              explanation: `Runtime module import \`${node}\` -> \`${next}\` closes dependency cycle: ${cycleKey}.`,
+              maintainabilityImpact: cycleRule.explanation,
+              suggestedRefactoring: cycleRule.suggestedRefactoring,
+              remediationGuidance: cycleRule.remediationGuidance,
+              repairEligible: false,
+              repairRisk: "manual_only",
+              detectionMethod: "graph_coupling",
+              manualReviewRequired: true,
+              analysisLimitations: "Cycle detection inspects static ES/CommonJS runtime imports (`import type` edges are properly excluded). Dynamic computed imports cannot be traversed.",
+              relatedFiles: canonical.slice(0, -1)
+            });
+          }
+        }
+      } else if (!visitedGlobal.has(next)) {
+        dfsCycle(next);
+      }
+    }
+    stack.pop();
+    onStack.delete(node);
+  }
+  for (const node of allNodes) {
+    if (!visitedGlobal.has(node)) {
+      dfsCycle(node);
+    }
+  }
+  let deadLocalFunctionCount = 0;
+  const moduleProfiles = [];
+  for (const entry of parsedEntries) {
+    if (signal?.aborted) break;
+    const deadResult = detectDeadLocalFunctionsForFile(entry);
+    deadLocalFunctionCount += deadResult.deadNames.length;
+    findings.push(...deadResult.findings);
+    const cyPath = fileCycles.get(entry.filePath);
+    moduleProfiles.push({
+      filePath: entry.filePath,
+      afferentCoupling: afferentCounts.get(entry.filePath) ?? 0,
+      efferentCoupling: efferentCounts.get(entry.filePath) ?? 0,
+      inCircularCycle: Boolean(cyPath),
+      cyclePath: cyPath,
+      deadLocalFunctions: deadResult.deadNames
+    });
+  }
+  return {
+    findings,
+    moduleProfiles,
+    duplicateClustersFound,
+    circularDependencyCount: normalizedCycleKeys.size,
+    deadLocalFunctionCount
+  };
+}
+var NORMALIZE_SKIP_KEYS;
+var init_duplicationAndGraphAnalyzer = __esm({
+  "server/agents/quality/duplicationAndGraphAnalyzer.ts"() {
+    init_complexityAnalyzer();
+    init_rules3();
+    NORMALIZE_SKIP_KEYS = /* @__PURE__ */ new Set([
+      "loc",
+      "start",
+      "end",
+      "extra",
+      "leadingComments",
+      "trailingComments",
+      "innerComments",
+      "typeAnnotation",
+      "returnType",
+      "typeParameters",
+      "id",
+      "key",
+      "shorthand"
+    ]);
+  }
+});
+
+// server/agents/quality/astQualityAnalyzer.ts
+import { createHash as createHash2 } from "node:crypto";
+function makeFindingId3(ruleId, filePath, line, tag) {
+  const hash = createHash2("sha256").update(`${ruleId}::${filePath}::${line}::${tag}`).digest("hex").slice(0, 12);
+  return `${ruleId}-${hash}`;
+}
+function safeEvidenceLine3(lines, lineNumber) {
+  return (lines[lineNumber - 1] ?? "").trim().slice(0, 180);
+}
+function isCliOrLoggerFile(filePath, code) {
+  const lower = filePath.toLowerCase();
+  return /(?:^|\/)(?:scripts?|bin|cli|tools?|migrations?|loggers?)(?:\/|$)/i.test(lower) || /(?:cli|script|logger)\.[tj]sx?$/i.test(lower) || code.startsWith("#!/usr/bin/env") || code.includes("process.argv");
+}
+function collectIdentifiersInSubtree(node, out = /* @__PURE__ */ new Set()) {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const ch of node) collectIdentifiersInSubtree(ch, out);
+    return out;
+  }
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") {
+    out.add(n["name"]);
+  }
+  for (const [k, v] of Object.entries(n)) {
+    if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+    collectIdentifiersInSubtree(v, out);
+  }
+  return out;
+}
+function extractPatternNames(pat, out = []) {
+  if (!pat || typeof pat !== "object") return out;
+  const p = pat;
+  if (p.type === "Identifier" && typeof p["name"] === "string") {
+    out.push(p["name"]);
+  } else if (p.type === "AssignmentPattern") {
+    extractPatternNames(p["left"], out);
+  } else if (p.type === "RestElement") {
+    extractPatternNames(p["argument"], out);
+  } else if (p.type === "ArrayPattern" && Array.isArray(p["elements"])) {
+    for (const el of p["elements"]) extractPatternNames(el, out);
+  } else if (p.type === "ObjectPattern" && Array.isArray(p["properties"])) {
+    for (const prop of p["properties"]) {
+      if (prop.type === "RestElement") extractPatternNames(prop["argument"], out);
+      else extractPatternNames(prop["value"], out);
+    }
+  }
+  return out;
+}
+function collectReassignedBindingNames(scopeNode) {
+  const reassigned = /* @__PURE__ */ new Set();
+  function walk(node) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const ch of node) walk(ch);
+      return;
+    }
+    const n = node;
+    if (n.type === "AssignmentExpression") {
+      for (const nm of extractPatternNames(n["left"])) reassigned.add(nm);
+    } else if (n.type === "UpdateExpression" && n["argument"]) {
+      for (const nm of extractPatternNames(n["argument"])) reassigned.add(nm);
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+      walk(v);
+    }
+  }
+  walk(scopeNode);
+  return reassigned;
+}
+function measureFunctionMetricsAndCheckBody(fnName, fnNode, startLine, endLine) {
+  let decisions = 0;
+  let maxNestingDepth = 0;
+  let explicitAnyCount = 0;
+  const params = Array.isArray(fnNode["params"]) ? fnNode["params"] : [];
+  const parameterCount = params.length;
+  const fnParamSet = /* @__PURE__ */ new Set();
+  for (const p of params) {
+    for (const nm of extractPatternNames(p)) fnParamSet.add(nm);
+  }
+  const reassignedInFn = collectReassignedBindingNames(fnNode);
+  const shadowedNames = [];
+  const mutableUnusedLets = [];
+  function walkOwnBody(node, nestingDepth, outerBindings, isInsideNestedFn) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const ch of node) walkOwnBody(ch, nestingDepth, outerBindings, isInsideNestedFn);
+      return;
+    }
+    const n = node;
+    if (n !== fnNode && n.type && NESTED_FUNCTION_TYPES.has(n.type)) {
+      const nestedParams = Array.isArray(n["params"]) ? n["params"] : [];
+      const nextOuter = new Set(outerBindings);
+      for (const np of nestedParams) {
+        for (const nm of extractPatternNames(np)) {
+          if (outerBindings.has(nm) && !SHADOW_EXEMPT_NAMES.has(nm)) {
+            shadowedNames.push({ name: nm, line: getNodeLine(np), col: getNodeCol(np) });
+          }
+          nextOuter.add(nm);
+        }
+      }
+      walkOwnBody(n["body"], 0, nextOuter, true);
+      return;
+    }
+    if (n.type === "TSAnyKeyword") {
+      explicitAnyCount += 1;
+    }
+    if (!isInsideNestedFn) {
+      if (n.type === "IfStatement") {
+        decisions += 1;
+        const branchDepth = Math.max(1, nestingDepth + 1);
+        if (branchDepth > maxNestingDepth) maxNestingDepth = branchDepth;
+        walkOwnBody(n["test"], nestingDepth, outerBindings, false);
+        walkOwnBody(n["consequent"], branchDepth, outerBindings, false);
+        if (n["alternate"]) {
+          const alt = n["alternate"];
+          walkOwnBody(alt, alt.type === "IfStatement" ? nestingDepth : branchDepth, outerBindings, false);
+        }
+        return;
+      }
+      let nextNesting = nestingDepth;
+      if (n.type === "ForStatement" || n.type === "ForInStatement" || n.type === "ForOfStatement" || n.type === "WhileStatement" || n.type === "DoWhileStatement" || n.type === "CatchClause" || n.type === "ConditionalExpression" || n.type === "LogicalExpression") {
+        decisions += 1;
+      } else if (n.type === "SwitchCase" && n["test"]) {
+        decisions += 1;
+      }
+      if (n.type === "ForStatement" || n.type === "ForInStatement" || n.type === "ForOfStatement" || n.type === "WhileStatement" || n.type === "DoWhileStatement" || n.type === "SwitchStatement" || n.type === "TryStatement") {
+        nextNesting = nestingDepth + 1;
+        if (nextNesting > maxNestingDepth) maxNestingDepth = nextNesting;
+      }
+      if (n.type === "VariableDeclaration") {
+        const decls = Array.isArray(n["declarations"]) ? n["declarations"] : [];
+        for (const decl of decls) {
+          for (const nm of extractPatternNames(decl["id"])) {
+            if (isInsideNestedFn && outerBindings.has(nm) && !SHADOW_EXEMPT_NAMES.has(nm)) {
+              shadowedNames.push({ name: nm, line: getNodeLine(decl), col: getNodeCol(decl) });
+            }
+            if (n["kind"] === "let" && decl["init"] !== null && decl["init"] !== void 0 && decl["id"] && decl["id"].type === "Identifier" && !reassignedInFn.has(nm)) {
+              mutableUnusedLets.push({ name: nm, line: getNodeLine(decl), col: getNodeCol(decl) });
+            }
+            outerBindings.add(nm);
+          }
+        }
+      }
+      for (const [k, v] of Object.entries(n)) {
+        if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+        walkOwnBody(v, nextNesting, outerBindings, false);
+      }
+      return;
+    }
+    if (n.type === "VariableDeclaration") {
+      const decls = Array.isArray(n["declarations"]) ? n["declarations"] : [];
+      for (const decl of decls) {
+        for (const nm of extractPatternNames(decl["id"])) {
+          if (outerBindings.has(nm) && !SHADOW_EXEMPT_NAMES.has(nm)) {
+            shadowedNames.push({ name: nm, line: getNodeLine(decl), col: getNodeCol(decl) });
+          }
+        }
+      }
+    }
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+      walkOwnBody(v, nestingDepth, outerBindings, true);
+    }
+  }
+  walkOwnBody(fnNode["body"], 0, new Set(fnParamSet), false);
+  return {
+    cyclomaticComplexity: 1 + decisions,
+    maxNestingDepth,
+    parameterCount,
+    explicitAnyCount,
+    shadowedNames,
+    mutableUnusedLets
+  };
+}
+function analyzePythonQualityRules(filePath, code) {
+  const findings = [];
+  const profiles = [];
+  const lines = code.split(/\r?\n/);
+  const errRule = getQualityRule("QUAL-ERR-001");
+  const debugRule = getQualityRule("QUAL-DEBUG-001");
+  const modRule = getQualityRule("QUAL-MOD-001");
+  const isCli = isCliOrLoggerFile(filePath, code);
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const lineNo = i + 1;
+    const trimmed = ln.trim();
+    if (/^except(?:\s+[\w.(),\s]+(?:\s+as\s+\w+)?)?\s*:\s*$/.test(trimmed)) {
+      const next = (lines[i + 1] ?? "").trim();
+      if (next === "pass" || next === "...") {
+        findings.push({
+          findingId: makeFindingId3(errRule.ruleId, filePath, lineNo, "py_except_pass"),
+          ruleId: errRule.ruleId,
+          ruleVersion: errRule.version,
+          agentId: "quality",
+          title: "Python exception handler silently suppresses errors (`except: pass`)",
+          category: errRule.category,
+          severity: "high",
+          confidence: 0.94,
+          filePath,
+          startLine: lineNo,
+          endLine: lineNo + 1,
+          evidence: `${trimmed}
+  ${next}`,
+          explanation: "Using `pass` inside an `except` block silently discards failures including unexpected runtime exceptions.",
+          maintainabilityImpact: errRule.explanation,
+          suggestedRefactoring: "Catch specific exception classes and log or propagate context.",
+          remediationGuidance: errRule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "low",
+          detectionMethod: "deterministic_pattern",
+          manualReviewRequired: false,
+          analysisLimitations: "Single-file Python structural scan (`partially_supported` language)."
+        });
+      }
+    }
+    if (!isCli && /^\s*print\s*\(/.test(ln)) {
+      findings.push({
+        findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "py_print"),
+        ruleId: debugRule.ruleId,
+        ruleVersion: debugRule.version,
+        agentId: "quality",
+        title: "Debug `print()` call in non-CLI Python module",
+        category: debugRule.category,
+        severity: "low",
+        confidence: 0.82,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: trimmed,
+        explanation: "Unstructured stdout `print()` calls lack log levels and structured context in production Python modules.",
+        maintainabilityImpact: debugRule.explanation,
+        suggestedRefactoring: "Replace `print(...)` with Python `logging.getLogger(__name__).info/warning`.",
+        remediationGuidance: debugRule.remediationGuidance,
+        repairEligible: true,
+        repairRisk: "low",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: false,
+        analysisLimitations: "CLI scripts under `scripts/` or `__main__` modules may intentionally emit stdout."
+      });
+    }
+    const pyTodo = trimmed.match(/^#\s*(TODO|FIXME|HACK)\b[:\s]*(.*)/i);
+    if (pyTodo) {
+      findings.push({
+        findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "py_todo"),
+        ruleId: debugRule.ruleId,
+        ruleVersion: debugRule.version,
+        agentId: "quality",
+        title: `Technical debt comment marker (${pyTodo[1].toUpperCase()})`,
+        category: debugRule.category,
+        severity: "informational",
+        confidence: 0.9,
+        filePath,
+        startLine: lineNo,
+        endLine: lineNo,
+        evidence: trimmed,
+        explanation: `Deferred \`${pyTodo[1].toUpperCase()}\` comment remains in source.`,
+        maintainabilityImpact: debugRule.explanation,
+        suggestedRefactoring: "Resolve deferred work or track it in an explicit issue reference.",
+        remediationGuidance: debugRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "deterministic_pattern",
+        manualReviewRequired: true,
+        analysisLimitations: "Informational comment marker."
+      });
+    }
+    const fnMatch = ln.match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(([^)]*)\)/);
+    if (fnMatch) {
+      const baseIndent = fnMatch[1].length;
+      const fnName = fnMatch[2];
+      const paramStr = fnMatch[3].trim();
+      const paramCount = paramStr ? paramStr.split(",").filter((p) => p.trim() && p.trim() !== "self" && p.trim() !== "cls").length : 0;
+      let endLine = lineNo;
+      let branches = 0;
+      for (let j = i + 1; j < lines.length; j++) {
+        const nextLn = lines[j];
+        if (!nextLn.trim()) continue;
+        const nextIndent = (nextLn.match(/^(\s*)/)?.[1] ?? "").length;
+        if (nextIndent <= baseIndent) break;
+        endLine = j + 1;
+        if (/^\s*(?:if|elif|for|while|except)\b/.test(nextLn)) branches += 1;
+      }
+      const fnLoc = endLine - lineNo + 1;
+      profiles.push({
+        filePath,
+        functionName: fnName,
+        startLine: lineNo,
+        endLine,
+        lineCount: fnLoc,
+        parameterCount: paramCount,
+        cyclomaticComplexity: 1 + branches,
+        maxNestingDepth: 0,
+        explicitAnyCount: 0
+      });
+      if (fnLoc >= 65 || paramCount >= 6) {
+        findings.push({
+          findingId: makeFindingId3(modRule.ruleId, filePath, lineNo, `py_mod:${fnName}`),
+          ruleId: modRule.ruleId,
+          ruleVersion: modRule.version,
+          agentId: "quality",
+          title: `Oversized Python function \`${fnName}()\` (${fnLoc} lines, ${paramCount} params)`,
+          category: modRule.category,
+          severity: "medium",
+          confidence: 0.87,
+          filePath,
+          startLine: lineNo,
+          endLine,
+          evidence: trimmed,
+          explanation: `Function \`${fnName}()\` spans ${fnLoc} lines and accepts ${paramCount} positional parameters.`,
+          maintainabilityImpact: modRule.explanation,
+          suggestedRefactoring: "Decompose into cohesive helpers or group parameters into a dataclass.",
+          remediationGuidance: modRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "deterministic_pattern",
+          manualReviewRequired: true,
+          analysisLimitations: "Indentation-based Python metric without full type-stub resolution."
+        });
+      }
+    }
+  }
+  return { findings, profiles };
+}
+function runAstQualityAnalysis(entries, intelligence, signal) {
+  const findings = [];
+  const functionMetrics = [];
+  const parsedByPath = new Map(intelligence.parsedFiles.map((pf) => [pf.filePath, pf]));
+  const parsedAstEntries = [];
+  let explicitAnyTotal = 0;
+  for (const entry of entries) {
+    let walkFileAst = function(node) {
+      if (!node || typeof node !== "object" || signal?.aborted) return;
+      if (Array.isArray(node)) {
+        for (const ch of node) walkFileAst(ch);
+        return;
+      }
+      const n = node;
+      const line = getNodeLine(n);
+      const col = getNodeCol(n);
+      const endLine = getNodeEndLine(n);
+      if (n.type === "CatchClause") {
+        const errRule = getQualityRule("QUAL-ERR-001");
+        const body = n["body"];
+        const stmts = Array.isArray(body?.["body"]) ? body["body"] : [];
+        const param = n["param"];
+        const paramName = param?.type === "Identifier" ? String(param["name"]) : null;
+        if (stmts.length === 0) {
+          findings.push({
+            findingId: makeFindingId3(errRule.ruleId, filePath, line, "empty_catch"),
+            ruleId: errRule.ruleId,
+            ruleVersion: errRule.version,
+            agentId: "quality",
+            title: "Empty `catch` block silently discards errors",
+            category: errRule.category,
+            severity: "high",
+            confidence: 0.96,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine3(lines, line),
+            explanation: "Catch clause contains zero statements, completely ignoring any exception thrown inside the `try` block.",
+            maintainabilityImpact: errRule.explanation,
+            suggestedRefactoring: errRule.suggestedRefactoring,
+            remediationGuidance: errRule.remediationGuidance,
+            repairEligible: true,
+            repairRisk: "low",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: false,
+            analysisLimitations: "None on empty AST block."
+          });
+        } else if (paramName && !paramName.startsWith("_")) {
+          const bodyIdents = collectIdentifiersInSubtree(body);
+          let hasThrow = false;
+          const checkThrow = (sub) => {
+            if (!sub || typeof sub !== "object" || hasThrow) return;
+            if (Array.isArray(sub)) {
+              for (const x of sub) checkThrow(x);
+              return;
+            }
+            const sn = sub;
+            if (sn.type === "ThrowStatement") {
+              hasThrow = true;
+              return;
+            }
+            for (const [k, v] of Object.entries(sn)) {
+              if (!SKIP_KEYS4.has(k) && v && typeof v === "object") checkThrow(v);
+            }
+          };
+          checkThrow(body);
+          if (!hasThrow && !bodyIdents.has(paramName)) {
+            findings.push({
+              findingId: makeFindingId3(errRule.ruleId, filePath, line, `swallowed:${paramName}`),
+              ruleId: errRule.ruleId,
+              ruleVersion: errRule.version,
+              agentId: "quality",
+              title: `Swallowed exception parameter \`${paramName}\` in \`catch\` block`,
+              category: errRule.category,
+              severity: "medium",
+              confidence: 0.88,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine3(lines, line),
+              explanation: `Caught error \`${paramName}\` is never referenced, logged, wrapped, or rethrown in the \`catch\` block.`,
+              maintainabilityImpact: errRule.explanation,
+              suggestedRefactoring: `Log or wrap \`${paramName}\` with diagnostic context instead of discarding it.`,
+              remediationGuidance: errRule.remediationGuidance,
+              repairEligible: true,
+              repairRisk: "low",
+              detectionMethod: "ast_structural",
+              manualReviewRequired: false,
+              analysisLimitations: "Prefix intentionally unused error bindings with `_err` to signal deliberate fallback."
+            });
+          }
+        }
+      }
+      if (n.type === "BlockStatement" && Array.isArray(n["body"])) {
+        const stmts = n["body"];
+        for (let idx = 0; idx < stmts.length; idx++) {
+          const st = stmts[idx];
+          const stType = st.type ?? "";
+          if (!stType || !TERMINATING_STMT_TYPES.has(stType)) continue;
+          const deadStmts = [];
+          for (let k = idx + 1; k < stmts.length; k++) {
+            const candidate = stmts[k];
+            const candType = candidate.type ?? "";
+            if (candType && HOISTED_OR_TYPE_STMT_TYPES.has(candType)) continue;
+            deadStmts.push(candidate);
+          }
+          if (deadStmts.length > 0) {
+            const deadRule = getQualityRule("QUAL-DEAD-001");
+            const deadStart = getNodeLine(deadStmts[0]);
+            const deadEnd = getNodeEndLine(deadStmts[deadStmts.length - 1]);
+            findings.push({
+              findingId: makeFindingId3(deadRule.ruleId, filePath, deadStart, "unreachable_stmt"),
+              ruleId: deadRule.ruleId,
+              ruleVersion: deadRule.version,
+              agentId: "quality",
+              title: `Unreachable statement(s) after \`${stType.replace("Statement", "").toLowerCase()}\``,
+              category: deadRule.category,
+              severity: "medium",
+              confidence: 0.97,
+              filePath,
+              startLine: deadStart,
+              endLine: deadEnd,
+              evidence: safeEvidenceLine3(lines, deadStart),
+              explanation: `${deadStmts.length} statement(s) follow an unconditional \`${stType.replace("Statement", "").toLowerCase()}\` in the same block and can never execute (hoisted function declarations excluded).`,
+              maintainabilityImpact: deadRule.explanation,
+              suggestedRefactoring: deadRule.suggestedRefactoring,
+              remediationGuidance: deadRule.remediationGuidance,
+              repairEligible: true,
+              repairRisk: "low",
+              detectionMethod: "ast_structural",
+              manualReviewRequired: false,
+              analysisLimitations: "None on guaranteed unreachable block tails."
+            });
+          }
+          break;
+        }
+      }
+      if (isTypeScript) {
+        const typeRule = getQualityRule("QUAL-TYPE-001");
+        if (n.type === "TSAnyKeyword") {
+          findings.push({
+            findingId: makeFindingId3(typeRule.ruleId, filePath, line, `any:${col}`),
+            ruleId: typeRule.ruleId,
+            ruleVersion: typeRule.version,
+            agentId: "quality",
+            title: "Explicit TypeScript `any` weakens static type guarantees",
+            category: typeRule.category,
+            severity: "low",
+            confidence: typeRule.baseConfidence,
+            filePath,
+            startLine: line,
+            endLine,
+            startColumn: col,
+            evidence: safeEvidenceLine3(lines, line),
+            explanation: "Using explicit `any` disables compile-time property and nullability verification across downstream callers.",
+            maintainabilityImpact: typeRule.explanation,
+            suggestedRefactoring: typeRule.suggestedRefactoring,
+            remediationGuidance: typeRule.remediationGuidance,
+            repairEligible: true,
+            repairRisk: "low",
+            detectionMethod: "ast_type_analysis",
+            manualReviewRequired: false,
+            analysisLimitations: "Boundary wrappers around untyped third-party payloads should use `unknown` + runtime validation."
+          });
+        } else if (n.type === "TSAsExpression") {
+          const inner = n["expression"];
+          const innerType = inner?.type === "TSAsExpression" ? inner["typeAnnotation"] : void 0;
+          if (innerType?.type === "TSUnknownKeyword") {
+            findings.push({
+              findingId: makeFindingId3(typeRule.ruleId, filePath, line, `double_cast:${col}`),
+              ruleId: typeRule.ruleId,
+              ruleVersion: typeRule.version,
+              agentId: "quality",
+              title: "Unsafe double type assertion (`as unknown as ...`)",
+              category: typeRule.category,
+              severity: "medium",
+              confidence: 0.94,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine3(lines, line),
+              explanation: "Forcing incompatible types through `as unknown as T` bypasses TypeScript structural compatibility verification.",
+              maintainabilityImpact: typeRule.explanation,
+              suggestedRefactoring: "Write a runtime type guard predicate or validate schema fields cleanly.",
+              remediationGuidance: typeRule.remediationGuidance,
+              repairEligible: false,
+              repairRisk: "manual_only",
+              detectionMethod: "ast_type_analysis",
+              manualReviewRequired: true,
+              analysisLimitations: "Static assertion pattern."
+            });
+          }
+        }
+      }
+      if (n.type === "VariableDeclaration" && n["kind"] === "var") {
+        const varRule = getQualityRule("QUAL-VAR-001");
+        findings.push({
+          findingId: makeFindingId3(varRule.ruleId, filePath, line, `var:${col}`),
+          ruleId: varRule.ruleId,
+          ruleVersion: varRule.version,
+          agentId: "quality",
+          title: "Legacy function-scoped `var` declaration",
+          category: varRule.category,
+          severity: "low",
+          confidence: 0.95,
+          filePath,
+          startLine: line,
+          endLine,
+          startColumn: col,
+          evidence: safeEvidenceLine3(lines, line),
+          explanation: "`var` is hoisted to enclosing function scope rather than block scope, leading to subtle closure/redeclaration defects.",
+          maintainabilityImpact: varRule.explanation,
+          suggestedRefactoring: "Replace `var` with block-scoped `const` (or `let` if reassigned).",
+          remediationGuidance: varRule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "low",
+          detectionMethod: "ast_structural",
+          manualReviewRequired: false,
+          analysisLimitations: "Direct AST declaration kind check."
+        });
+      }
+      const debugRule = getQualityRule("QUAL-DEBUG-001");
+      if (n.type === "DebuggerStatement") {
+        findings.push({
+          findingId: makeFindingId3(debugRule.ruleId, filePath, line, "debugger"),
+          ruleId: debugRule.ruleId,
+          ruleVersion: debugRule.version,
+          agentId: "quality",
+          title: "Stray `debugger` statement in source code",
+          category: debugRule.category,
+          severity: "medium",
+          confidence: 0.99,
+          filePath,
+          startLine: line,
+          endLine,
+          startColumn: col,
+          evidence: safeEvidenceLine3(lines, line),
+          explanation: "A `debugger` breakpoint pauses execution whenever DevTools/inspector is attached.",
+          maintainabilityImpact: debugRule.explanation,
+          suggestedRefactoring: "Remove the `debugger` statement before shipping.",
+          remediationGuidance: debugRule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "low",
+          detectionMethod: "ast_structural",
+          manualReviewRequired: false,
+          analysisLimitations: "None."
+        });
+      } else if (!isCli && n.type === "CallExpression" && n["callee"]) {
+        const callee = n["callee"];
+        if (callee.type === "MemberExpression" || callee.type === "OptionalMemberExpression") {
+          const obj = callee["object"];
+          const prop = callee["property"];
+          if (obj?.type === "Identifier" && obj["name"] === "console" && prop?.type === "Identifier" && (prop["name"] === "log" || prop["name"] === "debug")) {
+            findings.push({
+              findingId: makeFindingId3(debugRule.ruleId, filePath, line, `console_${prop["name"]}`),
+              ruleId: debugRule.ruleId,
+              ruleVersion: debugRule.version,
+              agentId: "quality",
+              title: `Debug \`console.${prop["name"]}()\` call in application code`,
+              category: debugRule.category,
+              severity: "low",
+              confidence: 0.86,
+              filePath,
+              startLine: line,
+              endLine,
+              startColumn: col,
+              evidence: safeEvidenceLine3(lines, line),
+              explanation: `Unstructured \`console.${prop["name"]}()\` adds noisy stdout logging and risks leaking operational state outside CLI tools.`,
+              maintainabilityImpact: debugRule.explanation,
+              suggestedRefactoring: debugRule.suggestedRefactoring,
+              remediationGuidance: debugRule.remediationGuidance,
+              repairEligible: true,
+              repairRisk: "low",
+              detectionMethod: "ast_structural",
+              manualReviewRequired: false,
+              analysisLimitations: "CLI scripts under `scripts/` / `bin/` are exempted automatically; `console.warn`/`console.error` are preserved."
+            });
+          }
+        }
+      }
+      if (n.type === "ClassDeclaration" && n["id"] && typeof n["id"] === "object") {
+        const clsName = String(n["id"]["name"] ?? "");
+        if (clsName && !/^[A-Z][A-Za-z0-9_]*$/.test(clsName)) {
+          const namingRule = getQualityRule("QUAL-NAMING-001");
+          findings.push({
+            findingId: makeFindingId3(namingRule.ruleId, filePath, line, `class_case:${clsName}`),
+            ruleId: namingRule.ruleId,
+            ruleVersion: namingRule.version,
+            agentId: "quality",
+            title: `Class \`${clsName}\` violates PascalCase naming convention`,
+            category: namingRule.category,
+            severity: "low",
+            confidence: 0.94,
+            filePath,
+            startLine: line,
+            endLine: line,
+            startColumn: col,
+            evidence: safeEvidenceLine3(lines, line),
+            explanation: `TypeScript/JavaScript class \`${clsName}\` starts with a lowercase letter instead of idiomatic PascalCase.`,
+            maintainabilityImpact: namingRule.explanation,
+            suggestedRefactoring: `Rename class \`${clsName}\` to \`${clsName.charAt(0).toUpperCase() + clsName.slice(1)}\` and update its references.`,
+            remediationGuidance: namingRule.remediationGuidance,
+            repairEligible: false,
+            repairRisk: "manual_only",
+            detectionMethod: "ast_structural",
+            manualReviewRequired: true,
+            analysisLimitations: "Renaming exported classes may affect external callers."
+          });
+        }
+      }
+      for (const [k, v] of Object.entries(n)) {
+        if (SKIP_KEYS4.has(k) || !v || typeof v !== "object") continue;
+        walkFileAst(v);
+      }
+    };
+    if (signal?.aborted) break;
+    const { filePath, language, content, program } = entry;
+    if (language === "python") {
+      const pyRes = analyzePythonQualityRules(filePath, content);
+      findings.push(...pyRes.findings);
+      functionMetrics.push(...pyRes.profiles);
+      continue;
+    }
+    if (!program) continue;
+    const lines = content.split(/\r?\n/);
+    const isTypeScript = language === "typescript" || language === "tsx";
+    const isCli = isCliOrLoggerFile(filePath, content);
+    parsedAstEntries.push({
+      filePath,
+      language,
+      content,
+      lines,
+      program,
+      parsed: parsedByPath.get(filePath)
+    });
+    const nonEmptyLines = lines.filter((l) => l.trim().length > 0).length;
+    if (nonEmptyLines >= 450) {
+      const modRule = getQualityRule("QUAL-MOD-001");
+      findings.push({
+        findingId: makeFindingId3(modRule.ruleId, filePath, 1, "module_size"),
+        ruleId: modRule.ruleId,
+        ruleVersion: modRule.version,
+        agentId: "quality",
+        title: `Large module (${nonEmptyLines} non-empty lines)`,
+        category: modRule.category,
+        severity: "low",
+        confidence: 0.9,
+        filePath,
+        startLine: 1,
+        endLine: Math.min(lines.length, 5),
+        evidence: `${filePath} (${nonEmptyLines} non-empty source lines)`,
+        explanation: `Module \`${filePath}\` contains ${nonEmptyLines} non-empty lines (>= 450 threshold), indicating multiple responsibilities in one file.`,
+        maintainabilityImpact: modRule.explanation,
+        suggestedRefactoring: "Split cohesive responsibilities into smaller submodules.",
+        remediationGuidance: modRule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        detectionMethod: "ast_structural",
+        manualReviewRequired: true,
+        analysisLimitations: "Cohesive data/constants tables may intentionally span many lines.",
+        measuredMetrics: { nonEmptyLines }
+      });
+    }
+    for (let idx = 0; idx < lines.length; idx++) {
+      const ln = lines[idx];
+      const lineNo = idx + 1;
+      if (isTypeScript && /\/\/\s*@ts-(ignore|nocheck)\b|\/\*\s*@ts-(ignore|nocheck)\b/.test(ln)) {
+        const typeRule = getQualityRule("QUAL-TYPE-001");
+        findings.push({
+          findingId: makeFindingId3(typeRule.ruleId, filePath, lineNo, "ts_suppress"),
+          ruleId: typeRule.ruleId,
+          ruleVersion: typeRule.version,
+          agentId: "quality",
+          title: "TypeScript compiler check suppressed with `@ts-ignore` / `@ts-nocheck`",
+          category: typeRule.category,
+          severity: "medium",
+          confidence: 0.95,
+          filePath,
+          startLine: lineNo,
+          endLine: lineNo,
+          evidence: safeEvidenceLine3(lines, lineNo),
+          explanation: "Silencing TypeScript compiler diagnostics with `@ts-ignore` hides real type breakages when APIs evolve.",
+          maintainabilityImpact: typeRule.explanation,
+          suggestedRefactoring: "Fix the underlying type mismatch or use `@ts-expect-error` with an explanatory comment.",
+          remediationGuidance: typeRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "ast_type_analysis",
+          manualReviewRequired: true,
+          analysisLimitations: "Static directive check."
+        });
+      }
+      const todoMatch = ln.match(/(?:\/\/|\/\*)\s*(TODO|FIXME|HACK)\b[:\s]*(.*)/i);
+      if (todoMatch) {
+        const debugRule = getQualityRule("QUAL-DEBUG-001");
+        findings.push({
+          findingId: makeFindingId3(debugRule.ruleId, filePath, lineNo, "todo_comment"),
+          ruleId: debugRule.ruleId,
+          ruleVersion: debugRule.version,
+          agentId: "quality",
+          title: `Unresolved ${todoMatch[1].toUpperCase()} technical-debt marker`,
+          category: debugRule.category,
+          severity: "informational",
+          confidence: 0.9,
+          filePath,
+          startLine: lineNo,
+          endLine: lineNo,
+          evidence: safeEvidenceLine3(lines, lineNo),
+          explanation: `Comment contains unresolved \`${todoMatch[1].toUpperCase()}\` marker.`,
+          maintainabilityImpact: debugRule.explanation,
+          suggestedRefactoring: "Resolve deferred task or link to a tracked issue.",
+          remediationGuidance: debugRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "deterministic_pattern",
+          manualReviewRequired: true,
+          analysisLimitations: "Informational comment marker."
+        });
+      }
+    }
+    const scopes = extractAllFunctionScopes(program);
+    for (const sc of scopes) {
+      const startLine = sc.startLine;
+      const endLine = sc.endLine;
+      const lineCount = Math.max(1, endLine - startLine + 1);
+      const metrics = measureFunctionMetricsAndCheckBody(sc.name, sc.node, startLine, endLine);
+      explicitAnyTotal += metrics.explicitAnyCount;
+      functionMetrics.push({
+        filePath,
+        functionName: sc.name,
+        startLine,
+        endLine,
+        lineCount,
+        parameterCount: metrics.parameterCount,
+        cyclomaticComplexity: metrics.cyclomaticComplexity,
+        maxNestingDepth: metrics.maxNestingDepth,
+        explicitAnyCount: metrics.explicitAnyCount
+      });
+      if (metrics.cyclomaticComplexity >= 11 || metrics.maxNestingDepth >= 4) {
+        const cmplxRule = getQualityRule("QUAL-CMPLX-001");
+        const isHigh = metrics.cyclomaticComplexity >= 20 || metrics.maxNestingDepth >= 6;
+        findings.push({
+          findingId: makeFindingId3(cmplxRule.ruleId, filePath, startLine, `cmplx:${sc.name}`),
+          ruleId: cmplxRule.ruleId,
+          ruleVersion: cmplxRule.version,
+          agentId: "quality",
+          title: `High complexity in \`${sc.name}()\` (CC=${metrics.cyclomaticComplexity}, depth=${metrics.maxNestingDepth})`,
+          category: cmplxRule.category,
+          severity: isHigh ? "high" : "medium",
+          confidence: cmplxRule.baseConfidence,
+          filePath,
+          startLine,
+          endLine,
+          evidence: safeEvidenceLine3(lines, startLine),
+          explanation: `Function \`${sc.name}()\` has cyclomatic complexity ${metrics.cyclomaticComplexity} (threshold 11) and max nesting depth ${metrics.maxNestingDepth} (threshold 4).`,
+          maintainabilityImpact: cmplxRule.explanation,
+          suggestedRefactoring: cmplxRule.suggestedRefactoring,
+          remediationGuidance: cmplxRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "ast_complexity",
+          manualReviewRequired: true,
+          analysisLimitations: "Measured deterministically on independent function scope AST; flat `else if` chains do not increment nesting depth.",
+          measuredMetrics: {
+            cyclomaticComplexity: metrics.cyclomaticComplexity,
+            maxNestingDepth: metrics.maxNestingDepth,
+            lineCount
+          }
+        });
+      }
+      if (lineCount >= 65 || metrics.parameterCount >= 6) {
+        const modRule = getQualityRule("QUAL-MOD-001");
+        findings.push({
+          findingId: makeFindingId3(modRule.ruleId, filePath, startLine, `mod:${sc.name}`),
+          ruleId: modRule.ruleId,
+          ruleVersion: modRule.version,
+          agentId: "quality",
+          title: metrics.parameterCount >= 6 ? `Too many parameters (${metrics.parameterCount}) on \`${sc.name}()\`` : `Oversized function \`${sc.name}()\` (${lineCount} lines)`,
+          category: modRule.category,
+          severity: lineCount >= 110 || metrics.parameterCount >= 8 ? "medium" : "low",
+          confidence: modRule.baseConfidence,
+          filePath,
+          startLine,
+          endLine,
+          evidence: safeEvidenceLine3(lines, startLine),
+          explanation: `\`${sc.name}()\` spans ${lineCount} lines and declares ${metrics.parameterCount} parameters.`,
+          maintainabilityImpact: modRule.explanation,
+          suggestedRefactoring: modRule.suggestedRefactoring,
+          remediationGuidance: modRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "ast_structural",
+          manualReviewRequired: true,
+          analysisLimitations: "Metric-based heuristic threshold (65 lines / 6 positional parameters).",
+          measuredMetrics: {
+            lineCount,
+            parameterCount: metrics.parameterCount
+          }
+        });
+      }
+      const varRule = getQualityRule("QUAL-VAR-001");
+      for (const ul of metrics.mutableUnusedLets) {
+        findings.push({
+          findingId: makeFindingId3(varRule.ruleId, filePath, ul.line, `let_const:${ul.name}`),
+          ruleId: varRule.ruleId,
+          ruleVersion: varRule.version,
+          agentId: "quality",
+          title: `\`let ${ul.name}\` is never reassigned \u2014 prefer \`const\``,
+          category: varRule.category,
+          severity: "low",
+          confidence: 0.9,
+          filePath,
+          startLine: ul.line,
+          endLine: ul.line,
+          startColumn: ul.col,
+          evidence: safeEvidenceLine3(lines, ul.line),
+          explanation: `Variable \`${ul.name}\` is declared with \`let\` and initialized at declaration without any reassignment or increment in \`${sc.name}()\`.`,
+          maintainabilityImpact: varRule.explanation,
+          suggestedRefactoring: `Change \`let ${ul.name}\` to \`const ${ul.name}\`.`,
+          remediationGuidance: varRule.remediationGuidance,
+          repairEligible: true,
+          repairRisk: "low",
+          detectionMethod: "ast_structural",
+          manualReviewRequired: false,
+          analysisLimitations: "Checks direct AST reassignments within the enclosing function scope."
+        });
+      }
+      const namingRule = getQualityRule("QUAL-NAMING-001");
+      for (const sh of metrics.shadowedNames) {
+        findings.push({
+          findingId: makeFindingId3(namingRule.ruleId, filePath, sh.line, `shadow:${sh.name}`),
+          ruleId: namingRule.ruleId,
+          ruleVersion: namingRule.version,
+          agentId: "quality",
+          title: `Shadowed outer variable \`${sh.name}\``,
+          category: namingRule.category,
+          severity: "low",
+          confidence: 0.85,
+          filePath,
+          startLine: sh.line,
+          endLine: sh.line,
+          startColumn: sh.col,
+          evidence: safeEvidenceLine3(lines, sh.line),
+          explanation: `Inner binding \`${sh.name}\` shadows a parameter or variable with the same name in enclosing function \`${sc.name}()\`.`,
+          maintainabilityImpact: namingRule.explanation,
+          suggestedRefactoring: `Rename inner \`${sh.name}\` to a distinct descriptive identifier.`,
+          remediationGuidance: namingRule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          detectionMethod: "ast_structural",
+          manualReviewRequired: true,
+          analysisLimitations: "Common short loop/error indices (i, j, k, err, e) are excluded."
+        });
+      }
+    }
+    walkFileAst(program);
+  }
+  const dupAndGraph = analyzeDuplicationAndModuleGraph(parsedAstEntries, intelligence, signal);
+  findings.push(...dupAndGraph.findings);
+  return {
+    findings,
+    functionMetrics,
+    moduleProfiles: dupAndGraph.moduleProfiles,
+    duplicateClustersFound: dupAndGraph.duplicateClustersFound,
+    circularDependencyCount: dupAndGraph.circularDependencyCount,
+    deadLocalFunctionCount: dupAndGraph.deadLocalFunctionCount,
+    explicitAnyTotal
+  };
+}
+var SKIP_KEYS4, NESTED_FUNCTION_TYPES, TERMINATING_STMT_TYPES, HOISTED_OR_TYPE_STMT_TYPES, SHADOW_EXEMPT_NAMES;
+var init_astQualityAnalyzer = __esm({
+  "server/agents/quality/astQualityAnalyzer.ts"() {
+    init_complexityAnalyzer();
+    init_duplicationAndGraphAnalyzer();
+    init_rules3();
+    SKIP_KEYS4 = /* @__PURE__ */ new Set([
+      "loc",
+      "start",
+      "end",
+      "extra",
+      "leadingComments",
+      "trailingComments",
+      "innerComments"
+    ]);
+    NESTED_FUNCTION_TYPES = /* @__PURE__ */ new Set([
+      "FunctionDeclaration",
+      "FunctionExpression",
+      "ArrowFunctionExpression",
+      "ObjectMethod",
+      "ClassMethod"
+    ]);
+    TERMINATING_STMT_TYPES = /* @__PURE__ */ new Set([
+      "ReturnStatement",
+      "ThrowStatement",
+      "BreakStatement",
+      "ContinueStatement"
+    ]);
+    HOISTED_OR_TYPE_STMT_TYPES = /* @__PURE__ */ new Set([
+      "FunctionDeclaration",
+      "EmptyStatement",
+      "TSTypeAliasDeclaration",
+      "TSInterfaceDeclaration",
+      "TSDeclareFunction"
+    ]);
+    SHADOW_EXEMPT_NAMES = /* @__PURE__ */ new Set(["i", "j", "k", "idx", "e", "err", "error", "x", "y", "n", "_"]);
+  }
+});
+
+// server/agents/quality/types.ts
+var init_types4 = __esm({
+  "server/agents/quality/types.ts"() {
+  }
+});
+
+// server/agents/quality/index.ts
+function deduplicateAndSortFindings2(raw) {
+  const uniqueMap = /* @__PURE__ */ new Map();
+  for (const f of raw) {
+    const key = `${f.ruleId}::${f.filePath}::${f.startLine}::${f.startColumn ?? 0}::${f.title}`;
+    const existing = uniqueMap.get(key);
+    if (!existing) {
+      uniqueMap.set(key, f);
+      continue;
+    }
+    const sevDiff = SEVERITY_ORDER3[f.severity] - SEVERITY_ORDER3[existing.severity];
+    if (sevDiff < 0 || sevDiff === 0 && f.confidence > existing.confidence) {
+      uniqueMap.set(key, f);
+    }
+  }
+  return Array.from(uniqueMap.values()).sort((a, b) => {
+    const s = SEVERITY_ORDER3[a.severity] - SEVERITY_ORDER3[b.severity];
+    if (s !== 0) return s;
+    const fCmp = a.filePath.localeCompare(b.filePath);
+    if (fCmp !== 0) return fCmp;
+    return a.startLine - b.startLine || a.ruleId.localeCompare(b.ruleId);
+  });
+}
+function redactFinding2(f) {
+  return {
+    ...f,
+    evidence: redactSecretsInText(f.evidence).text,
+    explanation: redactSecretsInText(f.explanation).text
+  };
+}
+function buildCancelledReport3(startedAt, warnings) {
+  return {
+    agentId: "quality",
+    engineVersion: QUALITY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: "cancelled",
+    findings: [],
+    functionMetrics: [],
+    moduleProfiles: [],
+    rulesEvaluated: QUALITY_RULES.length,
+    filesAnalyzed: 0,
+    filesSkippedOrFailed: 0,
+    warnings: [...warnings, "Code quality analysis cancelled before completion."],
+    metrics: {
+      totalFindings: 0,
+      bySeverity: { critical: 0, high: 0, medium: 0, low: 0, informational: 0 },
+      byCategory: {},
+      functionsProfiled: 0,
+      averageCyclomaticComplexity: 0,
+      maxCyclomaticComplexity: 0,
+      duplicateClustersFound: 0,
+      circularDependencyCount: 0,
+      deadLocalFunctionCount: 0,
+      explicitAnyTotal: 0,
+      durationMs: Math.max(1, Date.now() - startedAt)
+    }
+  };
+}
+function computeQualityMetrics(findings, functionsProfiled, avgCc, maxCc, duplicateClustersFound, circularDependencyCount, deadLocalFunctionCount, explicitAnyTotal, startedAt) {
+  const bySeverity = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    informational: 0
+  };
+  const byCategory = {};
+  for (const f of findings) {
+    bySeverity[f.severity] = (bySeverity[f.severity] ?? 0) + 1;
+    byCategory[f.category] = (byCategory[f.category] ?? 0) + 1;
+  }
+  return {
+    totalFindings: findings.length,
+    bySeverity,
+    byCategory,
+    functionsProfiled,
+    averageCyclomaticComplexity: avgCc,
+    maxCyclomaticComplexity: maxCc,
+    duplicateClustersFound,
+    circularDependencyCount,
+    deadLocalFunctionCount,
+    explicitAnyTotal,
+    durationMs: Math.max(1, Date.now() - startedAt)
+  };
+}
+function analyzeCodeQualityWithIntelligence(params) {
+  const startedAt = Date.now();
+  const warnings = [...params.intelligence.repository.warnings];
+  if (params.signal?.aborted) {
+    return buildCancelledReport3(startedAt, warnings);
+  }
+  const astEntries = [];
+  let filesAnalyzed = 0;
+  let filesSkippedOrFailed = 0;
+  for (const entry of params.intelligence.files) {
+    if (params.signal?.aborted) {
+      return buildCancelledReport3(startedAt, warnings);
+    }
+    if (entry.skipped) {
+      filesSkippedOrFailed += 1;
+      continue;
+    }
+    const content = entry.content ?? params.rawContentsByPath?.get(entry.path);
+    if (typeof content !== "string") {
+      filesSkippedOrFailed += 1;
+      continue;
+    }
+    if (entry.language === "typescript" || entry.language === "tsx" || entry.language === "javascript" || entry.language === "jsx") {
+      filesAnalyzed += 1;
+      const { program, syntaxErrors } = parseRawAstProgram(entry.language, content, entry.path);
+      if (program) {
+        astEntries.push({ filePath: entry.path, language: entry.language, content, program });
+      }
+      if (syntaxErrors.length > 0) {
+        warnings.push(`Quality AST fallback warning for ${entry.path}: ${syntaxErrors[0].message}`);
+      }
+    } else if (entry.language === "python") {
+      filesAnalyzed += 1;
+      astEntries.push({ filePath: entry.path, language: entry.language, content });
+    } else {
+      filesSkippedOrFailed += 1;
+    }
+  }
+  const analysisRes = runAstQualityAnalysis(astEntries, params.intelligence, params.signal);
+  if (params.signal?.aborted) {
+    return buildCancelledReport3(startedAt, warnings);
+  }
+  const findings = deduplicateAndSortFindings2(analysisRes.findings).map(redactFinding2);
+  const fnCount = analysisRes.functionMetrics.length;
+  const sumCc = analysisRes.functionMetrics.reduce((acc, f) => acc + f.cyclomaticComplexity, 0);
+  const maxCc = analysisRes.functionMetrics.reduce(
+    (max, f) => Math.max(max, f.cyclomaticComplexity),
+    0
+  );
+  const avgCc = fnCount > 0 ? Math.round(sumCc / fnCount * 100) / 100 : 0;
+  return {
+    agentId: "quality",
+    engineVersion: QUALITY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: params.intelligence.metrics.failedFiles > 0 ? "partial" : "completed",
+    findings,
+    functionMetrics: analysisRes.functionMetrics,
+    moduleProfiles: analysisRes.moduleProfiles,
+    rulesEvaluated: QUALITY_RULES.length,
+    filesAnalyzed,
+    filesSkippedOrFailed,
+    warnings: Array.from(new Set(warnings)),
+    metrics: computeQualityMetrics(
+      findings,
+      fnCount,
+      avgCc,
+      maxCc,
+      analysisRes.duplicateClustersFound,
+      analysisRes.circularDependencyCount,
+      analysisRes.deadLocalFunctionCount,
+      analysisRes.explicitAnyTotal,
+      startedAt
+    )
+  };
+}
+async function analyzeCodeQuality(options) {
+  let intelligence = options.intelligence;
+  const rawContentsByPath = /* @__PURE__ */ new Map();
+  if (options.files) {
+    for (const f of options.files) {
+      if (typeof f.path === "string" && typeof f.content === "string") {
+        rawContentsByPath.set(f.path.replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+      }
+    }
+  }
+  if (!intelligence) {
+    if (options.files) {
+      intelligence = analyzeWorkspaceFiles(options.files, {
+        rootLabel: options.rootLabel ?? "workspace",
+        includeContentInInventory: true
+      });
+    } else if (options.rootDir) {
+      intelligence = await analyzeRepositoryDirectory(options.rootDir, {
+        rootLabel: options.rootLabel ?? "repository",
+        includeContentInInventory: true
+      });
+    } else {
+      throw new Error("Quality Agent requires either intelligence, files[], or rootDir.");
+    }
+  }
+  const quality = analyzeCodeQualityWithIntelligence({
+    intelligence,
+    rawContentsByPath,
+    signal: options.signal
+  });
+  return { intelligence, quality };
+}
+var SEVERITY_ORDER3;
+var init_quality = __esm({
+  "server/agents/quality/index.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_astQualityAnalyzer();
+    init_rules3();
+    init_types4();
+    init_rules3();
+    SEVERITY_ORDER3 = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3,
+      informational: 4
+    };
+  }
+});
+
+// server/agents/dependency/rules.ts
+function getDependencyRule(ruleId) {
+  const r = DEPENDENCY_RULES_BY_ID.get(ruleId);
+  if (!r) throw new Error(`Unknown dependency rule ID: ${ruleId}`);
+  return r;
+}
+var DEPENDENCY_ENGINE_VERSION, DEPENDENCY_RULES, DEPENDENCY_RULES_BY_ID;
+var init_rules4 = __esm({
+  "server/agents/dependency/rules.ts"() {
+    DEPENDENCY_ENGINE_VERSION = "2026.12-dep-v5";
+    DEPENDENCY_RULES = [
+      {
+        ruleId: "DEP-VULN-001",
+        version: "5.0.0",
+        title: "Direct dependency resolved to version affected by security advisory",
+        category: "vulnerability",
+        description: "A direct package resolved version satisfies an affected semver/ecosystem range from verified security advisory data.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "high",
+        detectionMethod: "advisory_range_match",
+        requiredEvidence: "Verified advisory identifier and exact version range match against resolved direct dependency version.",
+        baseConfidence: 0.95,
+        explanation: "Resolved dependency version falls inside a documented vulnerable range with a known security advisory.",
+        remediationGuidance: "Upgrade the direct dependency to the lowest compatible non-major fixed version after reviewing changelog compatibility.",
+        repairEligible: true,
+        repairRisk: "medium",
+        suggestedTransformation: "Update manifest constraint and regenerate lockfile to a non-vulnerable fixed release."
+      },
+      {
+        ruleId: "DEP-TRANSITIVE-001",
+        version: "5.0.0",
+        title: "Transitive dependency affected by security advisory",
+        category: "vulnerability",
+        description: "A transitive lockfile dependency matches a verified security advisory range; includes resolved parent dependency chain.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "high",
+        detectionMethod: "advisory_range_match",
+        requiredEvidence: "Verified advisory match and verified lockfile dependency path from a direct dependency.",
+        baseConfidence: 0.91,
+        explanation: "An indirect dependency pulled into the lockfile tree is vulnerable; updating often requires upgrading its parent or applying overrides.",
+        remediationGuidance: "Upgrade the direct parent dependency or add an audited `overrides`/`resolutions` pin and validate tests.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Upgrade parent package or declare compatibility-checked override to fixed version."
+      },
+      {
+        ruleId: "DEP-VERSION-001",
+        version: "5.0.0",
+        title: "Manifest constraint contradicts resolved lockfile version",
+        category: "version_mismatch",
+        description: "Resolved version recorded in the lockfile does not satisfy the semver range declared in the project manifest.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "medium",
+        detectionMethod: "semver_range_check",
+        requiredEvidence: "Parsed manifest constraint and resolved lockfile version failing range satisfaction check.",
+        baseConfidence: 0.96,
+        explanation: "Out-of-sync manifest and lockfile entries cause non-deterministic installs across CI and developer machines.",
+        remediationGuidance: "Regenerate the lockfile from the manifest (`npm install` / `yarn install`) so resolved versions satisfy declared bounds.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Reconcile lockfile resolution with declared manifest version range."
+      },
+      {
+        ruleId: "DEP-LOCK-001",
+        version: "5.0.0",
+        title: "Missing lockfile for reproducible dependency resolution",
+        category: "missing_lockfile",
+        description: "Manifest declares dependencies without a companion lockfile, preventing exact transitive version auditing and deterministic builds.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "medium",
+        detectionMethod: "manifest_parser",
+        requiredEvidence: "Valid manifest with dependencies and zero matching lockfiles in workspace directory.",
+        baseConfidence: 0.9,
+        explanation: "Without a lockfile, floating version ranges resolve dynamically at install time and obscure transitive trees.",
+        remediationGuidance: "Commit a generated lockfile (`package-lock.json`, `yarn.lock`, or pinned requirements) alongside application manifests.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Generate and commit lockfile (`npm install --package-lock-only`)."
+      },
+      {
+        ruleId: "DEP-CONFLICT-001",
+        version: "5.0.0",
+        title: "Invalid or conflicting declared dependency constraints",
+        category: "version_conflict",
+        description: "Manifest declares an invalid version constraint, conflicting duplicate range across dependency sections/manifests, or corrupt syntax.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "medium",
+        detectionMethod: "semver_range_check",
+        requiredEvidence: "Unparseable semver/PEP440 constraint or disjoint declared constraints for the same package.",
+        baseConfidence: 0.94,
+        explanation: "Invalid or contradictory dependency ranges cause package manager installation failures or unpredictable hoisting.",
+        remediationGuidance: "Align package constraints to valid, mutually compatible semver or PEP 440 ranges.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Replace invalid or conflicting version specifiers with aligned constraints."
+      },
+      {
+        ruleId: "DEP-UNRESOLVED-001",
+        version: "5.0.0",
+        title: "Unresolved dependency missing from lockfile or undeclared external import",
+        category: "unresolved_dependency",
+        description: "A package declared in manifest is missing from the lockfile, or source code imports an external package omitted from manifest dependencies.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "medium",
+        detectionMethod: "import_cross_reference",
+        requiredEvidence: "Declared manifest entry missing from present lockfile or resolved ImportGraph external package absent from manifest.",
+        baseConfidence: 0.88,
+        explanation: "Undeclared imports rely accidentally on hoisted transitive dependencies, while missing lockfile entries indicate partial lockfiles.",
+        remediationGuidance: "Declare directly imported packages explicitly in `package.json` or re-sync the lockfile.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Add missing direct dependency or refresh lockfile."
+      },
+      {
+        ruleId: "DEP-DUPLICATE-001",
+        version: "5.0.0",
+        title: "Multiple incompatible resolved versions of package in dependency tree",
+        category: "duplicate_version",
+        description: "Lockfile resolves multiple distinct versions (especially differing major versions) of the same dependency.",
+        applicableEcosystems: ["npm"],
+        severity: "low",
+        detectionMethod: "dependency_graph",
+        requiredEvidence: "Two or more distinct resolved versions recorded for the same package in lockfile.",
+        baseConfidence: 0.89,
+        explanation: "Duplicate resolved versions inflate bundle size and can break singleton state or `instanceof` checks.",
+        remediationGuidance: "Harmonize parent dependency constraints to consolidate onto a single compatible version.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Deduplicate dependency constraints (`npm dedupe`) or align parent versions."
+      },
+      {
+        ruleId: "DEP-CONFIG-001",
+        version: "5.0.0",
+        title: "Insecure or unpinned dependency source / wildcard configuration",
+        category: "configuration_risk",
+        description: "Manifest specifies unencrypted `http://`/`git://` package URLs, unpinned wildcard (`*`/`latest`) constraints, or suspicious path traversal sources.",
+        applicableEcosystems: ["npm", "pypi"],
+        severity: "medium",
+        detectionMethod: "manifest_parser",
+        requiredEvidence: "Manifest dependency constraint using http://, git://, *, latest, or escaping file: path.",
+        baseConfidence: 0.92,
+        explanation: "Unencrypted package URLs risk MITM tampering while unbounded wildcards (`*`, `latest`) bypass version control entirely.",
+        remediationGuidance: "Pin explicit caret/exact versions over HTTPS/official registry coordinates instead of unencrypted URLs or wildcards.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Replace insecure URL or wildcard constraint with HTTPS coordinate / bounded semver range."
+      },
+      {
+        ruleId: "DEP-ADVISORY-001",
+        version: "5.0.0",
+        title: "Advisory coverage incomplete or lockfile/manifest format unsupported",
+        category: "advisory_coverage",
+        description: "Advisory feed is unavailable/stale or a repository contains a malformed or unsupported manifest/lockfile format.",
+        applicableEcosystems: ["npm", "pypi", "unsupported"],
+        severity: "informational",
+        detectionMethod: "lockfile_parser",
+        requiredEvidence: "Advisory status stale/unavailable, invalid JSON/TOML, or unsupported lockfile version/format.",
+        baseConfidence: 0.95,
+        explanation: "Vulnerability checks must explicitly report missing, stale, or unsupported coverage rather than silently claiming dependencies are safe.",
+        remediationGuidance: "Refresh advisory feeds or provide a supported manifest/lockfile version for full deterministic auditing.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Restore fresh advisory feed or convert unsupported lockfile."
+      }
+    ];
+    DEPENDENCY_RULES_BY_ID = new Map(
+      DEPENDENCY_RULES.map((r) => [r.ruleId, r])
+    );
+  }
+});
+
+// server/agents/dependency/versionAnalyzer.ts
+function parseSemver(raw) {
+  const cleaned = raw.trim();
+  const match = cleaned.match(SEMVER_EXACT_RE);
+  if (!match) return null;
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: match[4] ? match[4].split(".") : [],
+    raw: cleaned.replace(/^v/, "")
+  };
+}
+function comparePrerelease(a, b) {
+  if (a.length === 0 && b.length === 0) return 0;
+  if (a.length === 0) return 1;
+  if (b.length === 0) return -1;
+  const len = Math.max(a.length, b.length);
+  for (let i = 0; i < len; i += 1) {
+    if (i >= a.length) return -1;
+    if (i >= b.length) return 1;
+    const pa = a[i];
+    const pb = b[i];
+    if (pa === pb) continue;
+    const aNum = /^\d+$/.test(pa);
+    const bNum = /^\d+$/.test(pb);
+    if (aNum && bNum) return Number(pa) < Number(pb) ? -1 : 1;
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return pa < pb ? -1 : 1;
+  }
+  return 0;
+}
+function compareSemver(aStr, bStr) {
+  const a = parseSemver(aStr);
+  const b = parseSemver(bStr);
+  if (!a || !b) {
+    return aStr.localeCompare(bStr);
+  }
+  if (a.major !== b.major) return a.major < b.major ? -1 : 1;
+  if (a.minor !== b.minor) return a.minor < b.minor ? -1 : 1;
+  if (a.patch !== b.patch) return a.patch < b.patch ? -1 : 1;
+  return comparePrerelease(a.prerelease, b.prerelease);
+}
+function parsePartialSemver(raw) {
+  const trimmed = raw.trim().replace(/^v/, "");
+  if (!trimmed || trimmed === "*" || trimmed.toLowerCase() === "x") return null;
+  const preSplit = trimmed.split("-");
+  const core = preSplit[0].split("+")[0];
+  const pre = preSplit.length > 1 ? preSplit.slice(1).join("-").split("+")[0].split(".") : [];
+  const parts = core.split(".");
+  if (parts.length > 3) return null;
+  const parseSeg = (s) => {
+    if (s === void 0 || s === "*" || s.toLowerCase() === "x") return null;
+    if (!/^\d+$/.test(s)) return Number.NaN;
+    return Number(s);
+  };
+  const major = parseSeg(parts[0]);
+  const minor = parts.length >= 2 ? parseSeg(parts[1]) : null;
+  const patch = parts.length >= 3 ? parseSeg(parts[2]) : null;
+  if (major === null || Number.isNaN(major) || Number.isNaN(minor) || Number.isNaN(patch)) {
+    return null;
+  }
+  return { major, minor, patch, prerelease: pre };
+}
+function makeSemver(major, minor, patch, prerelease = []) {
+  const base = `${major}.${minor}.${patch}`;
+  return {
+    major,
+    minor,
+    patch,
+    prerelease,
+    raw: prerelease.length > 0 ? `${base}-${prerelease.join(".")}` : base
+  };
+}
+function expandNpmToken(token) {
+  const t = token.trim();
+  if (!t || t === "*" || t.toLowerCase() === "x" || t.toLowerCase() === "latest") {
+    return [{ op: ">=", ver: makeSemver(0, 0, 0) }];
+  }
+  if (t.startsWith("^")) {
+    const p = parsePartialSemver(t.slice(1));
+    if (!p) return null;
+    const min = makeSemver(p.major, p.minor ?? 0, p.patch ?? 0, p.prerelease);
+    let upper;
+    if (p.major > 0) {
+      upper = makeSemver(p.major + 1, 0, 0, ["0"]);
+    } else if (p.minor !== null && p.minor > 0) {
+      upper = makeSemver(0, p.minor + 1, 0, ["0"]);
+    } else if (p.minor === 0 && p.patch !== null) {
+      upper = makeSemver(0, 0, p.patch + 1, ["0"]);
+    } else if (p.minor === 0) {
+      upper = makeSemver(0, 1, 0, ["0"]);
+    } else {
+      upper = makeSemver(1, 0, 0, ["0"]);
+    }
+    return [
+      { op: ">=", ver: min },
+      { op: "<", ver: upper }
+    ];
+  }
+  if (t.startsWith("~")) {
+    const p = parsePartialSemver(t.slice(1));
+    if (!p) return null;
+    const min = makeSemver(p.major, p.minor ?? 0, p.patch ?? 0, p.prerelease);
+    const upper = p.minor === null ? makeSemver(p.major + 1, 0, 0, ["0"]) : makeSemver(p.major, p.minor + 1, 0, ["0"]);
+    return [
+      { op: ">=", ver: min },
+      { op: "<", ver: upper }
+    ];
+  }
+  const opMatch = t.match(/^(>=|<=|>|<|=)(.+)$/);
+  if (opMatch) {
+    const op = opMatch[1];
+    const p = parsePartialSemver(opMatch[2]);
+    if (!p) {
+      if (opMatch[2].trim() === "*" || opMatch[2].trim().toLowerCase() === "x") {
+        return [{ op: ">=", ver: makeSemver(0, 0, 0) }];
+      }
+      return null;
+    }
+    if (p.minor === null || p.patch === null) {
+      const low = makeSemver(p.major, p.minor ?? 0, p.patch ?? 0);
+      const high = p.minor === null ? makeSemver(p.major + 1, 0, 0, ["0"]) : makeSemver(p.major, p.minor + 1, 0, ["0"]);
+      if (op === ">") return [{ op: ">=", ver: high }];
+      if (op === ">=") return [{ op: ">=", ver: low }];
+      if (op === "<") return [{ op: "<", ver: low }];
+      if (op === "<=") return [{ op: "<", ver: high }];
+      return [
+        { op: ">=", ver: low },
+        { op: "<", ver: high }
+      ];
+    }
+    return [{ op, ver: makeSemver(p.major, p.minor, p.patch, p.prerelease) }];
+  }
+  const plain = parsePartialSemver(t);
+  if (!plain) return null;
+  if (plain.minor === null) {
+    return [
+      { op: ">=", ver: makeSemver(plain.major, 0, 0) },
+      { op: "<", ver: makeSemver(plain.major + 1, 0, 0, ["0"]) }
+    ];
+  }
+  if (plain.patch === null) {
+    return [
+      { op: ">=", ver: makeSemver(plain.major, plain.minor, 0) },
+      { op: "<", ver: makeSemver(plain.major, plain.minor + 1, 0, ["0"]) }
+    ];
+  }
+  return [
+    { op: "=", ver: makeSemver(plain.major, plain.minor, plain.patch, plain.prerelease) }
+  ];
+}
+function parseNpmOrClause(clause) {
+  const trimmed = clause.trim();
+  if (!trimmed) return null;
+  const hyphenParts = trimmed.split(/\s+-\s+/);
+  if (hyphenParts.length === 2) {
+    const left = parsePartialSemver(hyphenParts[0]);
+    const right = parsePartialSemver(hyphenParts[1]);
+    if (!left || !right) return null;
+    const low = makeSemver(left.major, left.minor ?? 0, left.patch ?? 0, left.prerelease);
+    const comps = [{ op: ">=", ver: low }];
+    if (right.minor === null) {
+      comps.push({ op: "<", ver: makeSemver(right.major + 1, 0, 0, ["0"]) });
+    } else if (right.patch === null) {
+      comps.push({ op: "<", ver: makeSemver(right.major, right.minor + 1, 0, ["0"]) });
+    } else {
+      comps.push({
+        op: "<=",
+        ver: makeSemver(right.major, right.minor, right.patch, right.prerelease)
+      });
+    }
+    return comps;
+  }
+  const normalized = trimmed.replace(/(>=|<=|>|<|=|\^|~)\s+/g, "$1");
+  const tokens = normalized.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return null;
+  const out = [];
+  for (const tok of tokens) {
+    const expanded = expandNpmToken(tok);
+    if (!expanded) return null;
+    out.push(...expanded);
+  }
+  return out;
+}
+function isNonRegistrySpec(spec) {
+  const lower = spec.trim().toLowerCase();
+  return lower.startsWith("http://") || lower.startsWith("https://") || lower.startsWith("git://") || lower.startsWith("git+") || lower.startsWith("file:") || lower.startsWith("workspace:") || lower.startsWith("link:") || lower.startsWith("npm:") || /^[a-z0-9_.-]+\/[a-z0-9_.-]+(?:#.*)?$/i.test(lower);
+}
+function isValidNpmRange(rangeSpec) {
+  const trimmed = rangeSpec.trim();
+  if (!trimmed) return false;
+  if (isNonRegistrySpec(trimmed)) return true;
+  const clauses = trimmed.split("||");
+  if (clauses.some((c) => !c.trim())) return false;
+  return clauses.every((c) => parseNpmOrClause(c) !== null);
+}
+function testComparator(ver, comp) {
+  const cmp = compareSemver(ver.raw, comp.ver.raw);
+  switch (comp.op) {
+    case "=":
+      return cmp === 0;
+    case ">":
+      return cmp > 0;
+    case ">=":
+      return cmp >= 0;
+    case "<":
+      return cmp < 0;
+    case "<=":
+      return cmp <= 0;
+  }
+}
+function satisfiesNpmRange(versionStr, rangeSpec) {
+  const ver = parseSemver(versionStr);
+  if (!ver) return false;
+  const trimmed = rangeSpec.trim();
+  if (!trimmed || trimmed === "*" || trimmed === "latest") return true;
+  if (isNonRegistrySpec(trimmed)) return true;
+  const clauses = trimmed.split("||");
+  for (const clause of clauses) {
+    const comps = parseNpmOrClause(clause);
+    if (!comps) continue;
+    if (!comps.every((c) => testComparator(ver, c))) continue;
+    if (ver.prerelease.length > 0) {
+      const sameTuplePre = comps.some(
+        (c) => c.ver.prerelease.length > 0 && c.ver.major === ver.major && c.ver.minor === ver.minor && c.ver.patch === ver.patch
+      );
+      if (!sameTuplePre) continue;
+    }
+    return true;
+  }
+  return false;
+}
+function doNpmRangesOverlap(rangeA, rangeB) {
+  if (!isValidNpmRange(rangeA) || !isValidNpmRange(rangeB)) return true;
+  if (isNonRegistrySpec(rangeA) || isNonRegistrySpec(rangeB)) return true;
+  const clausesA = rangeA.split("||").map(parseNpmOrClause).filter((x) => Boolean(x));
+  const clausesB = rangeB.split("||").map(parseNpmOrClause).filter((x) => Boolean(x));
+  const candidates = /* @__PURE__ */ new Set(["0.0.0", "0.0.1", "0.1.0", "1.0.0", "999.0.0"]);
+  for (const cl of [...clausesA, ...clausesB]) {
+    for (const cmp of cl) {
+      const v = cmp.ver;
+      candidates.add(v.raw);
+      candidates.add(`${v.major}.${v.minor}.${v.patch + 1}`);
+      candidates.add(`${v.major}.${v.minor + 1}.0`);
+      candidates.add(`${v.major + 1}.0.0`);
+      if (v.patch > 0) candidates.add(`${v.major}.${v.minor}.${v.patch - 1}`);
+      if (v.minor > 0) candidates.add(`${v.major}.${v.minor - 1}.999`);
+    }
+  }
+  for (const c of candidates) {
+    if (satisfiesNpmRange(c, rangeA) && satisfiesNpmRange(c, rangeB)) {
+      return true;
+    }
+  }
+  return false;
+}
+function parsePep440Version(raw) {
+  const cleaned = raw.trim();
+  const m = cleaned.match(PEP440_RE);
+  if (!m) return null;
+  const release = m[2].split(".").map(Number);
+  if (release.some(Number.isNaN)) return null;
+  let preType = null;
+  if (m[3]) {
+    const t = m[3].toLowerCase();
+    if (t === "a" || t === "alpha") preType = "a";
+    else if (t === "b" || t === "beta") preType = "b";
+    else preType = "rc";
+  }
+  return {
+    epoch: m[1] ? Number(m[1]) : 0,
+    release,
+    preType,
+    preNum: m[4] ? Number(m[4]) : 0,
+    postNum: m[5] ? Number(m[5]) : null,
+    devNum: m[6] ? Number(m[6]) : null,
+    raw: cleaned
+  };
+}
+function preTagOrder(p) {
+  if (p.devNum !== null && p.preType === null && p.postNum === null) return -2;
+  if (p.preType === "a") return -1;
+  if (p.preType === "b") return 0;
+  if (p.preType === "rc") return 1;
+  if (p.postNum !== null) return 3;
+  return 2;
+}
+function comparePep440(aStr, bStr) {
+  const a = parsePep440Version(aStr);
+  const b = parsePep440Version(bStr);
+  if (!a || !b) return aStr.localeCompare(bStr);
+  if (a.epoch !== b.epoch) return a.epoch < b.epoch ? -1 : 1;
+  const len = Math.max(a.release.length, b.release.length);
+  for (let i = 0; i < len; i += 1) {
+    const av = a.release[i] ?? 0;
+    const bv = b.release[i] ?? 0;
+    if (av !== bv) return av < bv ? -1 : 1;
+  }
+  const ao = preTagOrder(a);
+  const bo = preTagOrder(b);
+  if (ao !== bo) return ao < bo ? -1 : 1;
+  if (a.preNum !== b.preNum) return a.preNum < b.preNum ? -1 : 1;
+  if ((a.postNum ?? -1) !== (b.postNum ?? -1)) return (a.postNum ?? -1) < (b.postNum ?? -1) ? -1 : 1;
+  if ((a.devNum ?? 999999) !== (b.devNum ?? 999999)) return (a.devNum ?? 999999) < (b.devNum ?? 999999) ? -1 : 1;
+  return 0;
+}
+function isValidPep440Spec(spec) {
+  const cleaned = spec.trim();
+  if (!cleaned || cleaned === "*") return true;
+  if (isNonRegistrySpec(cleaned)) return true;
+  const parts = cleaned.split(",").map((s) => s.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  return parts.every((part) => {
+    const m = part.match(/^(===|==|~=|!=|>=|<=|>|<)\s*(.+)$/);
+    if (!m) return parsePep440Version(part) !== null;
+    const vRaw = m[2].replace(/\.\*$/, "");
+    return parsePep440Version(vRaw) !== null;
+  });
+}
+function compareVersionsByEcosystem(a, b, ecosystem) {
+  return ecosystem === "pypi" ? comparePep440(a, b) : compareSemver(a, b);
+}
+function isVersionWithinAdvisoryRanges(versionStr, ranges, affectedVersions, ecosystem) {
+  if (affectedVersions.includes(versionStr)) {
+    return true;
+  }
+  const cmp = (x, y) => compareVersionsByEcosystem(x, y, ecosystem);
+  for (const range of ranges) {
+    if (range.type === "GIT") continue;
+    let activeFloor = null;
+    for (const ev of range.events) {
+      if (ev.introduced !== void 0) {
+        activeFloor = ev.introduced;
+      } else if (ev.fixed !== void 0) {
+        if (activeFloor !== null) {
+          const geFloor = activeFloor === "0" || cmp(versionStr, activeFloor) >= 0;
+          const ltFixed = cmp(versionStr, ev.fixed) < 0;
+          if (geFloor && ltFixed) return true;
+        } else if (cmp(versionStr, ev.fixed) < 0) {
+          return true;
+        }
+        activeFloor = null;
+      } else if (ev.lastAffected !== void 0) {
+        if (activeFloor !== null) {
+          const geFloor = activeFloor === "0" || cmp(versionStr, activeFloor) >= 0;
+          const leLast = cmp(versionStr, ev.lastAffected) <= 0;
+          if (geFloor && leLast) return true;
+        } else if (cmp(versionStr, ev.lastAffected) <= 0) {
+          return true;
+        }
+        activeFloor = null;
+      }
+    }
+    if (activeFloor !== null) {
+      if (activeFloor === "0" || cmp(versionStr, activeFloor) >= 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+function assessUpgradeCompatibility(params) {
+  if (!params.fixedVersion) {
+    return {
+      repairEligible: false,
+      repairRisk: "manual_only",
+      manualReviewRequired: true,
+      rationale: "No verified upstream fixed version is available in advisory data."
+    };
+  }
+  if (!params.isDirect) {
+    return {
+      repairEligible: false,
+      repairRisk: "manual_only",
+      manualReviewRequired: true,
+      rationale: "Transitive dependency cannot be updated directly without adjusting parent constraints or lockfile overrides."
+    };
+  }
+  if (params.ecosystem === "npm") {
+    const cur = params.resolvedVersion ? parseSemver(params.resolvedVersion) : null;
+    const fix = parseSemver(params.fixedVersion);
+    if (!cur || !fix) {
+      return {
+        repairEligible: false,
+        repairRisk: "high",
+        manualReviewRequired: true,
+        rationale: "Cannot verify semver major-version safety boundaries for the proposed fix."
+      };
+    }
+    const crossesMajor = fix.major !== cur.major || cur.major === 0 && fix.minor !== cur.minor;
+    const fitsDeclared = params.declaredConstraint && isValidNpmRange(params.declaredConstraint) ? satisfiesNpmRange(params.fixedVersion, params.declaredConstraint) : false;
+    if (crossesMajor) {
+      return {
+        repairEligible: false,
+        repairRisk: "high",
+        manualReviewRequired: true,
+        rationale: `Upgrading ${cur.raw} -> ${fix.raw} crosses a breaking semver boundary (requires compatibility testing).`
+      };
+    }
+    if (fitsDeclared) {
+      return {
+        repairEligible: true,
+        repairRisk: "low",
+        manualReviewRequired: false,
+        rationale: `Patch/minor fix ${fix.raw} stays within the declared manifest range ${params.declaredConstraint}.`
+      };
+    }
+    return {
+      repairEligible: true,
+      repairRisk: "medium",
+      manualReviewRequired: true,
+      rationale: `Minor fix ${fix.raw} requires updating declared manifest constraint ${params.declaredConstraint || ""} and verifying API behavior.`
+    };
+  }
+  const curPy = params.resolvedVersion ? parsePep440Version(params.resolvedVersion) : null;
+  const fixPy = parsePep440Version(params.fixedVersion);
+  if (!curPy || !fixPy) {
+    return {
+      repairEligible: false,
+      repairRisk: "manual_only",
+      manualReviewRequired: true,
+      rationale: "Unable to verify PEP 440 compatibility for automatic repair."
+    };
+  }
+  const sameMajor = (curPy.release[0] ?? 0) === (fixPy.release[0] ?? 0);
+  if (!sameMajor || curPy.release[0] === 0 && (curPy.release[1] ?? 0) !== (fixPy.release[1] ?? 0)) {
+    return {
+      repairEligible: false,
+      repairRisk: "high",
+      manualReviewRequired: true,
+      rationale: `Upgrading ${curPy.raw} -> ${fixPy.raw} crosses major/0.x compatibility boundaries.`
+    };
+  }
+  return {
+    repairEligible: true,
+    repairRisk: "medium",
+    manualReviewRequired: true,
+    rationale: `Non-major PyPI upgrade to ${fixPy.raw} available; verify pinned requirements and transitive compatibility.`
+  };
+}
+var SEMVER_EXACT_RE, PEP440_RE;
+var init_versionAnalyzer = __esm({
+  "server/agents/dependency/versionAnalyzer.ts"() {
+    SEMVER_EXACT_RE = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
+    PEP440_RE = /^(?:(\d+)!)?(\d+(?:\.\d+)*)(?:[-_.]?(a|alpha|b|beta|c|rc)[-_.]?(\d*))?(?:\.post(\d+))?(?:\.dev(\d+))?(?:\+[A-Za-z0-9.]+)?$/i;
+  }
+});
+
+// server/agents/dependency/dependencyGraphAnalyzer.ts
+import { createHash as createHash3 } from "node:crypto";
+import path10 from "node:path";
+function makeDependencyFindingId(ruleId, pkgName, manifestOrLockPath, tag) {
+  const hash = createHash3("sha256").update(`${ruleId}::${pkgName}::${manifestOrLockPath}::${tag}`).digest("hex").slice(0, 12);
+  return `${ruleId}-${hash}`;
+}
+function getDirPosix(filePath) {
+  const d = path10.posix.dirname(filePath.replace(/\\/g, "/"));
+  return d === "." ? "" : d;
+}
+function findMatchingLockfile(manifest, lockfiles) {
+  const mDir = getDirPosix(manifest.filePath);
+  const sameEcosystem = lockfiles.filter((l) => l.ecosystem === manifest.ecosystem);
+  if (sameEcosystem.length === 0) return null;
+  const exactDir = sameEcosystem.find((l) => l.directory === mDir);
+  if (exactDir) return exactDir;
+  return sameEcosystem.find((l) => l.directory === "") ?? null;
+}
+function isExactPyPiPin(spec) {
+  const m = spec.trim().match(/^===\s*([^\s,;]+)$|^==\s*([^\s,;*]+)$/);
+  const ver = m?.[1] ?? m?.[2];
+  if (!ver || !parsePep440Version(ver)) return null;
+  return ver;
+}
+function buildDependencyGraphAndFindings(params) {
+  const findings = [];
+  const inventory = [];
+  const unsupportedFiles = [];
+  const importRefsByPkg = /* @__PURE__ */ new Map();
+  for (const edge of params.intelligence.importGraph.edges) {
+    if (edge.resolutionStatus !== "external_package" || !edge.externalPackage) continue;
+    const pkg = edge.externalPackage;
+    if (pkg.startsWith("node:") || NODE_BUILTINS.has(pkg.split("/")[0])) continue;
+    const set = importRefsByPkg.get(pkg) ?? /* @__PURE__ */ new Set();
+    set.add(`${edge.sourceFile}:${edge.line}`);
+    importRefsByPkg.set(pkg, set);
+  }
+  for (const lock of params.lockfiles) {
+    if (!lock.supported) {
+      const rule = getDependencyRule("DEP-ADVISORY-001");
+      unsupportedFiles.push({
+        path: lock.filePath,
+        reason: lock.unsupportedReason || "Unsupported lockfile format."
+      });
+      findings.push({
+        findingId: makeDependencyFindingId(rule.ruleId, lock.format, lock.filePath, "unsupported_lock"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `Unsupported lockfile format: ${lock.filePath}`,
+        category: "unsupported_format",
+        severity: "informational",
+        confidence: 0.98,
+        packageName: lock.filePath,
+        ecosystem: lock.ecosystem,
+        declaredVersion: null,
+        resolvedVersion: null,
+        dependencyType: "dependencies",
+        isDirect: true,
+        parentDependency: null,
+        dependencyPath: [],
+        manifestPath: null,
+        lockfilePath: lock.filePath,
+        evidence: lock.unsupportedReason || `Lockfile ${lock.filePath} cannot be deterministically resolved.`,
+        explanation: lock.unsupportedReason || "This lockfile version or binary format is outside supported parsers.",
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Transitive resolution skipped for unsupported lockfile format.",
+        detectionMethod: "lockfile_parser"
+      });
+    } else if (!lock.valid) {
+      const rule = getDependencyRule("DEP-CONFLICT-001");
+      findings.push({
+        findingId: makeDependencyFindingId(rule.ruleId, "lockfile", lock.filePath, "malformed_lock"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `Malformed lockfile: ${lock.filePath}`,
+        category: "invalid_constraint",
+        severity: "high",
+        confidence: 0.99,
+        packageName: lock.filePath,
+        ecosystem: lock.ecosystem,
+        declaredVersion: null,
+        resolvedVersion: null,
+        dependencyType: "dependencies",
+        isDirect: true,
+        parentDependency: null,
+        dependencyPath: [],
+        manifestPath: null,
+        lockfilePath: lock.filePath,
+        evidence: lock.parseError || `Failed to parse ${lock.filePath}.`,
+        explanation: `Lockfile parsing failed (${lock.parseError || "syntax error"}), preventing verified resolved versions.`,
+        remediationGuidance: "Fix syntax or regenerate a valid lockfile from the project manifest.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Regenerate valid lockfile.",
+        manualReviewRequired: true,
+        analysisLimitations: "Dependencies could not be resolved from corrupt lockfile.",
+        detectionMethod: "lockfile_parser"
+      });
+    }
+  }
+  const allDeclaredByPkg = /* @__PURE__ */ new Map();
+  for (const manifest of params.manifests) {
+    if (params.signal?.aborted) break;
+    if (!manifest.valid) {
+      const rule = getDependencyRule("DEP-CONFLICT-001");
+      findings.push({
+        findingId: makeDependencyFindingId(rule.ruleId, "manifest", manifest.filePath, "malformed_manifest"),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `Malformed manifest syntax: ${manifest.filePath}`,
+        category: "invalid_constraint",
+        severity: "high",
+        confidence: 0.99,
+        packageName: manifest.filePath,
+        ecosystem: manifest.ecosystem,
+        declaredVersion: null,
+        resolvedVersion: null,
+        dependencyType: "dependencies",
+        isDirect: true,
+        parentDependency: null,
+        dependencyPath: [],
+        manifestPath: manifest.filePath,
+        lockfilePath: null,
+        evidence: manifest.parseError || `Syntax error while parsing ${manifest.filePath}.`,
+        explanation: `Manifest syntax error prevented dependency extraction: ${manifest.parseError || "invalid syntax"}.`,
+        remediationGuidance: "Correct syntax errors in the manifest and re-run dependency analysis.",
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: "Repair invalid manifest syntax.",
+        manualReviewRequired: true,
+        analysisLimitations: "Dependencies in malformed manifest cannot be audited.",
+        detectionMethod: "manifest_parser"
+      });
+      continue;
+    }
+    for (const cfg of manifest.insecureConfigs) {
+      const rule = getDependencyRule("DEP-CONFIG-001");
+      findings.push({
+        findingId: makeDependencyFindingId(rule.ruleId, cfg.packageName, manifest.filePath, `cfg:${cfg.line}`),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `Risky dependency configuration for "${cfg.packageName}"`,
+        category: "configuration_risk",
+        severity: cfg.declaredConstraint.startsWith("http://") || cfg.declaredConstraint.startsWith("git://") ? "high" : "low",
+        confidence: 0.93,
+        packageName: cfg.packageName,
+        ecosystem: manifest.ecosystem,
+        declaredVersion: cfg.declaredConstraint,
+        resolvedVersion: null,
+        dependencyType: "dependencies",
+        isDirect: true,
+        parentDependency: null,
+        dependencyPath: [cfg.packageName],
+        manifestPath: manifest.filePath,
+        lockfilePath: null,
+        startLine: cfg.line,
+        endLine: cfg.line,
+        evidence: `"${cfg.packageName}": "${cfg.declaredConstraint}"`,
+        explanation: cfg.reason,
+        remediationGuidance: rule.remediationGuidance,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Configuration risk does not imply a known CVE without an advisory match.",
+        detectionMethod: "manifest_parser"
+      });
+    }
+    const matchingLock = findMatchingLockfile(manifest, params.lockfiles);
+    const hasDependencies = manifest.dependencies.length > 0;
+    if (hasDependencies && manifest.ecosystem === "npm" && (!matchingLock || !matchingLock.supported || !matchingLock.valid) && params.requireLockfile !== false) {
+      if (!matchingLock) {
+        const rule = getDependencyRule("DEP-LOCK-001");
+        findings.push({
+          findingId: makeDependencyFindingId(rule.ruleId, "missing-lockfile", manifest.filePath, "no_lock"),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "dependency",
+          title: `Missing npm lockfile alongside ${manifest.filePath}`,
+          category: "missing_lockfile",
+          severity: "medium",
+          confidence: 0.92,
+          packageName: manifest.packageName || manifest.filePath,
+          ecosystem: "npm",
+          declaredVersion: null,
+          resolvedVersion: null,
+          dependencyType: "dependencies",
+          isDirect: true,
+          parentDependency: null,
+          dependencyPath: [],
+          manifestPath: manifest.filePath,
+          lockfilePath: null,
+          evidence: `${manifest.filePath} declares ${manifest.dependencies.length} package(s) with no package-lock.json or yarn.lock present.`,
+          explanation: rule.explanation,
+          remediationGuidance: rule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: true,
+          analysisLimitations: "Without a lockfile, transitive dependencies and exact installed versions cannot be determined.",
+          detectionMethod: "manifest_parser"
+        });
+      }
+    }
+    for (const dep of manifest.dependencies) {
+      const declKey = `${dep.ecosystem}::${dep.packageName}`;
+      const list = allDeclaredByPkg.get(declKey) ?? [];
+      list.push(dep);
+      allDeclaredByPkg.set(declKey, list);
+      const isConstraintValid = dep.ecosystem === "npm" ? isValidNpmRange(dep.declaredConstraint) : isValidPep440Spec(dep.declaredConstraint);
+      if (!isConstraintValid) {
+        const rule = getDependencyRule("DEP-CONFLICT-001");
+        findings.push({
+          findingId: makeDependencyFindingId(rule.ruleId, dep.packageName, dep.manifestPath, `invalid:${dep.line}`),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "dependency",
+          title: `Invalid ${dep.ecosystem} version constraint for ${dep.packageName}: "${dep.declaredConstraint}"`,
+          category: "invalid_constraint",
+          severity: "medium",
+          confidence: 0.97,
+          packageName: dep.packageName,
+          ecosystem: dep.ecosystem,
+          declaredVersion: dep.declaredConstraint,
+          resolvedVersion: null,
+          dependencyType: dep.dependencyType,
+          isDirect: true,
+          parentDependency: null,
+          dependencyPath: [dep.packageName],
+          manifestPath: dep.manifestPath,
+          lockfilePath: matchingLock?.filePath ?? null,
+          startLine: dep.line,
+          endLine: dep.line,
+          evidence: `${dep.packageName}: "${dep.declaredConstraint}"`,
+          explanation: `"${dep.declaredConstraint}" is not a syntactically valid ${dep.ecosystem} version specifier.`,
+          remediationGuidance: "Provide a valid semver/PEP-440 version constraint.",
+          repairEligible: false,
+          repairRisk: "manual_only",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: true,
+          analysisLimitations: "Exact version matching cannot run until version constraint syntax is valid.",
+          detectionMethod: "semver_range_check"
+        });
+      }
+      let resolvedVersion = null;
+      let resolutionStatus = isConstraintValid ? "unresolved" : "invalid_constraint";
+      if (matchingLock && matchingLock.supported && matchingLock.valid) {
+        const lockCandidates = matchingLock.packagesByName.get(dep.packageName) ?? [];
+        if (lockCandidates.length === 0) {
+          resolutionStatus = isConstraintValid ? "unresolved" : "invalid_constraint";
+          if (!dep.isOptional && isConstraintValid) {
+            const rule = getDependencyRule("DEP-UNRESOLVED-001");
+            findings.push({
+              findingId: makeDependencyFindingId(rule.ruleId, dep.packageName, dep.manifestPath, `unres:${dep.line}`),
+              ruleId: rule.ruleId,
+              ruleVersion: rule.version,
+              agentId: "dependency",
+              title: `Declared dependency "${dep.packageName}" is missing from ${matchingLock.filePath}`,
+              category: "unresolved_dependency",
+              severity: "medium",
+              confidence: 0.9,
+              packageName: dep.packageName,
+              ecosystem: dep.ecosystem,
+              declaredVersion: dep.declaredConstraint,
+              resolvedVersion: null,
+              dependencyType: dep.dependencyType,
+              isDirect: true,
+              parentDependency: null,
+              dependencyPath: [dep.packageName],
+              manifestPath: dep.manifestPath,
+              lockfilePath: matchingLock.filePath,
+              startLine: dep.line,
+              endLine: dep.line,
+              evidence: `${dep.packageName}: "${dep.declaredConstraint}" absent from ${matchingLock.filePath}`,
+              explanation: `Manifest declares "${dep.packageName}" (${dep.declaredConstraint}), but no entry exists in ${matchingLock.filePath}.`,
+              remediationGuidance: "Run package manager install to synchronize lockfile with manifest.",
+              repairEligible: false,
+              repairRisk: "manual_only",
+              suggestedTransformation: rule.suggestedTransformation,
+              manualReviewRequired: true,
+              analysisLimitations: "Package is declared but unverified in lockfile; not assumed installed.",
+              detectionMethod: "lockfile_parser"
+            });
+          }
+        } else {
+          const matchingVer = dep.ecosystem === "npm" && isConstraintValid && !isNonRegistrySpec(dep.declaredConstraint) ? lockCandidates.find((c) => satisfiesNpmRange(c.resolvedVersion, dep.declaredConstraint)) : lockCandidates[0];
+          if (matchingVer) {
+            resolvedVersion = matchingVer.resolvedVersion;
+            resolutionStatus = "resolved";
+          } else {
+            resolvedVersion = lockCandidates[0].resolvedVersion;
+            resolutionStatus = "mismatched";
+            if (isConstraintValid) {
+              const rule = getDependencyRule("DEP-VERSION-001");
+              findings.push({
+                findingId: makeDependencyFindingId(rule.ruleId, dep.packageName, dep.manifestPath, `mismatch:${resolvedVersion}`),
+                ruleId: rule.ruleId,
+                ruleVersion: rule.version,
+                agentId: "dependency",
+                title: `Manifest/lockfile version mismatch for ${dep.packageName}: declared "${dep.declaredConstraint}", locked "${resolvedVersion}"`,
+                category: "version_mismatch",
+                severity: "high",
+                confidence: 0.96,
+                packageName: dep.packageName,
+                ecosystem: dep.ecosystem,
+                declaredVersion: dep.declaredConstraint,
+                resolvedVersion,
+                dependencyType: dep.dependencyType,
+                isDirect: true,
+                parentDependency: null,
+                dependencyPath: [dep.packageName],
+                manifestPath: dep.manifestPath,
+                lockfilePath: matchingLock.filePath,
+                startLine: dep.line,
+                endLine: dep.line,
+                evidence: `${dep.manifestPath}:${dep.line} declares "${dep.declaredConstraint}" vs ${matchingLock.filePath} resolved "${resolvedVersion}"`,
+                explanation: `Resolved lockfile version ${resolvedVersion} does not satisfy manifest constraint "${dep.declaredConstraint}".`,
+                remediationGuidance: rule.remediationGuidance,
+                repairEligible: false,
+                repairRisk: "manual_only",
+                suggestedTransformation: rule.suggestedTransformation,
+                manualReviewRequired: true,
+                analysisLimitations: "Checked deterministically against semver range comparator.",
+                detectionMethod: "semver_range_check"
+              });
+            }
+          }
+        }
+      } else if (dep.ecosystem === "pypi") {
+        const pinned = isExactPyPiPin(dep.declaredConstraint);
+        if (pinned) {
+          resolvedVersion = pinned;
+          resolutionStatus = "resolved";
+        }
+      }
+      const importRefs = Array.from(importRefsByPkg.get(dep.packageName) ?? []).sort();
+      inventory.push({
+        packageName: dep.packageName,
+        ecosystem: dep.ecosystem,
+        declaredConstraint: dep.declaredConstraint,
+        resolvedVersion,
+        dependencyType: dep.dependencyType,
+        isDirect: true,
+        isDev: dep.isDev,
+        isOptional: dep.isOptional,
+        parentDependency: null,
+        dependencyPath: [dep.packageName],
+        manifestPath: dep.manifestPath,
+        lockfilePath: matchingLock?.filePath ?? null,
+        packageManager: manifest.packageManagerHint,
+        importReferences: importRefs,
+        resolutionStatus,
+        manifestLine: dep.line
+      });
+    }
+  }
+  for (const [, entries] of allDeclaredByPkg.entries()) {
+    if (entries.length < 2) continue;
+    const first = entries[0];
+    if (first.ecosystem !== "npm") continue;
+    for (let i = 1; i < entries.length; i += 1) {
+      const other = entries[i];
+      if (!isValidNpmRange(first.declaredConstraint) || !isValidNpmRange(other.declaredConstraint)) continue;
+      if (!doNpmRangesOverlap(first.declaredConstraint, other.declaredConstraint)) {
+        const rule = getDependencyRule("DEP-CONFLICT-001");
+        findings.push({
+          findingId: makeDependencyFindingId(rule.ruleId, first.packageName, other.manifestPath, `conflict:${first.declaredConstraint}:${other.declaredConstraint}`),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "dependency",
+          title: `Conflicting version constraints declared for ${first.packageName} ("${first.declaredConstraint}" vs "${other.declaredConstraint}")`,
+          category: "version_conflict",
+          severity: "medium",
+          confidence: 0.95,
+          packageName: first.packageName,
+          ecosystem: "npm",
+          declaredVersion: `${first.declaredConstraint} vs ${other.declaredConstraint}`,
+          resolvedVersion: null,
+          dependencyType: other.dependencyType,
+          isDirect: true,
+          parentDependency: null,
+          dependencyPath: [first.packageName],
+          manifestPath: other.manifestPath,
+          lockfilePath: null,
+          startLine: other.line,
+          endLine: other.line,
+          evidence: `${first.manifestPath}:${first.line} (${first.declaredConstraint}) vs ${other.manifestPath}:${other.line} (${other.declaredConstraint})`,
+          explanation: `Disjoint semver constraints "${first.declaredConstraint}" and "${other.declaredConstraint}" cannot be satisfied by any single version.`,
+          remediationGuidance: "Align package version ranges across manifests/sections to a mutually satisfiable interval.",
+          repairEligible: false,
+          repairRisk: "manual_only",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: true,
+          analysisLimitations: "Checked via deterministic interval boundary sampling.",
+          detectionMethod: "semver_range_check"
+        });
+      }
+    }
+  }
+  const declaredNpmNames = new Set(
+    inventory.filter((i) => i.ecosystem === "npm").map((i) => i.packageName)
+  );
+  const npmManifestExists = params.manifests.some((m) => m.ecosystem === "npm" && m.valid);
+  if (npmManifestExists) {
+    const primaryNpmManifest = params.manifests.find((m) => m.ecosystem === "npm" && m.valid);
+    for (const [extPkg, locs] of importRefsByPkg.entries()) {
+      if (declaredNpmNames.has(extPkg)) continue;
+      const firstLoc = Array.from(locs).sort()[0];
+      if (!firstLoc) continue;
+      const [srcFile, lineStr] = firstLoc.split(":");
+      const rule = getDependencyRule("DEP-UNRESOLVED-001");
+      findings.push({
+        findingId: makeDependencyFindingId(rule.ruleId, extPkg, srcFile, `undeclared:${lineStr}`),
+        ruleId: rule.ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `Source imports undeclared npm package "${extPkg}"`,
+        category: "unresolved_dependency",
+        severity: "medium",
+        confidence: 0.87,
+        packageName: extPkg,
+        ecosystem: "npm",
+        declaredVersion: null,
+        resolvedVersion: null,
+        dependencyType: "dependencies",
+        isDirect: true,
+        parentDependency: null,
+        dependencyPath: [extPkg],
+        manifestPath: primaryNpmManifest.filePath,
+        lockfilePath: null,
+        startLine: Number(lineStr) || void 0,
+        endLine: Number(lineStr) || void 0,
+        evidence: `${firstLoc} imports "${extPkg}" (absent from ${primaryNpmManifest.filePath})`,
+        explanation: `Source module imports external package "${extPkg}", which is not declared in ${primaryNpmManifest.filePath} dependencies.`,
+        remediationGuidance: `Add "${extPkg}" to ${primaryNpmManifest.filePath} dependencies or remove unused import.`,
+        repairEligible: false,
+        repairRisk: "manual_only",
+        suggestedTransformation: rule.suggestedTransformation,
+        manualReviewRequired: true,
+        analysisLimitations: "Monorepo parent workspace packages may resolve from an outer root outside this directory.",
+        detectionMethod: "import_cross_reference"
+      });
+    }
+  }
+  const graphNodes = /* @__PURE__ */ new Map();
+  const graphEdges = [];
+  const edgeKeysSeen = /* @__PURE__ */ new Set();
+  const duplicatePackages = [];
+  const circularChains = [];
+  const seenCycleKeys = /* @__PURE__ */ new Set();
+  let maxDepth = 0;
+  let graphTruncated = false;
+  const transitiveSeen = /* @__PURE__ */ new Set();
+  for (const lock of params.lockfiles) {
+    if (!lock.supported || !lock.valid || params.signal?.aborted) continue;
+    for (const [pkgName, entries] of lock.packagesByName.entries()) {
+      const distinctVersions = Array.from(new Set(entries.map((e) => e.resolvedVersion))).sort(compareSemver);
+      if (distinctVersions.length >= 2) {
+        duplicatePackages.push({ packageName: pkgName, versions: distinctVersions });
+        const majorSet = new Set(distinctVersions.map((v) => v.split(".")[0]));
+        const rule = getDependencyRule("DEP-DUPLICATE-001");
+        findings.push({
+          findingId: makeDependencyFindingId(rule.ruleId, pkgName, lock.filePath, `dup:${distinctVersions.join(",")}`),
+          ruleId: rule.ruleId,
+          ruleVersion: rule.version,
+          agentId: "dependency",
+          title: `Duplicate resolved versions for "${pkgName}": ${distinctVersions.join(", ")}`,
+          category: "duplicate_version",
+          severity: majorSet.size > 1 ? "medium" : "low",
+          confidence: 0.92,
+          packageName: pkgName,
+          ecosystem: lock.ecosystem,
+          declaredVersion: null,
+          resolvedVersion: distinctVersions.join(", "),
+          dependencyType: "transitive",
+          isDirect: false,
+          parentDependency: null,
+          dependencyPath: [pkgName],
+          manifestPath: null,
+          lockfilePath: lock.filePath,
+          evidence: `${lock.filePath} resolves ${pkgName} at versions: ${distinctVersions.join(", ")}`,
+          explanation: `${distinctVersions.length} distinct versions of "${pkgName}" coexist in the dependency tree (${distinctVersions.join(", ")}).`,
+          remediationGuidance: rule.remediationGuidance,
+          repairEligible: false,
+          repairRisk: "manual_only",
+          suggestedTransformation: rule.suggestedTransformation,
+          manualReviewRequired: true,
+          analysisLimitations: "Nested hoisting may intentionally isolate incompatible semver majors required by legacy packages.",
+          detectionMethod: "dependency_graph"
+        });
+      }
+    }
+    const directSeeds = inventory.filter(
+      (item) => item.isDirect && item.lockfilePath === lock.filePath && item.resolvedVersion
+    );
+    const seedQueue = [];
+    for (const seed of directSeeds) {
+      const nodeId = `${seed.packageName}@${seed.resolvedVersion}`;
+      if (!graphNodes.has(nodeId)) {
+        graphNodes.set(nodeId, {
+          id: nodeId,
+          packageName: seed.packageName,
+          ecosystem: lock.ecosystem,
+          resolvedVersion: seed.resolvedVersion,
+          isDirect: true,
+          isDev: seed.isDev,
+          depth: 1
+        });
+      }
+      maxDepth = Math.max(maxDepth, 1);
+      seedQueue.push({
+        pkgName: seed.packageName,
+        version: seed.resolvedVersion,
+        depth: 1,
+        path: [seed.packageName],
+        isDev: seed.isDev,
+        isOptional: seed.isOptional
+      });
+    }
+    const bfsVisited = new Set(seedQueue.map((s) => `${s.pkgName}@${s.version}`));
+    let qIdx = 0;
+    while (qIdx < seedQueue.length) {
+      if (params.signal?.aborted || graphNodes.size >= MAX_GRAPH_NODES) {
+        if (graphNodes.size >= MAX_GRAPH_NODES) graphTruncated = true;
+        break;
+      }
+      const cur = seedQueue[qIdx++];
+      if (cur.depth >= MAX_GRAPH_DEPTH) continue;
+      const curId = `${cur.pkgName}@${cur.version}`;
+      const entries = lock.packagesByName.get(cur.pkgName) ?? [];
+      const curMeta = entries.find((e) => e.resolvedVersion === cur.version) ?? entries[0];
+      if (!curMeta) continue;
+      const allChildMaps = [
+        { map: curMeta.dependencies, opt: false },
+        { map: curMeta.optionalDependencies, opt: true }
+      ];
+      for (const { map, opt } of allChildMaps) {
+        for (const [childName, childRange] of Object.entries(map)) {
+          const childCandidates = lock.packagesByName.get(childName) ?? [];
+          const pickedChild = childCandidates.find((c) => satisfiesNpmRange(c.resolvedVersion, childRange)) ?? childCandidates[0];
+          const childVer = pickedChild?.resolvedVersion ?? null;
+          const childId = `${childName}@${childVer ?? "unresolved"}`;
+          const edgeKey = `${curId}->${childId}::${childRange}`;
+          if (!edgeKeysSeen.has(edgeKey)) {
+            edgeKeysSeen.add(edgeKey);
+            graphEdges.push({
+              from: curId,
+              to: childId,
+              constraint: childRange,
+              resolvedToVersion: childVer
+            });
+          }
+          if (cur.path.includes(childName)) {
+            const cyStart = cur.path.indexOf(childName);
+            const cycle = [...cur.path.slice(cyStart), childName];
+            const cyKey = cycle.join("->");
+            if (!seenCycleKeys.has(cyKey)) {
+              seenCycleKeys.add(cyKey);
+              circularChains.push(cycle);
+            }
+            continue;
+          }
+          const nextDepth = cur.depth + 1;
+          maxDepth = Math.max(maxDepth, nextDepth);
+          const nextPath = [...cur.path, childName];
+          if (!graphNodes.has(childId) && graphNodes.size < MAX_GRAPH_NODES) {
+            graphNodes.set(childId, {
+              id: childId,
+              packageName: childName,
+              ecosystem: lock.ecosystem,
+              resolvedVersion: childVer,
+              isDirect: false,
+              isDev: cur.isDev || Boolean(pickedChild?.isDev),
+              depth: nextDepth
+            });
+          }
+          const invKey = `${lock.filePath}::${childName}@${childVer ?? "unresolved"}`;
+          if (!directSeeds.some((s) => s.packageName === childName && s.resolvedVersion === childVer) && !transitiveSeen.has(invKey)) {
+            transitiveSeen.add(invKey);
+            inventory.push({
+              packageName: childName,
+              ecosystem: lock.ecosystem,
+              declaredConstraint: childRange,
+              resolvedVersion: childVer,
+              dependencyType: "transitive",
+              isDirect: false,
+              isDev: cur.isDev || Boolean(pickedChild?.isDev),
+              isOptional: opt || cur.isOptional || Boolean(pickedChild?.isOptional),
+              parentDependency: cur.pkgName,
+              dependencyPath: nextPath,
+              manifestPath: directSeeds[0]?.manifestPath ?? null,
+              lockfilePath: lock.filePath,
+              packageManager: lock.format.startsWith("yarn") ? "yarn" : "npm",
+              importReferences: Array.from(importRefsByPkg.get(childName) ?? []).sort(),
+              resolutionStatus: childVer ? "resolved" : "unresolved"
+            });
+          }
+          if (childVer && !bfsVisited.has(childId)) {
+            bfsVisited.add(childId);
+            seedQueue.push({
+              pkgName: childName,
+              version: childVer,
+              depth: nextDepth,
+              path: nextPath,
+              isDev: cur.isDev || Boolean(pickedChild?.isDev),
+              isOptional: opt || cur.isOptional
+            });
+          }
+        }
+      }
+    }
+    for (const [pkgName, entries] of lock.packagesByName.entries()) {
+      for (const e of entries) {
+        const nodeId = `${pkgName}@${e.resolvedVersion}`;
+        if (graphNodes.has(nodeId)) continue;
+        const alreadyDirect = inventory.some(
+          (i) => i.packageName === pkgName && i.resolvedVersion === e.resolvedVersion && i.lockfilePath === lock.filePath
+        );
+        if (!alreadyDirect && graphNodes.size < MAX_GRAPH_NODES) {
+          graphNodes.set(nodeId, {
+            id: nodeId,
+            packageName: pkgName,
+            ecosystem: lock.ecosystem,
+            resolvedVersion: e.resolvedVersion,
+            isDirect: false,
+            isDev: e.isDev,
+            depth: 2
+          });
+          inventory.push({
+            packageName: pkgName,
+            ecosystem: lock.ecosystem,
+            declaredConstraint: null,
+            resolvedVersion: e.resolvedVersion,
+            dependencyType: "transitive",
+            isDirect: false,
+            isDev: e.isDev,
+            isOptional: e.isOptional,
+            parentDependency: null,
+            dependencyPath: [pkgName],
+            manifestPath: null,
+            lockfilePath: lock.filePath,
+            packageManager: lock.format.startsWith("yarn") ? "yarn" : "npm",
+            importReferences: Array.from(importRefsByPkg.get(pkgName) ?? []).sort(),
+            resolutionStatus: "resolved"
+          });
+        }
+      }
+    }
+  }
+  return {
+    inventory,
+    dependencyGraph: {
+      nodes: Array.from(graphNodes.values()),
+      edges: graphEdges,
+      circularChains,
+      duplicatePackages,
+      maxDepth,
+      truncated: graphTruncated
+    },
+    findings,
+    unsupportedFiles
+  };
+}
+var MAX_GRAPH_DEPTH, MAX_GRAPH_NODES, NODE_BUILTINS;
+var init_dependencyGraphAnalyzer = __esm({
+  "server/agents/dependency/dependencyGraphAnalyzer.ts"() {
+    init_rules4();
+    init_versionAnalyzer();
+    MAX_GRAPH_DEPTH = 32;
+    MAX_GRAPH_NODES = 1e4;
+    NODE_BUILTINS = /* @__PURE__ */ new Set([
+      "assert",
+      "async_hooks",
+      "buffer",
+      "child_process",
+      "cluster",
+      "console",
+      "constants",
+      "crypto",
+      "dgram",
+      "diagnostics_channel",
+      "dns",
+      "domain",
+      "events",
+      "fs",
+      "http",
+      "http2",
+      "https",
+      "inspector",
+      "module",
+      "net",
+      "os",
+      "path",
+      "perf_hooks",
+      "process",
+      "punycode",
+      "querystring",
+      "readline",
+      "repl",
+      "sqlite",
+      "stream",
+      "string_decoder",
+      "sys",
+      "test",
+      "timers",
+      "tls",
+      "trace_events",
+      "tty",
+      "url",
+      "util",
+      "v8",
+      "vm",
+      "wasi",
+      "worker_threads",
+      "zlib"
+    ]);
+  }
+});
+
+// server/agents/dependency/manifestParser.ts
+import path11 from "node:path";
+function findJsonKeyLine(lines, keyName, startSearch = 0) {
+  const escaped = keyName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(`"${escaped}"\\s*:`);
+  for (let i = startSearch; i < lines.length; i += 1) {
+    if (re.test(lines[i])) return i + 1;
+  }
+  return 1;
+}
+function checkConstraintSecurityRisk(constraint) {
+  const lower = constraint.trim().toLowerCase();
+  if (lower.startsWith("http://")) {
+    return "Unencrypted http:// package source URL allows man-in-the-middle tampering.";
+  }
+  if (lower.startsWith("git://")) {
+    return "Unencrypted git:// transport lacks cryptographic integrity and authenticity.";
+  }
+  if (lower.startsWith("file:../")) {
+    return "Relative file: dependency escapes local project directory.";
+  }
+  if (lower === "*" || lower === "latest") {
+    return `Unbounded floating version specifier "${constraint.trim()}" disables reproducibility.`;
+  }
+  return null;
+}
+function normalizePypiPackageName(name) {
+  return name.trim().toLowerCase().replace(/[-_.]+/g, "-");
+}
+function parsePackageJsonManifest(filePath, content) {
+  const lines = content.split(/\r?\n/);
+  const result = {
+    filePath,
+    ecosystem: "npm",
+    packageManagerHint: "npm",
+    packageName: null,
+    valid: true,
+    dependencies: [],
+    insecureConfigs: [],
+    engines: {},
+    overrides: {}
+  };
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    result.valid = false;
+    result.parseError = err instanceof Error ? err.message : "Invalid JSON in package.json";
+    return result;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    result.valid = false;
+    result.parseError = "Root value of package.json must be a JSON object.";
+    return result;
+  }
+  const obj = parsed;
+  result.packageName = typeof obj["name"] === "string" ? obj["name"] : null;
+  if (typeof obj["packageManager"] === "string") {
+    const pm = obj["packageManager"].toLowerCase();
+    if (pm.startsWith("yarn")) result.packageManagerHint = "yarn";
+    else if (pm.startsWith("pnpm")) result.packageManagerHint = "pnpm";
+    else if (pm.startsWith("bun")) result.packageManagerHint = "bun";
+  }
+  if (obj["engines"] && typeof obj["engines"] === "object" && !Array.isArray(obj["engines"])) {
+    for (const [k, v] of Object.entries(obj["engines"])) {
+      if (typeof v === "string") result.engines[k] = v;
+    }
+  }
+  for (const field of ["overrides", "resolutions"]) {
+    const block = obj[field];
+    if (block && typeof block === "object" && !Array.isArray(block)) {
+      for (const [k, v] of Object.entries(block)) {
+        if (typeof v === "string") result.overrides[k] = v;
+      }
+    }
+  }
+  const sections = [
+    "dependencies",
+    "devDependencies",
+    "peerDependencies",
+    "optionalDependencies"
+  ];
+  for (const section of sections) {
+    const sectionHeaderLine = Math.max(0, findJsonKeyLine(lines, section) - 1);
+    const block = obj[section];
+    if (block === void 0) continue;
+    if (!block || typeof block !== "object" || Array.isArray(block)) {
+      result.insecureConfigs.push({
+        packageName: section,
+        declaredConstraint: String(block),
+        reason: `Section "${section}" in package.json is not a valid package-to-version map.`,
+        line: sectionHeaderLine + 1
+      });
+      continue;
+    }
+    for (const [pkgName, rawVer] of Object.entries(block)) {
+      const line = findJsonKeyLine(lines, pkgName, sectionHeaderLine);
+      if (typeof rawVer !== "string") {
+        result.insecureConfigs.push({
+          packageName: pkgName,
+          declaredConstraint: String(rawVer),
+          reason: `Non-string version specification for "${pkgName}" in ${section}.`,
+          line
+        });
+        continue;
+      }
+      const trimmedVer = rawVer.trim();
+      const entry = {
+        packageName: pkgName,
+        ecosystem: "npm",
+        declaredConstraint: trimmedVer,
+        dependencyType: section,
+        isDev: section === "devDependencies",
+        isOptional: section === "optionalDependencies" || section === "peerDependencies",
+        manifestPath: filePath,
+        line
+      };
+      result.dependencies.push(entry);
+      const risk = checkConstraintSecurityRisk(trimmedVer);
+      if (risk) {
+        result.insecureConfigs.push({
+          packageName: pkgName,
+          declaredConstraint: trimmedVer,
+          reason: risk,
+          line
+        });
+      }
+    }
+  }
+  return result;
+}
+function parseRequirementsTxtManifest(filePath, content) {
+  const lines = content.split(/\r?\n/);
+  const result = {
+    filePath,
+    ecosystem: "pypi",
+    packageManagerHint: "pip",
+    packageName: null,
+    valid: true,
+    dependencies: [],
+    insecureConfigs: [],
+    engines: {},
+    overrides: {}
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const noComment = lines[i].split("#")[0].trim();
+    if (!noComment) continue;
+    if (/^--?(?:extra-index-url|index-url|find-links)\s+http:\/\//i.test(noComment)) {
+      result.insecureConfigs.push({
+        packageName: "pip-index",
+        declaredConstraint: noComment,
+        reason: "Unencrypted http:// PyPI index URL exposes package downloads to interception.",
+        line: lineNo
+      });
+      continue;
+    }
+    if (noComment.startsWith("-r ") || noComment.startsWith("--requirement") || noComment.startsWith("-")) {
+      continue;
+    }
+    const atUrlMatch = noComment.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*@\s*(\S+)/);
+    if (atUrlMatch) {
+      const pkg2 = normalizePypiPackageName(atUrlMatch[1]);
+      const urlSpec = atUrlMatch[2].trim();
+      result.dependencies.push({
+        packageName: pkg2,
+        ecosystem: "pypi",
+        declaredConstraint: urlSpec,
+        dependencyType: "requirements",
+        isDev: /dev/i.test(path11.posix.basename(filePath)),
+        isOptional: false,
+        manifestPath: filePath,
+        line: lineNo
+      });
+      const risk = checkConstraintSecurityRisk(urlSpec);
+      if (risk) {
+        result.insecureConfigs.push({ packageName: pkg2, declaredConstraint: urlSpec, reason: risk, line: lineNo });
+      }
+      continue;
+    }
+    const noMarker = noComment.split(";")[0].trim();
+    const pkgMatch = noMarker.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$/);
+    if (!pkgMatch) {
+      result.insecureConfigs.push({
+        packageName: noMarker.slice(0, 40),
+        declaredConstraint: noMarker,
+        reason: "Unrecognized dependency entry format in requirements file.",
+        line: lineNo
+      });
+      continue;
+    }
+    const pkg = normalizePypiPackageName(pkgMatch[1]);
+    const spec = pkgMatch[2].trim() || "*";
+    result.dependencies.push({
+      packageName: pkg,
+      ecosystem: "pypi",
+      declaredConstraint: spec,
+      dependencyType: "requirements",
+      isDev: /dev|test/i.test(path11.posix.basename(filePath)),
+      isOptional: false,
+      manifestPath: filePath,
+      line: lineNo
+    });
+    if (spec === "*") {
+      result.insecureConfigs.push({
+        packageName: pkg,
+        declaredConstraint: "*",
+        reason: "Unpinned Python requirement without version constraint resolves arbitrarily.",
+        line: lineNo
+      });
+    }
+  }
+  return result;
+}
+function parsePep508StringSpec(rawSpec) {
+  const noMarker = rawSpec.split(";")[0].trim();
+  if (!noMarker) return null;
+  const atMatch = noMarker.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*@\s*(\S+)/);
+  if (atMatch) {
+    return { packageName: normalizePypiPackageName(atMatch[1]), constraint: atMatch[2].trim() };
+  }
+  const m = noMarker.match(/^([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*)$/);
+  if (!m) return null;
+  return { packageName: normalizePypiPackageName(m[1]), constraint: m[2].trim() || "*" };
+}
+function parsePyprojectTomlManifest(filePath, content) {
+  const lines = content.split(/\r?\n/);
+  const result = {
+    filePath,
+    ecosystem: "pypi",
+    packageManagerHint: "pip",
+    packageName: null,
+    valid: true,
+    dependencies: [],
+    insecureConfigs: [],
+    engines: {},
+    overrides: {}
+  };
+  let currentSection = "";
+  let inArrayKey = null;
+  let arrayLineStart = 1;
+  let arrayBuffer = "";
+  const flushPep508Array = (itemsRaw, lineNo, isDev, isOptional) => {
+    const strRe = /["']([^"']+)["']/g;
+    let match;
+    while ((match = strRe.exec(itemsRaw)) !== null) {
+      const spec = parsePep508StringSpec(match[1]);
+      if (!spec) continue;
+      result.dependencies.push({
+        packageName: spec.packageName,
+        ecosystem: "pypi",
+        declaredConstraint: spec.constraint,
+        dependencyType: isDev ? "devDependencies" : isOptional ? "optionalDependencies" : "dependencies",
+        isDev,
+        isOptional,
+        manifestPath: filePath,
+        line: lineNo
+      });
+      if (isNonRegistrySpec(spec.constraint)) {
+        const risk = checkConstraintSecurityRisk(spec.constraint);
+        if (risk) {
+          result.insecureConfigs.push({
+            packageName: spec.packageName,
+            declaredConstraint: spec.constraint,
+            reason: risk,
+            line: lineNo
+          });
+        }
+      }
+    }
+  };
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const rawLine = lines[i];
+    let stripped = "";
+    let inQuote = null;
+    for (let c = 0; c < rawLine.length; c += 1) {
+      const ch = rawLine[c];
+      if (!inQuote && (ch === '"' || ch === "'")) inQuote = ch;
+      else if (inQuote === ch) inQuote = null;
+      else if (!inQuote && ch === "#") break;
+      stripped += ch;
+    }
+    const line = stripped.trim();
+    if (!line) continue;
+    if (inArrayKey) {
+      arrayBuffer += " " + line;
+      if (line.includes("]")) {
+        const isDev = /dev|test/i.test(inArrayKey) || currentSection.includes("optional-dependencies");
+        const isOpt = currentSection.includes("optional-dependencies");
+        flushPep508Array(arrayBuffer, arrayLineStart, isDev, isOpt);
+        inArrayKey = null;
+        arrayBuffer = "";
+      }
+      continue;
+    }
+    const secMatch = line.match(/^\[+([^\]]+)\]+$/);
+    if (secMatch) {
+      currentSection = secMatch[1].trim().toLowerCase();
+      if (currentSection.startsWith("tool.poetry")) result.packageManagerHint = "poetry";
+      continue;
+    }
+    const kvMatch = line.match(/^([A-Za-z0-9_."'-]+)\s*=\s*(.+)$/);
+    if (!kvMatch) continue;
+    const rawKey = kvMatch[1].replace(/^["']|["']$/g, "").trim();
+    const rawVal = kvMatch[2].trim();
+    if (currentSection === "project" && rawKey === "name") {
+      result.packageName = rawVal.replace(/^["']|["']$/g, "");
+      continue;
+    }
+    if (currentSection === "project" && rawKey === "requires-python") {
+      result.engines["python"] = rawVal.replace(/^["']|["']$/g, "");
+      continue;
+    }
+    if (currentSection === "project" && rawKey === "dependencies" || currentSection === "project.optional-dependencies") {
+      if (rawVal.startsWith("[")) {
+        if (rawVal.includes("]")) {
+          flushPep508Array(
+            rawVal,
+            lineNo,
+            /dev|test/i.test(rawKey),
+            currentSection === "project.optional-dependencies"
+          );
+        } else {
+          inArrayKey = rawKey;
+          arrayLineStart = lineNo;
+          arrayBuffer = rawVal;
+        }
+      }
+      continue;
+    }
+    if (currentSection === "tool.poetry.dependencies" || currentSection.startsWith("tool.poetry.group.") || currentSection === "tool.poetry.dev-dependencies") {
+      if (rawKey.toLowerCase() === "python") {
+        result.engines["python"] = rawVal.replace(/^["']|["']$/g, "");
+        continue;
+      }
+      const pkg = normalizePypiPackageName(rawKey);
+      let verSpec = rawVal.replace(/^["']|["']$/g, "");
+      if (rawVal.startsWith("{")) {
+        const vm = rawVal.match(/version\s*=\s*["']([^"']+)["']/);
+        verSpec = vm ? vm[1] : "*";
+      }
+      const isDev = currentSection.includes("dev");
+      result.dependencies.push({
+        packageName: pkg,
+        ecosystem: "pypi",
+        declaredConstraint: verSpec,
+        dependencyType: isDev ? "devDependencies" : "dependencies",
+        isDev,
+        isOptional: false,
+        manifestPath: filePath,
+        line: lineNo
+      });
+    }
+  }
+  if (inArrayKey) {
+    result.valid = false;
+    result.parseError = `Unclosed TOML dependency array "${inArrayKey}" starting on line ${arrayLineStart}.`;
+  }
+  return result;
+}
+function isManifestFilename(filePath) {
+  const base = path11.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  return base === "package.json" || base === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(base) || base === "pyproject.toml";
+}
+function parseDependencyManifest(filePath, content) {
+  const base = path11.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  if (base === "package.json") return parsePackageJsonManifest(filePath, content);
+  if (base === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(base)) {
+    return parseRequirementsTxtManifest(filePath, content);
+  }
+  if (base === "pyproject.toml") return parsePyprojectTomlManifest(filePath, content);
+  return null;
+}
+var init_manifestParser = __esm({
+  "server/agents/dependency/manifestParser.ts"() {
+    init_versionAnalyzer();
+  }
+});
+
+// server/agents/dependency/advisoryAnalyzer.ts
+function makeAdvisoryPackageKey(ecosystem, packageName) {
+  const norm = ecosystem === "PyPI" ? normalizePypiPackageName(packageName) : packageName.trim();
+  return `${ecosystem}::${norm}`;
+}
+function createSnapshotAdvisoryProvider(snapshot, nowMs = Date.now()) {
+  const maxAgeMs = snapshot.maxAgeMs ?? DEFAULT_MAX_ADVISORY_AGE_MS;
+  const parsedTs = Date.parse(snapshot.retrievedAt);
+  const validTs = Number.isFinite(parsedTs);
+  const isStale = !validTs || nowMs - parsedTs > maxAgeMs;
+  const map = /* @__PURE__ */ new Map();
+  for (const adv of snapshot.advisories) {
+    const k = makeAdvisoryPackageKey(adv.ecosystem, adv.packageName);
+    const list = map.get(k) ?? [];
+    list.push(adv);
+    map.set(k, list);
+  }
+  return {
+    name: snapshot.source || "verified-local-advisory-snapshot",
+    async lookupAdvisories(targets) {
+      const subset = /* @__PURE__ */ new Map();
+      for (const t of targets) {
+        const k = makeAdvisoryPackageKey(t.ecosystem, t.packageName);
+        const hits = map.get(k);
+        if (hits && hits.length > 0) {
+          subset.set(k, hits);
+        }
+      }
+      return {
+        status: isStale ? "stale" : "available",
+        source: snapshot.source || "verified-local-advisory-snapshot",
+        retrievedAt: validTs ? new Date(parsedTs).toISOString() : snapshot.retrievedAt,
+        isStale,
+        advisoriesByPackageKey: subset,
+        warnings: isStale ? [`Advisory snapshot (${snapshot.retrievedAt}) exceeds maximum freshness window (${Math.round(maxAgeMs / 36e5)}h).`] : []
+      };
+    }
+  };
+}
+function mapOsvSeverity(vuln) {
+  const dbSpec = vuln["database_specific"];
+  const rawSev = typeof dbSpec?.["severity"] === "string" ? dbSpec["severity"].toUpperCase() : "";
+  if (rawSev === "CRITICAL") return "critical";
+  if (rawSev === "HIGH") return "high";
+  if (rawSev === "MODERATE" || rawSev === "MEDIUM") return "medium";
+  if (rawSev === "LOW") return "low";
+  return "high";
+}
+function normalizeOsvVulnRecord(pkg, vuln) {
+  const advisoryId = typeof vuln["id"] === "string" ? vuln["id"] : "";
+  if (!advisoryId) return null;
+  const summary = typeof vuln["summary"] === "string" && vuln["summary"] || (typeof vuln["details"] === "string" ? vuln["details"].slice(0, 220) : `Security advisory ${advisoryId}`);
+  const aliases = Array.isArray(vuln["aliases"]) ? vuln["aliases"].filter((a) => typeof a === "string") : [];
+  let referenceUrl;
+  if (Array.isArray(vuln["references"])) {
+    const advisoryRef = vuln["references"].find(
+      (r) => typeof r?.["url"] === "string" && (r["type"] === "ADVISORY" || r["type"] === "WEB")
+    );
+    if (advisoryRef && typeof advisoryRef["url"] === "string") {
+      referenceUrl = advisoryRef["url"];
+    }
+  }
+  if (!referenceUrl) referenceUrl = `https://osv.dev/vulnerability/${encodeURIComponent(advisoryId)}`;
+  const affectedRanges = [];
+  const affectedVersions = [];
+  const fixedVersions = [];
+  const affectedArr = Array.isArray(vuln["affected"]) ? vuln["affected"] : [];
+  const targetNorm = pkg.ecosystem === "PyPI" ? normalizePypiPackageName(pkg.packageName) : pkg.packageName;
+  for (const aff of affectedArr) {
+    const affPkg = aff["package"];
+    if (affPkg) {
+      const affEco = typeof affPkg["ecosystem"] === "string" ? affPkg["ecosystem"] : "";
+      const affName = typeof affPkg["name"] === "string" ? affPkg["name"] : "";
+      const normAff = affEco === "PyPI" ? normalizePypiPackageName(affName) : affName;
+      if (affEco && affEco !== pkg.ecosystem) continue;
+      if (affName && normAff !== targetNorm) continue;
+    }
+    if (Array.isArray(aff["versions"])) {
+      for (const v of aff["versions"]) {
+        if (typeof v === "string") affectedVersions.push(v);
+      }
+    }
+    if (Array.isArray(aff["ranges"])) {
+      for (const r of aff["ranges"]) {
+        const rType = r["type"] === "SEMVER" || r["type"] === "ECOSYSTEM" ? r["type"] : "GIT";
+        const events = Array.isArray(r["events"]) ? r["events"].map((ev) => ({
+          ...typeof ev["introduced"] === "string" ? { introduced: ev["introduced"] } : {},
+          ...typeof ev["fixed"] === "string" ? { fixed: ev["fixed"] } : {},
+          ...typeof ev["last_affected"] === "string" ? { lastAffected: ev["last_affected"] } : {}
+        })) : [];
+        for (const ev of events) {
+          if (ev.fixed) fixedVersions.push(ev.fixed);
+        }
+        if (events.length > 0) {
+          affectedRanges.push({ type: rType, events });
+        }
+      }
+    }
+  }
+  return {
+    advisoryId,
+    aliases,
+    packageName: pkg.packageName,
+    ecosystem: pkg.ecosystem,
+    severity: mapOsvSeverity(vuln),
+    summary,
+    referenceUrl,
+    affectedRanges,
+    affectedVersions,
+    fixedVersions,
+    publishedAt: typeof vuln["published"] === "string" ? vuln["published"] : void 0
+  };
+}
+function createOsvLiveAdvisoryProvider(timeoutMs = DEFAULT_ADVISORY_TIMEOUT_MS) {
+  return {
+    name: "osv.dev/v1",
+    async lookupAdvisories(targets, signal) {
+      const retrievedAt = (/* @__PURE__ */ new Date()).toISOString();
+      const map = /* @__PURE__ */ new Map();
+      const warnings = [];
+      const queryable = targets.filter((t) => Boolean(t.version)).slice(0, 120);
+      if (queryable.length === 0) {
+        return {
+          status: "available",
+          source: "osv.dev/v1",
+          retrievedAt,
+          isStale: false,
+          advisoriesByPackageKey: map,
+          warnings
+        };
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      const onOuterAbort = () => controller.abort();
+      signal?.addEventListener("abort", onOuterAbort, { once: true });
+      try {
+        const resp = await fetch("https://api.osv.dev/v1/querybatch", {
+          method: "POST",
+          signal: controller.signal,
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            queries: queryable.map((q) => ({
+              package: { name: q.packageName, ecosystem: q.ecosystem },
+              version: q.version
+            }))
+          })
+        });
+        if (!resp.ok) {
+          return {
+            status: "unavailable",
+            source: "osv.dev/v1",
+            retrievedAt,
+            isStale: false,
+            advisoriesByPackageKey: map,
+            warnings: [`OSV advisory API returned HTTP ${resp.status}; vulnerability coverage degraded.`]
+          };
+        }
+        const batchData = await resp.json();
+        const results = batchData.results ?? [];
+        const detailTasks = [];
+        for (let i = 0; i < results.length; i += 1) {
+          for (const v of results[i]?.vulns ?? []) {
+            if (v?.id) detailTasks.push({ idx: i, id: v.id });
+          }
+        }
+        let partial = false;
+        const vulnDetailsById = /* @__PURE__ */ new Map();
+        const uniqueIds = Array.from(new Set(detailTasks.map((d) => d.id))).slice(0, 60);
+        for (let start = 0; start < uniqueIds.length; start += 8) {
+          if (controller.signal.aborted) break;
+          const chunk = uniqueIds.slice(start, start + 8);
+          await Promise.all(
+            chunk.map(async (vulnId) => {
+              const cached = osvVulnDetailCache.get(vulnId);
+              if (cached && Date.now() - cached.fetchedAt < DEFAULT_MAX_ADVISORY_AGE_MS) {
+                vulnDetailsById.set(vulnId, cached.data);
+                return;
+              }
+              try {
+                const vResp = await fetch(
+                  `https://api.osv.dev/v1/vulns/${encodeURIComponent(vulnId)}`,
+                  { signal: controller.signal }
+                );
+                if (vResp.ok) {
+                  const full = await vResp.json();
+                  osvVulnDetailCache.set(vulnId, { fetchedAt: Date.now(), data: full });
+                  vulnDetailsById.set(vulnId, full);
+                } else {
+                  partial = true;
+                }
+              } catch {
+                partial = true;
+              }
+            })
+          );
+        }
+        for (const task of detailTasks) {
+          const pkg = queryable[task.idx];
+          const full = vulnDetailsById.get(task.id);
+          if (!pkg || !full) continue;
+          const norm = normalizeOsvVulnRecord(pkg, full);
+          if (!norm) continue;
+          const k = makeAdvisoryPackageKey(pkg.ecosystem, pkg.packageName);
+          const list = map.get(k) ?? [];
+          list.push(norm);
+          map.set(k, list);
+        }
+        return {
+          status: partial ? "partial" : "available",
+          source: "osv.dev/v1",
+          retrievedAt,
+          isStale: false,
+          advisoriesByPackageKey: map,
+          warnings: partial ? ["Some OSV advisory detail records could not be retrieved within timeout."] : []
+        };
+      } catch (err) {
+        return {
+          status: "unavailable",
+          source: "osv.dev/v1",
+          retrievedAt,
+          isStale: false,
+          advisoriesByPackageKey: map,
+          warnings: [
+            `Advisory lookup unavailable (${err instanceof Error ? err.message : "network/timeout error"}); continuing local manifest & lockfile analysis.`
+          ]
+        };
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onOuterAbort);
+      }
+    }
+  };
+}
+function formatAdvisoryRange(adv) {
+  const parts = [];
+  for (const r of adv.affectedRanges) {
+    let curIntro = "";
+    for (const ev of r.events) {
+      if (ev.introduced !== void 0) curIntro = ev.introduced;
+      else if (ev.fixed !== void 0) {
+        parts.push(`${curIntro ? `>=${curIntro} ` : ""}<${ev.fixed}`);
+        curIntro = "";
+      } else if (ev.lastAffected !== void 0) {
+        parts.push(`${curIntro ? `>=${curIntro} ` : ""}<=${ev.lastAffected}`);
+        curIntro = "";
+      }
+    }
+    if (curIntro) parts.push(`>=${curIntro}`);
+  }
+  if (parts.length === 0 && adv.affectedVersions.length > 0) {
+    return adv.affectedVersions.slice(0, 6).join(", ");
+  }
+  return parts.join(" || ") || "affected range";
+}
+function selectSmallestFixedVersion(resolvedVersion, fixedVersions, ecosystem) {
+  const higher = fixedVersions.filter((fv) => compareVersionsByEcosystem(fv, resolvedVersion, ecosystem) > 0).sort((a, b) => compareVersionsByEcosystem(a, b, ecosystem));
+  return higher[0] ?? fixedVersions[0];
+}
+function matchAdvisoriesAgainstInventory(params) {
+  const findings = [];
+  const vulnerablePackages = /* @__PURE__ */ new Set();
+  if (params.advisoryResult.status === "unavailable" || params.advisoryResult.status === "stale") {
+    const covRule = getDependencyRule("DEP-ADVISORY-001");
+    const isStale = params.advisoryResult.status === "stale";
+    findings.push({
+      findingId: makeDependencyFindingId(covRule.ruleId, params.advisoryResult.source, params.advisoryResult.status, "cov"),
+      ruleId: covRule.ruleId,
+      ruleVersion: covRule.version,
+      agentId: "dependency",
+      title: isStale ? `Vulnerability advisory data is stale (${params.advisoryResult.source})` : `Vulnerability advisory data unavailable (${params.advisoryResult.source})`,
+      category: "advisory_coverage",
+      severity: isStale ? "low" : "informational",
+      confidence: 0.99,
+      packageName: "advisory-feed",
+      ecosystem: "npm",
+      declaredVersion: null,
+      resolvedVersion: null,
+      dependencyType: "dependencies",
+      isDirect: false,
+      parentDependency: null,
+      dependencyPath: [],
+      manifestPath: null,
+      lockfilePath: null,
+      advisorySource: params.advisoryResult.source,
+      evidence: params.advisoryResult.warnings[0] || `Advisory source "${params.advisoryResult.source}" status is ${params.advisoryResult.status} (retrievedAt: ${params.advisoryResult.retrievedAt}).`,
+      explanation: isStale ? "Advisories matched against a stale snapshot may miss recently disclosed vulnerabilities." : "External advisory lookup was unavailable or disabled; absence of vulnerability findings does NOT certify packages as safe.",
+      remediationGuidance: "Refresh the vulnerability advisory snapshot or enable live OSV connectivity.",
+      repairEligible: false,
+      repairRisk: "manual_only",
+      suggestedTransformation: covRule.suggestedTransformation,
+      manualReviewRequired: true,
+      analysisLimitations: "Offline or stale advisory coverage cannot guarantee zero-CVE status.",
+      detectionMethod: "advisory_range_match"
+    });
+  }
+  for (const item of params.inventory) {
+    if (item.ecosystem === "unsupported" || !item.resolvedVersion) continue;
+    if (item.resolutionStatus === "unresolved" || item.resolutionStatus === "invalid_constraint") continue;
+    const ecoKey = item.ecosystem === "pypi" ? "PyPI" : "npm";
+    const key = makeAdvisoryPackageKey(ecoKey, item.packageName);
+    const candidates = params.advisoryResult.advisoriesByPackageKey.get(key) ?? [];
+    if (candidates.length === 0) continue;
+    for (const adv of candidates) {
+      const matched = isVersionWithinAdvisoryRanges(
+        item.resolvedVersion,
+        adv.affectedRanges,
+        adv.affectedVersions,
+        item.ecosystem
+      );
+      if (!matched) continue;
+      vulnerablePackages.add(`${item.ecosystem}::${item.packageName}@${item.resolvedVersion}`);
+      const ruleId = item.isDirect ? "DEP-VULN-001" : "DEP-TRANSITIVE-001";
+      const rule = getDependencyRule(ruleId);
+      const fixedVersion = selectSmallestFixedVersion(
+        item.resolvedVersion,
+        adv.fixedVersions,
+        item.ecosystem
+      );
+      const rangeStr = formatAdvisoryRange(adv);
+      const repairCompat = assessUpgradeCompatibility({
+        ecosystem: item.ecosystem,
+        isDirect: item.isDirect,
+        declaredConstraint: item.declaredConstraint,
+        resolvedVersion: item.resolvedVersion,
+        fixedVersion
+      });
+      const contextPrefix = item.isDev ? "[devDependency] " : item.isOptional ? "[optionalDependency] " : "";
+      const adjustedSeverity = item.isDev && adv.severity === "critical" ? "high" : adv.severity;
+      findings.push({
+        findingId: makeDependencyFindingId(
+          ruleId,
+          item.packageName,
+          item.manifestPath || item.lockfilePath || "",
+          `${adv.advisoryId}::${item.resolvedVersion}`
+        ),
+        ruleId,
+        ruleVersion: rule.version,
+        agentId: "dependency",
+        title: `${contextPrefix}${item.isDirect ? "Vulnerable direct" : "Vulnerable transitive"} dependency: ${item.packageName}@${item.resolvedVersion} (${adv.advisoryId})`,
+        category: "vulnerability",
+        severity: adjustedSeverity,
+        confidence: params.advisoryResult.isStale ? 0.85 : 0.96,
+        packageName: item.packageName,
+        ecosystem: item.ecosystem,
+        declaredVersion: item.declaredConstraint,
+        resolvedVersion: item.resolvedVersion,
+        dependencyType: item.dependencyType,
+        isDirect: item.isDirect,
+        parentDependency: item.parentDependency,
+        dependencyPath: item.dependencyPath,
+        manifestPath: item.manifestPath,
+        lockfilePath: item.lockfilePath,
+        ...item.manifestLine ? { startLine: item.manifestLine, endLine: item.manifestLine } : {},
+        advisoryId: adv.advisoryId,
+        advisorySource: params.advisoryResult.source,
+        advisoryUrl: adv.referenceUrl,
+        affectedRange: rangeStr,
+        fixedVersion,
+        evidence: `Resolved ${item.packageName}@${item.resolvedVersion} matches ${adv.advisoryId} affected range (${rangeStr})${item.dependencyPath.length > 1 ? ` via path ${item.dependencyPath.join(" -> ")}` : ""}.`,
+        explanation: `${adv.summary}${item.isDev ? " (Note: classified as devDependency \u2014 evaluate whether shipped in runtime bundles or CI only.)" : ""} ${repairCompat.rationale}`,
+        remediationGuidance: fixedVersion ? `Upgrade ${item.packageName} to ${fixedVersion} or newer (${repairCompat.rationale}).` : rule.remediationGuidance,
+        repairEligible: repairCompat.repairEligible,
+        repairRisk: repairCompat.repairRisk,
+        suggestedTransformation: fixedVersion ? `Upgrade ${item.packageName} from ${item.resolvedVersion} -> ${fixedVersion}` : rule.suggestedTransformation,
+        manualReviewRequired: repairCompat.manualReviewRequired,
+        analysisLimitations: params.advisoryResult.isStale ? "Matched against stale advisory data; verify latest upstream advisory status before deployment." : "Static version range match does not prove reachable runtime execution of the vulnerable code path.",
+        detectionMethod: "advisory_range_match"
+      });
+    }
+  }
+  return {
+    findings,
+    vulnerablePackageCount: vulnerablePackages.size
+  };
+}
+var DEFAULT_MAX_ADVISORY_AGE_MS, DEFAULT_ADVISORY_TIMEOUT_MS, osvVulnDetailCache;
+var init_advisoryAnalyzer = __esm({
+  "server/agents/dependency/advisoryAnalyzer.ts"() {
+    init_dependencyGraphAnalyzer();
+    init_manifestParser();
+    init_rules4();
+    init_versionAnalyzer();
+    DEFAULT_MAX_ADVISORY_AGE_MS = 7 * 24 * 60 * 60 * 1e3;
+    DEFAULT_ADVISORY_TIMEOUT_MS = 4500;
+    osvVulnDetailCache = /* @__PURE__ */ new Map();
+  }
+});
+
+// server/agents/dependency/lockfileAnalyzer.ts
+import path12 from "node:path";
+function extractPackageNameFromNodeModulesKey(pkgKey) {
+  if (!pkgKey) return null;
+  const idx = pkgKey.lastIndexOf("node_modules/");
+  if (idx === -1) return null;
+  const sub = pkgKey.slice(idx + "node_modules/".length).trim();
+  return sub || null;
+}
+function isLockfileFilename(filePath) {
+  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  return base === "package-lock.json" || base === "npm-shrinkwrap.json" || base === "yarn.lock" || base === "pnpm-lock.yaml" || base === "bun.lockb" || base === "poetry.lock" || base === "pipfile.lock";
+}
+function parseNpmJsonLockfile(filePath, content) {
+  const base = path12.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const dir = path12.posix.dirname(filePath.replace(/\\/g, "/"));
+  const normDir = dir === "." ? "" : dir;
+  const packagesByName = /* @__PURE__ */ new Map();
+  const directEdges = {};
+  let parsed;
+  try {
+    parsed = JSON.parse(content);
+  } catch (err) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: base === "npm-shrinkwrap.json" ? "npm-shrinkwrap" : "npm-lock-v3",
+      supported: true,
+      valid: false,
+      parseError: err instanceof Error ? err.message : `Invalid JSON in ${base}`,
+      packagesByName,
+      directEdges
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: "unsupported",
+      supported: false,
+      valid: false,
+      parseError: `Root value of ${base} must be a JSON object.`,
+      packagesByName,
+      directEdges
+    };
+  }
+  const root = parsed;
+  const lockVer = Number(root["lockfileVersion"]);
+  if (!Number.isFinite(lockVer) || lockVer < 1 || lockVer > 3) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: "unsupported",
+      supported: false,
+      valid: true,
+      unsupportedReason: `Unsupported lockfileVersion (${String(root["lockfileVersion"] ?? "missing")}); only npm lockfileVersion 1\u20133 are supported.`,
+      packagesByName,
+      directEdges
+    };
+  }
+  const addEntry = (entry) => {
+    const list = packagesByName.get(entry.packageName) ?? [];
+    list.push(entry);
+    packagesByName.set(entry.packageName, list);
+  };
+  const format = base === "npm-shrinkwrap.json" ? "npm-shrinkwrap" : lockVer === 1 ? "npm-lock-v1" : lockVer === 2 ? "npm-lock-v2" : "npm-lock-v3";
+  const packagesObj = root["packages"];
+  if (lockVer >= 2 && packagesObj && typeof packagesObj === "object" && !Array.isArray(packagesObj)) {
+    const pkgMap = packagesObj;
+    const rootPkg = pkgMap[""];
+    if (rootPkg && typeof rootPkg === "object") {
+      for (const sec of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+        const blk = rootPkg[sec];
+        if (blk && typeof blk === "object" && !Array.isArray(blk)) {
+          for (const [k, v] of Object.entries(blk)) {
+            if (typeof v === "string" && !directEdges[k]) directEdges[k] = v;
+          }
+        }
+      }
+    }
+    for (const [key, rawMeta] of Object.entries(pkgMap)) {
+      if (!key || !rawMeta || typeof rawMeta !== "object") continue;
+      const pkgName = extractPackageNameFromNodeModulesKey(key);
+      if (!pkgName) continue;
+      const meta = rawMeta;
+      const resolvedVersion = typeof meta["version"] === "string" ? meta["version"] : "";
+      if (!resolvedVersion) continue;
+      const toStrMap = (v) => {
+        const out = {};
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          for (const [dk, dv] of Object.entries(v)) {
+            if (typeof dv === "string") out[dk] = dv;
+          }
+        }
+        return out;
+      };
+      addEntry({
+        packageName: pkgName,
+        ecosystem: "npm",
+        resolvedVersion,
+        isDev: Boolean(meta["dev"] || meta["devOptional"]),
+        isOptional: Boolean(meta["optional"]),
+        integrityPresent: typeof meta["integrity"] === "string" && meta["integrity"].length > 0,
+        resolvedUrl: typeof meta["resolved"] === "string" ? meta["resolved"] : void 0,
+        dependencies: toStrMap(meta["dependencies"]),
+        optionalDependencies: toStrMap(meta["optionalDependencies"]),
+        peerDependencies: toStrMap(meta["peerDependencies"])
+      });
+    }
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format,
+      supported: true,
+      valid: true,
+      packagesByName,
+      directEdges
+    };
+  }
+  const depsObj = root["dependencies"];
+  if (!depsObj || typeof depsObj !== "object" || Array.isArray(depsObj)) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: "unsupported",
+      supported: false,
+      valid: false,
+      parseError: `${base} contains neither a valid "packages" map nor a "dependencies" tree.`,
+      packagesByName,
+      directEdges
+    };
+  }
+  let visitedNodes = 0;
+  const MAX_V1_NODES = 15e3;
+  const walkV1Deps = (tree, isTopLevel, depth) => {
+    if (depth > 32 || visitedNodes >= MAX_V1_NODES) return;
+    for (const [pkgName, rawNode] of Object.entries(tree)) {
+      if (visitedNodes >= MAX_V1_NODES) break;
+      visitedNodes += 1;
+      if (!rawNode || typeof rawNode !== "object" || Array.isArray(rawNode)) continue;
+      const node = rawNode;
+      const resolvedVersion = typeof node["version"] === "string" ? node["version"] : "";
+      if (!resolvedVersion) continue;
+      if (isTopLevel) directEdges[pkgName] = resolvedVersion;
+      const reqs = {};
+      if (node["requires"] && typeof node["requires"] === "object" && !Array.isArray(node["requires"])) {
+        for (const [rk, rv] of Object.entries(node["requires"])) {
+          if (typeof rv === "string") reqs[rk] = rv;
+        }
+      }
+      addEntry({
+        packageName: pkgName,
+        ecosystem: "npm",
+        resolvedVersion,
+        isDev: Boolean(node["dev"]),
+        isOptional: Boolean(node["optional"]),
+        integrityPresent: typeof node["integrity"] === "string" && node["integrity"].length > 0,
+        resolvedUrl: typeof node["resolved"] === "string" ? node["resolved"] : void 0,
+        dependencies: reqs,
+        optionalDependencies: {},
+        peerDependencies: {}
+      });
+      if (node["dependencies"] && typeof node["dependencies"] === "object" && !Array.isArray(node["dependencies"])) {
+        walkV1Deps(node["dependencies"], false, depth + 1);
+      }
+    }
+  };
+  walkV1Deps(depsObj, true, 0);
+  return {
+    filePath,
+    directory: normDir,
+    ecosystem: "npm",
+    format,
+    supported: true,
+    valid: true,
+    packagesByName,
+    directEdges
+  };
+}
+function parseClassicYarnLockfile(filePath, content) {
+  const dir = path12.posix.dirname(filePath.replace(/\\/g, "/"));
+  const normDir = dir === "." ? "" : dir;
+  const packagesByName = /* @__PURE__ */ new Map();
+  if (content.includes("__metadata:")) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: "unsupported",
+      supported: false,
+      valid: true,
+      unsupportedReason: "Yarn Berry (v2+) YAML lockfiles are not currently supported; use yarn v1 classic or package-lock.json.",
+      packagesByName,
+      directEdges: {}
+    };
+  }
+  const lines = content.split(/\r?\n/);
+  let currentSpecs = [];
+  let currentVersion = "";
+  let currentResolved = "";
+  let currentIntegrity = "";
+  let currentDeps = {};
+  let inDeps = false;
+  const splitSpecPackage = (specRaw) => {
+    const clean = specRaw.trim().replace(/^["']|["']$/g, "");
+    if (!clean) return null;
+    const atIdx = clean.startsWith("@") ? clean.indexOf("@", 1) : clean.indexOf("@");
+    if (atIdx <= 0) return null;
+    return clean.slice(0, atIdx);
+  };
+  const flushBlock = () => {
+    if (currentSpecs.length === 0 || !currentVersion) return;
+    const seenPkgInBlock = /* @__PURE__ */ new Set();
+    for (const sp of currentSpecs) {
+      const pkgName = splitSpecPackage(sp);
+      if (!pkgName || seenPkgInBlock.has(pkgName)) continue;
+      seenPkgInBlock.add(pkgName);
+      const list = packagesByName.get(pkgName) ?? [];
+      list.push({
+        packageName: pkgName,
+        ecosystem: "npm",
+        resolvedVersion: currentVersion,
+        isDev: false,
+        isOptional: false,
+        integrityPresent: Boolean(currentIntegrity),
+        resolvedUrl: currentResolved || void 0,
+        dependencies: { ...currentDeps },
+        optionalDependencies: {},
+        peerDependencies: {}
+      });
+      packagesByName.set(pkgName, list);
+    }
+  };
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      if (!trimmed && currentSpecs.length > 0) {
+        flushBlock();
+        currentSpecs = [];
+        currentVersion = "";
+        currentResolved = "";
+        currentIntegrity = "";
+        currentDeps = {};
+        inDeps = false;
+      }
+      continue;
+    }
+    if (!rawLine.startsWith(" ") && !rawLine.startsWith("	") && trimmed.endsWith(":")) {
+      flushBlock();
+      const header = trimmed.slice(0, -1);
+      currentSpecs = header.split(",").map((s) => s.trim());
+      currentVersion = "";
+      currentResolved = "";
+      currentIntegrity = "";
+      currentDeps = {};
+      inDeps = false;
+      continue;
+    }
+    if (currentSpecs.length === 0) continue;
+    if (trimmed === "dependencies:" || trimmed === "optionalDependencies:") {
+      inDeps = trimmed === "dependencies:";
+      continue;
+    }
+    if (inDeps && /^\s{4,}/.test(rawLine)) {
+      const m = trimmed.match(/^"?([^"\s]+)"?\s+"?([^"]+)"?$/);
+      if (m) currentDeps[m[1]] = m[2];
+      continue;
+    } else if (!/^\s{4,}/.test(rawLine)) {
+      inDeps = false;
+    }
+    const verMatch = trimmed.match(/^version\s+"?([^"]+)"?$/);
+    if (verMatch) {
+      currentVersion = verMatch[1];
+      continue;
+    }
+    const resMatch = trimmed.match(/^resolved\s+"?([^"]+)"?$/);
+    if (resMatch) {
+      currentResolved = resMatch[1];
+      continue;
+    }
+    const intMatch = trimmed.match(/^integrity\s+(.+)$/);
+    if (intMatch) {
+      currentIntegrity = intMatch[1].trim();
+    }
+  }
+  flushBlock();
+  if (packagesByName.size === 0 && lines.some((l) => l.trim() && !l.trim().startsWith("#"))) {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: "npm",
+      format: "yarn-lock-v1",
+      supported: true,
+      valid: false,
+      parseError: "Malformed yarn.lock: no resolvable package version entries parsed.",
+      packagesByName,
+      directEdges: {}
+    };
+  }
+  return {
+    filePath,
+    directory: normDir,
+    ecosystem: "npm",
+    format: "yarn-lock-v1",
+    supported: true,
+    valid: true,
+    packagesByName,
+    directEdges: {}
+  };
+}
+function parseDependencyLockfile(filePath, content) {
+  const normPath = filePath.replace(/\\/g, "/");
+  const base = path12.posix.basename(normPath).toLowerCase();
+  const dir = path12.posix.dirname(normPath);
+  const normDir = dir === "." ? "" : dir;
+  if (base === "package-lock.json" || base === "npm-shrinkwrap.json") {
+    return parseNpmJsonLockfile(filePath, content);
+  }
+  if (base === "yarn.lock") {
+    return parseClassicYarnLockfile(filePath, content);
+  }
+  if (base === "pnpm-lock.yaml" || base === "bun.lockb" || base === "poetry.lock" || base === "pipfile.lock") {
+    return {
+      filePath,
+      directory: normDir,
+      ecosystem: base === "poetry.lock" || base === "pipfile.lock" ? "pypi" : "npm",
+      format: "unsupported",
+      supported: false,
+      valid: true,
+      unsupportedReason: `Lockfile format "${base}" is not currently supported for deterministic transitive graph extraction.`,
+      packagesByName: /* @__PURE__ */ new Map(),
+      directEdges: {}
+    };
+  }
+  return null;
+}
+var init_lockfileAnalyzer = __esm({
+  "server/agents/dependency/lockfileAnalyzer.ts"() {
+  }
+});
+
+// server/agents/dependency/types.ts
+var init_types5 = __esm({
+  "server/agents/dependency/types.ts"() {
+  }
+});
+
+// server/agents/dependency/index.ts
+function deduplicateAndSortFindings3(raw) {
+  const uniqueMap = /* @__PURE__ */ new Map();
+  for (const f of raw) {
+    const key = [
+      f.ruleId,
+      f.packageName,
+      f.resolvedVersion ?? "",
+      f.advisoryId ?? "",
+      f.manifestPath ?? f.lockfilePath ?? "",
+      f.startLine ?? 0,
+      f.title
+    ].join("::");
+    const existing = uniqueMap.get(key);
+    if (!existing) {
+      uniqueMap.set(key, f);
+      continue;
+    }
+    const sevDiff = SEVERITY_ORDER4[f.severity] - SEVERITY_ORDER4[existing.severity];
+    if (sevDiff < 0 || sevDiff === 0 && f.confidence > existing.confidence) {
+      uniqueMap.set(key, f);
+    }
+  }
+  return Array.from(uniqueMap.values()).sort((a, b) => {
+    const s = SEVERITY_ORDER4[a.severity] - SEVERITY_ORDER4[b.severity];
+    if (s !== 0) return s;
+    const pCmp = a.packageName.localeCompare(b.packageName);
+    if (pCmp !== 0) return pCmp;
+    return a.ruleId.localeCompare(b.ruleId) || (a.startLine ?? 0) - (b.startLine ?? 0);
+  });
+}
+function redactFinding3(f) {
+  return {
+    ...f,
+    evidence: redactSecretsInText(f.evidence).text,
+    explanation: redactSecretsInText(f.explanation).text
+  };
+}
+function buildCancelledReport4(startedAt, warnings) {
+  return {
+    agentId: "dependency",
+    engineVersion: DEPENDENCY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: "cancelled",
+    supportedEcosystems: [],
+    advisoryStatus: "not_queried",
+    advisorySource: "none",
+    advisoryRetrievedAt: null,
+    findings: [],
+    inventory: [],
+    dependencyGraph: {
+      nodes: [],
+      edges: [],
+      circularChains: [],
+      duplicatePackages: [],
+      maxDepth: 0,
+      truncated: false
+    },
+    unsupportedFiles: [],
+    rulesEvaluated: DEPENDENCY_RULES.length,
+    filesAnalyzed: 0,
+    warnings: [...warnings, "Dependency analysis cancelled before completion."],
+    metrics: {
+      totalFindings: 0,
+      bySeverity: { critical: 0, high: 0, medium: 0, low: 0, informational: 0 },
+      byCategory: {},
+      totalPackages: 0,
+      directPackages: 0,
+      transitivePackages: 0,
+      devPackages: 0,
+      optionalPackages: 0,
+      unresolvedPackages: 0,
+      vulnerablePackages: 0,
+      duplicateVersionPackages: 0,
+      manifestCount: 0,
+      lockfileCount: 0,
+      durationMs: Math.max(1, Date.now() - startedAt)
+    }
+  };
+}
+function computeMetrics(findings, inventoryCount, directCount, transitiveCount, devCount, optionalCount, unresolvedCount, vulnerablePackages, duplicateVersionPackages, manifestCount, lockfileCount, startedAt) {
+  const bySeverity = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    informational: 0
+  };
+  const byCategory = {};
+  for (const f of findings) {
+    bySeverity[f.severity] = (bySeverity[f.severity] ?? 0) + 1;
+    byCategory[f.category] = (byCategory[f.category] ?? 0) + 1;
+  }
+  return {
+    totalFindings: findings.length,
+    bySeverity,
+    byCategory,
+    totalPackages: inventoryCount,
+    directPackages: directCount,
+    transitivePackages: transitiveCount,
+    devPackages: devCount,
+    optionalPackages: optionalCount,
+    unresolvedPackages: unresolvedCount,
+    vulnerablePackages,
+    duplicateVersionPackages,
+    manifestCount,
+    lockfileCount,
+    durationMs: Math.max(1, Date.now() - startedAt)
+  };
+}
+async function analyzeDependenciesWithIntelligence(params) {
+  const startedAt = Date.now();
+  const signal = params.options?.signal;
+  const warnings = [...params.intelligence.repository.warnings];
+  if (signal?.aborted) {
+    return buildCancelledReport4(startedAt, warnings);
+  }
+  const fileEntriesByPath = /* @__PURE__ */ new Map();
+  for (const entry of params.intelligence.files) {
+    fileEntriesByPath.set(entry.path, entry);
+  }
+  for (const extra of params.extraEntries ?? []) {
+    if (!fileEntriesByPath.has(extra.path)) {
+      fileEntriesByPath.set(extra.path, extra);
+    }
+  }
+  const manifests = [];
+  const lockfiles = [];
+  let filesAnalyzed = 0;
+  const sortedPaths = Array.from(fileEntriesByPath.keys()).sort();
+  for (const filePath of sortedPaths) {
+    if (signal?.aborted) {
+      return buildCancelledReport4(startedAt, warnings);
+    }
+    const entry = fileEntriesByPath.get(filePath);
+    const isMan = isManifestFilename(filePath);
+    const isLock = isLockfileFilename(filePath);
+    if (!isMan && !isLock) continue;
+    if (entry.skipped && entry.isBinary && isLock) {
+      filesAnalyzed += 1;
+      const parsedLock = parseDependencyLockfile(filePath, "");
+      if (parsedLock) lockfiles.push(parsedLock);
+      continue;
+    }
+    const content = entry.content ?? params.rawContentsByPath?.get(filePath);
+    if (typeof content !== "string") {
+      if (isLock) {
+        filesAnalyzed += 1;
+        lockfiles.push({
+          filePath,
+          directory: "",
+          ecosystem: "unsupported",
+          format: "unsupported",
+          supported: false,
+          valid: false,
+          unsupportedReason: entry.skipReason || `Lockfile ${filePath} skipped (${entry.detectionReason}).`,
+          packagesByName: /* @__PURE__ */ new Map(),
+          directEdges: {}
+        });
+      }
+      continue;
+    }
+    filesAnalyzed += 1;
+    if (isMan) {
+      const m = parseDependencyManifest(filePath, content);
+      if (m) manifests.push(m);
+    } else if (isLock) {
+      const l = parseDependencyLockfile(filePath, content);
+      if (l) lockfiles.push(l);
+    }
+  }
+  const graphOut = buildDependencyGraphAndFindings({
+    manifests,
+    lockfiles,
+    intelligence: params.intelligence,
+    requireLockfile: params.options?.requireLockfile,
+    signal
+  });
+  if (signal?.aborted) {
+    return buildCancelledReport4(startedAt, warnings);
+  }
+  const queryTargets = [];
+  const seenQueryKey = /* @__PURE__ */ new Set();
+  for (const item of graphOut.inventory) {
+    if (item.ecosystem === "unsupported" || !item.resolvedVersion) continue;
+    if (item.resolutionStatus === "unresolved" || item.resolutionStatus === "invalid_constraint") continue;
+    const eco = item.ecosystem === "pypi" ? "PyPI" : "npm";
+    const k = `${eco}::${item.packageName}::${item.resolvedVersion}`;
+    if (seenQueryKey.has(k)) continue;
+    seenQueryKey.add(k);
+    queryTargets.push({ packageName: item.packageName, ecosystem: eco, version: item.resolvedVersion });
+  }
+  let advisoryResult = {
+    status: "not_queried",
+    source: "none",
+    retrievedAt: new Date(params.options?.nowMs ?? Date.now()).toISOString(),
+    isStale: false,
+    advisoriesByPackageKey: /* @__PURE__ */ new Map(),
+    warnings: []
+  };
+  if (queryTargets.length > 0 || params.options?.advisorySnapshot || params.options?.advisoryProvider) {
+    if (params.options?.advisoryProvider) {
+      advisoryResult = await params.options.advisoryProvider.lookupAdvisories(queryTargets, signal);
+    } else if (params.options?.advisorySnapshot) {
+      const snapProvider = createSnapshotAdvisoryProvider(
+        params.options.advisorySnapshot,
+        params.options.nowMs
+      );
+      advisoryResult = await snapProvider.lookupAdvisories(queryTargets, signal);
+    } else if (params.options?.allowNetworkAdvisoryLookup === false) {
+      advisoryResult = {
+        status: "unavailable",
+        source: "offline-local-only",
+        retrievedAt: new Date(params.options?.nowMs ?? Date.now()).toISOString(),
+        isStale: false,
+        advisoriesByPackageKey: /* @__PURE__ */ new Map(),
+        warnings: [
+          "Network advisory lookup is disabled; vulnerability screening skipped while local manifest/lockfile audit completed."
+        ]
+      };
+    } else {
+      const liveProvider = createOsvLiveAdvisoryProvider(params.options?.advisoryTimeoutMs);
+      advisoryResult = await liveProvider.lookupAdvisories(queryTargets, signal);
+    }
+  }
+  if (signal?.aborted) {
+    return buildCancelledReport4(startedAt, warnings);
+  }
+  warnings.push(...advisoryResult.warnings);
+  const advisoryMatch = matchAdvisoriesAgainstInventory({
+    inventory: graphOut.inventory,
+    advisoryResult
+  });
+  const allFindings = deduplicateAndSortFindings3([
+    ...graphOut.findings,
+    ...advisoryMatch.findings
+  ]).map(redactFinding3);
+  const ecosystemsSet = /* @__PURE__ */ new Set();
+  for (const m of manifests) ecosystemsSet.add(m.ecosystem);
+  for (const l of lockfiles) ecosystemsSet.add(l.ecosystem);
+  const directCount = graphOut.inventory.filter((i) => i.isDirect).length;
+  const transitiveCount = graphOut.inventory.filter((i) => !i.isDirect).length;
+  const devCount = graphOut.inventory.filter((i) => i.isDev).length;
+  const optionalCount = graphOut.inventory.filter((i) => i.isOptional).length;
+  const unresolvedCount = graphOut.inventory.filter((i) => i.resolutionStatus === "unresolved").length;
+  const hasParseErrors = manifests.some((m) => !m.valid) || lockfiles.some((l) => l.supported && !l.valid);
+  return {
+    agentId: "dependency",
+    engineVersion: DEPENDENCY_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: hasParseErrors || advisoryResult.status === "partial" ? "partial" : "completed",
+    supportedEcosystems: Array.from(ecosystemsSet),
+    advisoryStatus: advisoryResult.status,
+    advisorySource: advisoryResult.source,
+    advisoryRetrievedAt: advisoryResult.retrievedAt,
+    findings: allFindings,
+    inventory: graphOut.inventory,
+    dependencyGraph: graphOut.dependencyGraph,
+    unsupportedFiles: graphOut.unsupportedFiles,
+    rulesEvaluated: DEPENDENCY_RULES.length,
+    filesAnalyzed,
+    warnings: Array.from(new Set(warnings)),
+    metrics: computeMetrics(
+      allFindings,
+      graphOut.inventory.length,
+      directCount,
+      transitiveCount,
+      devCount,
+      optionalCount,
+      unresolvedCount,
+      advisoryMatch.vulnerablePackageCount,
+      graphOut.dependencyGraph.duplicatePackages.length,
+      manifests.length,
+      lockfiles.length,
+      startedAt
+    )
+  };
+}
+async function analyzeDependencies(options) {
+  let intelligence = options.intelligence;
+  const rawContentsByPath = /* @__PURE__ */ new Map();
+  let extraEntries;
+  if (options.files) {
+    for (const f of options.files) {
+      if (typeof f.path === "string" && typeof f.content === "string") {
+        rawContentsByPath.set(f.path.trim().replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+      }
+    }
+  }
+  if (!intelligence) {
+    if (options.files) {
+      intelligence = analyzeWorkspaceFiles(options.files, {
+        rootLabel: options.rootLabel ?? "workspace",
+        includeContentInInventory: true,
+        includeLockfiles: true,
+        maxFileBytes: 4 * 1024 * 1024
+      });
+    } else if (options.rootDir) {
+      intelligence = await analyzeRepositoryDirectory(options.rootDir, {
+        rootLabel: options.rootLabel ?? "repository",
+        includeContentInInventory: true,
+        includeLockfiles: true,
+        maxFileBytes: 4 * 1024 * 1024
+      });
+    } else {
+      throw new Error("Dependency Agent requires either intelligence, files[], or rootDir.");
+    }
+  } else if (options.files) {
+    extraEntries = scanMemoryFiles(options.files, {
+      includeContentInInventory: true,
+      includeLockfiles: true,
+      maxFileBytes: 4 * 1024 * 1024
+    }).entries;
+  } else if (options.rootDir) {
+    extraEntries = (await scanDirectoryRepository(options.rootDir, {
+      includeContentInInventory: true,
+      includeLockfiles: true,
+      maxFileBytes: 4 * 1024 * 1024
+    })).entries;
+  }
+  const dependency = await analyzeDependenciesWithIntelligence({
+    intelligence,
+    rawContentsByPath,
+    extraEntries,
+    options
+  });
+  return { intelligence, dependency };
+}
+var SEVERITY_ORDER4;
+var init_dependency = __esm({
+  "server/agents/dependency/index.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_advisoryAnalyzer();
+    init_dependencyGraphAnalyzer();
+    init_lockfileAnalyzer();
+    init_manifestParser();
+    init_rules4();
+    init_types5();
+    init_rules4();
+    init_advisoryAnalyzer();
+    init_versionAnalyzer();
+    SEVERITY_ORDER4 = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3,
+      informational: 4
+    };
+  }
+});
+
+// server/agents/coordinator/normalizerAndDeduplicator.ts
+function clampConfidence(v) {
+  if (!Number.isFinite(v)) return 0.7;
+  return Math.min(0.99, Math.max(0.1, Math.round(v * 100) / 100));
+}
+function redactSafe(value) {
+  return redactSecretsInText(value || "").text;
+}
+function resolveLineStatus(fileEntry, startLine, endLine) {
+  if (!fileEntry) {
+    return {
+      validPath: false,
+      validLineRange: false,
+      isChangedLine: false,
+      note: "Reported file path does not exist in scanned repository inventory."
+    };
+  }
+  const maxLines = Math.max(1, fileEntry.lineCount || (fileEntry.content ? fileEntry.content.split(/\r?\n/).length : 1));
+  if (startLine !== null) {
+    if (startLine < 1 || startLine > maxLines) {
+      return {
+        validPath: true,
+        validLineRange: false,
+        isChangedLine: false,
+        note: `Line ${startLine} falls outside actual file length (${maxLines} line(s)).`
+      };
+    }
+    const clampedEnd = endLine !== null ? endLine : startLine;
+    if (clampedEnd < startLine || clampedEnd > maxLines) {
+      return {
+        validPath: true,
+        validLineRange: false,
+        isChangedLine: false,
+        note: `Line range ${startLine}-${clampedEnd} exceeds file length (${maxLines} line(s)).`
+      };
+    }
+  }
+  let isChangedLine = Boolean(fileEntry.changed);
+  if (startLine !== null && fileEntry.changedLines && fileEntry.changedLines.length > 0) {
+    const effEnd = endLine ?? startLine;
+    isChangedLine = fileEntry.changedLines.some((ln) => ln >= startLine && ln <= effEnd);
+  }
+  return {
+    validPath: true,
+    validLineRange: true,
+    isChangedLine,
+    note: "Verified against scanned repository file inventory and source line bounds."
+  };
+}
+function normalizeSecurityFinding(f, filesByPath) {
+  const check = resolveLineStatus(filesByPath.get(f.filePath), f.startLine, f.endLine);
+  let status = "needs_human_verification";
+  let note = check.note;
+  if (!check.validPath || !check.validLineRange) {
+    status = "rejected";
+  } else if (f.sourceSinkTrace?.status === "confirmed_flow" || f.detectionMethod === "context_secret_scan") {
+    status = f.confidence >= 0.9 ? "confirmed" : "likely";
+    note = f.sourceSinkTrace?.status === "confirmed_flow" ? "Verified deterministic source-to-sink taint flow in scanned AST." : "Verified secret pattern grounded in scanned source.";
+  } else if (f.detectionMethod === "ast_pattern" && f.confidence >= 0.85) {
+    status = "likely";
+  }
+  return {
+    findingId: f.findingId,
+    ruleId: f.ruleId,
+    ruleVersion: f.ruleVersion,
+    primaryAgent: "security",
+    contributingAgents: ["security"],
+    corroborationCount: 1,
+    mergedFindingIds: [f.findingId],
+    scope: "file",
+    title: f.title,
+    category: f.category,
+    severity: f.severity,
+    confidence: clampConfidence(f.confidence),
+    verificationStatus: status,
+    verificationNote: note,
+    filePath: f.filePath,
+    startLine: f.startLine,
+    endLine: f.endLine,
+    isChangedLine: check.isChangedLine,
+    evidence: redactSafe(f.evidence),
+    explanation: redactSafe(f.explanation),
+    remediationGuidance: f.remediationGuidance,
+    repairEligible: f.repairEligible,
+    repairRisk: f.repairEligible ? "medium" : "manual_only",
+    manualReviewRequired: !f.repairEligible,
+    detectionMethod: f.detectionMethod,
+    ...f.sourceSinkTrace?.crossFile ? {
+      relatedFiles: Array.from(
+        /* @__PURE__ */ new Set([f.sourceSinkTrace.source.filePath, f.sourceSinkTrace.sink.filePath])
+      )
+    } : {}
+  };
+}
+function normalizePerformanceFinding(f, filesByPath) {
+  const check = resolveLineStatus(filesByPath.get(f.filePath), f.startLine, f.endLine);
+  let status = "needs_human_verification";
+  let note = check.note;
+  if (!check.validPath || !check.validLineRange) {
+    status = "rejected";
+  } else if (f.detectionMethod === "ast_call_graph" || f.confidence >= 0.88 && !f.manualReviewRequired) {
+    status = "likely";
+  } else if (f.estimatedComplexity?.certainty === "confirmed_structural") {
+    status = "confirmed";
+  }
+  return {
+    findingId: f.findingId,
+    ruleId: f.ruleId,
+    ruleVersion: f.ruleVersion,
+    primaryAgent: "performance",
+    contributingAgents: ["performance"],
+    corroborationCount: 1,
+    mergedFindingIds: [f.findingId],
+    scope: "file",
+    title: f.title,
+    category: f.category,
+    severity: f.severity,
+    confidence: clampConfidence(f.confidence),
+    verificationStatus: status,
+    verificationNote: note,
+    filePath: f.filePath,
+    startLine: f.startLine,
+    endLine: f.endLine,
+    isChangedLine: check.isChangedLine,
+    evidence: redactSafe(f.evidence),
+    explanation: redactSafe(f.explanation),
+    remediationGuidance: f.remediationGuidance,
+    repairEligible: f.repairEligible,
+    repairRisk: f.repairRisk,
+    manualReviewRequired: f.manualReviewRequired,
+    detectionMethod: f.detectionMethod
+  };
+}
+function normalizeQualityFinding(f, filesByPath) {
+  const check = resolveLineStatus(filesByPath.get(f.filePath), f.startLine, f.endLine);
+  let status = "needs_human_verification";
+  const note = check.note;
+  if (!check.validPath || !check.validLineRange) {
+    status = "rejected";
+  } else if ((f.detectionMethod === "graph_coupling" || f.detectionMethod === "ast_duplication") && f.confidence >= 0.9) {
+    status = "confirmed";
+  } else if (f.confidence >= 0.88 && !f.manualReviewRequired) {
+    status = "likely";
+  }
+  return {
+    findingId: f.findingId,
+    ruleId: f.ruleId,
+    ruleVersion: f.ruleVersion,
+    primaryAgent: "quality",
+    contributingAgents: ["quality"],
+    corroborationCount: 1,
+    mergedFindingIds: [f.findingId],
+    scope: "file",
+    title: f.title,
+    category: f.category,
+    severity: f.severity,
+    confidence: clampConfidence(f.confidence),
+    verificationStatus: status,
+    verificationNote: note,
+    filePath: f.filePath,
+    startLine: f.startLine,
+    endLine: f.endLine,
+    isChangedLine: check.isChangedLine,
+    evidence: redactSafe(f.evidence),
+    explanation: redactSafe(f.explanation),
+    remediationGuidance: f.remediationGuidance,
+    repairEligible: f.repairEligible,
+    repairRisk: f.repairRisk,
+    manualReviewRequired: f.manualReviewRequired,
+    detectionMethod: f.detectionMethod,
+    ...f.relatedFiles ? { relatedFiles: f.relatedFiles } : {}
+  };
+}
+function normalizeDependencyFinding(f, filesByPath) {
+  const targetPath = f.manifestPath || f.lockfilePath;
+  const scope = targetPath ? "manifest" : "repository";
+  let status = "needs_human_verification";
+  let note = "Repository-level dependency/advisory metadata observation.";
+  let isChangedLine = false;
+  if (targetPath) {
+    const check = resolveLineStatus(
+      filesByPath.get(targetPath),
+      f.startLine ?? null,
+      f.endLine ?? null
+    );
+    note = check.note;
+    isChangedLine = check.isChangedLine;
+    if (!check.validPath || !check.validLineRange) {
+      status = "rejected";
+    } else if (f.category === "vulnerability" && f.advisoryId && f.confidence >= 0.9) {
+      status = "confirmed";
+      note = `Verified range match against advisory ${f.advisoryId}.`;
+    } else if (f.confidence >= 0.9) {
+      status = "likely";
+    }
+  } else if (f.category === "advisory_coverage") {
+    status = "needs_human_verification";
+  }
+  return {
+    findingId: f.findingId,
+    ruleId: f.ruleId,
+    ruleVersion: f.ruleVersion,
+    primaryAgent: "dependency",
+    contributingAgents: ["dependency"],
+    corroborationCount: 1,
+    mergedFindingIds: [f.findingId],
+    scope,
+    title: f.title,
+    category: f.category,
+    severity: f.severity,
+    confidence: clampConfidence(f.confidence),
+    verificationStatus: status,
+    verificationNote: note,
+    filePath: targetPath,
+    startLine: f.startLine ?? null,
+    endLine: f.endLine ?? null,
+    isChangedLine,
+    evidence: redactSafe(f.evidence),
+    explanation: redactSafe(f.explanation),
+    remediationGuidance: f.remediationGuidance,
+    repairEligible: f.repairEligible,
+    repairRisk: f.repairRisk,
+    manualReviewRequired: f.manualReviewRequired,
+    detectionMethod: f.detectionMethod,
+    packageName: f.packageName,
+    ...f.advisoryId ? { advisoryId: f.advisoryId } : {},
+    ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {},
+    ...f.dependencyPath.length > 0 ? { dependencyPath: f.dependencyPath } : {}
+  };
+}
+function getSemanticConcept(f) {
+  const text2 = `${f.ruleId} ${f.category} ${f.title}`.toLowerCase();
+  if (/secret|credential|token|apikey/.test(text2)) return "hardcoded_secret";
+  if (/sqli|sql_injection/.test(text2)) return "sql_injection";
+  if (/xss|innerhtml/.test(text2)) return "xss";
+  if (/command_injection|exec|shell/.test(text2)) return "command_injection";
+  if (/path_traversal|traversal/.test(text2)) return "path_traversal";
+  if (/complexity|nesting|cyclomatic|cmplx/.test(text2)) return "complexity";
+  if (/duplicate|dup-001|copy/.test(text2)) return "duplication";
+  if (/catch|swallow|err-001/.test(text2)) return "error_handling";
+  if (/cycle|circular/.test(text2)) return "circular_dependency";
+  if (f.advisoryId) return `adv:${f.packageName}:${f.advisoryId}`;
+  return `${f.primaryAgent}:${f.ruleId}`;
+}
+function tokenJaccard(a, b) {
+  const tokA = new Set(a.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+  const tokB = new Set(b.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length >= 3));
+  if (tokA.size === 0 || tokB.size === 0) return 0;
+  let inter = 0;
+  for (const w of tokA) if (tokB.has(w)) inter += 1;
+  return inter / Math.min(tokA.size, tokB.size);
+}
+function shouldMergeUnified(a, b) {
+  if (a.scope !== b.scope) return false;
+  if (a.filePath !== b.filePath) {
+    if (a.primaryAgent === "dependency" && b.primaryAgent === "dependency" && a.advisoryId && a.advisoryId === b.advisoryId && a.packageName === b.packageName) {
+      return true;
+    }
+    return false;
+  }
+  if (a.packageName && b.packageName && a.packageName !== b.packageName) {
+    return false;
+  }
+  if (a.advisoryId && b.advisoryId && a.advisoryId !== b.advisoryId) {
+    return false;
+  }
+  const sA = a.startLine ?? 0;
+  const eA = a.endLine ?? sA;
+  const sB = b.startLine ?? 0;
+  const eB = b.endLine ?? sB;
+  const gap = Math.max(0, Math.max(sA, sB) - Math.min(eA, eB));
+  if (a.ruleId === b.ruleId && gap <= 2) {
+    return true;
+  }
+  const conceptA = getSemanticConcept(a);
+  const conceptB = getSemanticConcept(b);
+  if (conceptA === conceptB && gap <= 3) {
+    return true;
+  }
+  if (a.primaryAgent !== b.primaryAgent && gap <= 1 && tokenJaccard(a.title, b.title) >= 0.6) {
+    return true;
+  }
+  return false;
+}
+function mergeUnifiedPair(primary, secondary) {
+  const higherSev = SEVERITY_RANK[primary.severity] <= SEVERITY_RANK[secondary.severity] ? primary.severity : secondary.severity;
+  const contributingAgents = Array.from(
+    /* @__PURE__ */ new Set([...primary.contributingAgents, ...secondary.contributingAgents])
+  );
+  const mergedFindingIds = Array.from(
+    /* @__PURE__ */ new Set([...primary.mergedFindingIds, ...secondary.mergedFindingIds])
+  );
+  const independentCorroboration = contributingAgents.length > primary.contributingAgents.length;
+  const nextConfidence = clampConfidence(
+    Math.max(primary.confidence, secondary.confidence) + (independentCorroboration ? 0.05 : 0.01)
+  );
+  const nextStatus = independentCorroboration || primary.verificationStatus === "confirmed" || secondary.verificationStatus === "confirmed" ? "confirmed" : primary.verificationStatus === "likely" || secondary.verificationStatus === "likely" ? "likely" : "needs_human_verification";
+  const startLine = primary.startLine !== null && secondary.startLine !== null ? Math.min(primary.startLine, secondary.startLine) : primary.startLine ?? secondary.startLine;
+  const endLine = primary.endLine !== null && secondary.endLine !== null ? Math.max(primary.endLine, secondary.endLine) : primary.endLine ?? secondary.endLine;
+  return {
+    ...primary,
+    contributingAgents,
+    corroborationCount: contributingAgents.length,
+    mergedFindingIds,
+    severity: higherSev,
+    confidence: nextConfidence,
+    verificationStatus: nextStatus,
+    verificationNote: independentCorroboration ? `Corroborated across ${contributingAgents.length} independent deterministic agents (${contributingAgents.join(" + ")}).` : primary.verificationNote,
+    startLine,
+    endLine,
+    isChangedLine: primary.isChangedLine || secondary.isChangedLine,
+    explanation: secondary.explanation.length > primary.explanation.length && independentCorroboration ? `${primary.explanation} | Cross-agent corroboration (${secondary.primaryAgent}): ${secondary.explanation}` : primary.explanation,
+    remediationGuidance: secondary.remediationGuidance.length > primary.remediationGuidance.length ? secondary.remediationGuidance : primary.remediationGuidance
+  };
+}
+function normalizeAndConsolidateFindings(params) {
+  const normalized = [];
+  for (const f of params.security?.findings ?? []) {
+    normalized.push(normalizeSecurityFinding(f, params.filesByPath));
+  }
+  for (const f of params.performance?.findings ?? []) {
+    normalized.push(normalizePerformanceFinding(f, params.filesByPath));
+  }
+  for (const f of params.quality?.findings ?? []) {
+    normalized.push(normalizeQualityFinding(f, params.filesByPath));
+  }
+  for (const f of params.dependency?.findings ?? []) {
+    normalized.push(normalizeDependencyFinding(f, params.filesByPath));
+  }
+  const rejected = normalized.filter((f) => f.verificationStatus === "rejected");
+  const valid = normalized.filter((f) => f.verificationStatus !== "rejected");
+  valid.sort((a, b) => {
+    const sCmp = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sCmp !== 0) return sCmp;
+    const cCmp = b.confidence - a.confidence;
+    if (cCmp !== 0) return cCmp;
+    return (a.filePath ?? "").localeCompare(b.filePath ?? "") || (a.startLine ?? 0) - (b.startLine ?? 0);
+  });
+  const merged = [];
+  for (const cand of valid) {
+    const idx = merged.findIndex((existing) => shouldMergeUnified(existing, cand));
+    if (idx >= 0) {
+      merged[idx] = mergeUnifiedPair(merged[idx], cand);
+    } else {
+      merged.push(cand);
+    }
+  }
+  merged.sort((a, b) => {
+    const sCmp = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    if (sCmp !== 0) return sCmp;
+    const chCmp = Number(b.isChangedLine) - Number(a.isChangedLine);
+    if (chCmp !== 0) return chCmp;
+    return (a.filePath ?? "").localeCompare(b.filePath ?? "") || (a.startLine ?? 0) - (b.startLine ?? 0) || a.findingId.localeCompare(b.findingId);
+  });
+  return {
+    rawCount: normalized.length,
+    consolidated: merged,
+    rejected,
+    deduplicatedCount: valid.length - merged.length
+  };
+}
+var COORDINATOR_ENGINE_VERSION, SEVERITY_RANK;
+var init_normalizerAndDeduplicator = __esm({
+  "server/agents/coordinator/normalizerAndDeduplicator.ts"() {
+    init_teamUtils();
+    COORDINATOR_ENGINE_VERSION = "2026.12-coord-v6";
+    SEVERITY_RANK = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3,
+      informational: 4
+    };
+  }
+});
+
+// server/agents/coordinator/scoringAndHotspots.ts
+function computeDimensionHealthScores(findings, agentStatuses) {
+  const computeForAgent = (agent) => {
+    const status = agentStatuses.find((s) => s.agentId === agent);
+    if (status && (status.status === "failed" || status.status === "cancelled")) {
+      return 0;
+    }
+    let deduction = 0;
+    for (const f of findings) {
+      if (f.primaryAgent === agent || f.contributingAgents.includes(agent)) {
+        const confFactor = f.verificationStatus === "confirmed" ? 1 : f.verificationStatus === "likely" ? 0.85 : 0.6;
+        deduction += SEVERITY_WEIGHT[f.severity] * confFactor;
+      }
+    }
+    return Math.max(5, Math.min(100, Math.round(100 - deduction)));
+  };
+  const securityScore = computeForAgent("security");
+  const performanceScore = computeForAgent("performance");
+  const qualityScore = computeForAgent("quality");
+  const dependencyScore = computeForAgent("dependency");
+  const overallHealthScore = Math.round(
+    securityScore * 0.35 + dependencyScore * 0.25 + performanceScore * 0.2 + qualityScore * 0.2
+  );
+  return {
+    overallHealthScore: findings.length === 0 ? 100 : overallHealthScore,
+    securityScore: findings.some((f) => f.contributingAgents.includes("security")) ? securityScore : 100,
+    performanceScore: findings.some((f) => f.contributingAgents.includes("performance")) ? performanceScore : 100,
+    qualityScore: findings.some((f) => f.contributingAgents.includes("quality")) ? qualityScore : 100,
+    dependencyScore: findings.some((f) => f.contributingAgents.includes("dependency")) ? dependencyScore : 100
+  };
+}
+function computeHotspots(findings) {
+  const byFile = /* @__PURE__ */ new Map();
+  for (const f of findings) {
+    if (!f.filePath) continue;
+    const list = byFile.get(f.filePath) ?? [];
+    list.push(f);
+    byFile.set(f.filePath, list);
+  }
+  const summaries = [];
+  for (const [filePath, list] of byFile.entries()) {
+    const agentSet = /* @__PURE__ */ new Set();
+    const ruleSet = /* @__PURE__ */ new Set();
+    let highest = "informational";
+    let riskScore = 0;
+    for (const f of list) {
+      for (const a of f.contributingAgents) agentSet.add(a);
+      ruleSet.add(f.ruleId);
+      if (SEVERITY_RANK2[f.severity] < SEVERITY_RANK2[highest]) highest = f.severity;
+      riskScore += SEVERITY_WEIGHT[f.severity];
+    }
+    if (agentSet.size >= 2) {
+      riskScore += (agentSet.size - 1) * 8;
+    }
+    summaries.push({
+      filePath,
+      totalFindings: list.length,
+      contributingAgents: Array.from(agentSet).sort(),
+      highestSeverity: highest,
+      riskScore,
+      topRuleIds: Array.from(ruleSet).slice(0, 5)
+    });
+  }
+  return summaries.sort((a, b) => b.riskScore - a.riskScore || a.filePath.localeCompare(b.filePath)).slice(0, 15);
+}
+function computeOverallSeverityAndConfidence(findings) {
+  if (findings.length === 0) {
+    return { overallSeverity: "none", overallConfidence: 1 };
+  }
+  let bestSev = "informational";
+  let sumConf = 0;
+  for (const f of findings) {
+    if (SEVERITY_RANK2[f.severity] < SEVERITY_RANK2[bestSev]) bestSev = f.severity;
+    sumConf += f.confidence;
+  }
+  return {
+    overallSeverity: bestSev,
+    overallConfidence: Math.round(sumConf / findings.length * 100) / 100
+  };
+}
+function buildPriorityActions(findings, hotspots) {
+  const actions = [];
+  const topFindings = findings.filter((f) => f.severity !== "informational").slice(0, 5);
+  topFindings.forEach((f, idx) => {
+    actions.push({
+      rank: idx + 1,
+      title: f.title,
+      primaryAgent: f.primaryAgent,
+      severity: f.severity,
+      filePath: f.filePath,
+      startLine: f.startLine,
+      rationale: `${f.remediationGuidance}${f.corroborationCount > 1 ? ` [Corroborated by ${f.contributingAgents.join(" + ")}]` : ""}`
+    });
+  });
+  if (actions.length === 0 && hotspots[0]) {
+    const hs = hotspots[0];
+    actions.push({
+      rank: 1,
+      title: `Review informational findings in ${hs.filePath}`,
+      primaryAgent: hs.contributingAgents[0] || "quality",
+      severity: hs.highestSeverity,
+      filePath: hs.filePath,
+      startLine: 1,
+      rationale: `${hs.totalFindings} observation(s) recorded across ${hs.contributingAgents.join(", ")}.`
+    });
+  }
+  return actions;
+}
+function buildDeterministicSummary(params) {
+  const activeAgents = params.agentStatuses.filter((a) => a.status === "completed" || a.status === "partial");
+  const failedAgents = params.agentStatuses.filter((a) => a.status === "failed");
+  if (params.findings.length === 0 && failedAgents.length === 0) {
+    return `All ${activeAgents.length} deterministic specialist agents completed with 0 verified findings across the inspected workspace (overall health score ${params.scores.overallHealthScore}/100).`;
+  }
+  const critHigh = params.findings.filter((f) => f.severity === "critical" || f.severity === "high").length;
+  const hotspotNote = params.hotspots.length > 0 ? ` Highest-risk file: ${params.hotspots[0].filePath} (${params.hotspots[0].totalFindings} findings across ${params.hotspots[0].contributingAgents.join("+")}).` : "";
+  const failureNote = failedAgents.length > 0 ? ` Degraded agents: ${failedAgents.map((f) => f.agentId).join(", ")}.` : "";
+  const rejectedNote = params.rejectedCount > 0 ? ` Rejected ${params.rejectedCount} unverified/out-of-bounds finding(s).` : "";
+  return `Consolidated ${params.findings.length} verified finding(s) (${critHigh} critical/high, ${params.deduplicatedCount} duplicate/overlapping merged) with overall health score ${params.scores.overallHealthScore}/100.${hotspotNote}${rejectedNote}${failureNote}`;
+}
+function toLegacyCodeFindings(findings) {
+  const toAgent = (a) => a === "dependency" ? "dependencies" : a;
+  const toSeverity = (s) => s === "informational" ? "low" : s;
+  const toVerification = (v) => {
+    if (v === "confirmed") return "confirmed";
+    if (v === "likely") return "likely";
+    if (v === "rejected") return "false_positive";
+    return "needs_human_verification";
+  };
+  return findings.map((f) => ({
+    id: f.findingId,
+    agent: toAgent(f.primaryAgent),
+    tool: `PRISM Deterministic ${f.primaryAgent.charAt(0).toUpperCase() + f.primaryAgent.slice(1)} Engine`,
+    ruleId: f.ruleId,
+    category: f.category,
+    title: f.title,
+    description: f.explanation,
+    severity: toSeverity(f.severity),
+    confidence: f.confidence >= 0.85 ? "high" : f.confidence >= 0.6 ? "medium" : "low",
+    confidenceScore: f.confidence,
+    filePath: f.filePath || "workspace",
+    startLine: f.startLine ?? 1,
+    endLine: f.endLine ?? (f.startLine ?? 1),
+    isChangedLine: f.isChangedLine,
+    snippet: f.evidence,
+    evidence: f.evidence,
+    explanation: f.explanation,
+    impact: f.verificationNote,
+    recommendation: f.remediationGuidance,
+    source: f.contributingAgents.join(" + "),
+    verificationStatus: toVerification(f.verificationStatus),
+    contributingAgents: f.contributingAgents.map(toAgent),
+    mergedFindingIds: f.mergedFindingIds,
+    repairEligibility: f.repairEligible ? "auto_fixable" : "manual_review",
+    repairEligibilityReason: f.manualReviewRequired ? "Requires human review or manual refactoring/dependency alignment." : "Bounded deterministic transformation candidate."
+  }));
+}
+var SEVERITY_WEIGHT, SEVERITY_RANK2;
+var init_scoringAndHotspots = __esm({
+  "server/agents/coordinator/scoringAndHotspots.ts"() {
+    SEVERITY_WEIGHT = {
+      critical: 24,
+      high: 14,
+      medium: 6,
+      low: 2,
+      informational: 0
+    };
+    SEVERITY_RANK2 = {
+      critical: 0,
+      high: 1,
+      medium: 2,
+      low: 3,
+      informational: 4
+    };
+  }
+});
+
+// server/agents/coordinator/types.ts
+var init_types6 = __esm({
+  "server/agents/coordinator/types.ts"() {
+  }
+});
+
+// server/agents/coordinator/index.ts
+function buildCancelledCoordinatorReport(startedAt, intelligenceMetrics, warnings) {
+  return {
+    agentId: "coordinator",
+    engineVersion: COORDINATOR_ENGINE_VERSION,
+    externalLlmUsed: false,
+    status: "cancelled",
+    overallSeverity: "none",
+    overallConfidence: 0,
+    scores: {
+      overallHealthScore: 0,
+      securityScore: 0,
+      performanceScore: 0,
+      qualityScore: 0,
+      dependencyScore: 0
+    },
+    summary: "Multi-agent coordination cancelled before completion.",
+    priorities: [],
+    hotspots: [],
+    findings: [],
+    rejectedFindings: [],
+    agentStatuses: [],
+    metrics: {
+      rawFindingsCount: 0,
+      consolidatedFindingsCount: 0,
+      deduplicatedCount: 0,
+      rejectedUnverifiedCount: 0,
+      corroboratedCount: 0,
+      bySeverity: { critical: 0, high: 0, medium: 0, low: 0, informational: 0 },
+      byAgent: { security: 0, performance: 0, quality: 0, dependency: 0 },
+      byVerificationStatus: {
+        confirmed: 0,
+        likely: 0,
+        needs_human_verification: 0,
+        unverified: 0,
+        rejected: 0
+      },
+      repairEligibleCount: 0,
+      durationMs: Math.max(1, Date.now() - startedAt)
+    },
+    warnings: [...warnings, "Coordination cancelled via AbortSignal."],
+    intelligenceMetrics
+  };
+}
+async function analyzeWithDeterministicCoordinator(options) {
+  const startedAt = Date.now();
+  const rawContentsByPath = /* @__PURE__ */ new Map();
+  let extraLockEntries;
+  if (options.files) {
+    for (const f of options.files) {
+      if (typeof f.path === "string" && typeof f.content === "string") {
+        rawContentsByPath.set(f.path.trim().replace(/\\/g, "/").replace(/^\/+/, ""), f.content);
+      }
+    }
+  }
+  let intelligence = options.intelligence;
+  if (!intelligence) {
+    if (options.files) {
+      intelligence = analyzeWorkspaceFiles(options.files, {
+        rootLabel: options.rootLabel ?? "workspace",
+        includeContentInInventory: true,
+        includeLockfiles: true,
+        maxFileBytes: 4 * 1024 * 1024
+      });
+    } else if (options.rootDir) {
+      intelligence = await analyzeRepositoryDirectory(options.rootDir, {
+        rootLabel: options.rootLabel ?? "repository",
+        includeContentInInventory: true,
+        includeLockfiles: true,
+        maxFileBytes: 4 * 1024 * 1024
+      });
+    } else {
+      throw new Error("Coordinator requires intelligence, files[], or rootDir.");
+    }
+  } else if (options.files) {
+    extraLockEntries = scanMemoryFiles(options.files, {
+      includeContentInInventory: true,
+      includeLockfiles: true,
+      maxFileBytes: 4 * 1024 * 1024
+    }).entries;
+  } else if (options.rootDir) {
+    extraLockEntries = (await scanDirectoryRepository(options.rootDir, {
+      includeContentInInventory: true,
+      includeLockfiles: true,
+      maxFileBytes: 4 * 1024 * 1024
+    })).entries;
+  }
+  const warnings = [...intelligence.repository.warnings];
+  if (options.signal?.aborted) {
+    return {
+      intelligence,
+      security: null,
+      performance: null,
+      quality: null,
+      dependency: null,
+      coordinator: buildCancelledCoordinatorReport(startedAt, intelligence.metrics, warnings)
+    };
+  }
+  const enabled = {
+    security: options.enabledAgents?.security !== false,
+    performance: options.enabledAgents?.performance !== false,
+    quality: options.enabledAgents?.quality !== false,
+    dependency: options.enabledAgents?.dependency !== false
+  };
+  const agentStatuses = [];
+  const runSecurity = async () => {
+    const t0 = Date.now();
+    if (!enabled.security) {
+      agentStatuses.push({
+        agentId: "security",
+        status: "skipped",
+        engineVersion: "skipped",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: 0
+      });
+      return null;
+    }
+    try {
+      const report = options.precomputed?.security ?? analyzeSecurityWithIntelligence({
+        intelligence,
+        rawContentsByPath,
+        signal: options.signal,
+        includeDocumentationAndFixtures: options.includeDocumentationAndFixtures
+      });
+      agentStatuses.push({
+        agentId: "security",
+        status: report.status === "cancelled" ? "cancelled" : report.status,
+        engineVersion: report.engineVersion,
+        externalLlmUsed: false,
+        findingsCount: report.findings.length,
+        filesAnalyzed: report.filesAnalyzed,
+        durationMs: report.metrics.durationMs
+      });
+      warnings.push(...report.warnings);
+      return report;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Security agent failed";
+      agentStatuses.push({
+        agentId: "security",
+        status: "failed",
+        engineVersion: "unknown",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: Date.now() - t0,
+        error: msg
+      });
+      warnings.push(`Security specialist failed: ${msg}`);
+      return null;
+    }
+  };
+  const runPerformance = async () => {
+    const t0 = Date.now();
+    if (!enabled.performance) {
+      agentStatuses.push({
+        agentId: "performance",
+        status: "skipped",
+        engineVersion: "skipped",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: 0
+      });
+      return null;
+    }
+    try {
+      const report = options.precomputed?.performance ?? analyzePerformanceWithIntelligence({
+        intelligence,
+        rawContentsByPath,
+        signal: options.signal
+      });
+      agentStatuses.push({
+        agentId: "performance",
+        status: report.status === "cancelled" ? "cancelled" : report.status,
+        engineVersion: report.engineVersion,
+        externalLlmUsed: false,
+        findingsCount: report.findings.length,
+        filesAnalyzed: report.filesAnalyzed,
+        durationMs: report.metrics.durationMs
+      });
+      warnings.push(...report.warnings);
+      return report;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Performance agent failed";
+      agentStatuses.push({
+        agentId: "performance",
+        status: "failed",
+        engineVersion: "unknown",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: Date.now() - t0,
+        error: msg
+      });
+      warnings.push(`Performance specialist failed: ${msg}`);
+      return null;
+    }
+  };
+  const runQuality = async () => {
+    const t0 = Date.now();
+    if (!enabled.quality) {
+      agentStatuses.push({
+        agentId: "quality",
+        status: "skipped",
+        engineVersion: "skipped",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: 0
+      });
+      return null;
+    }
+    try {
+      const report = options.precomputed?.quality ?? analyzeCodeQualityWithIntelligence({
+        intelligence,
+        rawContentsByPath,
+        signal: options.signal
+      });
+      agentStatuses.push({
+        agentId: "quality",
+        status: report.status === "cancelled" ? "cancelled" : report.status,
+        engineVersion: report.engineVersion,
+        externalLlmUsed: false,
+        findingsCount: report.findings.length,
+        filesAnalyzed: report.filesAnalyzed,
+        durationMs: report.metrics.durationMs
+      });
+      warnings.push(...report.warnings);
+      return report;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Quality agent failed";
+      agentStatuses.push({
+        agentId: "quality",
+        status: "failed",
+        engineVersion: "unknown",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: Date.now() - t0,
+        error: msg
+      });
+      warnings.push(`Code Quality specialist failed: ${msg}`);
+      return null;
+    }
+  };
+  const runDependency = async () => {
+    const t0 = Date.now();
+    if (!enabled.dependency) {
+      agentStatuses.push({
+        agentId: "dependency",
+        status: "skipped",
+        engineVersion: "skipped",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: 0
+      });
+      return null;
+    }
+    try {
+      const report = options.precomputed?.dependency ?? await analyzeDependenciesWithIntelligence({
+        intelligence,
+        rawContentsByPath,
+        extraEntries: extraLockEntries,
+        options: {
+          ...options.dependencyOptions,
+          signal: options.signal
+        }
+      });
+      agentStatuses.push({
+        agentId: "dependency",
+        status: report.status === "cancelled" ? "cancelled" : report.status,
+        engineVersion: report.engineVersion,
+        externalLlmUsed: false,
+        findingsCount: report.findings.length,
+        filesAnalyzed: report.filesAnalyzed,
+        durationMs: report.metrics.durationMs
+      });
+      warnings.push(...report.warnings);
+      return report;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Dependency agent failed";
+      agentStatuses.push({
+        agentId: "dependency",
+        status: "failed",
+        engineVersion: "unknown",
+        externalLlmUsed: false,
+        findingsCount: 0,
+        filesAnalyzed: 0,
+        durationMs: Date.now() - t0,
+        error: msg
+      });
+      warnings.push(`Dependency specialist failed: ${msg}`);
+      return null;
+    }
+  };
+  const [security, performance, quality, dependency] = await Promise.all([
+    runSecurity(),
+    runPerformance(),
+    runQuality(),
+    runDependency()
+  ]);
+  if (options.signal?.aborted) {
+    return {
+      intelligence,
+      security,
+      performance,
+      quality,
+      dependency,
+      coordinator: buildCancelledCoordinatorReport(startedAt, intelligence.metrics, warnings)
+    };
+  }
+  const filesByPath = /* @__PURE__ */ new Map();
+  for (const entry of intelligence.files) {
+    filesByPath.set(entry.path, entry);
+  }
+  for (const extra of extraLockEntries ?? []) {
+    if (!filesByPath.has(extra.path)) filesByPath.set(extra.path, extra);
+  }
+  const consolidatedRes = normalizeAndConsolidateFindings({
+    filesByPath,
+    security,
+    performance,
+    quality,
+    dependency
+  });
+  const sortedStatuses = [...agentStatuses].sort((a, b) => a.agentId.localeCompare(b.agentId));
+  const scores = computeDimensionHealthScores(consolidatedRes.consolidated, sortedStatuses);
+  const hotspots = computeHotspots(consolidatedRes.consolidated);
+  const { overallSeverity, overallConfidence } = computeOverallSeverityAndConfidence(
+    consolidatedRes.consolidated
+  );
+  const priorities = buildPriorityActions(consolidatedRes.consolidated, hotspots);
+  const summary = buildDeterministicSummary({
+    findings: consolidatedRes.consolidated,
+    rejectedCount: consolidatedRes.rejected.length,
+    deduplicatedCount: consolidatedRes.deduplicatedCount,
+    agentStatuses: sortedStatuses,
+    hotspots,
+    scores
+  });
+  const bySeverity = {
+    critical: 0,
+    high: 0,
+    medium: 0,
+    low: 0,
+    informational: 0
+  };
+  const byAgent = {
+    security: 0,
+    performance: 0,
+    quality: 0,
+    dependency: 0
+  };
+  const byVerificationStatus = {
+    confirmed: 0,
+    likely: 0,
+    needs_human_verification: 0,
+    unverified: 0,
+    rejected: consolidatedRes.rejected.length
+  };
+  let corroboratedCount = 0;
+  let repairEligibleCount = 0;
+  for (const f of consolidatedRes.consolidated) {
+    bySeverity[f.severity] += 1;
+    byAgent[f.primaryAgent] += 1;
+    byVerificationStatus[f.verificationStatus] += 1;
+    if (f.corroborationCount > 1) corroboratedCount += 1;
+    if (f.repairEligible) repairEligibleCount += 1;
+  }
+  const hasFailures = sortedStatuses.some((s) => s.status === "failed" || s.status === "partial");
+  const metrics = {
+    rawFindingsCount: consolidatedRes.rawCount,
+    consolidatedFindingsCount: consolidatedRes.consolidated.length,
+    deduplicatedCount: consolidatedRes.deduplicatedCount,
+    rejectedUnverifiedCount: consolidatedRes.rejected.length,
+    corroboratedCount,
+    bySeverity,
+    byAgent,
+    byVerificationStatus,
+    repairEligibleCount,
+    durationMs: Math.max(1, Date.now() - startedAt)
+  };
+  return {
+    intelligence,
+    security,
+    performance,
+    quality,
+    dependency,
+    coordinator: {
+      agentId: "coordinator",
+      engineVersion: COORDINATOR_ENGINE_VERSION,
+      externalLlmUsed: false,
+      status: hasFailures ? "partial" : "completed",
+      overallSeverity,
+      overallConfidence,
+      scores,
+      summary,
+      priorities,
+      hotspots,
+      findings: consolidatedRes.consolidated,
+      rejectedFindings: consolidatedRes.rejected,
+      agentStatuses: sortedStatuses,
+      metrics,
+      warnings: Array.from(new Set(warnings)),
+      intelligenceMetrics: intelligence.metrics
+    }
+  };
+}
+var init_coordinator = __esm({
+  "server/agents/coordinator/index.ts"() {
+    init_intelligence();
+    init_dependency();
+    init_performance();
+    init_quality();
+    init_security();
+    init_normalizerAndDeduplicator();
+    init_scoringAndHotspots();
+    init_types6();
+    init_normalizerAndDeduplicator();
+    init_scoringAndHotspots();
+  }
+});
+
+// server/agents/repair/astRepairEngine.ts
+import { createHash as createHash4 } from "node:crypto";
+function computeSha256(text2) {
+  return createHash4("sha256").update(text2).digest("hex");
+}
+function getLineSpan(node) {
+  const start = Number(node.loc?.start?.line) || 1;
+  const end = Number(node.loc?.end?.line) || start;
+  return { start, end };
+}
+function getByteRange(node) {
+  if (typeof node.start === "number" && typeof node.end === "number" && node.end >= node.start) {
+    return { start: node.start, end: node.end };
+  }
+  return null;
+}
+function makeOpId(strategyId, filePath, startOffset, endOffset) {
+  const h = createHash4("sha256").update(`${strategyId}::${filePath}::${startOffset}:${endOffset}`).digest("hex").slice(0, 12);
+  return `op-${h}`;
+}
+function buildPatchOp(params) {
+  const originalText = params.content.slice(params.startOffset, params.endOffset);
+  return {
+    opId: makeOpId(params.strategyId, params.filePath, params.startOffset, params.endOffset),
+    filePath: params.filePath,
+    startOffset: params.startOffset,
+    endOffset: params.endOffset,
+    startLine: params.startLine,
+    endLine: params.endLine,
+    originalText,
+    originalTextSha256: computeSha256(originalText),
+    replacementText: params.replacementText,
+    astNodeType: params.astNodeType
+  };
+}
+function overlapsTargetLines(node, fStart, fEnd) {
+  const span = getLineSpan(node);
+  return span.start <= fEnd && span.end >= fStart;
+}
+function collectNodes(root, predicate) {
+  const matches = [];
+  function walk(node, parent) {
+    if (!node || typeof node !== "object") return;
+    if (Array.isArray(node)) {
+      for (const ch of node) walk(ch, parent);
+      return;
+    }
+    const n = node;
+    if (predicate(n, parent)) matches.push(n);
+    for (const [k, v] of Object.entries(n)) {
+      if (SKIP_KEYS5.has(k) || !v || typeof v !== "object") continue;
+      walk(v, n);
+    }
+  }
+  walk(root);
+  return matches;
+}
+function collectIdentNames2(node, out = /* @__PURE__ */ new Set()) {
+  if (!node || typeof node !== "object") return out;
+  if (Array.isArray(node)) {
+    for (const ch of node) collectIdentNames2(ch, out);
+    return out;
+  }
+  const n = node;
+  if (n.type === "Identifier" && typeof n["name"] === "string") {
+    out.add(n["name"]);
+  }
+  for (const [k, v] of Object.entries(n)) {
+    if (SKIP_KEYS5.has(k) || !v || typeof v !== "object") continue;
+    collectIdentNames2(v, out);
+  }
+  return out;
+}
+function expandLineDeletionRange(content, startOffset, endOffset) {
+  let s = startOffset;
+  let e = endOffset;
+  while (s > 0 && (content[s - 1] === " " || content[s - 1] === "	")) {
+    s -= 1;
+  }
+  if (s === 0 || content[s - 1] === "\n") {
+    while (e < content.length && (content[e] === " " || content[e] === "	")) e += 1;
+    if (content[e] === "\r") e += 1;
+    if (content[e] === "\n") e += 1;
+  }
+  return { start: s, end: e };
+}
+function tryBuildAstRepair(params) {
+  const { finding, filePath, content, language } = params;
+  const fStart = finding.startLine ?? 1;
+  const fEnd = finding.endLine ?? fStart;
+  if (language !== "typescript" && language !== "tsx" && language !== "javascript" && language !== "jsx") {
+    return {
+      strategyId: null,
+      reason: `Unsupported AST repair language "${language}"; automated AST patching supports TypeScript/JavaScript only.`
+    };
+  }
+  const { program, syntaxErrors } = parseRawAstProgram(language, content, filePath);
+  if (!program || syntaxErrors.length > 0) {
+    return {
+      strategyId: null,
+      reason: "Source file failed AST parsing; resolve syntax errors before automated repair."
+    };
+  }
+  if (finding.ruleId === "SEC-TLS-001") {
+    const nodes = collectNodes(program, (n) => {
+      if (n.type !== "ObjectProperty" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const key = n["key"];
+      const val = n["value"];
+      return (key?.type === "Identifier" && key["name"] === "rejectUnauthorized" || key?.type === "StringLiteral" && key["value"] === "rejectUnauthorized") && val?.type === "BooleanLiteral" && val["value"] === false;
+    });
+    if (nodes.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: could not uniquely isolate literal `rejectUnauthorized: false` AST property."
+      };
+    }
+    const valNode = nodes[0]["value"];
+    const range = getByteRange(valNode);
+    if (!range) return { strategyId: null, reason: "Missing byte range for AST TLS property." };
+    const span = getLineSpan(valNode);
+    return {
+      strategyId: "REP-SEC-TLS",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-SEC-TLS",
+          filePath,
+          content,
+          startOffset: range.start,
+          endOffset: range.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: "true",
+          astNodeType: "BooleanLiteral"
+        })
+      ],
+      explanation: "Set `rejectUnauthorized` TLS option deterministically from `false` to `true`."
+    };
+  }
+  if (finding.ruleId === "SEC-CRYPTO-001") {
+    const calls = collectNodes(program, (n) => {
+      if (n.type !== "CallExpression" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const callee = n["callee"];
+      if (callee?.type !== "MemberExpression") return false;
+      const prop = callee["property"];
+      if (prop?.type !== "Identifier" || prop["name"] !== "createHash") return false;
+      const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+      return args.length === 1 && args[0]?.type === "StringLiteral" && (args[0]["value"] === "md5" || args[0]["value"] === "sha1");
+    });
+    if (calls.length !== 1) {
+      return {
+        strategyId: null,
+        reason: 'Manual review required: cryptographic primitive is not a direct literal `createHash("md5" | "sha1")` call.'
+      };
+    }
+    const argNode = calls[0]["arguments"][0];
+    const range = getByteRange(argNode);
+    if (!range) return { strategyId: null, reason: "Missing byte offsets for crypto literal." };
+    const span = getLineSpan(argNode);
+    const quote = content[range.start] === "'" ? "'" : '"';
+    return {
+      strategyId: "REP-SEC-CRYPTO",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-SEC-CRYPTO",
+          filePath,
+          content,
+          startOffset: range.start,
+          endOffset: range.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: `${quote}sha256${quote}`,
+          astNodeType: "StringLiteral"
+        })
+      ],
+      explanation: `Upgrade weak hash algorithm ${content.slice(range.start, range.end)} to ${quote}sha256${quote}.`
+    };
+  }
+  if (finding.ruleId === "SEC-SQLI-001") {
+    const calls = collectNodes(program, (n) => {
+      if (n.type !== "CallExpression" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const callee = n["callee"];
+      if (!callee || callee.type !== "MemberExpression" && callee.type !== "OptionalMemberExpression") {
+        return false;
+      }
+      const prop = callee["property"];
+      const mName = prop?.type === "Identifier" ? String(prop["name"]) : "";
+      if (mName !== "query" && mName !== "execute") return false;
+      const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+      return args.length === 1 && args[0]?.type === "TemplateLiteral";
+    });
+    if (calls.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: SQL query uses a custom wrapper or dynamic concatenation whose parameterized API cannot be established safely."
+      };
+    }
+    const tpl = calls[0]["arguments"][0];
+    const quasis = Array.isArray(tpl["quasis"]) ? tpl["quasis"] : [];
+    const exprs = Array.isArray(tpl["expressions"]) ? tpl["expressions"] : [];
+    if (exprs.length === 0 || quasis.length !== exprs.length + 1) {
+      return { strategyId: null, reason: "Manual review required: malformed or non-interpolated template." };
+    }
+    const sqlText = quasis.map((q, idx) => {
+      const val = q["value"]?.["raw"];
+      return String(val ?? "") + (idx < exprs.length ? "?" : "");
+    }).join("");
+    if (/\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s*\?$/i.test(sqlText.trim()) || /\b(?:ORDER\s+BY|GROUP\s+BY)\s*\?/i.test(sqlText)) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: SQL template interpolates an identifier/clause rather than a bindable value."
+      };
+    }
+    const paramSlices = [];
+    for (const ex of exprs) {
+      const r = getByteRange(ex);
+      if (!r) return { strategyId: null, reason: "Missing expression byte range for SQL binding." };
+      paramSlices.push(content.slice(r.start, r.end).trim());
+    }
+    const tplRange = getByteRange(tpl);
+    if (!tplRange) return { strategyId: null, reason: "Missing template literal byte range." };
+    const span = getLineSpan(tpl);
+    const replacementText = `${JSON.stringify(sqlText)}, [${paramSlices.join(", ")}]`;
+    return {
+      strategyId: "REP-SEC-SQLI",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-SEC-SQLI",
+          filePath,
+          content,
+          startOffset: tplRange.start,
+          endOffset: tplRange.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText,
+          astNodeType: "TemplateLiteral"
+        })
+      ],
+      explanation: `Convert SQL template interpolation into parameterized query (${sqlText}) with bound parameter array.`
+    };
+  }
+  if (finding.ruleId === "SEC-SECRET-001" || finding.ruleId === "SEC-SECRET-002") {
+    const decls = collectNodes(program, (n) => {
+      if (n.type !== "VariableDeclarator" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const id = n["id"];
+      const init = n["init"];
+      return id?.type === "Identifier" && typeof id["name"] === "string" && init?.type === "StringLiteral";
+    });
+    if (decls.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: secret is not stored in a simple top-level/local StringLiteral variable initializer."
+      };
+    }
+    const decl = decls[0];
+    const varName = String(decl["id"]["name"]).replace(/[^A-Za-z0-9_]/g, "_").toUpperCase();
+    const initNode = decl["init"];
+    const range = getByteRange(initNode);
+    if (!range) return { strategyId: null, reason: "Missing secret initializer byte offsets." };
+    const span = getLineSpan(initNode);
+    return {
+      strategyId: "REP-SEC-SECRET",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-SEC-SECRET",
+          filePath,
+          content,
+          startOffset: range.start,
+          endOffset: range.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: `process.env.${varName} ?? ''`,
+          astNodeType: "StringLiteral"
+        })
+      ],
+      explanation: `Replace hardcoded literal credential with environment lookup \`process.env.${varName} ?? ''\`.`
+    };
+  }
+  if (finding.ruleId === "QUAL-VAR-001") {
+    const varDecls = collectNodes(program, (n, parent) => {
+      if (n.type !== "VariableDeclaration" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      if (n["kind"] !== "var" && n["kind"] !== "let") return false;
+      if (parent?.type === "ForStatement" && parent["init"] === n) return false;
+      const decls = Array.isArray(n["declarations"]) ? n["declarations"] : [];
+      return decls.length === 1 && decls[0]["id"]?.type === "Identifier" && Boolean(decls[0]["init"]);
+    });
+    if (varDecls.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: variable declaration is a loop binding, multi-declarator, or uninitialized `let`."
+      };
+    }
+    const vd = varDecls[0];
+    const range = getByteRange(vd);
+    if (!range) return { strategyId: null, reason: "Missing variable declaration byte range." };
+    const span = getLineSpan(vd);
+    const kind = String(vd["kind"]);
+    const declName = String(vd["declarations"][0]["id"]["name"]);
+    const mutations = collectNodes(program, (n) => {
+      if (n.type === "AssignmentExpression") {
+        const leftIdents = collectIdentNames2(n["left"]);
+        return leftIdents.has(declName);
+      }
+      if (n.type === "UpdateExpression") {
+        return collectIdentNames2(n["argument"]).has(declName);
+      }
+      return false;
+    });
+    if (kind === "let" && mutations.length > 0) {
+      return {
+        strategyId: null,
+        reason: `Variable \`${declName}\` is reassigned in scope; cannot convert to \`const\`.`
+      };
+    }
+    const kwSlice = content.slice(range.start, range.start + kind.length);
+    if (kwSlice !== kind) {
+      return { strategyId: null, reason: "Unexpected keyword prefix mismatch on VariableDeclaration." };
+    }
+    const nextKeyword = mutations.length === 0 ? "const" : "let";
+    return {
+      strategyId: "REP-QUAL-VAR",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-QUAL-VAR",
+          filePath,
+          content,
+          startOffset: range.start,
+          endOffset: range.start + kind.length,
+          startLine: span.start,
+          endLine: span.start,
+          replacementText: nextKeyword,
+          astNodeType: "VariableDeclaration"
+        })
+      ],
+      explanation: `Convert \`${kind} ${declName}\` to block-scoped \`${nextKeyword}\`.`
+    };
+  }
+  if (finding.ruleId === "QUAL-DEAD-001") {
+    if (!finding.title.includes("Unreachable")) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: unused internal function removal requires confirming no dynamic reflection calls."
+      };
+    }
+    const terminators = /* @__PURE__ */ new Set(["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"]);
+    const hoistedOrType = /* @__PURE__ */ new Set([
+      "FunctionDeclaration",
+      "EmptyStatement",
+      "TSTypeAliasDeclaration",
+      "TSInterfaceDeclaration",
+      "TSDeclareFunction"
+    ]);
+    const blocks = collectNodes(program, (n) => n.type === "BlockStatement" && overlapsTargetLines(n, fStart, fEnd));
+    for (const blk of blocks) {
+      const stmts = Array.isArray(blk["body"]) ? blk["body"] : [];
+      for (let i = 0; i < stmts.length; i += 1) {
+        if (!terminators.has(String(stmts[i].type))) continue;
+        const dead = stmts.slice(i + 1).filter((s) => !hoistedOrType.has(String(s.type)));
+        if (dead.length > 0 && overlapsTargetLines(dead[0], fStart, fEnd)) {
+          const rStart = getByteRange(dead[0]);
+          const rEnd = getByteRange(dead[dead.length - 1]);
+          if (!rStart || !rEnd) continue;
+          const del = expandLineDeletionRange(content, rStart.start, rEnd.end);
+          return {
+            strategyId: "REP-QUAL-DEAD",
+            operations: [
+              buildPatchOp({
+                strategyId: "REP-QUAL-DEAD",
+                filePath,
+                content,
+                startOffset: del.start,
+                endOffset: del.end,
+                startLine: getLineSpan(dead[0]).start,
+                endLine: getLineSpan(dead[dead.length - 1]).end,
+                replacementText: "",
+                astNodeType: "BlockStatement.unreachableTail"
+              })
+            ],
+            explanation: `Remove ${dead.length} provably unreachable statement(s) after control-flow terminator.`
+          };
+        }
+      }
+    }
+    return { strategyId: null, reason: "Could not isolate contiguous unreachable statement tail." };
+  }
+  if (finding.ruleId === "QUAL-DEBUG-001") {
+    const debugNodes = collectNodes(program, (n) => {
+      if (!overlapsTargetLines(n, fStart, fEnd)) return false;
+      if (n.type === "DebuggerStatement") return true;
+      if (n.type === "ExpressionStatement" && n["expression"]?.type === "CallExpression") {
+        const call = n["expression"];
+        const callee = call["callee"];
+        if (callee?.type === "MemberExpression") {
+          const obj = callee["object"];
+          const prop = callee["property"];
+          return obj?.type === "Identifier" && obj["name"] === "console" && prop?.type === "Identifier" && (prop["name"] === "log" || prop["name"] === "debug");
+        }
+      }
+      return false;
+    });
+    if (debugNodes.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: debug finding is a TODO/FIXME comment marker or compound expression."
+      };
+    }
+    const target = debugNodes[0];
+    const r = getByteRange(target);
+    if (!r) return { strategyId: null, reason: "Missing byte offsets for debug statement." };
+    const del = expandLineDeletionRange(content, r.start, r.end);
+    const span = getLineSpan(target);
+    return {
+      strategyId: "REP-QUAL-DEBUG",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-QUAL-DEBUG",
+          filePath,
+          content,
+          startOffset: del.start,
+          endOffset: del.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: "",
+          astNodeType: String(target.type)
+        })
+      ],
+      explanation: `Remove stray \`${target.type === "DebuggerStatement" ? "debugger" : "console.log/debug"}\` statement.`
+    };
+  }
+  if (finding.ruleId === "QUAL-TYPE-001") {
+    if (finding.title.includes("@ts-ignore") || finding.title.includes("double type assertion")) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: `@ts-ignore` directives and double casts require structural type refactoring."
+      };
+    }
+    const anyNodes = collectNodes(program, (n) => n.type === "TSAnyKeyword" && overlapsTargetLines(n, fStart, fEnd));
+    if (anyNodes.length === 0) {
+      return { strategyId: null, reason: "Expected TSAnyKeyword AST node was not found at target line." };
+    }
+    const target = anyNodes[0];
+    const r = getByteRange(target);
+    if (!r || content.slice(r.start, r.end) !== "any") {
+      return { strategyId: null, reason: "Exact `any` token could not be verified at target range." };
+    }
+    const span = getLineSpan(target);
+    return {
+      strategyId: "REP-QUAL-TYPE",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-QUAL-TYPE",
+          filePath,
+          content,
+          startOffset: r.start,
+          endOffset: r.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: "unknown",
+          astNodeType: "TSAnyKeyword"
+        })
+      ],
+      explanation: "Replace explicit `any` type keyword with stricter `unknown`."
+    };
+  }
+  if (finding.ruleId === "PERF-STRING-001") {
+    const cloneCalls = collectNodes(program, (n) => {
+      if (n.type !== "CallExpression" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const callee = n["callee"];
+      const obj = callee?.["object"];
+      const prop = callee?.["property"];
+      if (obj?.type !== "Identifier" || obj["name"] !== "JSON" || prop?.type !== "Identifier" || prop["name"] !== "parse") {
+        return false;
+      }
+      const args = Array.isArray(n["arguments"]) ? n["arguments"] : [];
+      if (args.length !== 1 || args[0].type !== "CallExpression") return false;
+      const innerCall = args[0];
+      const icCallee = innerCall["callee"];
+      const icObj = icCallee?.["object"];
+      const icProp = icCallee?.["property"];
+      const icArgs = Array.isArray(innerCall["arguments"]) ? innerCall["arguments"] : [];
+      return icObj?.type === "Identifier" && icObj["name"] === "JSON" && icProp?.type === "Identifier" && icProp["name"] === "stringify" && icArgs.length === 1;
+    });
+    if (cloneCalls.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: only direct `JSON.parse(JSON.stringify(arg))` calls can be deterministically rewritten to `structuredClone(arg)`."
+      };
+    }
+    const outer = cloneCalls[0];
+    const inner = outer["arguments"][0];
+    const innerArg = inner["arguments"][0];
+    const outerRange = getByteRange(outer);
+    const argRange = getByteRange(innerArg);
+    if (!outerRange || !argRange) return { strategyId: null, reason: "Missing byte ranges for JSON clone AST." };
+    const span = getLineSpan(outer);
+    const argSlice = content.slice(argRange.start, argRange.end);
+    return {
+      strategyId: "REP-PERF-STRING-CLONE",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-PERF-STRING-CLONE",
+          filePath,
+          content,
+          startOffset: outerRange.start,
+          endOffset: outerRange.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: `structuredClone(${argSlice})`,
+          astNodeType: "CallExpression"
+        })
+      ],
+      explanation: `Replace \`JSON.parse(JSON.stringify(${argSlice}))\` with native \`structuredClone(${argSlice})\`.`
+    };
+  }
+  if (finding.ruleId === "PERF-ARRAY-001") {
+    const stmts = collectNodes(program, (n) => {
+      if (n.type !== "ExpressionStatement" || !overlapsTargetLines(n, fStart, fEnd)) return false;
+      const expr2 = n["expression"];
+      if (expr2?.type !== "AssignmentExpression" || expr2["operator"] !== "=") return false;
+      const left = expr2["left"];
+      const right = expr2["right"];
+      if (left?.type !== "Identifier" || right?.type !== "ArrayExpression") return false;
+      const elems = Array.isArray(right["elements"]) ? right["elements"] : [];
+      if (elems.length !== 2 || elems[0]?.type !== "SpreadElement") return false;
+      const spreadArg = elems[0]["argument"];
+      return spreadArg?.type === "Identifier" && spreadArg["name"] === left["name"];
+    });
+    if (stmts.length !== 1) {
+      return {
+        strategyId: null,
+        reason: "Manual review required: only direct `arr = [...arr, item]` loop statements support safe `arr.push(item)` rewrite."
+      };
+    }
+    const stmt = stmts[0];
+    const expr = stmt["expression"];
+    const arrName = String(expr["left"]["name"]);
+    const pushedNode = expr["right"]["elements"][1];
+    const stmtRange = getByteRange(stmt);
+    const itemRange = getByteRange(pushedNode);
+    if (!stmtRange || !itemRange) return { strategyId: null, reason: "Missing byte ranges for spread assignment." };
+    const span = getLineSpan(stmt);
+    const itemText = content.slice(itemRange.start, itemRange.end);
+    return {
+      strategyId: "REP-PERF-ARRAY-SPREAD",
+      operations: [
+        buildPatchOp({
+          strategyId: "REP-PERF-ARRAY-SPREAD",
+          filePath,
+          content,
+          startOffset: stmtRange.start,
+          endOffset: stmtRange.end,
+          startLine: span.start,
+          endLine: span.end,
+          replacementText: `${arrName}.push(${itemText});`,
+          astNodeType: "ExpressionStatement"
+        })
+      ],
+      explanation: `Replace O(n^2) array spread copy with O(1) amortized \`${arrName}.push(${itemText});\`.`
+    };
+  }
+  if (finding.ruleId === "PERF-ASYNC-001") {
+    const blocks = collectNodes(program, (n) => n.type === "BlockStatement" && overlapsTargetLines(n, fStart, fEnd));
+    for (const blk of blocks) {
+      const stmts = Array.isArray(blk["body"]) ? blk["body"] : [];
+      const matching = stmts.filter((st) => {
+        const sp = getLineSpan(st);
+        return sp.start >= fStart && sp.end <= fEnd;
+      });
+      if (matching.length < 2 || matching.length > 4) continue;
+      const validAll = matching.every((st) => {
+        if (st.type !== "VariableDeclaration") return false;
+        const decls = Array.isArray(st["declarations"]) ? st["declarations"] : [];
+        return decls.length === 1 && decls[0]["id"]?.type === "Identifier" && decls[0]["init"]?.type === "AwaitExpression";
+      });
+      if (!validAll) continue;
+      const firstRange = getByteRange(matching[0]);
+      const lastRange = getByteRange(matching[matching.length - 1]);
+      if (!firstRange || !lastRange) continue;
+      const varNames = [];
+      const awaitArgs = [];
+      for (const st of matching) {
+        const decl = st["declarations"][0];
+        varNames.push(String(decl["id"]["name"]));
+        const awaitNode = decl["init"];
+        const argRange = getByteRange(awaitNode["argument"]);
+        if (!argRange) continue;
+        awaitArgs.push(content.slice(argRange.start, argRange.end));
+      }
+      if (varNames.length !== awaitArgs.length) continue;
+      return {
+        strategyId: "REP-PERF-ASYNC-ALL",
+        operations: [
+          buildPatchOp({
+            strategyId: "REP-PERF-ASYNC-ALL",
+            filePath,
+            content,
+            startOffset: firstRange.start,
+            endOffset: lastRange.end,
+            startLine: getLineSpan(matching[0]).start,
+            endLine: getLineSpan(matching[matching.length - 1]).end,
+            replacementText: `const [${varNames.join(", ")}] = await Promise.all([${awaitArgs.join(", ")}]);`,
+            astNodeType: "VariableDeclarationBatch"
+          })
+        ],
+        explanation: `Run ${varNames.length} independent awaited operations concurrently via \`Promise.all([...])\`.`
+      };
+    }
+    return {
+      strategyId: null,
+      reason: "Manual review required: awaited declarations use destructuring or exceed deterministic batch rewrite preconditions."
+    };
+  }
+  return {
+    strategyId: null,
+    reason: `Unsupported automated AST repair for rule "${finding.ruleId}".`
+  };
+}
+var SKIP_KEYS5;
+var init_astRepairEngine = __esm({
+  "server/agents/repair/astRepairEngine.ts"() {
+    init_intelligence();
+    SKIP_KEYS5 = /* @__PURE__ */ new Set([
+      "loc",
+      "start",
+      "end",
+      "extra",
+      "leadingComments",
+      "trailingComments",
+      "innerComments"
+    ]);
+  }
+});
+
+// server/agents/repair/patchValidator.ts
+import path13 from "node:path";
+function applyOperationsToContent(originalContent, operations) {
+  const descending = [...operations].sort((a, b) => b.startOffset - a.startOffset);
+  let text2 = originalContent;
+  for (const op of descending) {
+    text2 = text2.slice(0, op.startOffset) + op.replacementText + text2.slice(op.endOffset);
+  }
+  return text2;
+}
+function validatePreApplication(params) {
+  const checks = [];
+  const errors = [];
+  const normPath = normalizePosixPath(params.plan.targetFile);
+  if (!normPath || !params.workspacePaths.has(normPath)) {
+    errors.push(`Target path "${params.plan.targetFile}" is missing or outside workspace containment.`);
+    return { ok: false, checks, errors };
+  }
+  checks.push("Workspace containment & existence verified.");
+  if (typeof params.currentContent !== "string") {
+    errors.push(`Target file "${normPath}" has no readable content.`);
+    return { ok: false, checks, errors };
+  }
+  const actualHash = computeSha256(params.currentContent);
+  if (actualHash !== params.plan.originalFileHash) {
+    errors.push(
+      `Stale snapshot: current file SHA-256 (${actualHash.slice(0, 10)}) does not match plan hash (${params.plan.originalFileHash.slice(0, 10)}).`
+    );
+    return { ok: false, checks, errors };
+  }
+  checks.push("Original file SHA-256 hash matches plan baseline.");
+  const sortedAsc = [...params.plan.operations].sort((a, b) => a.startOffset - b.startOffset);
+  let prevEnd = -1;
+  for (const op of sortedAsc) {
+    if (op.startOffset < 0 || op.endOffset > params.currentContent.length || op.endOffset < op.startOffset) {
+      errors.push(`Invalid byte range [${op.startOffset}, ${op.endOffset}] for ${op.opId}.`);
+      continue;
+    }
+    if (op.startOffset < prevEnd) {
+      errors.push(`Overlapping operations inside plan ${params.plan.repairId} near byte ${op.startOffset}.`);
+      continue;
+    }
+    prevEnd = op.endOffset;
+    const actualSlice = params.currentContent.slice(op.startOffset, op.endOffset);
+    if (actualSlice !== op.originalText || computeSha256(actualSlice) !== op.originalTextSha256) {
+      errors.push(`Source context mismatch for ${op.opId} (${op.filePath}:${op.startLine}).`);
+    }
+  }
+  if (errors.length === 0) {
+    checks.push(`Verified exact source context for ${sortedAsc.length} patch operation(s).`);
+  }
+  return { ok: errors.length === 0, checks, errors };
+}
+function checkStrategyPostcondition(plan, modifiedContent) {
+  const ops = plan.operations;
+  for (const op of ops) {
+    if (op.replacementText.trim().length > 0 && !modifiedContent.includes(op.replacementText)) {
+      return {
+        ok: false,
+        detail: `Expected replacement "${op.replacementText.slice(0, 60)}" absent from modified content.`
+      };
+    }
+    if (op.replacementText === "" && op.originalText.trim().length > 0 && modifiedContent.includes(op.originalText.trim())) {
+      return {
+        ok: false,
+        detail: `Removed segment still appears unchanged in modified content.`
+      };
+    }
+  }
+  if (plan.repairStrategyId === "REP-SEC-TLS" && /rejectUnauthorized\s*:\s*false/.test(modifiedContent)) {
+    return { ok: false, detail: "Insecure rejectUnauthorized: false remains present after TLS repair." };
+  }
+  if (plan.repairStrategyId === "REP-DEP-MANIFEST" && plan.targetFile.endsWith(".json")) {
+    try {
+      const parsed = JSON.parse(modifiedContent);
+      if (!parsed || typeof parsed !== "object") {
+        return { ok: false, detail: "Manifest JSON parsed to invalid root value." };
+      }
+    } catch {
+      return { ok: false, detail: "Manifest JSON syntax corrupted after dependency update." };
+    }
+  }
+  return { ok: true, detail: `Strategy postcondition satisfied (${plan.repairStrategyId}).` };
+}
+function validatePostApplication(params) {
+  const checks = [];
+  const errors = [];
+  const warnings = [];
+  if (Buffer.byteLength(params.modifiedContent, "utf8") > MAX_REPAIRED_FILE_BYTES) {
+    errors.push(`Modified file exceeds safety limit (${MAX_REPAIRED_FILE_BYTES} bytes).`);
+    return {
+      preChecksPassed: true,
+      postChecksPassed: false,
+      syntaxValid: false,
+      postconditionPassed: false,
+      checks,
+      errors,
+      warnings
+    };
+  }
+  const afterHash = computeSha256(params.modifiedContent);
+  if (afterHash === params.plan.originalFileHash) {
+    errors.push("Modified file hash is identical to original file hash (no effective change).");
+  } else {
+    checks.push("Modified file hash differs cleanly from original baseline.");
+  }
+  let syntaxValid = false;
+  const baseName = path13.posix.basename(params.plan.targetFile.replace(/\\/g, "/")).toLowerCase();
+  if (params.language === "typescript" || params.language === "tsx" || params.language === "javascript" || params.language === "jsx") {
+    const reparsed = parseRawAstProgram(params.language, params.modifiedContent, params.plan.targetFile);
+    if (reparsed.program && reparsed.syntaxErrors.length === 0) {
+      syntaxValid = true;
+      checks.push("Babel AST re-parse succeeded with zero syntax errors.");
+    } else {
+      errors.push(
+        `Modified code syntax error: ${reparsed.syntaxErrors[0]?.message || "AST parse failed"}.`
+      );
+    }
+  } else if (params.language === "json" || baseName.endsWith(".json")) {
+    try {
+      JSON.parse(params.modifiedContent);
+      syntaxValid = true;
+      checks.push("JSON syntax validation passed.");
+    } catch (err) {
+      errors.push(`Invalid JSON after repair: ${err instanceof Error ? err.message : "parse error"}`);
+    }
+  } else {
+    syntaxValid = true;
+    checks.push(`Basic structural verification passed for ${params.language}.`);
+  }
+  const postRes = checkStrategyPostcondition(params.plan, params.modifiedContent);
+  const postconditionPassed = postRes.ok;
+  if (postRes.ok) {
+    checks.push(postRes.detail);
+  } else {
+    errors.push(postRes.detail);
+  }
+  const postChecksPassed = syntaxValid && postconditionPassed && errors.length === 0;
+  return {
+    preChecksPassed: true,
+    postChecksPassed,
+    syntaxValid,
+    postconditionPassed,
+    checks,
+    errors,
+    warnings
+  };
+}
+var MAX_REPAIRED_FILE_BYTES;
+var init_patchValidator = __esm({
+  "server/agents/repair/patchValidator.ts"() {
+    init_intelligence();
+    init_astRepairEngine();
+    MAX_REPAIRED_FILE_BYTES = 2 * 1024 * 1024;
+  }
+});
+
+// server/agents/repair/dependencyRepairEngine.ts
+import path14 from "node:path";
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function tryBuildDependencyRepair(params) {
+  const { finding, filePath, content } = params;
+  const baseName = path14.posix.basename(filePath.replace(/\\/g, "/")).toLowerCase();
+  const isPkgJson = baseName === "package.json";
+  const isReqTxt = baseName === "requirements.txt" || /^requirements[-_.].+\.txt$/i.test(baseName);
+  if (finding.ruleId === "DEP-TRANSITIVE-001") {
+    return {
+      strategyId: null,
+      reason: "Manual review required: transitive vulnerabilities cannot be safely patched via direct manifest editing without updating parent constraints or overrides."
+    };
+  }
+  if (finding.ruleId !== "DEP-VULN-001") {
+    return {
+      strategyId: null,
+      reason: `Dependency rule "${finding.ruleId}" requires manual lockfile or configuration reconciliation.`
+    };
+  }
+  if (!isPkgJson && !isReqTxt) {
+    return {
+      strategyId: null,
+      reason: `Unsupported manifest/lockfile target "${filePath}" for automatic dependency rewrite.`
+    };
+  }
+  const pkgName = finding.packageName;
+  const fixedVersion = finding.fixedVersion;
+  if (!pkgName || !fixedVersion || fixedVersion.toLowerCase() === "latest") {
+    return {
+      strategyId: null,
+      reason: "Insufficient advisory evidence: no verified safe target version is available."
+    };
+  }
+  const ecosystem = isReqTxt ? "pypi" : "npm";
+  let declaredConstraint = null;
+  let currentResolved = null;
+  if (isPkgJson) {
+    let parsed;
+    try {
+      parsed = JSON.parse(content);
+    } catch {
+      return { strategyId: null, reason: "Manifest JSON is malformed and cannot be automatically upgraded." };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { strategyId: null, reason: "Invalid package.json root object." };
+    }
+    const obj = parsed;
+    for (const sec of ["dependencies", "devDependencies", "optionalDependencies", "peerDependencies"]) {
+      const blk = obj[sec];
+      if (blk && typeof blk === "object" && !Array.isArray(blk)) {
+        const val = blk[pkgName];
+        if (typeof val === "string") {
+          declaredConstraint = val;
+          break;
+        }
+      }
+    }
+    if (!declaredConstraint) {
+      return {
+        strategyId: null,
+        reason: `Package "${pkgName}" is not directly declared in ${filePath}.`
+      };
+    }
+    const verMatch = finding.title.match(/@([^\s(]+)/);
+    currentResolved = verMatch?.[1] ?? declaredConstraint.replace(/^[\^~>=<\s]+/, "");
+    const compat = assessUpgradeCompatibility({
+      ecosystem: "npm",
+      isDirect: true,
+      declaredConstraint,
+      resolvedVersion: currentResolved,
+      fixedVersion
+    });
+    if (!compat.repairEligible) {
+      return {
+        strategyId: null,
+        reason: `Manual review required: ${compat.rationale}`
+      };
+    }
+    const prefix = declaredConstraint.trim().startsWith("~") ? "~" : "^";
+    const nextSpec = `${prefix}${fixedVersion}`;
+    const propRe = new RegExp(`("${escapeRegExp(pkgName)}"\\s*:\\s*")([^"]+)(")`, "m");
+    const match = propRe.exec(content);
+    if (!match || match.index === void 0) {
+      return { strategyId: null, reason: `Could not locate exact JSON property entry for "${pkgName}".` };
+    }
+    const valueStart = match.index + match[1].length;
+    const valueEnd = valueStart + match[2].length;
+    const lineNum = content.slice(0, valueStart).split(/\r?\n/).length;
+    const op = {
+      opId: `op-${computeSha256(`REP-DEP-MANIFEST::${filePath}::${valueStart}:${valueEnd}`).slice(0, 12)}`,
+      filePath,
+      startOffset: valueStart,
+      endOffset: valueEnd,
+      startLine: lineNum,
+      endLine: lineNum,
+      originalText: match[2],
+      originalTextSha256: computeSha256(match[2]),
+      replacementText: nextSpec,
+      astNodeType: "JsonDependencySpec"
+    };
+    return {
+      strategyId: "REP-DEP-MANIFEST",
+      operations: [op],
+      explanation: `Upgrade ${pkgName} in ${filePath} from ${match[2]} to advisory-fixed version ${nextSpec}.`
+    };
+  }
+  const lines = content.split(/\r?\n/);
+  let runningOffset = 0;
+  const reqRe = new RegExp(`^(\\s*${escapeRegExp(pkgName)}(?:\\[[^\\]]+\\])?\\s*(?:==|>=|<=|~=|!=|>|<)\\s*)([^\\s#;]+)`, "i");
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const ln = lines[idx];
+    const m = reqRe.exec(ln);
+    if (m) {
+      declaredConstraint = m[2];
+      const compat = assessUpgradeCompatibility({
+        ecosystem: "pypi",
+        isDirect: true,
+        declaredConstraint: `==${declaredConstraint}`,
+        resolvedVersion: declaredConstraint,
+        fixedVersion
+      });
+      if (!compat.repairEligible) {
+        return { strategyId: null, reason: `Manual review required: ${compat.rationale}` };
+      }
+      const startOffset = runningOffset + m[1].length;
+      const endOffset = startOffset + m[2].length;
+      const op = {
+        opId: `op-${computeSha256(`REP-DEP-MANIFEST::${filePath}::${startOffset}:${endOffset}`).slice(0, 12)}`,
+        filePath,
+        startOffset,
+        endOffset,
+        startLine: idx + 1,
+        endLine: idx + 1,
+        originalText: m[2],
+        originalTextSha256: computeSha256(m[2]),
+        replacementText: fixedVersion,
+        astNodeType: "RequirementsPin"
+      };
+      return {
+        strategyId: "REP-DEP-MANIFEST",
+        operations: [op],
+        explanation: `Update Python requirement ${pkgName} from ${m[2]} to ${fixedVersion} in ${filePath}.`
+      };
+    }
+    runningOffset += ln.length + (content[runningOffset + ln.length] === "\r" ? 2 : 1);
+  }
+  return {
+    strategyId: null,
+    reason: `Could not match pinned "${pkgName}" line in ${filePath} for safe upgrade.`
+  };
+}
+var init_dependencyRepairEngine = __esm({
+  "server/agents/repair/dependencyRepairEngine.ts"() {
+    init_dependency();
+    init_astRepairEngine();
+  }
+});
+
+// server/agents/repair/repairRules.ts
+var REPAIR_ENGINE_VERSION, DETERMINISTIC_REPAIR_STRATEGIES, REPAIR_STRATEGY_BY_ID;
+var init_repairRules = __esm({
+  "server/agents/repair/repairRules.ts"() {
+    REPAIR_ENGINE_VERSION = "2026.12-repair-v7";
+    DETERMINISTIC_REPAIR_STRATEGIES = [
+      {
+        strategyId: "REP-SEC-TLS",
+        version: "7.0.0",
+        name: "Enforce strict TLS certificate verification",
+        supportedRuleIds: ["SEC-TLS-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is an ObjectProperty with key `rejectUnauthorized` and literal boolean `false`.",
+          "Original source slice matches exact AST node range."
+        ],
+        postconditions: [
+          "Target ObjectProperty value becomes boolean literal `true`.",
+          "Modified file re-parses cleanly without syntax errors."
+        ],
+        validationSteps: ["AST pre-match", "Hash match", "Babel re-parse", "Postcondition literal check"],
+        limitations: ["Self-signed local test servers must supply a CA bundle cleanly after enabling verification."]
+      },
+      {
+        strategyId: "REP-SEC-CRYPTO",
+        version: "7.0.0",
+        name: "Upgrade weak hash primitive literal to SHA-256",
+        supportedRuleIds: ["SEC-CRYPTO-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          'Call expression targets crypto.createHash(...) with literal argument `"md5"` or `"sha1"`.',
+          "Finding does not involve legacy interoperability digest contract requiring manual flag."
+        ],
+        postconditions: [
+          'Hash algorithm literal replaced with `"sha256"`.',
+          "Modified file re-parses without syntax errors."
+        ],
+        validationSteps: ["AST CallExpression verification", "StringLiteral check", "Babel re-parse"],
+        limitations: ["Does not rewrite password hashing (bcrypt/argon2) or downstream persisted digest comparisons."]
+      },
+      {
+        strategyId: "REP-SEC-SQLI",
+        version: "7.0.0",
+        name: "Convert interpolated SQL template literal to parameterized `.query(sql, params)`",
+        supportedRuleIds: ["SEC-SQLI-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Sink is a direct `CallExpression` calling `.query(...)` or `.execute(...)` with a single `TemplateLiteral` argument.",
+          "All template expressions are pure non-spreading expressions inside SQL value context."
+        ],
+        postconditions: [
+          'Call becomes parameterized `.query("... ? ...", [args])`.',
+          "Modified file parses cleanly with Babel."
+        ],
+        validationSteps: ["AST CallExpression `.query`/`.execute` guard", "Single TemplateLiteral check", "Babel re-parse"],
+        limitations: ["Custom database wrappers, string `+` builders across lines, or dynamic table/column identifiers require manual review."]
+      },
+      {
+        strategyId: "REP-SEC-SECRET",
+        version: "7.0.0",
+        name: 'Replace hardcoded literal secret with `process.env.<NAME> ?? ""` lookup',
+        supportedRuleIds: ["SEC-SECRET-001", "SEC-SECRET-002"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is a `VariableDeclarator` with an `Identifier` name and `StringLiteral` hardcoded credential initializer."
+        ],
+        postconditions: [
+          'Literal replaced by `process.env.<UPPER_NAME> ?? ""` expression.',
+          "Original credential literal is removed and code re-parses cleanly."
+        ],
+        validationSteps: ["VariableDeclarator + StringLiteral AST check", "Credential absence check", "Babel re-parse"],
+        limitations: ["Operator must configure the corresponding environment variable at runtime; object-property secrets are left for manual review."]
+      },
+      {
+        strategyId: "REP-QUAL-VAR",
+        version: "7.0.0",
+        name: "Modernize `var` or invariant `let` declaration to `const`",
+        supportedRuleIds: ["QUAL-VAR-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Declaration is an initialized `var` or `let` with Identifier binding and zero reassignments/updates in enclosing scope.",
+          "Not declared inside a `for(init; ...)` header with loop-var mutation."
+        ],
+        postconditions: [
+          "Declaration keyword rewritten cleanly to `const` (or `let` for reassigned `var` within block scope).",
+          "Modified file parses cleanly without syntax errors."
+        ],
+        validationSteps: ["VariableDeclaration AST kind check", "Scope reassignment proof", "Babel re-parse"],
+        limitations: ["Variables hoisted across nested blocks before declaration are kept conservative."]
+      },
+      {
+        strategyId: "REP-QUAL-DEAD",
+        version: "7.0.0",
+        name: "Remove provably unreachable trailing statements after terminator",
+        supportedRuleIds: ["QUAL-DEAD-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Finding specifies unreachable trailing statement(s) inside a `BlockStatement` after `return`/`throw`/`break`/`continue`.",
+          "None of the removed AST nodes are hoisted `FunctionDeclaration`s or TS type declarations."
+        ],
+        postconditions: [
+          "Unreachable trailing statement slice is removed cleanly.",
+          "Modified file re-parses with valid syntax."
+        ],
+        validationSteps: ["Terminating statement precedence check", "Hoisting exclusion verify", "Babel re-parse"],
+        limitations: ["Unused top-level internal functions require manual confirmation in case of dynamic reflection."]
+      },
+      {
+        strategyId: "REP-QUAL-DEBUG",
+        version: "7.0.0",
+        name: "Remove stray `debugger` or standalone `console.log`/`console.debug` statement",
+        supportedRuleIds: ["QUAL-DEBUG-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target node is an isolated `DebuggerStatement` or standalone `ExpressionStatement` wrapping `console.log(...)` / `console.debug(...)`.",
+          "Not a comment-only TODO/FIXME marker and not a CLI script."
+        ],
+        postconditions: [
+          "Debug statement is deleted without leaving broken control flow.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["AST statement isolation check", "Babel re-parse"],
+        limitations: ["Does not strip multi-line commented TODO/FIXME markers or return-value uses."]
+      },
+      {
+        strategyId: "REP-QUAL-TYPE",
+        version: "7.0.0",
+        name: "Replace explicit TypeScript `any` with safer `unknown`",
+        supportedRuleIds: ["QUAL-TYPE-001"],
+        supportedLanguages: ["typescript", "tsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Exact AST node is a single `TSAnyKeyword` within a `: any` type annotation or `as any` cast.",
+          "Not a comment directive (`@ts-ignore`) or double cast."
+        ],
+        postconditions: [
+          "Exact `any` token replaced by `unknown`.",
+          "Modified TypeScript source re-parses cleanly."
+        ],
+        validationSteps: ["TSAnyKeyword exact offset check", "Babel TS re-parse"],
+        limitations: ["Downstream call sites accessing untyped properties may require explicit type-guard narrowing afterward."]
+      },
+      {
+        strategyId: "REP-PERF-STRING-CLONE",
+        version: "7.0.0",
+        name: "Replace `JSON.parse(JSON.stringify(x))` with `structuredClone(x)`",
+        supportedRuleIds: ["PERF-STRING-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "low",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Target AST node is `JSON.parse(JSON.stringify(arg))` with 1 argument each."
+        ],
+        postconditions: [
+          "Call rewritten to `structuredClone(arg)`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["Nested CallExpression AST structure check", "Babel re-parse"],
+        limitations: ["`structuredClone` throws on non-cloneable function properties instead of silently stripping them like `JSON.stringify`."]
+      },
+      {
+        strategyId: "REP-PERF-ARRAY-SPREAD",
+        version: "7.0.0",
+        name: "Replace loop `arr = [...arr, item]` copy with in-place `arr.push(item)`",
+        supportedRuleIds: ["PERF-ARRAY-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Enclosing `ExpressionStatement` assigns `ident = [...ident, singleExpr]` where LHS matches spread target."
+        ],
+        postconditions: [
+          "Statement rewritten to `ident.push(singleExpr)`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["ExpressionStatement + ArrayExpression SpreadElement AST check", "Babel re-parse"],
+        limitations: ["Assumes external aliases do not rely on array identity change inside the loop iteration."]
+      },
+      {
+        strategyId: "REP-PERF-ASYNC-ALL",
+        version: "7.0.0",
+        name: "Parallelize consecutive independent `await` declarations via `Promise.all`",
+        supportedRuleIds: ["PERF-ASYNC-001"],
+        supportedLanguages: ["typescript", "tsx", "javascript", "jsx"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "2+ consecutive `const x = await expr;` declarations in the same `BlockStatement` with zero cross-binding dependencies."
+        ],
+        postconditions: [
+          "Statements consolidated into `const [x, y] = await Promise.all([expr1, expr2]);`.",
+          "Modified file re-parses cleanly."
+        ],
+        validationSteps: ["Consecutive Await VariableDeclaration independence proof", "Babel re-parse"],
+        limitations: ["Assumes independent calls do not depend on strict ordering of hidden external side effects."]
+      },
+      {
+        strategyId: "REP-DEP-MANIFEST",
+        version: "7.0.0",
+        name: "Upgrade compatible direct dependency constraint to advisory fixed version",
+        supportedRuleIds: ["DEP-VULN-001"],
+        supportedLanguages: ["json", "python"],
+        riskLevel: "medium",
+        requiresHumanApproval: true,
+        preconditions: [
+          "Direct dependency inside supported manifest (`package.json` or `requirements*.txt`).",
+          "Verified `fixedVersion` present in finding metadata and upgrade passes `assessUpgradeCompatibility()` (non-major)."
+        ],
+        postconditions: [
+          "Manifest dependency pin/range updated to `^fixedVersion` (npm) or `==fixedVersion` (PyPI).",
+          "Manifest re-parses cleanly without syntax corruption."
+        ],
+        validationSteps: ["Major-version safety guard", "Exact manifest key match", "JSON/manifest re-parse"],
+        limitations: ["Does not update lockfiles (`package-lock.json`) automatically; run package manager install cleanly afterward."]
+      }
+    ];
+    REPAIR_STRATEGY_BY_ID = new Map(
+      DETERMINISTIC_REPAIR_STRATEGIES.map((s) => [s.strategyId, s])
+    );
+  }
+});
+
+// server/agents/repair/repairRegistry.ts
+function findStrategiesForRule(ruleId) {
+  return RULE_TO_STRATEGIES.get(ruleId) ?? [];
+}
+function buildDeterministicOperationsForFinding(params) {
+  const { finding, filePath, content, language } = params;
+  const candidateStrats = findStrategiesForRule(finding.ruleId);
+  if (candidateStrats.length === 0) {
+    return {
+      supported: false,
+      classification: "unsupported_repair",
+      reason: `No deterministic repair strategy registered for rule "${finding.ruleId}".`
+    };
+  }
+  if (finding.primaryAgent === "dependency" || finding.ruleId.startsWith("DEP-")) {
+    const depRes = tryBuildDependencyRepair({ finding, filePath, content });
+    if (depRes.strategyId === null) {
+      return {
+        supported: false,
+        classification: depRes.reason.startsWith("Insufficient") ? "insufficient_evidence" : "manual_review_required",
+        reason: depRes.reason
+      };
+    }
+    const strategy2 = REPAIR_STRATEGY_BY_ID.get(depRes.strategyId);
+    return {
+      supported: true,
+      strategy: strategy2,
+      operations: depRes.operations,
+      explanation: depRes.explanation
+    };
+  }
+  const astRes = tryBuildAstRepair({ finding, filePath, content, language });
+  if (astRes.strategyId === null) {
+    return {
+      supported: false,
+      classification: astRes.reason.includes("Unsupported AST repair language") ? "unsupported_repair" : "manual_review_required",
+      reason: astRes.reason
+    };
+  }
+  const strategy = REPAIR_STRATEGY_BY_ID.get(astRes.strategyId);
+  return {
+    supported: true,
+    strategy,
+    operations: astRes.operations,
+    explanation: astRes.explanation
+  };
+}
+var RULE_TO_STRATEGIES;
+var init_repairRegistry = __esm({
+  "server/agents/repair/repairRegistry.ts"() {
+    init_astRepairEngine();
+    init_dependencyRepairEngine();
+    init_repairRules();
+    init_repairRules();
+    RULE_TO_STRATEGIES = /* @__PURE__ */ new Map();
+    for (const strat of DETERMINISTIC_REPAIR_STRATEGIES) {
+      for (const ruleId of strat.supportedRuleIds) {
+        const list = RULE_TO_STRATEGIES.get(ruleId) ?? [];
+        list.push(strat);
+        RULE_TO_STRATEGIES.set(ruleId, list);
+      }
+    }
+  }
+});
+
+// server/agents/repair/repairEligibility.ts
+function evaluateFindingForDeterministicRepair(params) {
+  const { finding, filesByPath, expectedHashes } = params;
+  const baseCandidate = {
+    findingId: finding.findingId,
+    originalAgent: finding.primaryAgent,
+    originalRuleId: finding.ruleId,
+    filePath: finding.filePath,
+    startLine: finding.startLine,
+    endLine: finding.endLine,
+    severity: finding.severity,
+    confidence: finding.confidence
+  };
+  if (finding.verificationStatus === "rejected") {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "insufficient_evidence",
+        eligibilityExplanation: "Finding was rejected during Phase 6 grounding verification.",
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  if (finding.confidence < MIN_CONFIDENCE_FOR_AUTO_REPAIR) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "insufficient_evidence",
+        eligibilityExplanation: `Confidence (${finding.confidence}) is below automated repair threshold (${MIN_CONFIDENCE_FOR_AUTO_REPAIR}).`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const ruleStrats = findStrategiesForRule(finding.ruleId);
+  if (ruleStrats.length === 0) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "unsupported_repair",
+        eligibilityExplanation: `Rule "${finding.ruleId}" does not have a deterministic repair transformation.`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  if (!finding.filePath) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "insufficient_evidence",
+        eligibilityExplanation: "Finding has no concrete target file path.",
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const normPath = normalizePosixPath(finding.filePath);
+  if (!normPath) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "insufficient_evidence",
+        eligibilityExplanation: `Unsafe or invalid target file path "${finding.filePath}".`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const fileObj = filesByPath.get(normPath);
+  if (!fileObj) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "insufficient_evidence",
+        eligibilityExplanation: `Target file "${normPath}" is absent from the repository snapshot.`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const expectedHash = expectedHashes?.get(normPath);
+  if (expectedHash && expectedHash !== fileObj.sha256) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "blocked_by_conflict",
+        eligibilityExplanation: `Source file "${normPath}" has changed since coordinator scan (hash mismatch); re-run analysis before repairing.`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const detected = detectLanguage(fileObj.path, fileObj.content);
+  const language = fileObj.language || detected.language;
+  if (finding.startLine !== null) {
+    const lineCount = fileObj.content.split(/\r?\n/).length;
+    if (finding.startLine < 1 || finding.startLine > lineCount || finding.endLine !== null && finding.endLine > lineCount) {
+      return {
+        candidate: {
+          ...baseCandidate,
+          strategyId: null,
+          eligibility: "insufficient_evidence",
+          eligibilityExplanation: `Finding line range (${finding.startLine}-${finding.endLine ?? finding.startLine}) is invalid for ${normPath} (${lineCount} lines).`,
+          preconditions: [],
+          expectedPostconditions: [],
+          estimatedRisk: "manual_only",
+          humanApprovalRequired: true
+        }
+      };
+    }
+  }
+  if ((language === "typescript" || language === "tsx" || language === "javascript" || language === "jsx") && parseRawAstProgram(language, fileObj.content, fileObj.path).syntaxErrors.length > 0) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: "manual_review_required",
+        eligibilityExplanation: `Parse failed on "${normPath}"; syntax errors prevent deterministic AST repair.`,
+        preconditions: [],
+        expectedPostconditions: [],
+        estimatedRisk: "manual_only",
+        humanApprovalRequired: true
+      }
+    };
+  }
+  const built = buildDeterministicOperationsForFinding({
+    finding,
+    filePath: normPath,
+    content: fileObj.content,
+    language
+  });
+  if (!built.supported) {
+    return {
+      candidate: {
+        ...baseCandidate,
+        strategyId: null,
+        eligibility: built.classification,
+        eligibilityExplanation: built.reason,
+        preconditions: ruleStrats[0].preconditions,
+        expectedPostconditions: ruleStrats[0].postconditions,
+        estimatedRisk: ruleStrats[0].riskLevel,
+        humanApprovalRequired: true
+      }
+    };
+  }
+  return {
+    candidate: {
+      ...baseCandidate,
+      strategyId: built.strategy.strategyId,
+      eligibility: "auto_repair_eligible",
+      eligibilityExplanation: built.explanation,
+      preconditions: built.strategy.preconditions,
+      expectedPostconditions: built.strategy.postconditions,
+      estimatedRisk: built.strategy.riskLevel,
+      humanApprovalRequired: built.strategy.requiresHumanApproval
+    },
+    strategy: built.strategy,
+    operations: built.operations,
+    planExplanation: built.explanation
+  };
+}
+var MIN_CONFIDENCE_FOR_AUTO_REPAIR;
+var init_repairEligibility = __esm({
+  "server/agents/repair/repairEligibility.ts"() {
+    init_intelligence();
+    init_repairRegistry();
+    MIN_CONFIDENCE_FOR_AUTO_REPAIR = 0.7;
+  }
+});
+
+// server/agents/repair/repairPlanner.ts
+function opsOverlap(a, b) {
+  if (a.filePath !== b.filePath) return false;
+  const byteOverlap = a.startOffset < b.endOffset && b.startOffset < a.endOffset;
+  const sameZeroAnchor = a.startOffset === b.startOffset && (a.startOffset === a.endOffset || b.startOffset === b.endOffset);
+  return byteOverlap || sameZeroAnchor;
+}
+function stableRepairId(targetFile, strategyId, ops) {
+  const sig = ops.map((o) => `${o.startOffset}:${o.endOffset}:${o.originalTextSha256}=>${computeSha256(o.replacementText)}`).sort().join("|");
+  return `rep-${computeSha256(`${targetFile}::${strategyId}::${sig}`).slice(0, 14)}`;
+}
+function planDeterministicRepairs(request) {
+  const workspaceId = request.workspaceId?.trim() || `ws-${computeSha256(JSON.stringify(request.files.map((f) => f.path).sort())).slice(0, 10)}`;
+  const snapshotCreatedAt = (/* @__PURE__ */ new Date()).toISOString();
+  const filesByPath = /* @__PURE__ */ new Map();
+  const sourceFileHashes = {};
+  for (const raw of request.files) {
+    if (!raw || typeof raw.path !== "string" || typeof raw.content !== "string") continue;
+    const norm = normalizePosixPath(raw.path);
+    if (!norm) continue;
+    const lang = raw.language || detectLanguage(norm, raw.content).language;
+    const sha256 = computeSha256(raw.content);
+    filesByPath.set(norm, { path: norm, content: raw.content, language: lang, sha256 });
+    sourceFileHashes[norm] = sha256;
+  }
+  const allFindings = [
+    ...request.coordinatorReport.findings,
+    ...request.coordinatorReport.rejectedFindings
+  ];
+  const candidates = [];
+  const rawPlans = [];
+  const dedupeMap = /* @__PURE__ */ new Map();
+  for (const finding of allFindings) {
+    if (request.signal?.aborted) break;
+    const evaluated = evaluateFindingForDeterministicRepair({
+      finding,
+      filesByPath
+    });
+    candidates.push(evaluated.candidate);
+    if (evaluated.candidate.eligibility === "auto_repair_eligible" && evaluated.strategy && evaluated.operations && evaluated.operations.length > 0) {
+      const targetFile = evaluated.operations[0].filePath;
+      const origContent = filesByPath.get(targetFile).content;
+      const origHash = sourceFileHashes[targetFile];
+      const repairId = stableRepairId(targetFile, evaluated.strategy.strategyId, evaluated.operations);
+      const existing = dedupeMap.get(repairId);
+      if (existing) {
+        if (!existing.sourceFindingIds.includes(finding.findingId)) {
+          existing.sourceFindingIds.push(finding.findingId);
+        }
+        continue;
+      }
+      const previewContent = applyOperationsToContent(origContent, evaluated.operations);
+      const expectedModifiedFileHash = computeSha256(previewContent);
+      const plan = {
+        repairId,
+        sourceFindingIds: [finding.findingId],
+        targetFile,
+        originalFileHash: origHash,
+        expectedModifiedFileHash,
+        repairStrategyId: evaluated.strategy.strategyId,
+        strategyName: evaluated.strategy.name,
+        explanation: evaluated.planExplanation || evaluated.candidate.eligibilityExplanation,
+        operations: evaluated.operations,
+        preconditionChecks: evaluated.strategy.preconditions,
+        postconditionChecks: evaluated.strategy.postconditions,
+        dependsOnRepairIds: [],
+        conflictsWithRepairIds: [],
+        status: "awaiting_approval",
+        estimatedRisk: evaluated.strategy.riskLevel,
+        humanApprovalRequired: evaluated.strategy.requiresHumanApproval
+      };
+      dedupeMap.set(repairId, plan);
+      rawPlans.push(plan);
+    }
+  }
+  rawPlans.sort((a, b) => {
+    const fCmp = a.targetFile.localeCompare(b.targetFile);
+    if (fCmp !== 0) return fCmp;
+    const offA = a.operations[0]?.startOffset ?? 0;
+    const offB = b.operations[0]?.startOffset ?? 0;
+    return offB - offA || a.repairId.localeCompare(b.repairId);
+  });
+  const conflicts = [];
+  const plansByFile = /* @__PURE__ */ new Map();
+  for (const p of rawPlans) {
+    const list = plansByFile.get(p.targetFile) ?? [];
+    list.push(p);
+    plansByFile.set(p.targetFile, list);
+  }
+  const conflictingPlanIdSet = /* @__PURE__ */ new Set();
+  for (const [filePath, list] of plansByFile.entries()) {
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = i + 1; j < list.length; j += 1) {
+        const pA = list[i];
+        const pB = list[j];
+        let hasOverlap = false;
+        let overlapStart = Number.MAX_SAFE_INTEGER;
+        let overlapEnd = 0;
+        for (const opA of pA.operations) {
+          for (const opB of pB.operations) {
+            if (opsOverlap(opA, opB)) {
+              hasOverlap = true;
+              overlapStart = Math.min(overlapStart, opA.startLine, opB.startLine);
+              overlapEnd = Math.max(overlapEnd, opA.endLine, opB.endLine);
+            }
+          }
+        }
+        if (hasOverlap) {
+          pA.status = "conflict";
+          pB.status = "conflict";
+          if (!pA.conflictsWithRepairIds.includes(pB.repairId)) pA.conflictsWithRepairIds.push(pB.repairId);
+          if (!pB.conflictsWithRepairIds.includes(pA.repairId)) pB.conflictsWithRepairIds.push(pA.repairId);
+          conflictingPlanIdSet.add(pA.repairId);
+          conflictingPlanIdSet.add(pB.repairId);
+          conflicts.push({
+            conflictId: `conf-${computeSha256(`${filePath}::${pA.repairId}::${pB.repairId}`).slice(0, 10)}`,
+            filePath,
+            reason: "overlapping_range",
+            conflictingPlanIds: [pA.repairId, pB.repairId],
+            conflictingFindingIds: [...pA.sourceFindingIds, ...pB.sourceFindingIds],
+            conflictingStrategyIds: [pA.repairStrategyId, pB.repairStrategyId],
+            overlapStartLine: overlapStart === Number.MAX_SAFE_INTEGER ? 1 : overlapStart,
+            overlapEndLine: Math.max(1, overlapEnd)
+          });
+        }
+      }
+    }
+  }
+  const conflictingFindingIds = new Set(
+    rawPlans.filter((p) => p.status === "conflict").flatMap((p) => p.sourceFindingIds)
+  );
+  for (const cand of candidates) {
+    if (conflictingFindingIds.has(cand.findingId) && cand.eligibility === "auto_repair_eligible") {
+      cand.eligibility = "blocked_by_conflict";
+      cand.eligibilityExplanation = "Blocked by overlapping transformation on identical AST range; manual resolution required.";
+    }
+  }
+  const executionOrder = rawPlans.filter((p) => p.status !== "conflict").map((p) => p.repairId);
+  return {
+    engineVersion: REPAIR_ENGINE_VERSION,
+    externalLlmUsed: false,
+    workspaceId,
+    snapshotCreatedAt,
+    sourceFileHashes,
+    candidates,
+    plans: rawPlans,
+    conflicts,
+    executionOrder,
+    summary: {
+      totalFindings: candidates.length,
+      eligibleCount: candidates.filter((c) => c.eligibility === "auto_repair_eligible").length,
+      plannedCount: executionOrder.length,
+      conflictCount: conflictingPlanIdSet.size,
+      manualReviewCount: candidates.filter((c) => c.eligibility === "manual_review_required").length,
+      unsupportedCount: candidates.filter((c) => c.eligibility === "unsupported_repair").length,
+      blockedCount: candidates.filter(
+        (c) => c.eligibility === "blocked_by_conflict" || c.eligibility === "blocked_by_dependency" || c.eligibility === "insufficient_evidence"
+      ).length
+    }
+  };
+}
+var init_repairPlanner = __esm({
+  "server/agents/repair/repairPlanner.ts"() {
+    init_astRepairEngine();
+    init_repairEligibility();
+    init_patchValidator();
+    init_repairRules();
+    init_intelligence();
+  }
+});
+
+// server/agents/repair/types.ts
+var init_types7 = __esm({
+  "server/agents/repair/types.ts"() {
+  }
+});
+
+// server/agents/repair/repairExecutor.ts
+function makeWorkspaceKey(ownerUserId, workspaceId) {
+  return `${ownerUserId}::${workspaceId}`;
+}
+function nowIso() {
+  return (/* @__PURE__ */ new Date()).toISOString();
+}
+function getRepairWorkspaceStatus(ownerUserId, workspaceId) {
+  return workspaceStore.get(makeWorkspaceKey(ownerUserId, workspaceId)) ?? null;
+}
+function applyDeterministicRepairPlan(request) {
+  const { workspaceId, ownerUserId, planBatch, approvedRepairIds, explicitApproval, originalFiles } = request;
+  const warnings = [];
+  const executionLog = [];
+  const origRecord = {};
+  const workingRecord = {};
+  const workspacePaths = /* @__PURE__ */ new Set();
+  for (const raw of originalFiles) {
+    if (!raw || typeof raw.path !== "string" || typeof raw.content !== "string") continue;
+    const norm = normalizePosixPath(raw.path);
+    if (!norm) {
+      warnings.push(`Rejected unsafe path "${raw.path}" outside workspace.`);
+      continue;
+    }
+    const language = raw.language || detectLanguage(norm, raw.content).language;
+    const sha256 = computeSha256(raw.content);
+    const wf = { path: norm, content: raw.content, sha256, language };
+    origRecord[norm] = { ...wf };
+    workingRecord[norm] = { ...wf };
+    workspacePaths.add(norm);
+  }
+  if (!explicitApproval || approvedRepairIds.length === 0) {
+    const blockedResults = planBatch.plans.map((p) => ({
+      repairId: p.repairId,
+      findingIds: p.sourceFindingIds,
+      filePath: p.targetFile,
+      strategyId: p.repairStrategyId,
+      status: "awaiting_approval",
+      appliedOperations: [],
+      beforeHash: p.originalFileHash,
+      afterHash: null,
+      validation: {
+        preChecksPassed: false,
+        postChecksPassed: false,
+        syntaxValid: false,
+        postconditionPassed: false,
+        checks: [],
+        errors: ["Explicit human approval is required before applying deterministic patches."],
+        warnings: []
+      },
+      preconditions: p.preconditionChecks,
+      postconditions: p.postconditionChecks,
+      failureReason: "Human approval required before applying repair patches.",
+      reversible: false,
+      approvalStatus: "awaiting_approval",
+      executionLog: []
+    }));
+    return {
+      externalLlmUsed: false,
+      workspaceId,
+      status: "blocked",
+      results: blockedResults,
+      repairedFiles: workingRecord,
+      originalFiles: origRecord,
+      executionLog: [],
+      warnings: ["Repair application blocked: explicit human approval is required."]
+    };
+  }
+  const approvedSet = new Set(approvedRepairIds);
+  const selectedPlans = [];
+  const results = [];
+  for (const plan of planBatch.plans) {
+    if (!approvedSet.has(plan.repairId)) {
+      results.push({
+        repairId: plan.repairId,
+        findingIds: plan.sourceFindingIds,
+        filePath: plan.targetFile,
+        strategyId: plan.repairStrategyId,
+        status: "rejected",
+        appliedOperations: [],
+        beforeHash: plan.originalFileHash,
+        afterHash: null,
+        validation: {
+          preChecksPassed: false,
+          postChecksPassed: false,
+          syntaxValid: false,
+          postconditionPassed: false,
+          checks: [],
+          errors: [],
+          warnings: ["Excluded from approved batch selection by reviewer."]
+        },
+        preconditions: plan.preconditionChecks,
+        postconditions: plan.postconditionChecks,
+        reversible: false,
+        approvalStatus: "rejected",
+        executionLog: [
+          {
+            timestamp: nowIso(),
+            repairId: plan.repairId,
+            filePath: plan.targetFile,
+            action: "rejected",
+            detail: "Not included in explicit approved plan list."
+          }
+        ]
+      });
+      continue;
+    }
+    if (plan.status === "conflict") {
+      results.push({
+        repairId: plan.repairId,
+        findingIds: plan.sourceFindingIds,
+        filePath: plan.targetFile,
+        strategyId: plan.repairStrategyId,
+        status: "conflict",
+        appliedOperations: [],
+        beforeHash: plan.originalFileHash,
+        afterHash: null,
+        validation: {
+          preChecksPassed: false,
+          postChecksPassed: false,
+          syntaxValid: false,
+          postconditionPassed: false,
+          checks: [],
+          errors: [`Conflicts with plans: ${plan.conflictsWithRepairIds.join(", ")}`],
+          warnings: []
+        },
+        preconditions: plan.preconditionChecks,
+        postconditions: plan.postconditionChecks,
+        failureReason: "Conflicting patch ranges cannot be applied safely.",
+        reversible: false,
+        approvalStatus: "approved",
+        executionLog: []
+      });
+      continue;
+    }
+    selectedPlans.push(plan);
+  }
+  const byFile = /* @__PURE__ */ new Map();
+  for (const p of selectedPlans) {
+    const normTarget = normalizePosixPath(p.targetFile) ?? p.targetFile;
+    const list = byFile.get(normTarget) ?? [];
+    list.push(p);
+    byFile.set(normTarget, list);
+  }
+  const appliedMap = {};
+  for (const [targetFile, filePlans] of byFile.entries()) {
+    if (request.signal?.aborted) break;
+    const currentFileObj = workingRecord[targetFile];
+    const snapshotContent = currentFileObj?.content;
+    const validPlansForFile = [];
+    for (const plan of filePlans) {
+      const pre = validatePreApplication({
+        plan,
+        currentContent: snapshotContent,
+        workspacePaths
+      });
+      if (!pre.ok) {
+        const failLog = {
+          timestamp: nowIso(),
+          repairId: plan.repairId,
+          filePath: targetFile,
+          action: "rolled_back",
+          detail: pre.errors.join(" ")
+        };
+        executionLog.push(failLog);
+        results.push({
+          repairId: plan.repairId,
+          findingIds: plan.sourceFindingIds,
+          filePath: targetFile,
+          strategyId: plan.repairStrategyId,
+          status: "validation_failed",
+          appliedOperations: [],
+          beforeHash: currentFileObj?.sha256 ?? plan.originalFileHash,
+          afterHash: null,
+          validation: {
+            preChecksPassed: false,
+            postChecksPassed: false,
+            syntaxValid: false,
+            postconditionPassed: false,
+            checks: pre.checks,
+            errors: pre.errors,
+            warnings: []
+          },
+          preconditions: plan.preconditionChecks,
+          postconditions: plan.postconditionChecks,
+          failureReason: pre.errors[0],
+          reversible: false,
+          approvalStatus: "approved",
+          executionLog: [failLog]
+        });
+      } else {
+        validPlansForFile.push(plan);
+      }
+    }
+    if (validPlansForFile.length === 0 || typeof snapshotContent !== "string" || !currentFileObj) {
+      continue;
+    }
+    const combinedOps = validPlansForFile.flatMap((p) => p.operations);
+    const modifiedContent = applyOperationsToContent(snapshotContent, combinedOps);
+    const afterHash = computeSha256(modifiedContent);
+    let fileAllValid = true;
+    const perPlanValidations = /* @__PURE__ */ new Map();
+    for (const plan of validPlansForFile) {
+      const post = validatePostApplication({
+        plan,
+        originalContent: snapshotContent,
+        modifiedContent,
+        language: currentFileObj.language
+      });
+      perPlanValidations.set(plan.repairId, post);
+      if (!post.postChecksPassed) {
+        fileAllValid = false;
+      }
+    }
+    if (!fileAllValid) {
+      warnings.push(`Rolled back patch batch on "${targetFile}" after post-application validation failure.`);
+      for (const plan of validPlansForFile) {
+        const post = perPlanValidations.get(plan.repairId);
+        const logEntry = {
+          timestamp: nowIso(),
+          repairId: plan.repairId,
+          filePath: targetFile,
+          action: "rolled_back",
+          detail: post.errors.join(" ") || "Post-application validation failed; file left clean."
+        };
+        executionLog.push(logEntry);
+        results.push({
+          repairId: plan.repairId,
+          findingIds: plan.sourceFindingIds,
+          filePath: targetFile,
+          strategyId: plan.repairStrategyId,
+          status: "validation_failed",
+          appliedOperations: [],
+          beforeHash: currentFileObj.sha256,
+          afterHash: null,
+          validation: post,
+          preconditions: plan.preconditionChecks,
+          postconditions: plan.postconditionChecks,
+          failureReason: post.errors[0] || "Post-application validation failed.",
+          reversible: false,
+          approvalStatus: "approved",
+          executionLog: [logEntry]
+        });
+      }
+      continue;
+    }
+    workingRecord[targetFile] = {
+      ...currentFileObj,
+      content: modifiedContent,
+      sha256: afterHash
+    };
+    for (const plan of validPlansForFile) {
+      const post = perPlanValidations.get(plan.repairId);
+      const logEntry = {
+        timestamp: nowIso(),
+        repairId: plan.repairId,
+        filePath: targetFile,
+        action: "applied",
+        detail: `Applied ${plan.repairStrategyId} (${plan.operations.length} op) inside isolated repair workspace.`
+      };
+      executionLog.push(logEntry);
+      const resItem = {
+        repairId: plan.repairId,
+        findingIds: plan.sourceFindingIds,
+        filePath: targetFile,
+        strategyId: plan.repairStrategyId,
+        status: "applied_to_repair_workspace",
+        appliedOperations: plan.operations,
+        beforeHash: currentFileObj.sha256,
+        afterHash,
+        validation: post,
+        preconditions: plan.preconditionChecks,
+        postconditions: plan.postconditionChecks,
+        reversible: true,
+        approvalStatus: "approved",
+        executionLog: [logEntry]
+      };
+      results.push(resItem);
+      appliedMap[plan.repairId] = resItem;
+    }
+  }
+  const wsState = {
+    workspaceId,
+    ownerUserId,
+    createdAt: workspaceStore.get(makeWorkspaceKey(ownerUserId, workspaceId))?.createdAt ?? nowIso(),
+    updatedAt: nowIso(),
+    originalFiles: origRecord,
+    repairedFiles: workingRecord,
+    appliedRepairs: appliedMap,
+    executionHistory: [
+      ...workspaceStore.get(makeWorkspaceKey(ownerUserId, workspaceId))?.executionHistory ?? [],
+      ...executionLog
+    ]
+  };
+  workspaceStore.set(makeWorkspaceKey(ownerUserId, workspaceId), wsState);
+  const appliedCount = results.filter((r) => r.status === "applied_to_repair_workspace").length;
+  const failedCount = results.filter((r) => r.status === "validation_failed" || r.status === "conflict").length;
+  const overallStatus = appliedCount > 0 && failedCount === 0 ? "applied" : appliedCount > 0 ? "partial" : "rolled_back";
+  return {
+    externalLlmUsed: false,
+    workspaceId,
+    status: overallStatus,
+    results,
+    repairedFiles: workingRecord,
+    originalFiles: origRecord,
+    executionLog,
+    warnings
+  };
+}
+function revertDeterministicRepair(params) {
+  const key = makeWorkspaceKey(params.ownerUserId, params.workspaceId);
+  const ws = workspaceStore.get(key);
+  if (!ws) {
+    return { ok: false, code: "NOT_FOUND", error: "Repair workspace not found for active user." };
+  }
+  const targetRepair = ws.appliedRepairs[params.repairId];
+  if (!targetRepair) {
+    return { ok: false, code: "NOT_FOUND", error: `Applied repair "${params.repairId}" not found in workspace.` };
+  }
+  if (!targetRepair.reversible || !targetRepair.afterHash) {
+    return { ok: false, code: "NOT_REVERSIBLE", error: "Repair record cannot be automatically reverted." };
+  }
+  const curFile = ws.repairedFiles[targetRepair.filePath];
+  const contentToVerify = typeof params.currentFileContent === "string" ? params.currentFileContent : curFile?.content;
+  if (typeof contentToVerify !== "string") {
+    return { ok: false, code: "NOT_FOUND", error: `File "${targetRepair.filePath}" missing in repair workspace.` };
+  }
+  const currentHash = computeSha256(contentToVerify);
+  if (currentHash !== targetRepair.afterHash) {
+    return {
+      ok: false,
+      code: "HASH_MISMATCH",
+      error: "Revert blocked: file content has been modified outside expected post-repair state."
+    };
+  }
+  const origFile = ws.originalFiles[targetRepair.filePath];
+  if (!origFile) {
+    return { ok: false, code: "NOT_FOUND", error: `Original snapshot missing for "${targetRepair.filePath}".` };
+  }
+  const otherAppliedOnSameFile = Object.values(ws.appliedRepairs).filter(
+    (r) => r.repairId !== params.repairId && r.filePath === targetRepair.filePath && r.status === "applied_to_repair_workspace"
+  );
+  let restoredContent;
+  if (otherAppliedOnSameFile.length === 0) {
+    restoredContent = origFile.content;
+  } else {
+    restoredContent = applyOperationsToContent(
+      origFile.content,
+      otherAppliedOnSameFile.flatMap((r) => r.appliedOperations)
+    );
+  }
+  const restoredHash = computeSha256(restoredContent);
+  ws.repairedFiles[targetRepair.filePath] = {
+    ...origFile,
+    content: restoredContent,
+    sha256: restoredHash
+  };
+  targetRepair.status = "rejected";
+  targetRepair.approvalStatus = "rejected";
+  const revertLog = {
+    timestamp: nowIso(),
+    repairId: params.repairId,
+    filePath: targetRepair.filePath,
+    action: "reverted",
+    detail: `Reverted repair "${params.repairId}" cleanly back to verified baseline.`
+  };
+  targetRepair.executionLog.push(revertLog);
+  ws.executionHistory.push(revertLog);
+  ws.updatedAt = nowIso();
+  return {
+    ok: true,
+    filePath: targetRepair.filePath,
+    restoredContent,
+    restoredHash,
+    workspace: ws
+  };
+}
+var workspaceStore;
+var init_repairExecutor = __esm({
+  "server/agents/repair/repairExecutor.ts"() {
+    init_intelligence();
+    init_astRepairEngine();
+    init_patchValidator();
+    workspaceStore = /* @__PURE__ */ new Map();
+  }
+});
+
+// server/agents/repair/index.ts
+function createDeterministicRepairPlan(request) {
+  return planDeterministicRepairs(request);
+}
+function toLegacyCodeFixSuggestions(planBatch, files) {
+  const filesByPath = /* @__PURE__ */ new Map();
+  for (const f of files) {
+    const norm = normalizePosixPath(f.path);
+    if (!norm) continue;
+    filesByPath.set(norm, {
+      content: f.content,
+      language: f.language || detectLanguage(norm, f.content).language
+    });
+  }
+  const suggestions = [];
+  for (const plan of planBatch.plans) {
+    if (plan.status === "conflict") continue;
+    const fObj = filesByPath.get(plan.targetFile);
+    if (!fObj || plan.operations.length === 0) continue;
+    const fixedFileContent = applyOperationsToContent(fObj.content, plan.operations);
+    const val = validatePostApplication({
+      plan,
+      originalContent: fObj.content,
+      modifiedContent: fixedFileContent,
+      language: fObj.language
+    });
+    const firstOp = plan.operations[0];
+    const lastOp = plan.operations[plan.operations.length - 1];
+    const startLine = Math.min(...plan.operations.map((o) => o.startLine));
+    const endLine = Math.max(...plan.operations.map((o) => o.endLine));
+    const origLines = fObj.content.split(/\r?\n/);
+    const originalSnippet = origLines.slice(startLine - 1, endLine).join("\n");
+    const lineDelta = plan.operations.reduce(
+      (acc, o) => acc + (o.replacementText.split(/\r?\n/).length - o.originalText.split(/\r?\n/).length),
+      0
+    );
+    const fixedLines = fixedFileContent.split(/\r?\n/);
+    const fixedEnd = Math.max(startLine, endLine + lineDelta);
+    const fixedSnippet = fixedLines.slice(startLine - 1, fixedEnd).join("\n");
+    for (const findingId of plan.sourceFindingIds) {
+      suggestions.push({
+        findingId,
+        filePath: plan.targetFile,
+        startLine: firstOp ? startLine : 1,
+        endLine: lastOp ? endLine : 1,
+        explanation: `[${plan.repairStrategyId}] ${redactSecretsInText(plan.explanation).text}`,
+        originalSnippet: redactSecretsInText(originalSnippet).text,
+        fixedSnippet: redactSecretsInText(fixedSnippet).text,
+        fixedFileContent,
+        model: plan.repairStrategyId,
+        provider: "prism-deterministic",
+        attempt: 1,
+        durationMs: 1,
+        validation: {
+          valid: val.postChecksPassed,
+          language: fObj.language,
+          checks: val.checks,
+          warnings: val.warnings,
+          errors: val.errors
+        }
+      });
+    }
+  }
+  return suggestions;
+}
+var init_repair = __esm({
+  "server/agents/repair/index.ts"() {
+    init_intelligence();
+    init_teamUtils();
+    init_patchValidator();
+    init_repairPlanner();
+    init_types7();
+    init_repairRules();
+    init_astRepairEngine();
+    init_repairRegistry();
+    init_repairEligibility();
+    init_patchValidator();
+    init_repairPlanner();
+    init_repairExecutor();
+  }
+});
+
+// server/agents/verification/dependencyAndRegressionVerifier.ts
+function verifyDependencyForRepair(params) {
+  const evidence = [];
+  const warnings = [];
+  const errors = [];
+  if (!params.repairedDependency) {
+    return {
+      checked: false,
+      passed: false,
+      inconclusive: true,
+      evidence,
+      warnings: ["Independent Dependency Agent report unavailable during verification."],
+      errors: []
+    };
+  }
+  const depComps = params.comparisonsForFile.filter((c) => c.agent === "dependency");
+  const unresolvedVulns = depComps.filter(
+    (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+  );
+  if (unresolvedVulns.length > 0) {
+    errors.push(
+      `Dependency vulnerability/defect still present after repair: ${unresolvedVulns.map((u) => u.ruleId).join(", ")}.`
+    );
+  }
+  const mismatchesInRepaired = params.repairedDependency.findings.filter(
+    (f) => f.ruleId === "DEP-VERSION-001" && (f.manifestPath === params.filePath || f.lockfilePath === params.filePath)
+  );
+  if (mismatchesInRepaired.length > 0) {
+    errors.push(
+      `Manifest and lockfile out of sync after repair (${mismatchesInRepaired[0].title}); lockfile may still pin vulnerable release.`
+    );
+  }
+  const remainingLockVulns = params.repairedDependency.findings.filter(
+    (f) => f.category === "vulnerability" && (f.manifestPath === params.filePath || f.lockfilePath === params.filePath || f.ruleId === "DEP-TRANSITIVE-001")
+  );
+  if (remainingLockVulns.length > 0 && unresolvedVulns.length === 0) {
+    errors.push(
+      `Repaired workspace still resolves vulnerable dependency: ${remainingLockVulns.map((v) => `${v.packageName}@${v.resolvedVersion}`).join(", ")}.`
+    );
+  }
+  const depRegressions = params.regressionsForFile.filter((r) => r.agentName === "dependency");
+  if (depRegressions.length > 0) {
+    errors.push(
+      `Repair introduced new dependency finding(s): ${depRegressions.map((r) => r.ruleId).join(", ")}.`
+    );
+  }
+  let inconclusive = false;
+  if (params.repairedDependency.unsupportedFiles.length > 0) {
+    inconclusive = true;
+    warnings.push(
+      `Dependency lockfile format unsupported for full verification: ${params.repairedDependency.unsupportedFiles.map((u) => u.path).join(", ")}.`
+    );
+  }
+  if (params.repairedDependency.advisoryStatus === "unavailable" || params.repairedDependency.advisoryStatus === "stale") {
+    inconclusive = true;
+    warnings.push(
+      `Advisory feed status is "${params.repairedDependency.advisoryStatus}"; vulnerability resolution could not be freshly confirmed against current advisories.`
+    );
+  }
+  if (errors.length === 0 && !inconclusive && depComps.some((c) => c.resolution === "resolved")) {
+    evidence.push(
+      `Fresh Dependency Agent re-analysis confirms manifest & lockfile consistency and zero remaining advisory matches.`
+    );
+  }
+  return {
+    checked: true,
+    passed: errors.length === 0 && !inconclusive,
+    inconclusive,
+    evidence,
+    warnings,
+    errors
+  };
+}
+var init_dependencyAndRegressionVerifier = __esm({
+  "server/agents/verification/dependencyAndRegressionVerifier.ts"() {
+  }
+});
+
+// server/agents/verification/findingReanalyzer.ts
+function normalizeEvidenceKey(f) {
+  const pathPart = f.filePath || f.packageName || "workspace";
+  const symbolHint = f.packageName || f.title.replace(/`[^`]+`/g, "").replace(/line \d+/gi, "").trim().slice(0, 60);
+  const redactedSnippet = redactSecretsInText(f.evidence || "").text.replace(/\s+/g, " ").trim().slice(0, 80);
+  return `${f.ruleId}::${pathPart}::${f.category}::${symbolHint.toLowerCase()}::${redactedSnippet.toLowerCase()}`;
+}
+function buildPositionIndependentFingerprint(f) {
+  return normalizeEvidenceKey(f);
+}
+function areExactEvidenceMatch(a, b) {
+  if (a.filePath !== b.filePath) return false;
+  if (a.ruleId !== b.ruleId) return false;
+  if (a.packageName && b.packageName && a.packageName !== b.packageName) return false;
+  if (a.advisoryId && b.advisoryId && a.advisoryId !== b.advisoryId) return false;
+  const evA = redactSecretsInText(a.evidence || "").text.trim();
+  const evB = redactSecretsInText(b.evidence || "").text.trim();
+  return Boolean(evA && evB && evA === evB);
+}
+function areSameLogicalFinding(a, b) {
+  if (a.filePath !== b.filePath) return false;
+  if (a.ruleId !== b.ruleId) {
+    if (a.category !== b.category || a.primaryAgent !== b.primaryAgent) return false;
+  }
+  if (a.packageName && b.packageName && a.packageName !== b.packageName) return false;
+  if (a.advisoryId && b.advisoryId && a.advisoryId !== b.advisoryId) return false;
+  const evA = redactSecretsInText(a.evidence || "").text.trim();
+  const evB = redactSecretsInText(b.evidence || "").text.trim();
+  if (evA && evB) {
+    if (evA === evB) return true;
+    if (a.ruleId === b.ruleId && a.startLine !== null && b.startLine !== null && Math.abs(a.startLine - b.startLine) > 1) {
+      return false;
+    }
+  }
+  if (a.packageName && a.packageName === b.packageName) return true;
+  const normA = a.title.toLowerCase().replace(/\d+/g, "");
+  const normB = b.title.toLowerCase().replace(/\d+/g, "");
+  return normA === normB;
+}
+function compareBaselineAndRepairedFindings(params) {
+  const approvedSet = new Set(params.approvedRepairIds);
+  const repairIdsByFindingId = /* @__PURE__ */ new Map();
+  const repairIdsByFile = /* @__PURE__ */ new Map();
+  for (const plan of params.planBatch.plans) {
+    if (!approvedSet.has(plan.repairId)) continue;
+    for (const fid of plan.sourceFindingIds) {
+      const l = repairIdsByFindingId.get(fid) ?? [];
+      l.push(plan.repairId);
+      repairIdsByFindingId.set(fid, l);
+    }
+    const lf = repairIdsByFile.get(plan.targetFile) ?? [];
+    lf.push(plan.repairId);
+    repairIdsByFile.set(plan.targetFile, lf);
+  }
+  const repairedMatchedIndices = /* @__PURE__ */ new Set();
+  const exactMatchedOrigIndices = /* @__PURE__ */ new Map();
+  params.baselineReport.findings.forEach((orig, oIdx) => {
+    const exactIdx = params.repairedReport.findings.findIndex(
+      (rep, rIdx) => !repairedMatchedIndices.has(rIdx) && areExactEvidenceMatch(orig, rep)
+    );
+    if (exactIdx >= 0) {
+      repairedMatchedIndices.add(exactIdx);
+      exactMatchedOrigIndices.set(oIdx, exactIdx);
+    }
+  });
+  const comparisons = [];
+  params.baselineReport.findings.forEach((orig, oIdx) => {
+    const fingerprint = buildPositionIndependentFingerprint(orig);
+    const presetIdx = exactMatchedOrigIndices.get(oIdx);
+    const matchIdx = presetIdx !== void 0 ? presetIdx : params.repairedReport.findings.findIndex(
+      (rep, idx) => !repairedMatchedIndices.has(idx) && areSameLogicalFinding(orig, rep)
+    );
+    if (matchIdx >= 0) {
+      repairedMatchedIndices.add(matchIdx);
+      const repMatch = params.repairedReport.findings[matchIdx];
+      comparisons.push({
+        originalFindingId: orig.findingId,
+        ruleId: orig.ruleId,
+        agent: orig.primaryAgent,
+        filePath: orig.filePath,
+        originalLine: orig.startLine,
+        repairedLine: repMatch.startLine,
+        fingerprint,
+        resolution: "still_present",
+        reason: `Independent re-analysis on repaired workspace still detects ${repMatch.ruleId} at line ${repMatch.startLine ?? "n/a"}.`,
+        matchedRepairedFindingId: repMatch.findingId
+      });
+      return;
+    }
+    if (orig.filePath && params.parseFailedInRepairedPaths.has(orig.filePath)) {
+      comparisons.push({
+        originalFindingId: orig.findingId,
+        ruleId: orig.ruleId,
+        agent: orig.primaryAgent,
+        filePath: orig.filePath,
+        originalLine: orig.startLine,
+        repairedLine: null,
+        fingerprint,
+        resolution: "inconclusive",
+        reason: `Repaired file "${orig.filePath}" failed AST/syntax parsing; cannot confirm finding resolution.`
+      });
+      return;
+    }
+    const partialIdx = params.repairedReport.findings.findIndex(
+      (rep, idx) => !repairedMatchedIndices.has(idx) && rep.filePath === orig.filePath && rep.primaryAgent === orig.primaryAgent && rep.category === orig.category
+    );
+    if (partialIdx >= 0) {
+      comparisons.push({
+        originalFindingId: orig.findingId,
+        ruleId: orig.ruleId,
+        agent: orig.primaryAgent,
+        filePath: orig.filePath,
+        originalLine: orig.startLine,
+        repairedLine: params.repairedReport.findings[partialIdx].startLine,
+        fingerprint,
+        resolution: "partially_resolved",
+        reason: `Original rule ${orig.ruleId} disappeared, but related ${orig.category} finding (${params.repairedReport.findings[partialIdx].ruleId}) remains in "${orig.filePath}".`,
+        matchedRepairedFindingId: params.repairedReport.findings[partialIdx].findingId
+      });
+      return;
+    }
+    const resolution = orig.filePath && !params.modifiedPaths.has(orig.filePath) ? "not_reproducible" : "resolved";
+    comparisons.push({
+      originalFindingId: orig.findingId,
+      ruleId: orig.ruleId,
+      agent: orig.primaryAgent,
+      filePath: orig.filePath,
+      originalLine: orig.startLine,
+      repairedLine: null,
+      fingerprint,
+      resolution,
+      reason: resolution === "resolved" ? `Fresh independent ${orig.primaryAgent} re-analysis confirmed ${orig.ruleId} is no longer detected in modified "${orig.filePath}".` : `Unmodified file "${orig.filePath}" no longer exhibits finding under baseline/repaired comparison.`
+    });
+  });
+  const repairedClassified = [];
+  const newRegressions = [];
+  params.repairedReport.findings.forEach((rep, idx) => {
+    const matchedComp = comparisons.find((c) => c.matchedRepairedFindingId === rep.findingId);
+    const isMatchedRemaining = repairedMatchedIndices.has(idx);
+    const isInModifiedFile = Boolean(rep.filePath && params.modifiedPaths.has(rep.filePath));
+    const relatedRepairIds = rep.filePath ? repairIdsByFile.get(rep.filePath) ?? [] : [];
+    let classification;
+    if (isMatchedRemaining) {
+      classification = "remaining_original";
+    } else if (isInModifiedFile) {
+      classification = "new_regression";
+    } else {
+      classification = "unrelated_new_finding";
+    }
+    const vf = {
+      findingId: rep.findingId,
+      agentName: rep.primaryAgent,
+      ruleId: rep.ruleId,
+      filePath: rep.filePath,
+      startLine: rep.startLine,
+      endLine: rep.endLine,
+      severity: rep.severity,
+      confidence: rep.confidence,
+      evidence: redactSecretsInText(rep.evidence).text,
+      findingStatus: rep.verificationStatus === "unverified" ? "inconclusive" : "open",
+      classification,
+      relatedRepairIds,
+      relatedOriginalFindingIds: matchedComp ? [matchedComp.originalFindingId] : []
+    };
+    repairedClassified.push(vf);
+    if (classification === "new_regression") {
+      newRegressions.push(vf);
+    }
+  });
+  const agents = ["security", "performance", "quality", "dependency"];
+  const perAgentSummaries = {
+    security: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+    performance: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+    quality: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+    dependency: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 }
+  };
+  for (const a of agents) {
+    perAgentSummaries[a].originalCount = params.baselineReport.findings.filter((f) => f.primaryAgent === a).length;
+    perAgentSummaries[a].repairedCount = params.repairedReport.findings.filter((f) => f.primaryAgent === a).length;
+    perAgentSummaries[a].resolvedCount = comparisons.filter((c) => c.agent === a && c.resolution === "resolved").length;
+    perAgentSummaries[a].remainingCount = comparisons.filter((c) => c.agent === a && c.resolution === "still_present").length;
+    perAgentSummaries[a].newRegressionCount = newRegressions.filter((r) => r.agentName === a).length;
+  }
+  return {
+    comparisons,
+    repairedClassified,
+    newRegressions,
+    perAgentSummaries
+  };
+}
+var init_findingReanalyzer = __esm({
+  "server/agents/verification/findingReanalyzer.ts"() {
+    init_teamUtils();
+  }
+});
+
+// server/agents/verification/patchIntegrityVerifier.ts
+function verifyPatchIntegrity(params) {
+  const issues = [];
+  const ownershipValid = !params.requestOwnerUserId || params.requestOwnerUserId === params.ownerUserId;
+  if (!ownershipValid) {
+    issues.push({
+      repairId: "workspace",
+      filePath: "*",
+      code: "OWNER_MISMATCH",
+      message: "Workspace ownership verification failed; cross-user verification blocked."
+    });
+  }
+  const approvedSet = new Set(params.approvedRepairIds);
+  const plansById = new Map(params.planBatch.plans.map((p) => [p.repairId, p]));
+  let verifiedRepairCount = 0;
+  for (const res of params.repairResults) {
+    const normPath = normalizePosixPath(res.filePath) ?? res.filePath;
+    const plan = plansById.get(res.repairId);
+    if (!plan) {
+      issues.push({
+        repairId: res.repairId,
+        filePath: normPath,
+        code: "MISSING_PLAN",
+        message: `Repair result "${res.repairId}" has no corresponding plan in the Phase 7 repair batch.`
+      });
+      continue;
+    }
+    if (res.status === "applied_to_repair_workspace") {
+      if (!approvedSet.has(res.repairId) || res.approvalStatus !== "approved") {
+        issues.push({
+          repairId: res.repairId,
+          filePath: normPath,
+          code: "UNAPPROVED_REPAIR",
+          message: `Repair "${res.repairId}" appears applied without explicit human approval record.`
+        });
+      }
+      const actualBeforeHash = params.originalMap.hashesByPath.get(normPath);
+      if (!actualBeforeHash || actualBeforeHash !== res.beforeHash || actualBeforeHash !== plan.originalFileHash) {
+        issues.push({
+          repairId: res.repairId,
+          filePath: normPath,
+          code: "BEFORE_HASH_MISMATCH",
+          message: `Recorded beforeHash does not match independent SHA-256 hash of original "${normPath}".`
+        });
+      }
+      const actualAfterHash = params.repairedMap.hashesByPath.get(normPath);
+      if (!actualAfterHash || !res.afterHash || actualAfterHash !== res.afterHash) {
+        issues.push({
+          repairId: res.repairId,
+          filePath: normPath,
+          code: "AFTER_HASH_MISMATCH",
+          message: `Recorded afterHash does not match independent SHA-256 hash of repaired "${normPath}".`
+        });
+      }
+      const missingFindingMap = plan.sourceFindingIds.some((fid) => !res.findingIds.includes(fid));
+      if (missingFindingMap || res.findingIds.length === 0) {
+        issues.push({
+          repairId: res.repairId,
+          filePath: normPath,
+          code: "FINDING_MAPPING_MISMATCH",
+          message: `Repair "${res.repairId}" finding mapping mismatches its planned source finding IDs.`
+        });
+      }
+      verifiedRepairCount += 1;
+    }
+  }
+  for (const unexp of [
+    ...params.snapshotComparison.unexpectedModifiedFiles,
+    ...params.snapshotComparison.unexpectedAddedFiles,
+    ...params.snapshotComparison.unexpectedDeletedFiles
+  ]) {
+    issues.push({
+      repairId: "untracked",
+      filePath: unexp,
+      code: "UNEXPECTED_FILE_CHANGE",
+      message: `Unplanned workspace change detected in "${unexp}" outside approved repair plan.`
+    });
+  }
+  return {
+    passed: ownershipValid && issues.length === 0,
+    ownershipValid,
+    trustedPhase7Metadata: false,
+    issues,
+    verifiedRepairCount
+  };
+}
+var init_patchIntegrityVerifier = __esm({
+  "server/agents/verification/patchIntegrityVerifier.ts"() {
+    init_intelligence();
+  }
+});
+
+// server/agents/verification/performanceAndQualityVerifier.ts
+function walkAst(root, visitor) {
+  const skip = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments"]);
+  function step(n) {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) {
+      for (const ch of n) step(ch);
+      return;
+    }
+    const ast = n;
+    visitor(ast);
+    for (const [k, v] of Object.entries(ast)) {
+      if (skip.has(k) || !v || typeof v !== "object") continue;
+      step(v);
+    }
+  }
+  step(root);
+}
+function verifyPerformanceForRepair(params) {
+  const evidence = [];
+  const warnings = [];
+  const errors = [];
+  if (!params.repairedPerf) {
+    return {
+      checked: false,
+      passed: false,
+      inconclusive: true,
+      evidence,
+      warnings: ["Independent Performance Agent report unavailable during verification."],
+      errors: []
+    };
+  }
+  const perfComps = params.comparisonsForFile.filter((c) => c.agent === "performance");
+  const unresolved = perfComps.filter(
+    (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+  );
+  if (unresolved.length > 0) {
+    errors.push(`Performance issue(s) remain present: ${unresolved.map((u) => u.ruleId).join(", ")}.`);
+  }
+  const perfRegressions = params.regressionsForFile.filter((r) => r.agentName === "performance");
+  if (perfRegressions.length > 0) {
+    errors.push(
+      `Repair introduced new performance regression(s): ${perfRegressions.map((r) => r.ruleId).join(", ")}.`
+    );
+  }
+  if (params.baselinePerf) {
+    const baseByFn = new Map(
+      params.baselinePerf.functionComplexities.filter((f) => f.filePath === params.filePath).map((f) => [f.functionName, f.complexity.bigO])
+    );
+    for (const repFn of params.repairedPerf.functionComplexities.filter((f) => f.filePath === params.filePath)) {
+      const oldO = baseByFn.get(repFn.functionName);
+      if (oldO && (BIG_O_RANK[repFn.complexity.bigO] ?? 0) > (BIG_O_RANK[oldO] ?? 0)) {
+        errors.push(
+          `Estimated complexity regressed in \`${repFn.functionName}\`: ${oldO} -> ${repFn.complexity.bigO}.`
+        );
+      }
+    }
+  }
+  if (errors.length === 0 && perfComps.some((c) => c.resolution === "resolved")) {
+    evidence.push("Fresh Performance AST re-scan confirms original performance issue eliminated without complexity degradation.");
+  }
+  const inconclusive = perfComps.some((c) => c.resolution === "inconclusive");
+  return {
+    checked: true,
+    passed: errors.length === 0 && !inconclusive,
+    inconclusive,
+    evidence,
+    warnings,
+    errors
+  };
+}
+function verifyQualityForRepair(params) {
+  const evidence = [];
+  const warnings = [];
+  const errors = [];
+  if (!params.repairedQuality) {
+    return {
+      checked: false,
+      passed: false,
+      inconclusive: true,
+      evidence,
+      warnings: ["Independent Code Quality Agent report unavailable during verification."],
+      errors: []
+    };
+  }
+  const qualComps = params.comparisonsForFile.filter((c) => c.agent === "quality");
+  const unresolved = qualComps.filter(
+    (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+  );
+  if (unresolved.length > 0) {
+    errors.push(`Quality issue(s) remain present: ${unresolved.map((u) => u.ruleId).join(", ")}.`);
+  }
+  const qualRegressions = params.regressionsForFile.filter((r) => r.agentName === "quality");
+  if (qualRegressions.length > 0) {
+    errors.push(
+      `Repair introduced new quality regression(s): ${qualRegressions.map((r) => r.ruleId).join(", ")}.`
+    );
+  }
+  const repairedAnyToUnknown = qualComps.some(
+    (c) => c.ruleId === "QUAL-TYPE-001" && c.resolution === "resolved"
+  );
+  if (repairedAnyToUnknown && (params.language === "typescript" || params.language === "tsx")) {
+    const { program } = parseRawAstProgram(params.language, params.repairedContent, params.filePath);
+    if (program) {
+      const unknownParamNames = /* @__PURE__ */ new Set();
+      const memberAccessedOnParam = /* @__PURE__ */ new Set();
+      const hasNarrowingCheck = /* @__PURE__ */ new Set();
+      walkAst(program, (n) => {
+        const directAnnot = n["typeAnnotation"]?.["typeAnnotation"];
+        if (n.type === "Identifier" && directAnnot?.type === "TSUnknownKeyword" && typeof n["name"] === "string") {
+          unknownParamNames.add(n["name"]);
+        }
+        if (n.type === "MemberExpression" || n.type === "OptionalMemberExpression") {
+          const obj = n["object"];
+          if (obj?.type === "Identifier" && typeof obj["name"] === "string" && unknownParamNames.has(obj["name"])) {
+            memberAccessedOnParam.add(obj["name"]);
+          }
+        }
+        if (n.type === "UnaryExpression" && n["operator"] === "typeof") {
+          const arg = n["argument"];
+          if (arg?.type === "Identifier" && typeof arg["name"] === "string") {
+            hasNarrowingCheck.add(arg["name"]);
+          }
+        }
+        if (n.type === "BinaryExpression" && n["operator"] === "in") {
+          const r = n["right"];
+          if (r?.type === "Identifier" && typeof r["name"] === "string") {
+            hasNarrowingCheck.add(r["name"]);
+          }
+        }
+      });
+      const unguarded = Array.from(memberAccessedOnParam).filter((nm) => !hasNarrowingCheck.has(nm));
+      if (unguarded.length > 0) {
+        errors.push(
+          `Changing \`any\` to \`unknown\` leaves unguarded member access on \`${unguarded.join(", ")}\` without runtime type narrowing.`
+        );
+      } else {
+        evidence.push("Verified `any` -> `unknown` conversion causes zero unguarded member access.");
+      }
+    }
+  }
+  if (errors.length === 0 && qualComps.some((c) => c.resolution === "resolved")) {
+    evidence.push("Fresh Code Quality AST re-scan confirms targeted defect resolved with zero quality regressions.");
+  }
+  const inconclusive = qualComps.some((c) => c.resolution === "inconclusive");
+  return {
+    checked: true,
+    passed: errors.length === 0 && !inconclusive,
+    inconclusive,
+    evidence,
+    warnings,
+    errors
+  };
+}
+var BIG_O_RANK;
+var init_performanceAndQualityVerifier = __esm({
+  "server/agents/verification/performanceAndQualityVerifier.ts"() {
+    init_intelligence();
+    BIG_O_RANK = {
+      "O(1)": 1,
+      "O(log n)": 2,
+      "O(n)": 3,
+      "O(n^2)": 4,
+      "O(n^3)": 5,
+      "O(2^n)": 6
+    };
+  }
+});
+
+// server/agents/verification/securityVerifier.ts
+function walkAst2(root, visitor) {
+  const skip = /* @__PURE__ */ new Set(["loc", "start", "end", "extra", "leadingComments", "trailingComments"]);
+  function step(n) {
+    if (!n || typeof n !== "object") return;
+    if (Array.isArray(n)) {
+      for (const ch of n) step(ch);
+      return;
+    }
+    const ast = n;
+    visitor(ast);
+    for (const [k, v] of Object.entries(ast)) {
+      if (skip.has(k) || !v || typeof v !== "object") continue;
+      step(v);
+    }
+  }
+  step(root);
+}
+function verifySecurityForRepair(params) {
+  const evidence = [];
+  const warnings = [];
+  const errors = [];
+  if (!params.repairedSecurityReport) {
+    return {
+      checked: false,
+      passed: false,
+      inconclusive: true,
+      evidence,
+      warnings: ["Independent Security Agent report was unavailable during verification."],
+      errors: []
+    };
+  }
+  const secComparisons = params.comparisonsForFile.filter((c) => c.agent === "security");
+  const unresolvedSec = secComparisons.filter(
+    (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+  );
+  if (unresolvedSec.length > 0) {
+    errors.push(
+      `Security rule(s) still active after repair: ${unresolvedSec.map((u) => u.ruleId).join(", ")}.`
+    );
+  }
+  const secRegressions = params.regressionsForFile.filter((r) => r.agentName === "security");
+  if (secRegressions.length > 0) {
+    errors.push(
+      `Repair introduced ${secRegressions.length} new security regression(s): ${secRegressions.map((r) => r.ruleId).join(", ")}.`
+    );
+  }
+  const { program } = parseRawAstProgram(params.language, params.repairedContent, params.filePath);
+  let inconclusive = secComparisons.some((c) => c.resolution === "inconclusive");
+  for (const comp of secComparisons) {
+    if (comp.ruleId === "SEC-SQLI-001" || comp.ruleId === "SEC-SQLI-002") {
+      if (!program) {
+        inconclusive = true;
+        warnings.push("Cannot independently verify SQL parameterization because repaired AST failed to parse.");
+        continue;
+      }
+      let hasParameterizedBinding = false;
+      let hasCustomOrUnverifiedSanitizer = false;
+      walkAst2(program, (node) => {
+        if (node.type === "CallExpression") {
+          const callee = node["callee"];
+          const prop = callee?.["property"];
+          const mName = prop?.type === "Identifier" ? String(prop["name"]) : "";
+          const args = Array.isArray(node["arguments"]) ? node["arguments"] : [];
+          if ((mName === "query" || mName === "execute") && args.length >= 2) {
+            const firstSql = args[0];
+            const secondParams = args[1];
+            if (firstSql?.type === "StringLiteral" && secondParams?.type === "ArrayExpression") {
+              hasParameterizedBinding = true;
+            }
+          }
+          const cName = callee?.type === "Identifier" ? String(callee["name"]).toLowerCase() : "";
+          if (cName.includes("clean") || cName.includes("sanitize") || cName.includes("custom")) {
+            hasCustomOrUnverifiedSanitizer = true;
+          }
+        }
+      });
+      if (hasParameterizedBinding && unresolvedSec.length === 0) {
+        evidence.push("Verified parameterized SQL query call with string literal SQL and explicit bound parameter array.");
+      } else if (hasCustomOrUnverifiedSanitizer && unresolvedSec.length === 0) {
+        inconclusive = true;
+        warnings.push("Custom sanitization helper cannot be independently proved safe against SQL injection.");
+      } else if (unresolvedSec.length === 0) {
+        inconclusive = true;
+        warnings.push("Original SQLi rule cleared, but recognizable `.query(sql, [params])` binding pattern was not observed in AST.");
+      }
+    } else if (comp.ruleId === "SEC-SECRET-001" || comp.ruleId === "SEC-SECRET-002") {
+      const remainingSecretHits = (params.repairedSecurityReport.findings ?? []).filter(
+        (f) => f.filePath === params.filePath && f.category === "secrets"
+      );
+      if (remainingSecretHits.length === 0) {
+        const usesEnv = /\bprocess\.env\.[A-Z0-9_]+\b/.test(params.repairedContent);
+        evidence.push(
+          usesEnv ? "Hardcoded credential eliminated and replaced with environment variable lookup (secret redacted)." : "Hardcoded credential no longer present in fresh Security scan (secret redacted)."
+        );
+      } else {
+        errors.push("Hardcoded secret pattern still triggers in fresh Security scan.");
+      }
+    } else if (comp.ruleId === "SEC-TLS-001") {
+      if (/rejectUnauthorized\s*:\s*false/.test(params.repairedContent)) {
+        errors.push("Insecure `rejectUnauthorized: false` remains in repaired source.");
+      } else if (/rejectUnauthorized\s*:\s*true/.test(params.repairedContent)) {
+        evidence.push("Verified TLS strict verification option (`rejectUnauthorized: true`).");
+      } else {
+        evidence.push("Verified `rejectUnauthorized: false` flag removal in repaired source.");
+      }
+    } else if (comp.ruleId === "SEC-CRYPTO-001") {
+      if (/createHash\s*\(\s*['"](?:md5|sha1)['"]\s*\)/.test(params.repairedContent)) {
+        errors.push("Weak hash literal (`md5`/`sha1`) remains present.");
+      } else {
+        evidence.push("Verified weak hash primitive replacement via fresh Security AST re-scan.");
+      }
+    } else if (comp.ruleId === "SEC-PATH-001") {
+      const hasCanonicalResolve = /\b(?:path\.resolve|fs\.realpath|realpathSync)\b/.test(params.repairedContent);
+      const hasBasename = /\bpath\.basename\b/.test(params.repairedContent);
+      const hasRawStartsWithOnly = /\.startsWith\s*\(/.test(params.repairedContent) && !hasCanonicalResolve;
+      if (hasRawStartsWithOnly) {
+        inconclusive = true;
+        warnings.push("Raw `.startsWith()` without canonical `path.resolve`/`realpath` is insufficient proof of path containment.");
+      } else if ((hasCanonicalResolve || hasBasename) && unresolvedSec.length === 0) {
+        evidence.push("Verified canonical path containment / basename normalization around filesystem operation.");
+      }
+    }
+  }
+  return {
+    checked: true,
+    passed: errors.length === 0 && !inconclusive,
+    inconclusive,
+    evidence,
+    warnings,
+    errors
+  };
+}
+var init_securityVerifier = __esm({
+  "server/agents/verification/securityVerifier.ts"() {
+    init_intelligence();
+  }
+});
+
+// server/agents/verification/snapshotComparator.ts
+import fs7 from "node:fs/promises";
+import path15 from "node:path";
+function buildNormalizedWorkspaceMap(rawFiles, label) {
+  const filesByPath = /* @__PURE__ */ new Map();
+  const hashesByPath = /* @__PURE__ */ new Map();
+  const boundaryErrors = [];
+  if (!Array.isArray(rawFiles)) {
+    boundaryErrors.push(`${label} snapshot files payload is not an array.`);
+    return { filesByPath, hashesByPath, boundaryErrors };
+  }
+  for (const raw of rawFiles.slice(0, MAX_WORKSPACE_FILES)) {
+    if (!raw || typeof raw.path !== "string" || typeof raw.content !== "string") {
+      boundaryErrors.push(`Malformed file entry encountered inside ${label} snapshot.`);
+      continue;
+    }
+    const norm = normalizePosixPath(raw.path);
+    if (!norm) {
+      boundaryErrors.push(`Blocked unsafe traversal path "${raw.path}" inside ${label} snapshot.`);
+      continue;
+    }
+    if (Buffer.byteLength(raw.content, "utf8") > MAX_FILE_BYTES) {
+      boundaryErrors.push(`File "${norm}" exceeds max verification size (${MAX_FILE_BYTES} bytes).`);
+      continue;
+    }
+    const sha256 = computeSha256(raw.content);
+    const language = raw.language || detectLanguage(norm, raw.content).language;
+    filesByPath.set(norm, { path: norm, content: raw.content, sha256, language });
+    hashesByPath.set(norm, sha256);
+  }
+  return { filesByPath, hashesByPath, boundaryErrors };
+}
+async function verifyDirectorySymlinkSafety(rootDir, relPaths) {
+  const errors = [];
+  let realRoot;
+  try {
+    realRoot = await fs7.realpath(rootDir);
+  } catch (err) {
+    errors.push(
+      `Unable to resolve workspace root "${rootDir}": ${err instanceof Error ? err.message : "unknown error"}`
+    );
+    return errors;
+  }
+  const prefix = realRoot.endsWith(path15.sep) ? realRoot : `${realRoot}${path15.sep}`;
+  for (const rel of relPaths) {
+    const abs = path15.resolve(realRoot, rel);
+    if (!abs.startsWith(prefix) && abs !== realRoot) {
+      errors.push(`Path "${rel}" resolves outside workspace root.`);
+      continue;
+    }
+    try {
+      const st = await fs7.lstat(abs);
+      if (st.isSymbolicLink()) {
+        const targetReal = await fs7.realpath(abs);
+        if (targetReal !== realRoot && !targetReal.startsWith(prefix)) {
+          errors.push(`Symlink escape detected at "${rel}" pointing outside workspace root.`);
+        }
+      }
+    } catch {
+    }
+  }
+  return errors;
+}
+function compareWorkspaceSnapshots(params) {
+  const boundaryErrors = [
+    ...params.originalMap.boundaryErrors,
+    ...params.repairedMap.boundaryErrors,
+    ...params.extraBoundaryErrors ?? []
+  ];
+  const approvedSet = new Set(params.approvedRepairIds);
+  const expectedRepairIdsByFile = /* @__PURE__ */ new Map();
+  for (const plan of params.planBatch.plans) {
+    if (!approvedSet.has(plan.repairId)) continue;
+    if (plan.status === "conflict") continue;
+    const norm = normalizePosixPath(plan.targetFile);
+    if (!norm) continue;
+    const set = expectedRepairIdsByFile.get(norm) ?? /* @__PURE__ */ new Set();
+    set.add(plan.repairId);
+    expectedRepairIdsByFile.set(norm, set);
+  }
+  for (const res of params.repairResults) {
+    if (!approvedSet.has(res.repairId)) continue;
+    if (res.status !== "applied_to_repair_workspace") continue;
+    const norm = normalizePosixPath(res.filePath);
+    if (!norm) continue;
+    const set = expectedRepairIdsByFile.get(norm) ?? /* @__PURE__ */ new Set();
+    set.add(res.repairId);
+    expectedRepairIdsByFile.set(norm, set);
+  }
+  const allPaths = Array.from(
+    /* @__PURE__ */ new Set([
+      ...params.originalMap.filesByPath.keys(),
+      ...params.repairedMap.filesByPath.keys()
+    ])
+  ).sort();
+  const modifiedFiles = [];
+  const addedFiles = [];
+  const deletedFiles = [];
+  const unexpectedModifiedFiles = [];
+  const unexpectedAddedFiles = [];
+  const unexpectedDeletedFiles = [];
+  const diffs = [];
+  for (const filePath of allPaths) {
+    const orig = params.originalMap.filesByPath.get(filePath) ?? null;
+    const rep = params.repairedMap.filesByPath.get(filePath) ?? null;
+    const associated = Array.from(expectedRepairIdsByFile.get(filePath) ?? []);
+    const expectedByApprovedRepair = associated.length > 0;
+    if (orig && rep) {
+      if (orig.sha256 === rep.sha256) {
+        diffs.push({
+          filePath,
+          status: "unchanged",
+          originalHash: orig.sha256,
+          repairedHash: rep.sha256,
+          expectedByApprovedRepair,
+          associatedRepairIds: associated,
+          unexpectedChange: false,
+          note: expectedByApprovedRepair ? "Expected modification from approved repair was not reflected in repaired content." : "Unchanged across original and repaired snapshots."
+        });
+      } else {
+        modifiedFiles.push(filePath);
+        const unexpected = !expectedByApprovedRepair;
+        if (unexpected) unexpectedModifiedFiles.push(filePath);
+        diffs.push({
+          filePath,
+          status: "modified",
+          originalHash: orig.sha256,
+          repairedHash: rep.sha256,
+          expectedByApprovedRepair,
+          associatedRepairIds: associated,
+          unexpectedChange: unexpected,
+          note: unexpected ? "File was modified without an associated approved repair operation." : `Modified cleanly under approved repair(s): ${associated.join(", ")}.`
+        });
+      }
+    } else if (!orig && rep) {
+      addedFiles.push(filePath);
+      const unexpected = !expectedByApprovedRepair;
+      if (unexpected) unexpectedAddedFiles.push(filePath);
+      diffs.push({
+        filePath,
+        status: "added",
+        originalHash: null,
+        repairedHash: rep.sha256,
+        expectedByApprovedRepair,
+        associatedRepairIds: associated,
+        unexpectedChange: unexpected,
+        note: "Unexpected new file introduced in repaired workspace."
+      });
+    } else if (orig && !rep) {
+      deletedFiles.push(filePath);
+      unexpectedDeletedFiles.push(filePath);
+      diffs.push({
+        filePath,
+        status: "deleted",
+        originalHash: orig.sha256,
+        repairedHash: null,
+        expectedByApprovedRepair: false,
+        associatedRepairIds: associated,
+        unexpectedChange: true,
+        note: "Original repository file missing from repaired workspace."
+      });
+    }
+  }
+  const approvedRepairsWithoutFileChange = [];
+  for (const plan of params.planBatch.plans) {
+    if (!approvedSet.has(plan.repairId) || plan.status === "conflict") continue;
+    const norm = normalizePosixPath(plan.targetFile);
+    if (!norm) continue;
+    const orig = params.originalMap.hashesByPath.get(norm);
+    const rep = params.repairedMap.hashesByPath.get(norm);
+    if (!orig || !rep || orig === rep) {
+      approvedRepairsWithoutFileChange.push(plan.repairId);
+    }
+  }
+  const valid = boundaryErrors.length === 0 && unexpectedModifiedFiles.length === 0 && unexpectedAddedFiles.length === 0 && unexpectedDeletedFiles.length === 0;
+  return {
+    valid,
+    boundaryErrors,
+    filesExamined: allPaths.length,
+    modifiedFiles,
+    addedFiles,
+    deletedFiles,
+    unexpectedModifiedFiles,
+    unexpectedAddedFiles,
+    unexpectedDeletedFiles,
+    approvedRepairsWithoutFileChange,
+    diffs
+  };
+}
+var MAX_FILE_BYTES, MAX_WORKSPACE_FILES;
+var init_snapshotComparator = __esm({
+  "server/agents/verification/snapshotComparator.ts"() {
+    init_intelligence();
+    init_astRepairEngine();
+    MAX_FILE_BYTES = 4 * 1024 * 1024;
+    MAX_WORKSPACE_FILES = 1500;
+  }
+});
+
+// server/agents/verification/testRunner.ts
+import { spawn } from "node:child_process";
+import fs8 from "node:fs/promises";
+import os from "node:os";
+import path16 from "node:path";
+function buildSanitizedChildEnv() {
+  const safeKeys = [
+    "PATH",
+    "Path",
+    "PATHEXT",
+    "SystemRoot",
+    "SYSTEMROOT",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "HOME",
+    "USERPROFILE"
+  ];
+  const env = { NODE_ENV: "test" };
+  for (const k of safeKeys) {
+    const val = process.env[k];
+    if (typeof val === "string" && val.length > 0) {
+      env[k] = val;
+    }
+  }
+  return env;
+}
+function checkBalancedDelimiters(content) {
+  const stack = [];
+  const pairs = { "(": ")", "[": "]", "{": "}" };
+  const closeToOpen = { ")": "(", "]": "[", "}": "{" };
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote) {
+      if (ch === "\\") escaped = true;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "#") {
+      while (i < content.length && content[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (pairs[ch]) stack.push(ch);
+    else if (closeToOpen[ch]) {
+      const expected = closeToOpen[ch];
+      const top = stack.pop();
+      if (top !== expected) {
+        return `Unbalanced delimiter '${ch}' at character ${i + 1}.`;
+      }
+    }
+  }
+  if (stack.length > 0) {
+    return `Unclosed delimiter '${stack[stack.length - 1]}' at end of file.`;
+  }
+  return null;
+}
+function checkFilesSyntaxIndependently(files) {
+  const results = [];
+  for (const f of files) {
+    const lang = f.language;
+    if (lang === "typescript" || lang === "tsx" || lang === "javascript" || lang === "jsx") {
+      const { program, syntaxErrors } = parseRawAstProgram(lang, f.content, f.path);
+      const valid = Boolean(program) && syntaxErrors.length === 0;
+      results.push({
+        filePath: f.path,
+        language: lang,
+        supported: true,
+        valid,
+        errors: syntaxErrors.map((e) => `Line ${e.line}:${e.column} ${e.message}`)
+      });
+    } else if (lang === "json" || f.path.toLowerCase().endsWith(".json")) {
+      try {
+        JSON.parse(f.content);
+        results.push({
+          filePath: f.path,
+          language: "json",
+          supported: true,
+          valid: true,
+          errors: []
+        });
+      } catch (err) {
+        results.push({
+          filePath: f.path,
+          language: "json",
+          supported: true,
+          valid: false,
+          errors: [err instanceof Error ? err.message : "Invalid JSON syntax."]
+        });
+      }
+    } else if (lang === "python") {
+      const delimErr = checkBalancedDelimiters(f.content);
+      results.push({
+        filePath: f.path,
+        language: "python",
+        supported: true,
+        valid: delimErr === null,
+        errors: delimErr ? [delimErr] : []
+      });
+    } else {
+      results.push({
+        filePath: f.path,
+        language: lang || "unknown",
+        supported: false,
+        valid: true,
+        errors: []
+      });
+    }
+  }
+  return results;
+}
+async function runSingleIsolatedTestSnapshot(params) {
+  if (params.requestedCommand && params.requestedCommand.trim()) {
+    const trimmed = params.requestedCommand.trim();
+    const isSafeNodeTest = /^node\s+--test(?:\s+[A-Za-z0-9_./-]+)*$/.test(trimmed);
+    if (!isSafeNodeTest) {
+      return {
+        executed: false,
+        executionStatus: "blocked",
+        command: trimmed,
+        exitCode: null,
+        durationMs: 0,
+        outputTruncated: false,
+        stdoutPreview: "",
+        stderrPreview: "",
+        blockedReason: `Disallowed test command blocked by sandbox policy ("${trimmed.slice(0, 80)}"). Only allowlisted node --test file executions are permitted.`
+      };
+    }
+  }
+  const validTestPaths = [];
+  for (const tf of params.testFiles) {
+    const norm = normalizePosixPath(tf);
+    if (!norm) {
+      return {
+        executed: false,
+        executionStatus: "blocked",
+        command: `node --test ${tf}`,
+        exitCode: null,
+        durationMs: 0,
+        outputTruncated: false,
+        stdoutPreview: "",
+        stderrPreview: "",
+        blockedReason: `Rejected unsafe test path "${tf}".`
+      };
+    }
+    if (params.files.some((f) => normalizePosixPath(f.path) === norm)) {
+      validTestPaths.push(norm);
+    }
+  }
+  if (validTestPaths.length === 0) {
+    return {
+      executed: false,
+      executionStatus: "not_requested",
+      command: "node --test",
+      exitCode: null,
+      durationMs: 0,
+      outputTruncated: false,
+      stdoutPreview: "",
+      stderrPreview: "",
+      blockedReason: "No isolated runnable test files supplied inside workspace snapshot."
+    };
+  }
+  const tmpRoot = await fs8.mkdtemp(path16.join(os.tmpdir(), "prism-verify-sandbox-"));
+  const t0 = Date.now();
+  try {
+    const realTmp = await fs8.realpath(tmpRoot);
+    const prefix = realTmp.endsWith(path16.sep) ? realTmp : `${realTmp}${path16.sep}`;
+    for (const f of params.files) {
+      const norm = normalizePosixPath(f.path);
+      if (!norm) continue;
+      const dest = path16.resolve(realTmp, norm);
+      if (!dest.startsWith(prefix)) continue;
+      await fs8.mkdir(path16.dirname(dest), { recursive: true });
+      await fs8.writeFile(dest, f.content, "utf8");
+    }
+    const args = ["--test", ...validTestPaths];
+    const cmdLabel = `node ${args.join(" ")}`;
+    return await new Promise((resolve) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      let totalBytes = 0;
+      let outputTruncated = false;
+      let timedOut = false;
+      let settled = false;
+      const child = spawn(process.execPath, args, {
+        cwd: realTmp,
+        env: buildSanitizedChildEnv(),
+        stdio: ["ignore", "pipe", "pipe"],
+        windowsHide: true
+      });
+      const finish = (status, exitCode) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        params.signal?.removeEventListener("abort", onAbort);
+        resolve({
+          executed: true,
+          executionStatus: status,
+          command: cmdLabel,
+          exitCode,
+          durationMs: Math.max(1, Date.now() - t0),
+          outputTruncated,
+          stdoutPreview: stdoutBuf,
+          stderrPreview: stderrBuf
+        });
+      };
+      const appendChunk = (chunk, target) => {
+        if (totalBytes >= params.maxOutputBytes) {
+          outputTruncated = true;
+          return;
+        }
+        const remaining = params.maxOutputBytes - totalBytes;
+        const slice = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+        if (chunk.length > remaining) outputTruncated = true;
+        totalBytes += slice.length;
+        const str = slice.toString("utf8");
+        if (target === "out") stdoutBuf += str;
+        else stderrBuf += str;
+      };
+      child.stdout?.on("data", (d) => appendChunk(d, "out"));
+      child.stderr?.on("data", (d) => appendChunk(d, "err"));
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+        finish("timed_out", null);
+      }, params.timeoutMs);
+      const onAbort = () => {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+        }
+        finish("execution_error", null);
+      };
+      params.signal?.addEventListener("abort", onAbort, { once: true });
+      child.on("error", () => {
+        finish("execution_error", null);
+      });
+      child.on("close", (code) => {
+        if (timedOut) {
+          finish("timed_out", code);
+        } else {
+          finish(code === 0 ? "passed" : "failed", code);
+        }
+      });
+    });
+  } finally {
+    await fs8.rm(tmpRoot, { recursive: true, force: true }).catch(() => {
+    });
+  }
+}
+async function runIsolatedVerificationTests(params) {
+  if (!params.executeTests) {
+    return {
+      requested: false,
+      newlyPassing: false,
+      stillFailing: false,
+      newlyFailing: false,
+      summary: "Isolated test execution was not requested for this verification run."
+    };
+  }
+  const timeoutMs = Math.max(150, Math.min(15e3, params.timeoutMs ?? DEFAULT_TEST_TIMEOUT_MS));
+  const maxOutputBytes = Math.max(512, Math.min(256 * 1024, params.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES));
+  const repairedRun = await runSingleIsolatedTestSnapshot({
+    files: params.repairedFiles,
+    testFiles: params.testFiles,
+    requestedCommand: params.requestedCommand,
+    timeoutMs,
+    maxOutputBytes,
+    signal: params.signal
+  });
+  if (!repairedRun.executed || repairedRun.executionStatus === "blocked" || repairedRun.executionStatus === "not_requested") {
+    return {
+      requested: true,
+      repairedRun,
+      newlyPassing: false,
+      stillFailing: false,
+      newlyFailing: false,
+      summary: repairedRun.blockedReason || "Test execution did not run."
+    };
+  }
+  const baselineRun = await runSingleIsolatedTestSnapshot({
+    files: params.originalFiles,
+    testFiles: params.testFiles,
+    requestedCommand: params.requestedCommand,
+    timeoutMs,
+    maxOutputBytes,
+    signal: params.signal
+  });
+  const origPassed = baselineRun.executionStatus === "passed";
+  const repPassed = repairedRun.executionStatus === "passed";
+  const newlyPassing = !origPassed && repPassed;
+  const stillFailing = !origPassed && !repPassed;
+  const newlyFailing = origPassed && !repPassed;
+  return {
+    requested: true,
+    baselineRun,
+    repairedRun,
+    newlyPassing,
+    stillFailing,
+    newlyFailing,
+    summary: newlyFailing ? `Regression in tests: baseline passed (${baselineRun.command}) while repaired workspace failed (${repairedRun.executionStatus}).` : newlyPassing ? `Repaired workspace tests now pass cleanly (${repairedRun.command}, exit 0).` : repPassed ? `Isolated tests passed cleanly on both original and repaired snapshots (${repairedRun.command}).` : `Tests finished with status "${repairedRun.executionStatus}" (exit ${repairedRun.exitCode ?? "null"}).`
+  };
+}
+var DEFAULT_TEST_TIMEOUT_MS, DEFAULT_MAX_OUTPUT_BYTES;
+var init_testRunner = __esm({
+  "server/agents/verification/testRunner.ts"() {
+    init_intelligence();
+    DEFAULT_TEST_TIMEOUT_MS = 8e3;
+    DEFAULT_MAX_OUTPUT_BYTES = 32 * 1024;
+  }
+});
+
+// server/agents/verification/verificationRules.ts
+var VERIFICATION_ENGINE_VERSION, VERIFICATION_VERDICT_RULE_VERSION, VERIFICATION_RULES, RULE_BY_ID;
+var init_verificationRules = __esm({
+  "server/agents/verification/verificationRules.ts"() {
+    VERIFICATION_ENGINE_VERSION = "2026.12-verify-v8";
+    VERIFICATION_VERDICT_RULE_VERSION = "8.0.0-strict-deterministic";
+    VERIFICATION_RULES = [
+      {
+        ruleId: "VER-SEC-SQLI",
+        version: "8.0.0",
+        domain: "security",
+        targetFindingRuleIds: ["SEC-SQLI-001", "SEC-SQLI-002"],
+        description: "Verify SQL query parameterization replaces unsafe concatenation without custom wrapper ambiguity.",
+        requiredChecks: ["Fresh Security scan SQLi absence", "AST .query/.execute array binding proof"]
+      },
+      {
+        ruleId: "VER-SEC-SECRET",
+        version: "8.0.0",
+        domain: "security",
+        targetFindingRuleIds: ["SEC-SECRET-001", "SEC-SECRET-002"],
+        description: "Confirm hardcoded credential removal and environment-variable usage without exposing secret text.",
+        requiredChecks: ["Fresh Secret scan zero matches", "Config lookup or redacted evidence absence"]
+      },
+      {
+        ruleId: "VER-SEC-TLS",
+        version: "8.0.0",
+        domain: "security",
+        targetFindingRuleIds: ["SEC-TLS-001"],
+        description: "Verify TLS certificate validation option is enforced safely.",
+        requiredChecks: ["AST rejectUnauthorized: false removal", "Fresh Security TLS rule clean"]
+      },
+      {
+        ruleId: "VER-SEC-CRYPTO",
+        version: "8.0.0",
+        domain: "security",
+        targetFindingRuleIds: ["SEC-CRYPTO-001"],
+        description: "Verify weak cryptographic primitive literal replaced by SHA-256+.",
+        requiredChecks: ["AST createHash argument upgrade verification", "Fresh Security crypto rule clean"]
+      },
+      {
+        ruleId: "VER-SEC-PATH",
+        version: "8.0.0",
+        domain: "security",
+        targetFindingRuleIds: ["SEC-PATH-001"],
+        description: "Verify canonical path resolution & containment boundary around filesystem sink.",
+        requiredChecks: ["Canonical root check (realpath/resolve)", "Fresh Security traversal rule clean"]
+      },
+      {
+        ruleId: "VER-PERF-GEN",
+        version: "8.0.0",
+        domain: "performance",
+        targetFindingRuleIds: ["PERF-STRING-001", "PERF-ARRAY-001", "PERF-ASYNC-001", "PERF-COMPLEXITY-001"],
+        description: "Confirm inefficient performance pattern eliminated without raising estimated complexity.",
+        requiredChecks: ["Fresh Performance re-scan resolved", "Complexity profile non-degradation"]
+      },
+      {
+        ruleId: "VER-QUAL-GEN",
+        version: "8.0.0",
+        domain: "quality",
+        targetFindingRuleIds: ["QUAL-VAR-001", "QUAL-DEAD-001", "QUAL-DEBUG-001", "QUAL-TYPE-001", "QUAL-ERR-001"],
+        description: "Confirm quality repair preserves syntax, type safety, scope invariants, and introduces zero quality defects.",
+        requiredChecks: ["Fresh Quality re-scan resolved", "Type-safety / control-flow check"]
+      },
+      {
+        ruleId: "VER-DEP-GEN",
+        version: "8.0.0",
+        domain: "dependency",
+        targetFindingRuleIds: ["DEP-VULN-001", "DEP-TRANSITIVE-001"],
+        description: "Verify both manifest AND lockfile versions clear verified vulnerability advisory ranges.",
+        requiredChecks: ["Fresh Dependency scan resolution", "Lockfile consistency check", "Fresh advisory range exclusion"]
+      },
+      {
+        ruleId: "VER-INTEGRITY-001",
+        version: "8.0.0",
+        domain: "integrity",
+        targetFindingRuleIds: [],
+        description: "Verify workspace ownership, approval state, baseline/repaired hashes, and zero unauthorized edits.",
+        requiredChecks: ["Workspace owner check", "Fresh SHA-256 hash comparison", "Unexpected diff detection"]
+      },
+      {
+        ruleId: "VER-REGRESSION-001",
+        version: "8.0.0",
+        domain: "regression",
+        targetFindingRuleIds: [],
+        description: "Detect newly introduced security, performance, quality, dependency, or parse regressions.",
+        requiredChecks: ["Pre/post finding diff", "Parse error delta", "Unexpected file delta"]
+      },
+      {
+        ruleId: "VER-SYNTAX-001",
+        version: "8.0.0",
+        domain: "syntax",
+        targetFindingRuleIds: [],
+        description: "Independently re-parse repaired JS/TS/JSX/TSX/JSON/Python files.",
+        requiredChecks: ["Fresh Babel/JSON parser verification"]
+      },
+      {
+        ruleId: "VER-TEST-001",
+        version: "8.0.0",
+        domain: "tests",
+        targetFindingRuleIds: [],
+        description: "Execute allowlisted tests in isolated temporary sandbox with sanitized env and compare against baseline.",
+        requiredChecks: ["Isolated directory copy", "Timeout & output cap enforcement", "Baseline vs repaired comparison"]
+      }
+    ];
+    RULE_BY_ID = new Map(VERIFICATION_RULES.map((r) => [r.ruleId, r]));
+  }
+});
+
+// server/agents/verification/verificationEngine.ts
+import { createHash as createHash5 } from "node:crypto";
+function computeDeterministicVerificationId(req) {
+  const sig = [
+    req.ownerUserId,
+    req.originalWorkspaceId,
+    req.repairedWorkspaceId,
+    req.repairPlanBatch.workspaceId,
+    ...req.approvedRepairIds.slice().sort()
+  ].join("::");
+  return `ver-${createHash5("sha256").update(sig).digest("hex").slice(0, 12)}`;
+}
+function defaultEmptyDomain() {
+  return {
+    checked: false,
+    passed: true,
+    inconclusive: false,
+    evidence: [],
+    warnings: [],
+    errors: []
+  };
+}
+function determineItemVerdict(params) {
+  const reasons = [];
+  if (params.integrityFailed) {
+    reasons.push("Patch provenance or workspace integrity check failed.");
+  }
+  if (params.syntaxInvalid) {
+    reasons.push("Repaired file failed independent syntax parsing.");
+  }
+  if (params.anyStillPresentOrPartial) {
+    reasons.push("Original finding remains present or only partially mitigated in fresh re-scan.");
+  }
+  if (params.hasRegressions) {
+    reasons.push("Repair introduced one or more new regressions in modified file.");
+  }
+  if (params.newlyFailingTest || params.testStatus === "failed" || params.testStatus === "timed_out") {
+    reasons.push(`Isolated test execution ${params.testStatus === "timed_out" ? "timed out" : "failed"}.`);
+  }
+  for (const ch of params.checks) {
+    if (ch.checked && ch.errors.length > 0) reasons.push(...ch.errors);
+  }
+  if (reasons.length > 0) {
+    return { verdict: "failed", reasons };
+  }
+  const domainInconclusive = params.checks.some((c) => c.checked && c.inconclusive);
+  if (params.fileUnchangedWhenRepairApproved || params.anyInconclusive || domainInconclusive) {
+    const incReasons = params.checks.flatMap((c) => c.warnings);
+    if (params.fileUnchangedWhenRepairApproved) {
+      incReasons.push("Approved repair did not produce a content change in the repaired snapshot.");
+    }
+    return {
+      verdict: "inconclusive",
+      reasons: incReasons.length > 0 ? incReasons : ["Available static evidence cannot conclusively verify resolution."]
+    };
+  }
+  const partialReasons = [];
+  for (const ch of params.checks) {
+    if (ch.checked && ch.warnings.length > 0) {
+      partialReasons.push(...ch.warnings);
+    }
+  }
+  if (params.testRequested && (params.testStatus === "blocked" || params.testStatus === "not_requested")) {
+    partialReasons.push("Requested test suite could not be executed inside isolated sandbox.");
+  }
+  if (partialReasons.length > 0) {
+    return { verdict: "partially_verified", reasons: partialReasons };
+  }
+  return {
+    verdict: "verified",
+    reasons: ["All independent static, structural, integrity, regression, and syntax checks passed."]
+  };
+}
+function aggregateOverallVerdict(items, integrityPassed, regressionsCount) {
+  if (!integrityPassed) return "failed";
+  if (items.some((i) => i.verdict === "blocked")) return "blocked";
+  if (items.some((i) => i.verdict === "failed") || regressionsCount > 0) return "failed";
+  if (items.length === 0) return "inconclusive";
+  if (items.some((i) => i.verdict === "partially_verified")) return "partially_verified";
+  if (items.some((i) => i.verdict === "inconclusive")) {
+    return items.some((i) => i.verdict === "verified") ? "partially_verified" : "inconclusive";
+  }
+  return "verified";
+}
+async function runIndependentVerification(request) {
+  const startedAt = Date.now();
+  const verificationId = request.verificationId?.trim() || computeDeterministicVerificationId(request);
+  const warnings = [];
+  const limitations = [
+    "Deterministic static and AST re-analysis verifies structural properties and known patterns; it cannot guarantee full production runtime correctness without comprehensive integration testing."
+  ];
+  const originalMap = buildNormalizedWorkspaceMap(request.originalFiles, "original");
+  const repairedMap = buildNormalizedWorkspaceMap(request.repairedFiles, "repaired");
+  const extraBoundaryErrors = [];
+  if (request.originalRootDir) {
+    extraBoundaryErrors.push(
+      ...await verifyDirectorySymlinkSafety(
+        request.originalRootDir,
+        Array.from(originalMap.filesByPath.keys())
+      )
+    );
+  }
+  if (request.repairedRootDir) {
+    extraBoundaryErrors.push(
+      ...await verifyDirectorySymlinkSafety(
+        request.repairedRootDir,
+        Array.from(repairedMap.filesByPath.keys())
+      )
+    );
+  }
+  const initialOrigHashes = new Map(originalMap.hashesByPath);
+  const initialRepHashes = new Map(repairedMap.hashesByPath);
+  const snapshotComparison = compareWorkspaceSnapshots({
+    originalMap,
+    repairedMap,
+    approvedRepairIds: request.approvedRepairIds,
+    planBatch: request.repairPlanBatch,
+    repairResults: request.repairResults,
+    extraBoundaryErrors
+  });
+  const patchIntegrity = verifyPatchIntegrity({
+    ownerUserId: request.ownerUserId,
+    requestOwnerUserId: request.requestOwnerUserId,
+    approvedRepairIds: request.approvedRepairIds,
+    planBatch: request.repairPlanBatch,
+    repairResults: request.repairResults,
+    originalMap,
+    repairedMap,
+    snapshotComparison
+  });
+  if (!patchIntegrity.ownershipValid || snapshotComparison.boundaryErrors.length > 0 || repairedMap.filesByPath.size === 0) {
+    const emptySummaries = {
+      security: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+      performance: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+      quality: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 },
+      dependency: { originalCount: 0, repairedCount: 0, resolvedCount: 0, remainingCount: 0, newRegressionCount: 0 }
+    };
+    const blockReason = !patchIntegrity.ownershipValid ? "Verification blocked: workspace ownership mismatch." : snapshotComparison.boundaryErrors[0] || "Verification blocked: repaired workspace snapshot is empty.";
+    return {
+      verificationId,
+      engineVersion: VERIFICATION_ENGINE_VERSION,
+      verdictRuleVersion: VERIFICATION_VERDICT_RULE_VERSION,
+      externalLlmUsed: false,
+      readOnlyVerified: true,
+      status: "blocked",
+      overallVerdict: "blocked",
+      repositoryId: request.repairPlanBatch.workspaceId,
+      originalWorkspaceId: request.originalWorkspaceId,
+      repairedWorkspaceId: request.repairedWorkspaceId,
+      repairPlanId: request.repairPlanBatch.workspaceId,
+      createdAt: request.requestedAt || (/* @__PURE__ */ new Date()).toISOString(),
+      totalRepairsExamined: 0,
+      verifiedRepairs: 0,
+      partiallyVerifiedRepairs: 0,
+      failedRepairs: 0,
+      inconclusiveRepairs: 0,
+      blockedRepairs: Math.max(1, request.approvedRepairIds.length),
+      regressionsDetected: 0,
+      findingsResolved: 0,
+      findingsRemaining: 0,
+      newFindingsIntroduced: 0,
+      snapshotComparison,
+      patchIntegrity,
+      repairVerifications: [],
+      repairedFindingsClassified: [],
+      syntaxResults: [],
+      testResults: {
+        requested: Boolean(request.executeTests),
+        newlyPassing: false,
+        stillFailing: false,
+        newlyFailing: false,
+        summary: blockReason
+      },
+      perAgentSummaries: emptySummaries,
+      limitations,
+      warnings: [blockReason, ...snapshotComparison.boundaryErrors],
+      durationMs: Math.max(1, Date.now() - startedAt)
+    };
+  }
+  if (request.signal?.aborted) {
+    throw new Error("Verification aborted via AbortSignal.");
+  }
+  const origInputList = Array.from(originalMap.filesByPath.values()).map((f) => ({
+    path: f.path,
+    content: f.content,
+    language: f.language
+  }));
+  const repInputList = Array.from(repairedMap.filesByPath.values()).map((f) => ({
+    path: f.path,
+    content: f.content,
+    language: f.language
+  }));
+  const depOpts = request.dependencyOptions ?? { allowNetworkAdvisoryLookup: false };
+  const baselineCoordPromise = request.baselineCoordinatorReport ? Promise.resolve(request.baselineCoordinatorReport) : analyzeWithDeterministicCoordinator({
+    files: origInputList,
+    rootLabel: `${request.originalWorkspaceId}-baseline`,
+    dependencyOptions: depOpts,
+    signal: request.signal
+  }).then((r) => r.coordinator);
+  const repairedCoordPromise = analyzeWithDeterministicCoordinator({
+    files: repInputList,
+    rootLabel: `${request.repairedWorkspaceId}-repaired`,
+    dependencyOptions: depOpts,
+    signal: request.signal
+  });
+  const [baselineReport, repairedCoordOut] = await Promise.all([
+    baselineCoordPromise,
+    repairedCoordPromise
+  ]);
+  if (request.signal?.aborted) {
+    throw new Error("Verification aborted via AbortSignal.");
+  }
+  const repairedReport = repairedCoordOut.coordinator;
+  const repSecurity = repairedCoordOut.security;
+  const repPerformance = repairedCoordOut.performance;
+  const repQuality = repairedCoordOut.quality;
+  const repDependency = repairedCoordOut.dependency;
+  let baselinePerf = null;
+  if (snapshotComparison.modifiedFiles.length > 0) {
+    const basePerfCoord = await analyzeWithDeterministicCoordinator({
+      files: origInputList,
+      enabledAgents: { security: false, performance: true, quality: false, dependency: false },
+      signal: request.signal
+    });
+    baselinePerf = basePerfCoord.performance;
+  }
+  const targetSyntaxPaths = snapshotComparison.modifiedFiles.length > 0 ? snapshotComparison.modifiedFiles : Array.from(repairedMap.filesByPath.keys());
+  const filesForSyntax = targetSyntaxPaths.map((p) => repairedMap.filesByPath.get(p)).filter((f) => Boolean(f));
+  const syntaxResults = checkFilesSyntaxIndependently(filesForSyntax);
+  const syntaxByPath = new Map(syntaxResults.map((s) => [s.filePath, s]));
+  const parseFailedPaths = new Set(
+    syntaxResults.filter((s) => s.supported && !s.valid).map((s) => s.filePath)
+  );
+  for (const perr of repairedCoordOut.intelligence.parsingErrors) {
+    if (perr.fatal) parseFailedPaths.add(perr.filePath);
+  }
+  const modifiedSet = new Set(snapshotComparison.modifiedFiles);
+  const comparisonOut = compareBaselineAndRepairedFindings({
+    baselineReport,
+    repairedReport,
+    planBatch: request.repairPlanBatch,
+    approvedRepairIds: request.approvedRepairIds,
+    modifiedPaths: modifiedSet,
+    parseFailedInRepairedPaths: parseFailedPaths
+  });
+  const testResults = await runIsolatedVerificationTests({
+    executeTests: Boolean(request.executeTests),
+    originalFiles: origInputList,
+    repairedFiles: repInputList,
+    testFiles: request.isolatedTestFiles ?? [],
+    requestedCommand: request.requestedTestCommand,
+    timeoutMs: request.testTimeoutMs,
+    maxOutputBytes: request.maxTestOutputBytes,
+    signal: request.signal
+  });
+  const repairVerifications = [];
+  const plansToVerify = request.repairPlanBatch.plans.filter(
+    (p) => request.approvedRepairIds.includes(p.repairId) || request.repairResults.some((r) => r.repairId === p.repairId)
+  );
+  for (const plan of plansToVerify) {
+    const filePath = plan.targetFile;
+    const origHash = originalMap.hashesByPath.get(filePath) ?? null;
+    const repFile = repairedMap.filesByPath.get(filePath);
+    const repHash = repFile?.sha256 ?? null;
+    const compsForRepair = comparisonOut.comparisons.filter(
+      (c) => plan.sourceFindingIds.includes(c.originalFindingId)
+    );
+    const regressionsForFile = comparisonOut.newRegressions.filter((r) => r.filePath === filePath);
+    const syntaxRes = syntaxByPath.get(filePath) ?? null;
+    const relevantContent = repFile?.content ?? "";
+    const relevantLang = repFile?.language ?? "unknown";
+    const secCheck = compsForRepair.some((c) => c.agent === "security") ? verifySecurityForRepair({
+      filePath,
+      repairedContent: relevantContent,
+      language: relevantLang,
+      strategyId: plan.repairStrategyId,
+      repairedSecurityReport: repSecurity,
+      comparisonsForFile: compsForRepair,
+      regressionsForFile
+    }) : defaultEmptyDomain();
+    const perfCheck = compsForRepair.some((c) => c.agent === "performance") ? verifyPerformanceForRepair({
+      filePath,
+      baselinePerf,
+      repairedPerf: repPerformance,
+      comparisonsForFile: compsForRepair,
+      regressionsForFile
+    }) : defaultEmptyDomain();
+    const qualCheck = compsForRepair.some((c) => c.agent === "quality") ? verifyQualityForRepair({
+      filePath,
+      repairedContent: relevantContent,
+      language: relevantLang,
+      repairedQuality: repQuality,
+      comparisonsForFile: compsForRepair,
+      regressionsForFile
+    }) : defaultEmptyDomain();
+    const depCheck = compsForRepair.some((c) => c.agent === "dependency") ? verifyDependencyForRepair({
+      filePath,
+      repairedDependency: repDependency,
+      comparisonsForFile: compsForRepair,
+      regressionsForFile
+    }) : defaultEmptyDomain();
+    const itemIntegrityIssues = patchIntegrity.issues.filter(
+      (i) => i.repairId === plan.repairId || i.filePath === filePath
+    );
+    const anyStillPresentOrPartial = compsForRepair.some(
+      (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+    );
+    const anyInconclusive = compsForRepair.length === 0 || compsForRepair.some((c) => c.resolution === "inconclusive");
+    const { verdict, reasons } = determineItemVerdict({
+      integrityFailed: itemIntegrityIssues.length > 0,
+      syntaxInvalid: Boolean(syntaxRes && syntaxRes.supported && !syntaxRes.valid),
+      anyStillPresentOrPartial,
+      anyInconclusive,
+      hasRegressions: regressionsForFile.length > 0,
+      checks: [secCheck, perfCheck, qualCheck, depCheck],
+      testRequested: Boolean(request.executeTests),
+      testStatus: testResults.repairedRun?.executionStatus,
+      newlyFailingTest: testResults.newlyFailing,
+      fileUnchangedWhenRepairApproved: snapshotComparison.approvedRepairsWithoutFileChange.includes(plan.repairId)
+    });
+    const itemLimitations = [];
+    if (!request.executeTests) {
+      itemLimitations.push("Dynamic unit/integration test execution was not run; verified through fresh static AST & rule scans.");
+    }
+    if (depCheck.checked && depCheck.inconclusive) {
+      itemLimitations.push(...depCheck.warnings);
+    }
+    repairVerifications.push({
+      repairId: plan.repairId,
+      originalFindingIds: plan.sourceFindingIds,
+      repairStrategyId: plan.repairStrategyId,
+      filePath,
+      originalFileHash: origHash,
+      repairedFileHash: repHash,
+      findingComparisons: compsForRepair,
+      syntaxValidation: syntaxRes,
+      securityCheck: secCheck,
+      performanceCheck: perfCheck,
+      qualityCheck: qualCheck,
+      dependencyCheck: depCheck,
+      regressions: regressionsForFile,
+      testSummary: testResults,
+      evidenceReferences: [
+        ...secCheck.evidence,
+        ...perfCheck.evidence,
+        ...qualCheck.evidence,
+        ...depCheck.evidence,
+        ...compsForRepair.map((c) => c.reason)
+      ],
+      verdict,
+      explanation: reasons.join(" "),
+      limitations: itemLimitations
+    });
+  }
+  let readOnlyVerified = true;
+  for (const [k, h] of initialOrigHashes.entries()) {
+    const cur = originalMap.filesByPath.get(k);
+    if (!cur || computeHashCheck(cur.content) !== h) readOnlyVerified = false;
+  }
+  for (const [k, h] of initialRepHashes.entries()) {
+    const cur = repairedMap.filesByPath.get(k);
+    if (!cur || computeHashCheck(cur.content) !== h) readOnlyVerified = false;
+  }
+  const verifiedRepairs = repairVerifications.filter((r) => r.verdict === "verified").length;
+  const partiallyVerifiedRepairs = repairVerifications.filter((r) => r.verdict === "partially_verified").length;
+  const failedRepairs = repairVerifications.filter((r) => r.verdict === "failed").length;
+  const inconclusiveRepairs = repairVerifications.filter((r) => r.verdict === "inconclusive").length;
+  const blockedRepairs = repairVerifications.filter((r) => r.verdict === "blocked").length;
+  const overallVerdict = aggregateOverallVerdict(
+    repairVerifications,
+    patchIntegrity.passed,
+    comparisonOut.newRegressions.length
+  );
+  const findingsResolved = comparisonOut.comparisons.filter((c) => c.resolution === "resolved").length;
+  const findingsRemaining = comparisonOut.comparisons.filter(
+    (c) => c.resolution === "still_present" || c.resolution === "partially_resolved"
+  ).length;
+  return {
+    verificationId,
+    engineVersion: VERIFICATION_ENGINE_VERSION,
+    verdictRuleVersion: VERIFICATION_VERDICT_RULE_VERSION,
+    externalLlmUsed: false,
+    readOnlyVerified,
+    status: overallVerdict === "blocked" ? "blocked" : "completed",
+    overallVerdict,
+    repositoryId: request.repairPlanBatch.workspaceId,
+    originalWorkspaceId: request.originalWorkspaceId,
+    repairedWorkspaceId: request.repairedWorkspaceId,
+    repairPlanId: request.repairPlanBatch.workspaceId,
+    createdAt: request.requestedAt || (/* @__PURE__ */ new Date()).toISOString(),
+    totalRepairsExamined: repairVerifications.length,
+    verifiedRepairs,
+    partiallyVerifiedRepairs,
+    failedRepairs,
+    inconclusiveRepairs,
+    blockedRepairs,
+    regressionsDetected: comparisonOut.newRegressions.length,
+    findingsResolved,
+    findingsRemaining,
+    newFindingsIntroduced: comparisonOut.repairedClassified.filter(
+      (f) => f.classification === "new_regression" || f.classification === "unrelated_new_finding"
+    ).length,
+    snapshotComparison,
+    patchIntegrity,
+    repairVerifications,
+    repairedFindingsClassified: comparisonOut.repairedClassified,
+    syntaxResults,
+    testResults,
+    perAgentSummaries: comparisonOut.perAgentSummaries,
+    limitations,
+    warnings: Array.from(new Set(warnings)),
+    durationMs: Math.max(1, Date.now() - startedAt)
+  };
+}
+function computeHashCheck(content) {
+  return createHash5("sha256").update(content).digest("hex");
+}
+var init_verificationEngine = __esm({
+  "server/agents/verification/verificationEngine.ts"() {
+    init_coordinator();
+    init_dependencyAndRegressionVerifier();
+    init_findingReanalyzer();
+    init_patchIntegrityVerifier();
+    init_performanceAndQualityVerifier();
+    init_securityVerifier();
+    init_snapshotComparator();
+    init_testRunner();
+    init_verificationRules();
+  }
+});
+
+// server/agents/verification/types.ts
+var init_types8 = __esm({
+  "server/agents/verification/types.ts"() {
+  }
+});
+
+// server/agents/verification/index.ts
+async function verifyRepairsIndependently(request) {
+  const report = await runIndependentVerification(request);
+  verificationLedger.set(report.verificationId, {
+    ownerUserId: request.ownerUserId,
+    report
+  });
+  return report;
+}
+function getStoredVerificationReport(ownerUserId, verificationId) {
+  const rec = verificationLedger.get(verificationId);
+  if (!rec || rec.ownerUserId !== ownerUserId) {
+    return null;
+  }
+  return rec.report;
+}
+var verificationLedger;
+var init_verification = __esm({
+  "server/agents/verification/index.ts"() {
+    init_verificationEngine();
+    init_types8();
+    init_verificationRules();
+    init_snapshotComparator();
+    init_patchIntegrityVerifier();
+    init_findingReanalyzer();
+    init_securityVerifier();
+    init_performanceAndQualityVerifier();
+    init_dependencyAndRegressionVerifier();
+    init_testRunner();
+    init_verificationEngine();
+    verificationLedger = /* @__PURE__ */ new Map();
+  }
+});
+
 // server/review/agentSchemas.ts
-import crypto7 from "node:crypto";
-function clampConfidence(raw, fallback = 0.7) {
+import crypto12 from "node:crypto";
+function clampConfidence2(raw, fallback = 0.7) {
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return Number(Math.min(1, Math.max(0, raw)).toFixed(2));
   }
@@ -5781,7 +21235,7 @@ function normalizeVerificationStatus(raw, fallback = "needs_human_verification")
   return fallback;
 }
 function makeStableFindingId(agent, filePath, startLine, categoryOrRule, title) {
-  const hash = crypto7.createHash("sha1").update(`${agent}:${filePath}:${startLine}:${categoryOrRule}:${title.toLowerCase()}`).digest("hex").slice(0, 12);
+  const hash = crypto12.createHash("sha1").update(`${agent}:${filePath}:${startLine}:${categoryOrRule}:${title.toLowerCase()}`).digest("hex").slice(0, 12);
   return `fnd_${hash}`;
 }
 function sanitizeUntrustedCodeForPrompt(rawCode) {
@@ -5979,7 +21433,7 @@ function validateAndNormalizeAgentFindings(params) {
     }
     const category = typeof item["category"] === "string" && item["category"].trim() ? item["category"].trim().toLowerCase().slice(0, 60) : params.agent;
     const severity = normalizeSeverity(item["severity"], "medium");
-    let confidence = clampConfidence(item["confidence"], 0.72);
+    let confidence = clampConfidence2(item["confidence"], 0.72);
     let verificationStatus = normalizeVerificationStatus(
       item["verificationStatus"],
       hasStaticCorroboration ? "likely" : "needs_human_verification"
@@ -6470,7 +21924,7 @@ function toCodeFindingFromStatic(f, filesByPath) {
     isChangedLine = file.changedLines.some((ln) => ln >= f.startLine && ln <= f.endLine);
   }
   const rawScore = f.confidenceScore;
-  const confScore = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore > 1 ? Math.min(1, Math.max(0.1, rawScore / 100)) : clampConfidence(rawScore, confidenceScoreFromLabel(f.confidence)) : confidenceScoreFromLabel(f.confidence);
+  const confScore = typeof rawScore === "number" && Number.isFinite(rawScore) ? rawScore > 1 ? Math.min(1, Math.max(0.1, rawScore / 100)) : clampConfidence2(rawScore, confidenceScoreFromLabel(f.confidence)) : confidenceScoreFromLabel(f.confidence);
   return {
     ...f,
     confidenceScore: confScore,
@@ -6535,8 +21989,8 @@ function areOverlappingFindings(a, b) {
   return false;
 }
 function mergeTwoFindings(primary, secondary) {
-  const primaryRank = SEVERITY_RANK[primary.severity];
-  const secondaryRank = SEVERITY_RANK[secondary.severity];
+  const primaryRank = SEVERITY_RANK3[primary.severity];
+  const secondaryRank = SEVERITY_RANK3[secondary.severity];
   const higherSeverity = primaryRank <= secondaryRank ? primary.severity : secondary.severity;
   const isPrimaryStatic = !primary.ruleId.startsWith("AI-");
   const isSecondaryAi = secondary.ruleId.startsWith("AI-");
@@ -6583,7 +22037,7 @@ function deterministicConsolidate(candidates) {
     const aStatic = Number(!a.ruleId.startsWith("AI-"));
     const bStatic = Number(!b.ruleId.startsWith("AI-"));
     if (aStatic !== bStatic) return bStatic - aStatic;
-    return SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    return SEVERITY_RANK3[a.severity] - SEVERITY_RANK3[b.severity];
   });
   const merged = [];
   for (const item of ordered) {
@@ -6794,7 +22248,7 @@ async function coordinateMultiAgentFindings(params) {
             continue;
           }
           const nextSev = normalizeSeverity(v["severity"], target.severity);
-          const nextConf = clampConfidence(v["confidence"], target.confidenceScore ?? 0.7);
+          const nextConf = clampConfidence2(v["confidence"], target.confidenceScore ?? 0.7);
           surviving.set(id, {
             ...target,
             severity: nextSev,
@@ -6868,7 +22322,7 @@ async function coordinateMultiAgentFindings(params) {
     };
   }
   consolidated.sort((a, b) => {
-    const sevDiff = SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity];
+    const sevDiff = SEVERITY_RANK3[a.severity] - SEVERITY_RANK3[b.severity];
     if (sevDiff !== 0) return sevDiff;
     const chgDiff = Number(Boolean(b.isChangedLine)) - Number(Boolean(a.isChangedLine));
     if (chgDiff !== 0) return chgDiff;
@@ -6983,8 +22437,8 @@ async function coordinateMultiAgentFindings(params) {
     dismissedFindingsCount
   };
 }
-var SEVERITY_RANK, COORDINATOR_TIMEOUT_MS;
-var init_coordinator = __esm({
+var SEVERITY_RANK3, COORDINATOR_TIMEOUT_MS;
+var init_coordinator2 = __esm({
   "server/review/coordinator.ts"() {
     init_aiService();
     init_groq();
@@ -6992,7 +22446,7 @@ var init_coordinator = __esm({
     init_aiProviders();
     init_aiProviderRegistry();
     init_agentSchemas();
-    SEVERITY_RANK = {
+    SEVERITY_RANK3 = {
       critical: 0,
       high: 1,
       medium: 2,
@@ -7003,7 +22457,7 @@ var init_coordinator = __esm({
 });
 
 // server/codeAnalysisEngine.ts
-import crypto8 from "node:crypto";
+import crypto13 from "node:crypto";
 function setCacheEntry(cacheKey, findings) {
   if (fileAnalysisCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = fileAnalysisCache.keys().next().value;
@@ -7012,7 +22466,7 @@ function setCacheEntry(cacheKey, findings) {
   fileAnalysisCache.set(cacheKey, { findings, cachedAt: Date.now() });
 }
 function sha256Text(text2) {
-  return crypto8.createHash("sha256").update(text2).digest("hex");
+  return crypto13.createHash("sha256").update(text2).digest("hex");
 }
 function inferLanguageFromPath(filePath) {
   const lower = filePath.toLowerCase();
@@ -7092,7 +22546,7 @@ function confidenceToScore(c, severity) {
   return 62;
 }
 function makeFinding(params) {
-  const hash = crypto8.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
+  const hash = crypto13.createHash("sha1").update(`${params.filePath}:${params.startLine}:${params.ruleId}:${params.title}`).digest("hex").slice(0, 10);
   return {
     id: `fnd_${hash}`,
     confidenceScore: params.confidenceScore ?? confidenceToScore(params.confidence, params.severity),
@@ -7170,7 +22624,7 @@ function scanSingleFileAgents(file) {
         );
       }
     }
-    for (const rule of PERFORMANCE_RULES) {
+    for (const rule of PERFORMANCE_RULES2) {
       if (rule.skipComments && isComment) continue;
       if (rule.languages && !rule.languages.includes(file.language)) continue;
       if (rule.excludePattern && rule.excludePattern.test(rawLine)) continue;
@@ -7251,7 +22705,7 @@ function scanSingleFileAgents(file) {
         }
       }
     }
-    for (const rule of QUALITY_RULES) {
+    for (const rule of QUALITY_RULES2) {
       if (rule.skipComments && isComment) continue;
       if (rule.languages && !rule.languages.includes(file.language)) continue;
       if (rule.pattern.test(rawLine)) {
@@ -7498,7 +22952,7 @@ async function scanDependenciesWithOsv(files) {
 }
 async function analyzeCodeProject(params) {
   const startedAt = Date.now();
-  const scanId = `scan_${Date.now().toString(36)}_${crypto8.randomBytes(3).toString("hex")}`;
+  const scanId = `scan_${Date.now().toString(36)}_${crypto13.randomBytes(3).toString("hex")}`;
   const emit = (event) => {
     try {
       params.onEvent?.(event);
@@ -7764,7 +23218,7 @@ function stripMarkdownCodeFences(snippet) {
   }
   return snippet;
 }
-function checkBalancedDelimiters(source, options) {
+function checkBalancedDelimiters2(source, options) {
   const errors = [];
   const stack = [];
   const pairs = { "(": ")", "[": "]", "{": "}" };
@@ -7903,7 +23357,7 @@ function validateCodeSyntaxAndStructure(filePath, fixedContent, originalContent)
       errors.push(`Invalid JSON syntax: ${err instanceof Error ? err.message : "parse error"}`);
     }
   } else if (["ts", "tsx", "js", "jsx", "mjs", "cjs", "java", "c", "h", "cpp", "cc", "cxx", "hpp", "go", "rs", "cs", "kt", "kts", "swift", "dart", "php", "css", "scss", "less"].includes(ext)) {
-    const delimErrors = checkBalancedDelimiters(fixedContent, {
+    const delimErrors = checkBalancedDelimiters2(fixedContent, {
       cStyleComments: true,
       cStyleLineComments: ext !== "css",
       hashComments: ext === "php",
@@ -7915,7 +23369,7 @@ function validateCodeSyntaxAndStructure(filePath, fixedContent, originalContent)
       checks.push("Delimiter, comment, and string literal balance");
     }
   } else if (ext === "py") {
-    const delimErrors = checkBalancedDelimiters(fixedContent, {
+    const delimErrors = checkBalancedDelimiters2(fixedContent, {
       cStyleComments: false,
       hashComments: true,
       backticks: false
@@ -7938,7 +23392,7 @@ function validateCodeSyntaxAndStructure(filePath, fixedContent, originalContent)
       checks.push("Consistent Python indentation");
     }
   } else if (ext === "sql") {
-    const sqlErrors = checkBalancedDelimiters(fixedContent, {
+    const sqlErrors = checkBalancedDelimiters2(fixedContent, {
       cStyleComments: true,
       hashComments: false,
       backticks: false,
@@ -8819,11 +24273,11 @@ function verifyGitHubWebhookSignature(rawBody, signatureHeader, secret) {
   if (!secret || !signatureHeader || !signatureHeader.startsWith("sha256=")) {
     return false;
   }
-  const expected = `sha256=${crypto8.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
+  const expected = `sha256=${crypto13.createHmac("sha256", secret).update(rawBody).digest("hex")}`;
   const a = Buffer.from(signatureHeader, "utf8");
   const b = Buffer.from(expected, "utf8");
   if (a.length !== b.length) return false;
-  return crypto8.timingSafeEqual(a, b);
+  return crypto13.timingSafeEqual(a, b);
 }
 async function publishGitHubPrReview(params) {
   if (!params.humanApproved) {
@@ -9021,7 +24475,7 @@ ${fallbackSummaryNotes.join("\n")}` : "",
     clearTimeout(timer);
   }
 }
-var DEMO_VULNERABLE_FILES, RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES, QUALITY_RULES, SECRET_PATTERNS, KNOWN_DETERMINISTIC_RULE_PREFIXES;
+var DEMO_VULNERABLE_FILES, RULE_ENGINE_VERSION, MAX_ANALYZE_FILES, MAX_FILE_CHARS, MAX_TOTAL_CHARS, MAX_CACHE_ENTRIES, MAX_GITHUB_FILES, MAX_GITHUB_TOTAL_BYTES, fileAnalysisCache, SECURITY_SAST_RULES, PERFORMANCE_RULES2, QUALITY_RULES2, SECRET_PATTERNS, KNOWN_DETERMINISTIC_RULE_PREFIXES;
 var init_codeAnalysisEngine = __esm({
   "server/codeAnalysisEngine.ts"() {
     init_aiService();
@@ -9030,7 +24484,7 @@ var init_codeAnalysisEngine = __esm({
     init_teamUtils();
     init_agentSchemas();
     init_specialistAgents();
-    init_coordinator();
+    init_coordinator2();
     init_aiProviderChain();
     init_aiProviderRegistry();
     DEMO_VULNERABLE_FILES = [
@@ -9242,7 +24696,7 @@ def normalize_audit_row(entry: dict):
         skipComments: true
       }
     ];
-    PERFORMANCE_RULES = [
+    PERFORMANCE_RULES2 = [
       {
         ruleId: "PERF-SYNC-IO-001",
         agent: "performance",
@@ -9306,7 +24760,7 @@ def normalize_audit_row(entry: dict):
         skipComments: true
       }
     ];
-    QUALITY_RULES = [
+    QUALITY_RULES2 = [
       {
         ruleId: "QUAL-CATCH-001",
         agent: "quality",
@@ -9428,7 +24882,7 @@ var init_firebase_applet_config = __esm({
 });
 
 // src/lib/firebase-admin.ts
-import crypto9 from "node:crypto";
+import crypto14 from "node:crypto";
 function isFirebaseAdminConfigured() {
   return Boolean(
     firebase_applet_config_default && typeof firebase_applet_config_default.projectId === "string" && firebase_applet_config_default.projectId.trim().length > 0 && firebase_applet_config_default.projectId !== "remixed-project-id"
@@ -9496,7 +24950,7 @@ async function verifyFirebaseIdTokenWithPublicCerts(idToken) {
   if (!pem) {
     throw new Error("Unknown Firebase signing key.");
   }
-  const verifier = crypto9.createVerify("RSA-SHA256");
+  const verifier = crypto14.createVerify("RSA-SHA256");
   verifier.update(`${headerB64}.${payloadB64}`);
   verifier.end();
   const validSig = verifier.verify(pem, Buffer.from(sigB64, "base64url"));
@@ -9567,9 +25021,9 @@ var init_auth = __esm({
 });
 
 // server/teamDocsStore.ts
-import crypto10 from "node:crypto";
-import fs6 from "node:fs";
-import path6 from "node:path";
+import crypto15 from "node:crypto";
+import fs9 from "node:fs";
+import path17 from "node:path";
 function getEnvEmailsForMember(key) {
   const map = {
     priyatham: ["nani68629@gmail.com"],
@@ -9709,23 +25163,23 @@ function hydrateStore3(store, parsed) {
 }
 function loadFromDisk3(store) {
   try {
-    if (!fs6.existsSync(DB_FILE3)) return;
-    const raw = fs6.readFileSync(DB_FILE3, "utf8");
+    if (!fs9.existsSync(DB_FILE3)) return;
+    const raw = fs9.readFileSync(DB_FILE3, "utf8");
     hydrateStore3(store, JSON.parse(raw));
   } catch {
   }
 }
 function persistToDisk3(store) {
   try {
-    const resolvedDb = path6.resolve(DB_FILE3);
-    if (!resolvedDb.startsWith(DATA_DIR5 + path6.sep)) return;
-    if (!fs6.existsSync(DATA_DIR5)) {
-      fs6.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
+    const resolvedDb = path17.resolve(DB_FILE3);
+    if (!resolvedDb.startsWith(DATA_DIR5 + path17.sep)) return;
+    if (!fs9.existsSync(DATA_DIR5)) {
+      fs9.mkdirSync(DATA_DIR5, { recursive: true, mode: 448 });
     }
     const payload = serializeStore3(store);
-    const tmpFile = `${resolvedDb}.${crypto10.randomBytes(6).toString("hex")}.tmp`;
-    fs6.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
-    fs6.renameSync(tmpFile, resolvedDb);
+    const tmpFile = `${resolvedDb}.${crypto15.randomBytes(6).toString("hex")}.tmp`;
+    fs9.writeFileSync(tmpFile, JSON.stringify(payload, null, 2), { mode: 384 });
+    fs9.renameSync(tmpFile, resolvedDb);
   } catch {
   }
 }
@@ -9794,11 +25248,11 @@ async function fileSaveDocumentBlob(storageKey, mimeType, buffer) {
   store.blobsByKey.set(storageKey, { mimeType, dataBase64, size: buffer.length });
   try {
     const dir = getTeamBlobDir();
-    if (!fs6.existsSync(dir)) fs6.mkdirSync(dir, { recursive: true, mode: 448 });
+    if (!fs9.existsSync(dir)) fs9.mkdirSync(dir, { recursive: true, mode: 448 });
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path6.resolve(dir, safeKey);
-    if (target.startsWith(dir + path6.sep)) {
-      fs6.writeFileSync(target, buffer, { mode: 384 });
+    const target = path17.resolve(dir, safeKey);
+    if (target.startsWith(dir + path17.sep)) {
+      fs9.writeFileSync(target, buffer, { mode: 384 });
     }
   } catch {
   }
@@ -9812,9 +25266,9 @@ function fileGetDocumentBlob(storageKey) {
   try {
     const dir = getTeamBlobDir();
     const safeKey = sanitizeFileName(storageKey, "blob.bin");
-    const target = path6.resolve(dir, safeKey);
-    if (target.startsWith(dir + path6.sep) && fs6.existsSync(target)) {
-      return { mimeType: "application/octet-stream", buffer: fs6.readFileSync(target) };
+    const target = path17.resolve(dir, safeKey);
+    if (target.startsWith(dir + path17.sep) && fs9.existsSync(target)) {
+      return { mimeType: "application/octet-stream", buffer: fs9.readFileSync(target) };
     }
   } catch {
   }
@@ -10109,8 +25563,8 @@ var init_teamDocsStore = __esm({
     init_teamUtils();
     KV_TEAM_KEY = "prism_ai:team_docs_db:v1";
     isVercel5 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path6.resolve(process.cwd(), ".data");
-    DB_FILE3 = path6.join(DATA_DIR5, "prism-team-db.json");
+    DATA_DIR5 = isVercel5 ? "/tmp/prism-ai-data" : path17.resolve(process.cwd(), ".data");
+    DB_FILE3 = path17.join(DATA_DIR5, "prism-team-db.json");
     globalRef5 = globalThis;
   }
 });
@@ -10719,8 +26173,8 @@ var init_teamRepository = __esm({
 });
 
 // server/teamService.ts
-import fs7 from "node:fs";
-import path7 from "node:path";
+import fs10 from "node:fs";
+import path18 from "node:path";
 function getTeamRepo() {
   if (!teamRepoPromise) {
     teamRepoPromise = Promise.resolve().then(() => (init_teamRepository(), teamRepository_exports));
@@ -11089,7 +26543,7 @@ async function syncVerifiedRepoDocsIfNeeded() {
   if (repoDocsSyncedOnce) return;
   repoDocsSyncedOnce = true;
   ensureTeamDirectoryStructure();
-  const repoRoot = path7.resolve(process.cwd());
+  const repoRoot = path18.resolve(process.cwd());
   const candidates = [
     {
       id: "imp_repo_team_partition",
@@ -11160,16 +26614,16 @@ async function syncVerifiedRepoDocsIfNeeded() {
     const existingIds = new Set(existingDocs.map((d) => d.id));
     for (const item of candidates) {
       if (existingIds.has(item.id)) continue;
-      const absPath = path7.resolve(repoRoot, item.relPath);
-      if (!absPath.startsWith(repoRoot + path7.sep) || !fs7.existsSync(absPath)) continue;
-      const rawContent = fs7.readFileSync(absPath, "utf8");
+      const absPath = path18.resolve(repoRoot, item.relPath);
+      if (!absPath.startsWith(repoRoot + path18.sep) || !fs10.existsSync(absPath)) continue;
+      const rawContent = fs10.readFileSync(absPath, "utf8");
       if (!rawContent.trim()) continue;
       await createTeamDocument({
         id: item.id,
         memberKey: item.memberKey,
         subfolder: item.subfolder,
         title: item.title,
-        fileName: path7.basename(item.relPath),
+        fileName: path18.basename(item.relPath),
         docType: "markdown",
         mimeType: "text/markdown; charset=utf-8",
         content: rawContent,
@@ -12602,9 +28056,9 @@ var init_teamRoutes = __esm({
 });
 
 // server/githubConnectionStore.ts
-import crypto11 from "node:crypto";
-import fs8 from "node:fs";
-import path8 from "node:path";
+import crypto16 from "node:crypto";
+import fs11 from "node:fs";
+import path19 from "node:path";
 function getStore4() {
   if (!globalRef6.__prismGitHubConnStore) {
     globalRef6.__prismGitHubConnStore = {
@@ -12624,20 +28078,20 @@ function getStore4() {
   return store;
 }
 function getDbFilePath(store) {
-  return path8.join(store.dataDir, "prism-github-connections.json");
+  return path19.join(store.dataDir, "prism-github-connections.json");
 }
 function getLocalKeyFilePath(store) {
-  return path8.join(store.dataDir, ".prism-github-enc.key");
+  return path19.join(store.dataDir, ".prism-github-enc.key");
 }
 function ensureDataDir(dir) {
-  if (!fs8.existsSync(dir)) {
-    fs8.mkdirSync(dir, { recursive: true, mode: 448 });
+  if (!fs11.existsSync(dir)) {
+    fs11.mkdirSync(dir, { recursive: true, mode: 448 });
   }
 }
 function getTokenEncryptionKey() {
   const configured = (process.env["AUTH_SECRET"] || "").trim();
   if (configured.length >= 16) {
-    return crypto11.createHash("sha256").update(`prism-github-token-enc-v1:${configured}`, "utf8").digest();
+    return crypto16.createHash("sha256").update(`prism-github-token-enc-v1:${configured}`, "utf8").digest();
   }
   const store = getStore4();
   if (store.fallbackKey) {
@@ -12647,27 +28101,27 @@ function getTokenEncryptionKey() {
     try {
       ensureDataDir(store.dataDir);
       const keyFile = getLocalKeyFilePath(store);
-      if (fs8.existsSync(keyFile)) {
-        const hex = fs8.readFileSync(keyFile, "utf8").trim();
+      if (fs11.existsSync(keyFile)) {
+        const hex = fs11.readFileSync(keyFile, "utf8").trim();
         if (/^[a-f0-9]{64}$/i.test(hex)) {
           store.fallbackKey = Buffer.from(hex, "hex");
           return store.fallbackKey;
         }
       }
-      const generated = crypto11.randomBytes(32);
-      fs8.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
+      const generated = crypto16.randomBytes(32);
+      fs11.writeFileSync(keyFile, generated.toString("hex"), { encoding: "utf8", mode: 384 });
       store.fallbackKey = generated;
       return generated;
     } catch {
     }
   }
-  store.fallbackKey = crypto11.randomBytes(32);
+  store.fallbackKey = crypto16.randomBytes(32);
   return store.fallbackKey;
 }
 function encryptSecretToken(plaintext) {
   const key = getTokenEncryptionKey();
-  const iv = crypto11.randomBytes(12);
-  const cipher = crypto11.createCipheriv("aes-256-gcm", key, iv);
+  const iv = crypto16.randomBytes(12);
+  const cipher = crypto16.createCipheriv("aes-256-gcm", key, iv);
   const ciphertext = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const authTag = cipher.getAuthTag();
   return `ght1.${iv.toString("base64url")}.${authTag.toString("base64url")}.${ciphertext.toString("base64url")}`;
@@ -12681,7 +28135,7 @@ function decryptSecretToken(encrypted) {
     const iv = Buffer.from(parts[1], "base64url");
     const authTag = Buffer.from(parts[2], "base64url");
     const ciphertext = Buffer.from(parts[3], "base64url");
-    const decipher = crypto11.createDecipheriv("aes-256-gcm", key, iv);
+    const decipher = crypto16.createDecipheriv("aes-256-gcm", key, iv);
     decipher.setAuthTag(authTag);
     return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
   } catch {
@@ -12689,12 +28143,12 @@ function decryptSecretToken(encrypted) {
   }
 }
 function sha256Hex2(value) {
-  return crypto11.createHash("sha256").update(value, "utf8").digest("hex");
+  return crypto16.createHash("sha256").update(value, "utf8").digest("hex");
 }
 function constantTimeEqualHex2(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   try {
-    return crypto11.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+    return crypto16.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
   } catch {
     return false;
   }
@@ -12731,8 +28185,8 @@ function hydrateStore4(store, parsed) {
 function loadFromDisk4(store) {
   try {
     const dbFile = getDbFilePath(store);
-    if (!fs8.existsSync(dbFile)) return;
-    const raw = fs8.readFileSync(dbFile, "utf8");
+    if (!fs11.existsSync(dbFile)) return;
+    const raw = fs11.readFileSync(dbFile, "utf8");
     if (!raw.trim()) return;
     const parsed = JSON.parse(raw);
     hydrateStore4(store, parsed);
@@ -12742,7 +28196,7 @@ function loadFromDisk4(store) {
 function persistToDisk4(store) {
   try {
     ensureDataDir(store.dataDir);
-    fs8.writeFileSync(getDbFilePath(store), JSON.stringify(serializeStore4(store), null, 2), {
+    fs11.writeFileSync(getDbFilePath(store), JSON.stringify(serializeStore4(store), null, 2), {
       encoding: "utf8",
       mode: 384
     });
@@ -12789,7 +28243,7 @@ async function flushStore2(store) {
 async function saveUserGitHubConnection(params) {
   const store = getStore4();
   await kvSyncFromRemote(store);
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
   const existing = store.connectionsByUserId.get(params.userId);
   const record = {
     userId: params.userId,
@@ -12798,8 +28252,8 @@ async function saveUserGitHubConnection(params) {
     tokenExpiresAt: params.tokenExpiresAt || null,
     scopes: Array.from(new Set(params.scopes.map((s) => s.trim()).filter(Boolean))),
     account: params.account,
-    connectedAt: existing?.connectedAt || nowIso,
-    lastVerifiedAt: nowIso
+    connectedAt: existing?.connectedAt || nowIso2,
+    lastVerifiedAt: nowIso2
   };
   store.connectionsByUserId.set(params.userId, record);
   await flushStore2(store);
@@ -12871,8 +28325,8 @@ function createGitHubConnectState(prismUserId, redirectUri) {
     if (!oldest) break;
     store.consumedJtis.delete(oldest);
   }
-  const jti = crypto11.randomBytes(16).toString("hex");
-  const nonce = crypto11.randomBytes(32).toString("hex");
+  const jti = crypto16.randomBytes(16).toString("hex");
+  const nonce = crypto16.randomBytes(32).toString("hex");
   const nonceHash = sha256Hex2(nonce);
   const payload = {
     v: 1,
@@ -13088,7 +28542,7 @@ var init_githubConnectionStore = __esm({
   "server/githubConnectionStore.ts"() {
     init_authStore();
     isVercel6 = process.env["VERCEL"] === "1" || Boolean(process.env["VERCEL_ENV"]);
-    DEFAULT_DATA_DIR = isVercel6 ? "/tmp/prism-ai-data" : path8.resolve(process.cwd(), ".data");
+    DEFAULT_DATA_DIR = isVercel6 ? "/tmp/prism-ai-data" : path19.resolve(process.cwd(), ".data");
     STATE_TTL_MS2 = 10 * 60 * 1e3;
     MAX_PENDING_STATES2 = 500;
     MAX_CONSUMED_JTIS = 2e3;
@@ -13099,7 +28553,7 @@ var init_githubConnectionStore = __esm({
 });
 
 // server/githubService.ts
-import crypto12 from "node:crypto";
+import crypto17 from "node:crypto";
 function detectCodeLanguage(filePath) {
   const lower = filePath.toLowerCase();
   if (lower.endsWith(".tsx")) return "tsx";
@@ -13232,7 +28686,7 @@ function sanitizeAndClassifyRepoPath(rawPath, sizeBytes) {
   }
   const dotIdx = base.lastIndexOf(".");
   const ext = dotIdx >= 0 ? base.slice(dotIdx) : "";
-  if (ext && BINARY_EXTENSIONS.has(ext)) {
+  if (ext && BINARY_EXTENSIONS2.has(ext)) {
     return {
       allowed: false,
       normalizedPath: normalized,
@@ -13464,7 +28918,7 @@ function createGitHubAppJwt(appId, privateKeyPem, nowSec) {
     "utf8"
   ).toString("base64url");
   const signingInput = `${header}.${payload}`;
-  const signer = crypto12.createSign("RSA-SHA256");
+  const signer = crypto17.createSign("RSA-SHA256");
   signer.update(signingInput);
   signer.end();
   const signature = signer.sign(privateKeyPem).toString("base64url");
@@ -14226,7 +29680,7 @@ async function streamImportGitHubRepository(params) {
         continue;
       }
       totalImportedBytes += contentBytes;
-      const sha256 = crypto12.createHash("sha256").update(decoded.content, "utf8").digest("hex");
+      const sha256 = crypto17.createHash("sha256").update(decoded.content, "utf8").digest("hex");
       const fileName = target.path.split("/").pop() || target.path;
       importedFiles.push({
         path: target.path,
@@ -14275,7 +29729,7 @@ async function streamImportGitHubRepository(params) {
   if (fileErrors.length > 0) {
     importWarnings.push(`${fileErrors.length} file(s) failed to download.`);
   }
-  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  const nowIso2 = (/* @__PURE__ */ new Date()).toISOString();
   const metadata = {
     owner: repoItem.ownerLogin || owner,
     repo: repoItem.name || repo,
@@ -14284,7 +29738,7 @@ async function streamImportGitHubRepository(params) {
     defaultBranch: repoItem.defaultBranch,
     importedCommitSha: commitSha,
     lastSyncedCommitSha: commitSha,
-    importedAt: nowIso,
+    importedAt: nowIso2,
     visibility: repoItem.visibility,
     privateRepo: repoItem.private,
     sourceUrl: `${repoItem.htmlUrl}/tree/${encodeURIComponent(branch)}`,
@@ -14459,7 +29913,7 @@ async function checkGitHubSyncStatus(params) {
     truncatedCompare
   };
 }
-var GITHUB_API_BASE, MAX_SINGLE_FILE_BYTES, MAX_IMPORT_FILES, MAX_IMPORT_TOTAL_BYTES, MAX_TREE_SUBTREE_CALLS, MAX_SYNC_DIFF_CONTENT_FILES, BLOB_DOWNLOAD_CONCURRENCY, GitHubServiceError, EXCLUDED_DIRS, BINARY_EXTENSIONS, EXCLUDED_LOCK_OR_MIN_FILES, installationTokenCache;
+var GITHUB_API_BASE, MAX_SINGLE_FILE_BYTES, MAX_IMPORT_FILES, MAX_IMPORT_TOTAL_BYTES, MAX_TREE_SUBTREE_CALLS, MAX_SYNC_DIFF_CONTENT_FILES, BLOB_DOWNLOAD_CONCURRENCY, GitHubServiceError, EXCLUDED_DIRS, BINARY_EXTENSIONS2, EXCLUDED_LOCK_OR_MIN_FILES, installationTokenCache;
 var init_githubService = __esm({
   "server/githubService.ts"() {
     init_githubConnectionStore();
@@ -14498,7 +29952,7 @@ var init_githubService = __esm({
       ".turbo",
       ".parcel-cache"
     ]);
-    BINARY_EXTENSIONS = /* @__PURE__ */ new Set([
+    BINARY_EXTENSIONS2 = /* @__PURE__ */ new Set([
       ".png",
       ".jpg",
       ".jpeg",
@@ -14580,10 +30034,10 @@ __export(workspaceRepository_exports, {
   sqlUpdateUserPreferences: () => sqlUpdateUserPreferences,
   syncSqlUser: () => syncSqlUser
 });
-import crypto13 from "node:crypto";
+import crypto18 from "node:crypto";
 import { and as and2, asc, desc as desc2, eq as eq3, gte as gte2, inArray } from "drizzle-orm";
 function makeId(prefix) {
-  return `${prefix}_${crypto13.randomBytes(8).toString("hex")}`;
+  return `${prefix}_${crypto18.randomBytes(8).toString("hex")}`;
 }
 function toIso2(date) {
   if (date instanceof Date) return date.toISOString();
@@ -14913,8 +30367,8 @@ async function sqlAppendConversationExchange(input) {
       });
     }
     const tsPrefix = Date.now().toString(36);
-    const userMsgId = `msg_${tsPrefix}_1_${crypto13.randomBytes(4).toString("hex")}`;
-    const assistantMsgId = `msg_${tsPrefix}_2_${crypto13.randomBytes(4).toString("hex")}`;
+    const userMsgId = `msg_${tsPrefix}_1_${crypto18.randomBytes(4).toString("hex")}`;
+    const assistantMsgId = `msg_${tsPrefix}_2_${crypto18.randomBytes(4).toString("hex")}`;
     const [insertedUser, insertedAssistant] = await db.insert(messages).values([
       {
         id: userMsgId,
@@ -16476,6 +31930,358 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
     const files = parseUnifiedDiffToFiles(diffText);
     res.json({ ok: true, files });
   });
+  app.post("/api/code/intelligence", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_intel:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many repository intelligence requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to inspect." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const intelligence = analyzeWorkspaceFiles(files, { rootLabel });
+    res.json({ ok: true, intelligence });
+  });
+  app.post("/api/code/security/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_security:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many security analysis requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to analyze." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const result = await analyzeSecurity({
+      files,
+      rootLabel,
+      signal: abortController.signal
+    });
+    res.json({ ok: true, security: result.security, intelligenceMetrics: result.intelligence.metrics });
+  });
+  app.post("/api/code/performance/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_perf:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many performance analysis requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to analyze." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const result = await analyzePerformance({
+      files,
+      rootLabel,
+      signal: abortController.signal
+    });
+    res.json({
+      ok: true,
+      performance: result.performance,
+      intelligenceMetrics: result.intelligence.metrics
+    });
+  });
+  app.post("/api/code/quality/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_quality:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many code quality analysis requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to analyze." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const result = await analyzeCodeQuality({
+      files,
+      rootLabel,
+      signal: abortController.signal
+    });
+    res.json({
+      ok: true,
+      quality: result.quality,
+      intelligenceMetrics: result.intelligence.metrics
+    });
+  });
+  app.post("/api/code/dependency/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_dependency:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many dependency analysis requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to analyze." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const allowNetworkAdvisoryLookup = typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : true;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const result = await analyzeDependencies({
+      files,
+      rootLabel,
+      allowNetworkAdvisoryLookup,
+      signal: abortController.signal
+    });
+    res.json({
+      ok: true,
+      dependency: result.dependency,
+      intelligenceMetrics: result.intelligence.metrics
+    });
+  });
+  app.post("/api/code/coordinator/analyze", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_coord:${user.id}`, 40, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many coordinated analysis requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to analyze." });
+      return;
+    }
+    const rootLabel = typeof req.body?.rootLabel === "string" && req.body.rootLabel.trim() ? req.body.rootLabel.trim().slice(0, 120) : "workspace";
+    const allowNetworkAdvisoryLookup = typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : true;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const result = await analyzeWithDeterministicCoordinator({
+      files,
+      rootLabel,
+      dependencyOptions: { allowNetworkAdvisoryLookup },
+      signal: abortController.signal
+    });
+    res.json({
+      ok: true,
+      coordinator: result.coordinator,
+      securityMetrics: result.security?.metrics ?? null,
+      performanceMetrics: result.performance?.metrics ?? null,
+      qualityMetrics: result.quality?.metrics ?? null,
+      dependencyMetrics: result.dependency?.metrics ?? null
+    });
+  });
+  app.post("/api/code/coordinator/analyze/stream", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    await syncWorkspaceFromRemote();
+    if (!checkRateLimit(`code_scan:${user.id}`, 40, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many code review scans. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Import or open at least one code file before running review." });
+      return;
+    }
+    const sourceLabel = typeof req.body?.sourceLabel === "string" && req.body.sourceLabel.trim() ? req.body.sourceLabel.trim().slice(0, 120) : "Active Workspace";
+    const allowNetworkAdvisoryLookup = typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : true;
+    res.status(200);
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    res.flushHeaders?.();
+    const abortController = new AbortController();
+    let streamClosed = false;
+    res.on("close", () => {
+      streamClosed = true;
+      if (!res.writableEnded) abortController.abort();
+    });
+    const writeSse = (payload) => {
+      if (streamClosed || res.writableEnded) return;
+      res.write(`data: ${JSON.stringify(payload)}
+
+`);
+    };
+    const scanId = `det-scan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    writeSse({ type: "started", scanId, filesCount: files.length, sourceLabel });
+    for (const stageAgent of ["security", "performance", "quality", "dependencies"]) {
+      writeSse({ type: "agent_stage", agent: stageAgent, phase: "started" });
+    }
+    try {
+      const result = await analyzeWithDeterministicCoordinator({
+        files,
+        rootLabel: sourceLabel,
+        dependencyOptions: { allowNetworkAdvisoryLookup },
+        signal: abortController.signal
+      });
+      const coord = result.coordinator;
+      const legacyFindings = toLegacyCodeFindings(coord.findings);
+      const mapAgentKey = (id) => id === "dependency" ? "dependencies" : id;
+      for (const st of coord.agentStatuses) {
+        const uiAgent = mapAgentKey(st.agentId);
+        writeSse({
+          type: "agent_stage",
+          agent: uiAgent,
+          phase: "completed",
+          status: st.status === "failed" ? "failed" : st.status === "partial" ? "partial" : "completed",
+          durationMs: st.durationMs,
+          findingsCount: st.findingsCount,
+          provider: "prism-deterministic",
+          model: st.engineVersion,
+          ...st.error ? { error: st.error } : {}
+        });
+        const agentFindings = legacyFindings.filter((f) => f.agent === uiAgent);
+        if (agentFindings.length > 0) {
+          writeSse({ type: "findings_batch", agent: uiAgent, findings: agentFindings });
+        }
+      }
+      writeSse({ type: "agent_stage", agent: "coordinator", phase: "started" });
+      const summaryCounts = {
+        critical: 0,
+        high: 0,
+        medium: 0,
+        low: 0
+      };
+      const byAgent = { security: 0, performance: 0, quality: 0, dependencies: 0 };
+      for (const f of legacyFindings) {
+        summaryCounts[f.severity] += 1;
+        byAgent[f.agent] += 1;
+      }
+      const depAdvisories = (result.dependency?.findings ?? []).filter((f) => f.category === "vulnerability" || f.ruleId === "DEP-VULN-001" || f.ruleId === "DEP-TRANSITIVE-001").map((f) => ({
+        packageName: f.packageName,
+        ecosystem: f.ecosystem,
+        currentVersion: f.resolvedVersion || f.declaredVersion || "unknown",
+        filePath: f.manifestPath || f.lockfilePath || "workspace",
+        vulnerabilityId: f.advisoryId || f.ruleId,
+        summary: f.title,
+        severity: f.severity === "informational" ? "low" : f.severity,
+        ...f.fixedVersion ? { fixedVersion: f.fixedVersion } : {}
+      }));
+      const depStatus = result.dependency?.advisoryStatus === "unavailable" ? "unavailable" : "checked";
+      const report = {
+        scanId,
+        analyzedAt: (/* @__PURE__ */ new Date()).toISOString(),
+        durationMs: coord.metrics.durationMs,
+        sourceLabel,
+        filesScanned: files.length,
+        changedFilesPrioritized: files.filter((f) => f.changed).length,
+        cacheHits: 0,
+        duplicatesRemoved: coord.metrics.deduplicatedCount,
+        coordinatorNote: coord.summary,
+        summaryCounts,
+        byAgent,
+        findings: legacyFindings,
+        dependencyAdvisories: depAdvisories,
+        aiSummary: coord.summary,
+        aiPriorities: coord.priorities.map(
+          (a) => `${a.severity.toUpperCase()} \xB7 ${a.title} (${a.filePath || "workspace"}:${a.startLine ?? 1})`
+        ),
+        dependencyCheckStatus: depStatus,
+        agentStatuses: coord.agentStatuses.map((s) => ({
+          agent: mapAgentKey(s.agentId),
+          status: s.status === "failed" ? "failed" : s.status === "partial" ? "partial" : "completed",
+          durationMs: s.durationMs,
+          findingsCount: s.findingsCount,
+          provider: "prism-deterministic",
+          model: s.engineVersion
+        })),
+        coordinatorStatus: {
+          agent: "coordinator",
+          status: "completed",
+          durationMs: coord.metrics.durationMs,
+          findingsCount: legacyFindings.length,
+          provider: "prism-deterministic",
+          model: coord.engineVersion
+        },
+        overallSeverity: coord.overallSeverity === "informational" ? "low" : coord.overallSeverity,
+        overallConfidence: coord.overallConfidence,
+        aiAnalysisAvailable: false,
+        aiNotice: "Self-developed deterministic multi-agent analysis completed (externalLlmUsed: false).",
+        dismissedFindingsCount: coord.metrics.rejectedUnverifiedCount,
+        externalLlmUsed: false,
+        deterministicSummary: {
+          engineVersion: coord.engineVersion,
+          externalLlmUsed: false,
+          overallHealthScore: coord.scores.overallHealthScore,
+          securityScore: coord.scores.securityScore,
+          performanceScore: coord.scores.performanceScore,
+          qualityScore: coord.scores.qualityScore,
+          dependencyScore: coord.scores.dependencyScore,
+          deduplicatedCount: coord.metrics.deduplicatedCount,
+          rejectedCount: coord.metrics.rejectedUnverifiedCount,
+          hotspots: coord.hotspots.slice(0, 8)
+        }
+      };
+      writeSse({
+        type: "agent_stage",
+        agent: "coordinator",
+        phase: "completed",
+        status: "completed",
+        durationMs: coord.metrics.durationMs,
+        findingsCount: legacyFindings.length,
+        provider: "prism-deterministic",
+        model: coord.engineVersion
+      });
+      await saveUserCodeReview(user.id, {
+        scanId: report.scanId,
+        sourceLabel: report.sourceLabel,
+        analyzedAt: report.analyzedAt,
+        durationMs: report.durationMs,
+        filesScanned: report.filesScanned,
+        summaryCounts: report.summaryCounts,
+        aiSummary: report.aiSummary
+      });
+      writeSse({ type: "complete", report });
+      if (!streamClosed && !res.writableEnded) {
+        res.end();
+      }
+    } catch (err) {
+      if (abortController.signal.aborted || streamClosed) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Deterministic coordinator stream error:", err);
+      writeSse({
+        type: "error",
+        error: err instanceof Error ? err.message : "Unable to complete deterministic code review scan."
+      });
+      if (!streamClosed && !res.writableEnded) res.end();
+    }
+  });
   app.post("/api/code/analyze", requireSameOrigin, requireAuth, async (req, res) => {
     const user = res.locals["user"];
     await syncWorkspaceFromRemote();
@@ -16699,6 +32505,239 @@ ${codeContext}` : "You are PRISM AI inside an integrated software engineering st
       console.error("Code repair verification error:", err);
       res.status(500).json({ error: "Unable to verify code repair right now." });
     }
+  });
+  app.post("/api/code/repair/deterministic/plan", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_det_repair_plan:${user.id}`, 80, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many deterministic repair plan requests. Please pause a moment." });
+      return;
+    }
+    const rawFiles = Array.isArray(req.body?.files) ? req.body.files : [];
+    const files = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (files.length === 0) {
+      res.status(400).json({ error: "Supply at least one workspace file to plan repairs." });
+      return;
+    }
+    const workspaceId = typeof req.body?.workspaceId === "string" && req.body.workspaceId.trim() ? req.body.workspaceId.trim().slice(0, 120) : void 0;
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    let coordinatorReport = req.body?.coordinatorReport;
+    if (!coordinatorReport || coordinatorReport.agentId !== "coordinator") {
+      const coordOut = await analyzeWithDeterministicCoordinator({
+        files,
+        rootLabel: workspaceId || "workspace",
+        dependencyOptions: {
+          allowNetworkAdvisoryLookup: typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : false
+        },
+        signal: abortController.signal
+      });
+      coordinatorReport = coordOut.coordinator;
+    }
+    const planBatch = createDeterministicRepairPlan({
+      coordinatorReport,
+      files,
+      workspaceId,
+      signal: abortController.signal
+    });
+    const fixSuggestions = toLegacyCodeFixSuggestions(planBatch, files);
+    res.json({
+      ok: true,
+      externalLlmUsed: false,
+      planBatch,
+      coordinatorReport,
+      fixSuggestions
+    });
+  });
+  app.post("/api/code/repair/deterministic/apply", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_det_repair_apply:${user.id}`, 80, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many deterministic repair apply requests. Please pause a moment." });
+      return;
+    }
+    const workspaceId = typeof req.body?.workspaceId === "string" ? req.body.workspaceId.trim() : "";
+    const planBatch = req.body?.planBatch;
+    const approvedRepairIds = Array.isArray(req.body?.approvedRepairIds) ? req.body.approvedRepairIds.filter((x) => typeof x === "string") : [];
+    const explicitApproval = req.body?.explicitApproval === true;
+    const rawFiles = Array.isArray(req.body?.originalFiles) ? req.body.originalFiles : [];
+    const originalFiles = rawFiles.filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    if (!workspaceId || !planBatch || !Array.isArray(planBatch.plans) || originalFiles.length === 0) {
+      res.status(400).json({ error: "workspaceId, planBatch, and originalFiles are required." });
+      return;
+    }
+    if (!explicitApproval || approvedRepairIds.length === 0) {
+      res.status(400).json({
+        error: "Explicit human approval (explicitApproval: true and approvedRepairIds) is required."
+      });
+      return;
+    }
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    const applied = applyDeterministicRepairPlan({
+      workspaceId,
+      ownerUserId: user.id,
+      planBatch,
+      approvedRepairIds,
+      explicitApproval,
+      originalFiles,
+      signal: abortController.signal
+    });
+    res.json({ ok: applied.status !== "blocked", ...applied });
+  });
+  app.post("/api/code/repair/deterministic/revert", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_det_repair_revert:${user.id}`, 80, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many revert requests. Please pause a moment." });
+      return;
+    }
+    const workspaceId = typeof req.body?.workspaceId === "string" ? req.body.workspaceId.trim() : "";
+    const repairId = typeof req.body?.repairId === "string" ? req.body.repairId.trim() : "";
+    const currentFileContent = typeof req.body?.currentFileContent === "string" ? req.body.currentFileContent : void 0;
+    if (!workspaceId || !repairId) {
+      res.status(400).json({ error: "workspaceId and repairId are required to revert a repair." });
+      return;
+    }
+    const out = revertDeterministicRepair({
+      ownerUserId: user.id,
+      workspaceId,
+      repairId,
+      currentFileContent
+    });
+    if (!out.ok) {
+      const codeStatus = out.code === "NOT_FOUND" ? 404 : 409;
+      res.status(codeStatus).json({ ok: false, error: out.error, code: out.code });
+      return;
+    }
+    res.json({
+      ok: true,
+      filePath: out.filePath,
+      restoredContent: out.restoredContent,
+      restoredHash: out.restoredHash,
+      workspace: out.workspace
+    });
+  });
+  app.get("/api/code/repair/deterministic/status", requireAuth, (req, res) => {
+    const user = res.locals["user"];
+    const workspaceId = typeof req.query?.workspaceId === "string" ? req.query.workspaceId.trim() : "";
+    if (!workspaceId) {
+      res.status(400).json({ error: "workspaceId query parameter is required." });
+      return;
+    }
+    const workspace = getRepairWorkspaceStatus(user.id, workspaceId);
+    if (!workspace) {
+      res.status(404).json({ ok: false, error: "Deterministic repair workspace not found." });
+      return;
+    }
+    res.json({ ok: true, workspace });
+  });
+  app.post("/api/code/verification/deterministic/run", requireSameOrigin, requireAuth, async (req, res) => {
+    const user = res.locals["user"];
+    if (!checkRateLimit(`code_det_verify:${user.id}`, 60, 5 * 60 * 1e3)) {
+      res.status(429).json({ error: "Too many independent verification requests. Please pause a moment." });
+      return;
+    }
+    const filterValidFiles = (rawList) => (Array.isArray(rawList) ? rawList : []).filter(
+      (f) => typeof f === "object" && f !== null && typeof f["path"] === "string" && typeof f["content"] === "string"
+    ).slice(0, 500);
+    const originalFiles = filterValidFiles(req.body?.originalFiles);
+    const repairedFiles = filterValidFiles(req.body?.repairedFiles);
+    const repairPlanBatch = req.body?.repairPlanBatch;
+    const repairResults = Array.isArray(req.body?.repairResults) ? req.body.repairResults : [];
+    const approvedRepairIds = Array.isArray(req.body?.approvedRepairIds) ? req.body.approvedRepairIds.filter((x) => typeof x === "string") : [];
+    if (!repairPlanBatch || originalFiles.length === 0 || repairedFiles.length === 0) {
+      res.status(400).json({
+        error: "originalFiles, repairedFiles, and repairPlanBatch are required for independent verification."
+      });
+      return;
+    }
+    const requestedOwner = typeof req.body?.ownerUserId === "string" ? req.body.ownerUserId.trim() : user.id;
+    const originalWorkspaceId = typeof req.body?.originalWorkspaceId === "string" && req.body.originalWorkspaceId.trim() ? req.body.originalWorkspaceId.trim().slice(0, 120) : "original";
+    const repairedWorkspaceId = typeof req.body?.repairedWorkspaceId === "string" && req.body.repairedWorkspaceId.trim() ? req.body.repairedWorkspaceId.trim().slice(0, 120) : "repaired";
+    const abortController = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) abortController.abort();
+    });
+    try {
+      const report = await verifyRepairsIndependently({
+        originalWorkspaceId,
+        repairedWorkspaceId,
+        ownerUserId: requestedOwner,
+        requestOwnerUserId: user.id,
+        repairPlanBatch,
+        repairResults,
+        approvedRepairIds,
+        originalFiles,
+        repairedFiles,
+        executeTests: Boolean(req.body?.executeTests),
+        isolatedTestFiles: Array.isArray(req.body?.isolatedTestFiles) ? req.body.isolatedTestFiles.filter((x) => typeof x === "string") : [],
+        requestedTestCommand: typeof req.body?.requestedTestCommand === "string" ? req.body.requestedTestCommand : void 0,
+        dependencyOptions: {
+          allowNetworkAdvisoryLookup: typeof req.body?.allowNetworkAdvisoryLookup === "boolean" ? req.body.allowNetworkAdvisoryLookup : false
+        },
+        signal: abortController.signal
+      });
+      if (report.overallVerdict === "blocked" && !report.patchIntegrity.ownershipValid) {
+        res.status(403).json({ ok: false, error: "Cross-user workspace verification denied.", report });
+        return;
+      }
+      res.json({ ok: true, externalLlmUsed: false, report });
+    } catch (err) {
+      if (abortController.signal.aborted) {
+        if (!res.writableEnded) res.end();
+        return;
+      }
+      console.error("Independent verification error:", err);
+      res.status(500).json({ error: "Unable to run independent verification right now." });
+    }
+  });
+  app.get("/api/code/verification/deterministic/:verificationId", requireAuth, (req, res) => {
+    const user = res.locals["user"];
+    const verificationId = String(req.params["verificationId"] || "").trim();
+    if (!verificationId) {
+      res.status(400).json({ error: "verificationId parameter is required." });
+      return;
+    }
+    const report = getStoredVerificationReport(user.id, verificationId);
+    if (!report) {
+      res.status(404).json({ ok: false, error: "Verification report not found for active user." });
+      return;
+    }
+    res.json({ ok: true, report });
+  });
+  app.get("/api/code/verification/deterministic/:verificationId/status", requireAuth, (req, res) => {
+    const user = res.locals["user"];
+    const verificationId = String(req.params["verificationId"] || "").trim();
+    if (!verificationId) {
+      res.status(400).json({ error: "verificationId parameter is required." });
+      return;
+    }
+    const report = getStoredVerificationReport(user.id, verificationId);
+    if (!report) {
+      res.status(404).json({ ok: false, error: "Verification status not found for active user." });
+      return;
+    }
+    res.json({
+      ok: true,
+      verificationId: report.verificationId,
+      status: report.status,
+      overallVerdict: report.overallVerdict,
+      readOnlyVerified: report.readOnlyVerified,
+      verifiedRepairs: report.verifiedRepairs,
+      partiallyVerifiedRepairs: report.partiallyVerifiedRepairs,
+      failedRepairs: report.failedRepairs,
+      inconclusiveRepairs: report.inconclusiveRepairs,
+      regressionsDetected: report.regressionsDetected,
+      findingsResolved: report.findingsResolved,
+      findingsRemaining: report.findingsRemaining,
+      externalLlmUsed: false
+    });
   });
   app.get("/api/code/reviews", requireAuth, async (_req, res) => {
     const user = res.locals["user"];
@@ -17743,6 +33782,14 @@ var init_createAuthApp = __esm({
     init_aiProviderRegistry();
     init_workspaceStore();
     init_aiProviders();
+    init_intelligence();
+    init_security();
+    init_performance();
+    init_quality();
+    init_dependency();
+    init_coordinator();
+    init_repair();
+    init_verification();
     init_codeAnalysisEngine();
     init_firebase_admin();
     init_auth();

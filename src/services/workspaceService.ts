@@ -31,6 +31,7 @@ import type {
   GroqModelId,
   GroqSettingsPublic,
   GroqTestResult,
+  IndependentVerificationReportUi,
   ManagedAiProviderId,
   ManagedProviderPublic,
   ManagedProviderTestResult,
@@ -389,6 +390,7 @@ export async function runCodeAnalysis(
     files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
     sourceLabel?: string;
     includeAiSummary?: boolean;
+    allowNetworkAdvisoryLookup?: boolean;
   },
   signal?: AbortSignal,
 ): Promise<CodeReviewReport> {
@@ -405,11 +407,42 @@ export async function runCodeAnalysis(
   return data.report;
 }
 
+export async function streamDeterministicCoordinatorAnalysis(
+  payload: {
+    files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
+    sourceLabel?: string;
+    allowNetworkAdvisoryLookup?: boolean;
+  },
+  options?: {
+    signal?: AbortSignal;
+    onEvent?: (event: CodeAnalyzeStreamEvent) => void;
+  },
+): Promise<CodeReviewReport> {
+  return executeCodeAnalysisSse('/api/code/coordinator/analyze/stream', payload, options);
+}
+
 export async function streamCodeAnalysis(
   payload: {
     files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
     sourceLabel?: string;
     includeAiSummary?: boolean;
+    allowNetworkAdvisoryLookup?: boolean;
+  },
+  options?: {
+    signal?: AbortSignal;
+    onEvent?: (event: CodeAnalyzeStreamEvent) => void;
+  },
+): Promise<CodeReviewReport> {
+  return executeCodeAnalysisSse('/api/code/analyze/stream', payload, options);
+}
+
+async function executeCodeAnalysisSse(
+  endpoint: string,
+  payload: {
+    files: Array<{ path: string; content: string; changed?: boolean; changedLines?: number[] }>;
+    sourceLabel?: string;
+    includeAiSummary?: boolean;
+    allowNetworkAdvisoryLookup?: boolean;
   },
   options?: {
     signal?: AbortSignal;
@@ -440,7 +473,7 @@ export async function streamCodeAnalysis(
       headers['Authorization'] = authHeader;
     }
 
-    const resp = await fetch(apiUrl('/api/code/analyze/stream'), {
+    const resp = await fetch(apiUrl(endpoint), {
       method: 'POST',
       credentials: 'include',
       signal: controller.signal,
@@ -510,6 +543,9 @@ export async function streamCodeAnalysis(
       return finalReport;
     }
 
+    if (endpoint.includes('/coordinator/analyze')) {
+      throw new WorkspaceApiError('Deterministic coordinator stream ended without a final report.', 502);
+    }
     return await runCodeAnalysis(payload, callerSignal);
   } catch (err) {
     if (timedOut) {
@@ -589,6 +625,148 @@ export async function verifyCodeRepair(
     body: JSON.stringify(payload),
   });
   return data.verification;
+}
+
+export async function planDeterministicRepairs(
+  payload: {
+    files: Array<{ path: string; content: string; language?: string }>;
+    workspaceId?: string;
+    allowNetworkAdvisoryLookup?: boolean;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  ok: boolean;
+  externalLlmUsed: boolean;
+  planBatch: {
+    workspaceId: string;
+    plans: Array<{ repairId: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
+    candidates?: Array<{
+      findingId: string;
+      filePath: string | null;
+      startLine: number | null;
+      eligibility: string;
+      eligibilityExplanation: string;
+      strategyId: string | null;
+    }>;
+    conflicts: Array<{
+      conflictId: string;
+      filePath: string;
+      conflictingFindingIds: string[];
+      overlapStartLine: number;
+      overlapEndLine: number;
+    }>;
+    summary: {
+      totalFindings: number;
+      eligibleCount: number;
+      plannedCount: number;
+      conflictCount: number;
+      manualReviewCount: number;
+      unsupportedCount: number;
+    };
+  };
+  fixSuggestions: CodeFixSuggestion[];
+}> {
+  return requestWorkspaceApi('/api/code/repair/deterministic/plan', {
+    method: 'POST',
+    timeoutMs: 35_000,
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function applyDeterministicRepairs(
+  payload: {
+    workspaceId: string;
+    planBatch: unknown;
+    approvedRepairIds: string[];
+    explicitApproval: boolean;
+    originalFiles: Array<{ path: string; content: string; language?: string }>;
+  },
+  signal?: AbortSignal,
+): Promise<{
+  ok: boolean;
+  status: string;
+  repairedFiles: Record<string, { path: string; content: string; sha256: string }>;
+  results?: unknown[];
+  executionLog: Array<{ timestamp: string; repairId: string; filePath: string; action: string; detail: string }>;
+}> {
+  return requestWorkspaceApi('/api/code/repair/deterministic/apply', {
+    method: 'POST',
+    timeoutMs: 30_000,
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function revertDeterministicRepairApi(payload: {
+  workspaceId: string;
+  repairId: string;
+  currentFileContent?: string;
+}): Promise<{ ok: boolean; filePath: string; restoredContent: string; restoredHash: string }> {
+  return requestWorkspaceApi('/api/code/repair/deterministic/revert', {
+    method: 'POST',
+    timeoutMs: 20_000,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchDeterministicRepairStatus(workspaceId: string): Promise<{
+  ok: boolean;
+  workspace: unknown;
+}> {
+  return requestWorkspaceApi(
+    `/api/code/repair/deterministic/status?workspaceId=${encodeURIComponent(workspaceId)}`,
+  );
+}
+
+export async function runDeterministicVerification(
+  payload: {
+    originalWorkspaceId: string;
+    repairedWorkspaceId: string;
+    repairPlanBatch: unknown;
+    repairResults: unknown[];
+    approvedRepairIds: string[];
+    originalFiles: Array<{ path: string; content: string; language?: string }>;
+    repairedFiles: Array<{ path: string; content: string; language?: string }>;
+    executeTests?: boolean;
+    isolatedTestFiles?: string[];
+  },
+  signal?: AbortSignal,
+): Promise<{
+  ok: boolean;
+  externalLlmUsed: false;
+  report: IndependentVerificationReportUi;
+}> {
+  return requestWorkspaceApi('/api/code/verification/deterministic/run', {
+    method: 'POST',
+    timeoutMs: 45_000,
+    signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function fetchDeterministicVerificationReport(verificationId: string): Promise<{
+  ok: boolean;
+  report: unknown;
+}> {
+  return requestWorkspaceApi(
+    `/api/code/verification/deterministic/${encodeURIComponent(verificationId)}`,
+  );
+}
+
+export async function fetchDeterministicVerificationStatus(verificationId: string): Promise<{
+  ok: boolean;
+  status: string;
+  overallVerdict: string;
+  readOnlyVerified: boolean;
+}> {
+  return requestWorkspaceApi(
+    `/api/code/verification/deterministic/${encodeURIComponent(verificationId)}/status`,
+  );
 }
 
 export async function fetchCodeReviews(): Promise<CodeReviewHistoryEntry[]> {

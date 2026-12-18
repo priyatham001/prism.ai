@@ -38,6 +38,7 @@ import type {
   CodeProjectFile,
   CodeReviewReport,
   GitHubImportMetadata,
+  IndependentVerificationReportUi,
   GitHubPrPublishCommentInput,
   GitHubPrPublishResult,
   RepairBatchProgress,
@@ -45,6 +46,7 @@ import type {
 import { CodeEditorCanvas, FileComparisonModal, FixDiffPreviewCard } from './codeSyntax';
 import { FindingsRepairPanel } from './FindingsRepairPanel';
 import { FixAllPreviewModal } from './FixAllPreviewModal';
+import { IndependentVerificationPanel } from './IndependentVerificationPanel';
 import { InitialWorkspaceHero } from './InitialWorkspaceHero';
 import { FileConstellationPanel, ProjectAnalysisPipeline } from './ProjectUploadVisuals';
 import { EndgameDisintegrationOverlay } from './EndgameDisintegrationOverlay';
@@ -98,6 +100,8 @@ interface CodeEditorPaneProps {
   repairBatchProgress?: RepairBatchProgress | null;
   batchPreviewModalOpen?: boolean;
   onSetBatchPreviewModalOpen?: (open: boolean) => void;
+  verificationReport?: IndependentVerificationReportUi | null;
+  onDismissVerificationReport?: () => void;
   preferredAgentFilter?: 'all' | CodeFindingAgent;
   onSelectTab: (path: string) => void;
   onCloseTab: (path: string) => void;
@@ -286,6 +290,8 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
   repairBatchProgress = null,
   batchPreviewModalOpen = false,
   onSetBatchPreviewModalOpen,
+  verificationReport = null,
+  onDismissVerificationReport,
   preferredAgentFilter,
   onSelectTab,
   onCloseTab,
@@ -1070,6 +1076,36 @@ export const CodeEditorPane: React.FC<CodeEditorPaneProps> = ({
             })}
           </div>
         </div>
+
+        {(report?.deterministicSummary || verificationReport) && (
+          <div className="px-3.5 py-2 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50/70 dark:bg-[#0B0E14] shrink-0">
+            {report?.deterministicSummary && (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-600 dark:text-[#9BA4B0]">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <span className="font-semibold text-zinc-800 dark:text-[#E6EBF2]">
+                    Health {report.deterministicSummary.overallHealthScore}/100
+                  </span>
+                  <span>Security {report.deterministicSummary.securityScore}</span>
+                  <span>Performance {report.deterministicSummary.performanceScore}</span>
+                  <span>Quality {report.deterministicSummary.qualityScore}</span>
+                  <span>Dependency {report.deterministicSummary.dependencyScore}</span>
+                </div>
+                <span className="text-[10.5px]">
+                  Deterministic Pipeline (externalLlmUsed: false)
+                  {report.deterministicSummary.deduplicatedCount > 0
+                    ? ` · ${report.deterministicSummary.deduplicatedCount} merged`
+                    : ''}
+                </span>
+              </div>
+            )}
+            {verificationReport && (
+              <IndependentVerificationPanel
+                report={verificationReport}
+                onDismiss={onDismissVerificationReport}
+              />
+            )}
+          </div>
+        )}
 
         {/* Mobile / Tablet Pane Switcher */}
         <div className="lg:hidden px-3.5 py-1.5 border-b border-zinc-200/80 dark:border-[#242A34] bg-zinc-50 dark:bg-[#0F131A] flex items-center gap-1.5 shrink-0">

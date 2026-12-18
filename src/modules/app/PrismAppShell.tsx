@@ -64,6 +64,7 @@ import type {
   GitHubChangedFileDiff,
   GitHubImportMetadata,
   GroqSettingsPublic,
+  IndependentVerificationReportUi,
   ManagedAiProviderId,
   ManagedProviderPublic,
   PrismProject,
@@ -94,9 +95,13 @@ import {
   fetchTeamMe,
   fetchTeamTasks,
   parseCodeDiff,
+  applyDeterministicRepairs,
+  planDeterministicRepairs,
   publishGitHubPrReview,
   requestCodeFix,
+  runDeterministicVerification,
   streamCodeAnalysis,
+  streamDeterministicCoordinatorAnalysis,
   testAdminProvider,
   updateAdminProvider,
   updateSettings,
@@ -115,6 +120,10 @@ import {
   applyNonConflictingPatches,
   classifyFindingForRepair,
   computeContentDigest,
+  matchPlannedFixesToCandidates,
+  reconcileBatchVerificationOutcome,
+  selectApprovedDeterministicPlans,
+  type BatchRepairSummaryCounts,
 } from '../studio/repairUtils';
 import {
   classifyCodeSetUpload,
@@ -337,6 +346,22 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
   const [fixError, setFixError] = useState<string | null>(null);
   const [fixLedger, setFixLedger] = useState<Record<string, CodeFixItemState>>({});
   const [repairBatchProgress, setRepairBatchProgress] = useState<RepairBatchProgress | null>(null);
+  const lastDetPlanBatchRef = useRef<{
+    workspaceId: string;
+    plans: Array<{ repairId: string; sourceFindingIds: string[]; targetFile: string; status: string }>;
+    candidates?: Array<{
+      findingId: string;
+      filePath: string | null;
+      startLine: number | null;
+      eligibility: string;
+      eligibilityExplanation: string;
+      strategyId: string | null;
+    }>;
+  } | null>(null);
+  const [verificationReport, setVerificationReport] =
+    useState<IndependentVerificationReportUi | null>(null);
+  const [batchSummaryCounts, setBatchSummaryCounts] = useState<BatchRepairSummaryCounts | null>(null);
+  const findingToDetPlanIdRef = useRef<Record<string, string>>({});
   const [batchPreviewModalOpen, setBatchPreviewModalOpen] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressState | null>(null);
   const [uploadNotice, setUploadNotice] = useState<UploadNoticeState | null>(null);
@@ -622,7 +647,10 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       beginBackgroundTask('Running multi-agent analysis...');
 
       try {
-        const rep = await streamCodeAnalysis(
+        setVerificationReport(null);
+      setBatchSummaryCounts(null);
+      findingToDetPlanIdRef.current = {};
+        const rep = await streamDeterministicCoordinatorAnalysis(
           {
             files: files.map((f) => ({
               path: f.path,
@@ -631,7 +659,7 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
               ...(f.changedLines ? { changedLines: f.changedLines } : {}),
             })),
             sourceLabel: label,
-            includeAiSummary: true,
+            allowNetworkAdvisoryLookup: true,
           },
           {
             signal: controller.signal,
@@ -797,6 +825,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
       setVerifyingFindingId(null);
       setAnalysisError(null);
       setCodeReport(null);
+      setVerificationReport(null);
+      setBatchSummaryCounts(null);
+      findingToDetPlanIdRef.current = {};
       setActiveTab('workspace');
       setMobileNavOpen(false);
 
@@ -1941,6 +1972,133 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     });
 
     try {
+      // Phase 7: Execute self-developed deterministic repair engine strictly without external LLMs during batch FIX ALL ERRORS
+      let deterministicPlanCompleted = false;
+      const deterministicHandledIds = new Set<string>();
+      try {
+        const detPlanRes = await planDeterministicRepairs(
+          {
+            files: codeFiles.map((cf) => ({
+              path: cf.path,
+              content: cf.content,
+              language: cf.language,
+            })),
+            allowNetworkAdvisoryLookup: false,
+          },
+          controller.signal,
+        );
+        if (detPlanRes.ok && Array.isArray(detPlanRes.fixSuggestions)) {
+          deterministicPlanCompleted = true;
+          lastDetPlanBatchRef.current = detPlanRes.planBatch || null;
+          const detLedgerUpdates: Record<string, CodeFixItemState> = {};
+          const normPathStr = (p: string) =>
+            p.replace(/\\/g, '/').replace(/^(\.\/)+/, '').replace(/^\/+/, '');
+          const { matchedByCandidateId } = matchPlannedFixesToCandidates({
+            candidates,
+            fixSuggestions: detPlanRes.fixSuggestions,
+          });
+          findingToDetPlanIdRef.current = {};
+          for (const candidate of candidates) {
+            const matched = matchedByCandidateId[candidate.id];
+            if (!matched) continue;
+            const boundFix = matched.fix;
+            const matchedPlan =
+              detPlanRes.planBatch?.plans?.find((p) =>
+                p.sourceFindingIds.includes(candidate.id),
+              ) ||
+              detPlanRes.planBatch?.plans?.find(
+                (p) =>
+                  normPathStr(p.targetFile) === normPathStr(boundFix.filePath) &&
+                  boundFix.model === p.repairStrategyId,
+              );
+            if (matchedPlan) {
+              findingToDetPlanIdRef.current[candidate.id] = matchedPlan.repairId;
+            }
+            const cPath = normPathStr(candidate.filePath);
+            const srcFile = codeFiles.find((cf) => normPathStr(cf.path) === cPath);
+            const baseSha = srcFile ? computeContentDigest(srcFile.content) : null;
+            deterministicHandledIds.add(candidate.id);
+            completed += 1;
+            succeeded += 1;
+            detLedgerUpdates[candidate.id] = {
+              findingId: candidate.id,
+              filePath: candidate.filePath,
+              status: 'ready',
+              eligibility: 'auto_fixable',
+              verificationOutcome: fixLedger[candidate.id]?.verificationOutcome || 'unverified',
+              fix: boundFix,
+              error: null,
+              attempts: 1,
+              approved: boundFix.validation?.valid !== false,
+              baseContentSha: baseSha,
+              history: [
+                makeHistoryEntry({
+                  findingId: candidate.id,
+                  filePath: candidate.filePath,
+                  action: 'generated',
+                  status: 'unverified',
+                  summary: `Deterministic patch planned (${boundFix.startLine}-${boundFix.endLine}) via ${boundFix.model}`,
+                  model: boundFix.model,
+                  provider: 'prism-deterministic',
+                  startLine: boundFix.startLine,
+                  endLine: boundFix.endLine,
+                }),
+                ...(fixLedger[candidate.id]?.history || []),
+              ].slice(0, 20),
+            };
+          }
+          if (Object.keys(detLedgerUpdates).length > 0) {
+            setFixLedger((prev) => ({ ...prev, ...detLedgerUpdates }));
+            setRepairBatchProgress({
+              active: true,
+              phase: 'generating',
+              total: candidates.length,
+              completed,
+              succeeded,
+              failed,
+              manualReviewCount: manualCount,
+              currentFindingTitle: null,
+            });
+          }
+        }
+      } catch {
+        // Deterministic planner unavailable or aborted; continue cleanly with remaining candidates
+      }
+
+      const remainingCandidates = deterministicPlanCompleted
+        ? []
+        : candidates.filter((c) => !deterministicHandledIds.has(c.id));
+      if (deterministicPlanCompleted && lastDetPlanBatchRef.current?.candidates?.length) {
+        const unfixable = candidates.filter((c) => !deterministicHandledIds.has(c.id));
+        if (unfixable.length > 0) {
+          setFixLedger((prev) => {
+            const next = { ...prev };
+            for (const c of unfixable) {
+              const candMeta = lastDetPlanBatchRef.current?.candidates?.find(
+                (m) =>
+                  m.findingId === c.id ||
+                  (m.filePath === c.filePath && (m.startLine ?? 1) === c.startLine),
+              );
+              const isConflict = candMeta?.eligibility === 'blocked_by_conflict';
+              next[c.id] = {
+                findingId: c.id,
+                filePath: c.filePath,
+                status: isConflict ? 'conflict' : 'idle',
+                eligibility: 'manual_review',
+                verificationOutcome: 'unverified',
+                fix: prev[c.id]?.fix || null,
+                error:
+                  candMeta?.eligibilityExplanation ||
+                  'No deterministic repair transformation available; manual review required.',
+                attempts: prev[c.id]?.attempts || 0,
+                approved: false,
+                history: prev[c.id]?.history || [],
+              };
+            }
+            return next;
+          });
+        }
+      }
       const CONCURRENCY = 3;
       let cursor = 0;
 
@@ -2062,11 +2220,11 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         }
       };
 
-      const workers = Array.from({ length: Math.min(CONCURRENCY, candidates.length) }, async () => {
-        while (cursor < candidates.length && !controller.signal.aborted && !providerUnconfiguredMsg) {
+      const workers = Array.from({ length: Math.min(CONCURRENCY, remainingCandidates.length) }, async () => {
+        while (cursor < remainingCandidates.length && !controller.signal.aborted && !providerUnconfiguredMsg) {
           const nextIdx = cursor;
           cursor += 1;
-          await processCandidate(candidates[nextIdx]);
+          await processCandidate(remainingCandidates[nextIdx]);
         }
       });
       await Promise.all(workers);
@@ -2197,6 +2355,16 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
     }
 
     // Step 5: Post-Patch Verification against backend rules/AI for every applied finding
+    const fullDetReportRef: { current: IndependentVerificationReportUi | null } = {
+      current: null,
+    };
+    const batchRejectedCount =
+      Math.max(
+        0,
+        Object.values(fixLedger).filter((v) => v.status === 'ready' && v.fix).length -
+          fixesToApply.length,
+      ) + Object.values(fixLedger).filter((v) => v.status === 'rejected').length;
+    const batchPlannedCount = lastDetPlanBatchRef.current?.plans.length ?? fixesToApply.length;
     let verifiedCount = 0;
     let unverifiedCount = 0;
     let failedCount = 0;
@@ -2250,16 +2418,170 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
         }
       };
       await Promise.all(
-        Array.from({ length: Math.min(VERIFY_CONCURRENCY, appliedIds.length) }, () => verifyWorker()),
+        [
+          ...Array.from({ length: Math.min(VERIFY_CONCURRENCY, appliedIds.length) }, () =>
+            verifyWorker(),
+          ),
+          (async () => {
+            if (
+              controller.signal.aborted ||
+              !lastDetPlanBatchRef.current ||
+              lastDetPlanBatchRef.current.plans.length === 0 ||
+              originalCodeFiles.length === 0
+            ) {
+              return;
+            }
+            const matchingPlans = selectApprovedDeterministicPlans({
+              plans: lastDetPlanBatchRef.current.plans,
+              appliedFindingIds: appliedIds,
+              findingToPlanIdMap: findingToDetPlanIdRef.current,
+            });
+            if (matchingPlans.length === 0) return;
+            try {
+              const approvedDetIds = matchingPlans.map((p) => p.repairId);
+              const scopedPlanBatch = {
+                ...lastDetPlanBatchRef.current,
+                plans: matchingPlans,
+                executionOrder: approvedDetIds,
+              };
+              let appliedDetResults: unknown[] = [];
+              try {
+                const detApplyRes = await applyDeterministicRepairs(
+                  {
+                    workspaceId: lastDetPlanBatchRef.current.workspaceId,
+                    planBatch: scopedPlanBatch,
+                    approvedRepairIds: approvedDetIds,
+                    explicitApproval: true,
+                    originalFiles: originalCodeFiles.map((f) => ({
+                      path: f.path,
+                      content: f.content,
+                      language: f.language,
+                    })),
+                  },
+                  controller.signal,
+                );
+                if (Array.isArray(detApplyRes.results)) {
+                  appliedDetResults = detApplyRes.results;
+                }
+              } catch {
+                // Continue independent snapshot verification cleanly even if isolated workspace persistence failed
+              }
+              const detVerifyRes = await runDeterministicVerification(
+                {
+                  originalWorkspaceId: lastDetPlanBatchRef.current.workspaceId,
+                  repairedWorkspaceId: `${lastDetPlanBatchRef.current.workspaceId}:repaired`,
+                  repairPlanBatch: scopedPlanBatch,
+                  repairResults: appliedDetResults,
+                  approvedRepairIds: approvedDetIds,
+                  originalFiles: originalCodeFiles.map((f) => ({
+                    path: f.path,
+                    content: f.content,
+                    language: f.language,
+                  })),
+                  repairedFiles: nextFiles.map((f) => ({
+                    path: f.path,
+                    content: f.content,
+                    language: f.language,
+                  })),
+                  executeTests: false,
+                },
+                controller.signal,
+              );
+              if (detVerifyRes.ok && detVerifyRes.report) {
+                setVerificationReport(detVerifyRes.report);
+                fullDetReportRef.current = detVerifyRes.report;
+                const liveOutcome = reconcileBatchVerificationOutcome({
+                  counts: {
+                    planned: batchPlannedCount,
+                    approved: fixesToApply.length,
+                    applied: appliedIds.length,
+                    rejected: batchRejectedCount,
+                    conflicts: Object.keys(conflictReasons).length,
+                    legacyVerified: verifiedCount,
+                    legacyUnverified: unverifiedCount,
+                    legacyFailed: failedCount,
+                  },
+                  modifiedFilesCount: modifiedFilePaths.length,
+                  independentReport: detVerifyRes.report,
+                });
+                setBatchSummaryCounts(liveOutcome.summaryCounts);
+
+                // Reconcile per-finding UI ledger with Phase 8 authoritative verdicts
+                if (detVerifyRes.report.repairVerifications.length > 0) {
+                  setFixLedger((prev) => {
+                    const next = { ...prev };
+                    for (const item of detVerifyRes.report.repairVerifications) {
+                      if (item.verdict === 'verified') continue;
+                      const isFail = item.verdict === 'failed' || item.verdict === 'blocked';
+                      const mappedFindingIds = new Set<string>(item.originalFindingIds);
+                      for (const [fId, pId] of Object.entries(findingToDetPlanIdRef.current)) {
+                        if (pId === item.repairId) mappedFindingIds.add(fId);
+                      }
+                      for (const fId of mappedFindingIds) {
+                        const existing = next[fId];
+                        if (!existing) continue;
+                        next[fId] = {
+                          ...existing,
+                          status: isFail ? 'error' : 'applied_not_verified',
+                          verificationOutcome: isFail ? 'failed' : 'applied_not_verified',
+                          error: item.explanation || existing.error,
+                        };
+                      }
+                    }
+                    return next;
+                  });
+                }
+              }
+            } catch {
+              // Preserve per-finding verification summary if batch check is unavailable
+            }
+          })(),
+        ],
       );
     } finally {
       repairBatchAbortRef.current = null;
       setRepairBatchProgress(null);
       setBatchPreviewModalOpen(false);
       setUploadNotice({
-        tone: verifiedCount > 0 ? 'success' : 'warning',
-        title: `Applied ${appliedIds.length} repair(s) across ${modifiedFilePaths.length} file(s)`,
-        detail: `${verifiedCount} VERIFIED FIXED · ${unverifiedCount} Applied – Not Verified${
+        tone:
+          verifiedCount > 0 &&
+          unverifiedCount === 0 &&
+          failedCount === 0 &&
+          (!fullDetReportRef.current || fullDetReportRef.current.overallVerdict === 'verified')
+            ? 'success'
+            : failedCount > 0 ||
+                fullDetReportRef.current?.overallVerdict === 'failed' ||
+                fullDetReportRef.current?.overallVerdict === 'blocked'
+              ? 'error'
+              : 'warning',
+        title: reconcileBatchVerificationOutcome({
+          counts: {
+            planned: batchPlannedCount,
+            approved: fixesToApply.length,
+            applied: appliedIds.length,
+            rejected: batchRejectedCount,
+            conflicts: Object.keys(conflictReasons).length,
+            legacyVerified: verifiedCount,
+            legacyUnverified: unverifiedCount,
+            legacyFailed: failedCount,
+          },
+          modifiedFilesCount: modifiedFilePaths.length,
+          independentReport: fullDetReportRef.current,
+        }).title,
+        detail: reconcileBatchVerificationOutcome({
+          counts: {
+            planned: batchPlannedCount,
+            approved: fixesToApply.length,
+            applied: appliedIds.length,
+            rejected: batchRejectedCount,
+            conflicts: Object.keys(conflictReasons).length,
+            legacyVerified: verifiedCount,
+            legacyUnverified: unverifiedCount,
+            legacyFailed: failedCount,
+          },
+          modifiedFilesCount: modifiedFilePaths.length,
+          independentReport: fullDetReportRef.current,
+        }).detail,
           failedCount > 0 ? ` · ${failedCount} Failed` : ''
         }${
           Object.keys(conflictReasons).length > 0
@@ -3856,6 +4178,9 @@ export const PrismAppShell: React.FC<PrismAppShellProps> = ({
                   fixLedger={fixLedger}
                   repairBatchProgress={repairBatchProgress}
                   batchPreviewModalOpen={batchPreviewModalOpen}
+                  verificationReport={verificationReport}
+                  repairCounts={batchSummaryCounts}
+                  onDismissVerificationReport={() => setVerificationReport(null)}
                   onSetBatchPreviewModalOpen={setBatchPreviewModalOpen}
                   preferredAgentFilter={preferredAgentFilter}
                   onSelectTab={(path) => openFileTab(path)}

@@ -272,6 +272,106 @@ export interface CodeReviewReport {
   aiAnalysisAvailable?: boolean;
   aiNotice?: string;
   dismissedFindingsCount?: number;
+  externalLlmUsed?: boolean;
+  deterministicSummary?: DeterministicReviewSummary;
+}
+
+export interface DeterministicReviewSummary {
+  engineVersion: string;
+  externalLlmUsed: false;
+  overallHealthScore: number;
+  securityScore: number;
+  performanceScore: number;
+  qualityScore: number;
+  dependencyScore: number;
+  deduplicatedCount: number;
+  rejectedCount: number;
+  hotspots: Array<{
+    filePath: string;
+    totalFindings: number;
+    highestSeverity: string;
+    contributingAgents: string[];
+  }>;
+}
+
+export interface IndependentVerificationReportUi {
+  verificationId: string;
+  engineVersion: string;
+  verdictRuleVersion: string;
+  externalLlmUsed: false;
+  readOnlyVerified: boolean;
+  status: string;
+  overallVerdict: 'verified' | 'partially_verified' | 'failed' | 'inconclusive' | 'blocked';
+  totalRepairsExamined: number;
+  verifiedRepairs: number;
+  partiallyVerifiedRepairs: number;
+  failedRepairs: number;
+  inconclusiveRepairs: number;
+  blockedRepairs: number;
+  regressionsDetected: number;
+  findingsResolved: number;
+  findingsRemaining: number;
+  newFindingsIntroduced: number;
+  snapshotComparison: {
+    originalFileCount: number;
+    repairedFileCount: number;
+    modifiedFiles: string[];
+    addedFiles: string[];
+    deletedFiles: string[];
+    unexpectedModifiedFiles: string[];
+    unexpectedAddedFiles: string[];
+    unexpectedDeletedFiles: string[];
+    boundaryErrors: string[];
+  };
+  patchIntegrity: {
+    passed: boolean;
+    ownershipValid: boolean;
+    trustedPhase7Metadata: false;
+    issues: Array<{ repairId: string; filePath: string; code: string; message: string }>;
+    verifiedRepairCount: number;
+  };
+  repairVerifications: Array<{
+    repairId: string;
+    originalFindingIds: string[];
+    repairStrategyId: string;
+    filePath: string;
+    verdict: 'verified' | 'partially_verified' | 'failed' | 'inconclusive' | 'blocked';
+    explanation: string;
+    findingComparisons: Array<{
+      originalFindingId: string;
+      ruleId: string;
+      agent: string;
+      resolution: 'resolved' | 'still_present' | 'partially_resolved' | 'inconclusive' | 'not_reproducible';
+      reason: string;
+    }>;
+    regressions: Array<{ ruleId: string; agentName: string; filePath: string | null; severity: string }>;
+    limitations: string[];
+  }>;
+  repairedFindingsClassified: Array<{
+    findingId: string;
+    agentName: string;
+    ruleId: string;
+    filePath: string | null;
+    severity: string;
+    classification: 'pre_existing' | 'remaining_original' | 'new_regression' | 'related_to_repair' | 'unrelated_new_finding';
+  }>;
+  syntaxResults: Array<{
+    filePath: string;
+    language: string;
+    supported: boolean;
+    valid: boolean;
+    errors: Array<{ line: number | null; message: string }>;
+  }>;
+  testResults: {
+    requested: boolean;
+    newlyPassing: boolean;
+    stillFailing: boolean;
+    newlyFailing: boolean;
+    summary: string;
+  };
+  limitations: string[];
+  warnings: string[];
+  durationMs: number;
 }
 
 export type CodeAnalyzeStreamAgent =
