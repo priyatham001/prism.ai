@@ -175,7 +175,12 @@ export const LivingConstellationBackdrop: React.FC<LivingConstellationCanvasProp
     const containerRef = useRef<HTMLDivElement | null>(null);
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const themeRef = useRef<'light' | 'dark'>(theme);
+    const redrawStaticRef = useRef<(() => void) | null>(null);
     themeRef.current = theme;
+
+    useEffect(() => {
+      redrawStaticRef.current?.();
+    }, [theme]);
 
     useEffect(() => {
       const container = containerRef.current;
@@ -1408,6 +1413,11 @@ export const LivingConstellationBackdrop: React.FC<LivingConstellationCanvasProp
 
       document.addEventListener('visibilitychange', onVisibilityChange);
       motionQuery.addEventListener('change', onMotionChange);
+      redrawStaticRef.current = () => {
+        if (reducedMotion) {
+          renderFrame(0, elapsedSec);
+        }
+      };
 
       if (reducedMotion) {
         renderFrame(0, 0);
@@ -1416,6 +1426,7 @@ export const LivingConstellationBackdrop: React.FC<LivingConstellationCanvasProp
       }
 
       return () => {
+        redrawStaticRef.current = null;
         if (rafId) window.cancelAnimationFrame(rafId);
         resizeObserver.disconnect();
         window.removeEventListener('pointermove', onPointerMove);
