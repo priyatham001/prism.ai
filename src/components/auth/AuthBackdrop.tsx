@@ -1,5 +1,5 @@
 import React, { useEffect, useRef } from 'react';
-import type { PrismFocusZone } from './HeroPrism3D';
+import type { PrismFocusZone } from './HeroRobot3D';
 
 export interface AuthBackdropProps {
   reduceMotion?: boolean;

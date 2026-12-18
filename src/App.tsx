@@ -17,6 +17,13 @@ import {
 } from './auth/authClient';
 import { waitForFirebaseAuthReady } from './firebase/firebase';
 import { ensureFirestoreUserProfile } from './firebase/firestoreWorkspace';
+import {
+  clearIntroCompleted,
+  hasCompletedIntro,
+  markIntroCompleted,
+  resolveHashNavigationRoute,
+  resolveInitialRoute,
+} from './auth/introGate';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ThemeProvider } from './contexts/ThemeContext';
 import { PrismIntroPage } from './components/PrismIntroPage';
@@ -53,10 +60,12 @@ function readUrlTokens(): { verifyToken: string | null; resetToken: string | nul
 function readInitialRoute(): AppRoute {
   if (typeof window === 'undefined') return 'intro';
   const { verifyToken, resetToken } = readUrlTokens();
-  if (verifyToken || resetToken) return 'auth';
-  if (window.location.hash === '#/auth') return 'auth';
-  if (window.location.hash === '#/app') return 'app';
-  return 'intro';
+  return resolveInitialRoute({
+    hash: window.location.hash,
+    verifyToken,
+    resetToken,
+    introCompleted: hasCompletedIntro(),
+  });
 }
 
 function AppContent() {
@@ -136,6 +145,7 @@ function AppContent() {
       }));
       if (!mounted) return;
       if (redirectRes.ok && redirectRes.user) {
+        markIntroCompleted();
         applyResolvedUser(redirectRes.user);
         navigate('app');
         return;
@@ -147,14 +157,17 @@ function AppContent() {
       ]);
       if (!mounted) return;
 
+      const introDone = hasCompletedIntro();
+
       if (serverSession.authenticated && serverSession.user) {
         if (firebaseUser && firebaseUser.emailVerified && !serverSession.user.isGuest) {
           void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
         }
         applyResolvedUser(serverSession.user);
         if (
-          route === 'app' ||
-          (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
+          introDone &&
+          (route === 'app' ||
+            (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken))
         ) {
           navigate('app');
         }
@@ -170,8 +183,9 @@ function AppContent() {
             void ensureFirestoreUserProfile(firebaseUser).catch(() => {});
             applyResolvedUser(exchanged.user);
             if (
-              route === 'app' ||
-              (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken)
+              introDone &&
+              (route === 'app' ||
+                (route === 'auth' && !urlTokens.verifyToken && !urlTokens.resetToken))
             ) {
               navigate('app');
             }
@@ -182,9 +196,9 @@ function AppContent() {
         }
       }
 
-      // Never bounce an #/app visitor or refreshed guest tab straight to #/auth:
-      // automatically establish a backend guest session when entering #/app.
-      if (route === 'app') {
+      // Never bounce an #/app visitor or refreshed guest tab straight to #/auth
+      // once the first-time intro has been completed.
+      if (introDone && route === 'app') {
         const guestResult = await establishGuestSession();
         if (!mounted) return;
         if (!guestResult.ok) {
@@ -207,7 +221,13 @@ function AppContent() {
 
   useEffect(() => {
     const onPopOrHash = async () => {
-      const next = readInitialRoute();
+      const { verifyToken, resetToken } = readUrlTokens();
+      const next = resolveHashNavigationRoute({
+        hash: window.location.hash,
+        verifyToken,
+        resetToken,
+        introCompleted: hasCompletedIntro(),
+      });
       if (next === 'app') {
         const verified = await fetchProtectedSession();
         if (verified.authenticated && verified.user) {
@@ -236,6 +256,7 @@ function AppContent() {
   }, [applyResolvedUser, establishGuestSession]);
 
   const handleGetStarted = useCallback(() => {
+    markIntroCompleted();
     if (user && (authStatus === 'authenticated' || authStatus === 'guest')) {
       navigate('app');
     } else {
@@ -246,6 +267,7 @@ function AppContent() {
   const handleAuthenticated = useCallback(
     (authenticatedUser: AuthUser) => {
       void loadPrismAppShell();
+      markIntroCompleted();
       applyResolvedUser(authenticatedUser);
       consumeUrlTokens();
       setPortalPhase('entering');
@@ -287,6 +309,7 @@ function AppContent() {
 
   const handleReplayIntro = useCallback(() => {
     setPortalPhase('idle');
+    clearIntroCompleted();
     navigate('intro');
   }, [navigate]);
 
