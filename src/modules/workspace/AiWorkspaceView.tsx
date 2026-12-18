@@ -70,6 +70,10 @@ import {
   useSpeechController,
   useVoiceSettings,
 } from './voiceSettings';
+import {
+  emitConstellationEvent,
+  getElementCenterCoords,
+} from '../constellation/constellationBus';
 
 export interface StudioSharedContext {
   sourceLabel: string;
@@ -289,6 +293,8 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
   const voiceSettingsRef = useRef(voiceSettings);
   const executeSendRef = useRef<((text: string) => void) | null>(null);
   const toolsPopoverRef = useRef<HTMLDivElement | null>(null);
+  const composerFormRef = useRef<HTMLFormElement | null>(null);
+  const lastTypingEmitRef = useRef<number>(0);
 
   useEffect(() => {
     voiceSettingsRef.current = voiceSettings;
@@ -637,6 +643,10 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
       setFailedTurn((prev) => (prev && prev.conversationKey === convKey ? null : prev));
       setPrompt('');
       setAttachments([]);
+      emitConstellationEvent({
+        type: 'send_message',
+        ...getElementCenterCoords(composerFormRef.current),
+      });
 
       userAbortedRef.current = false;
       const controller = new AbortController();
@@ -994,6 +1004,13 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
     }
 
     setAttachments(next);
+    if (next.length > attachments.length) {
+      emitConstellationEvent({
+        type: 'upload_reaction',
+        ...getElementCenterCoords(composerFormRef.current),
+        kind: 'file',
+      });
+    }
   };
 
   const handleCopyMessage = async (id: string, text: string) => {
@@ -1059,8 +1076,9 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
       )}
 
       <form
+        ref={composerFormRef}
         onSubmit={handleSubmit}
-        className="rounded-2xl border border-zinc-200/90 dark:border-[#272D36] bg-white dark:bg-[#171B22] shadow-[0_2px_16px_rgba(0,0,0,0.06)] dark:shadow-[0_4px_24px_rgba(0,0,0,0.45)] px-3.5 pt-3 pb-2.5 transition-colors focus-within:border-zinc-300 dark:focus-within:border-sky-500/40"
+        className="prism-chat-composer-glass rounded-2xl border border-zinc-200/85 dark:border-white/[0.11] bg-white/88 dark:bg-[#111623]/82 backdrop-blur-xl shadow-[0_6px_24px_rgba(15,23,42,0.08)] dark:shadow-[0_12px_36px_rgba(0,0,0,0.55)] px-3.5 pt-3 pb-2.5 transition-colors focus-within:border-zinc-300 dark:focus-within:border-sky-500/40"
       >
         <input
           ref={fileInputRef}
@@ -1111,7 +1129,17 @@ export const AiWorkspaceView: React.FC<AiWorkspaceViewProps> = ({
           ref={textareaRef}
           rows={1}
           value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
+          onChange={(e) => {
+            setPrompt(e.target.value);
+            const now = performance.now();
+            if (now - lastTypingEmitRef.current > 140) {
+              lastTypingEmitRef.current = now;
+              emitConstellationEvent({
+                type: 'typing',
+                ...getElementCenterCoords(composerFormRef.current),
+              });
+            }
+          }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && !e.shiftKey) {
               e.preventDefault();
